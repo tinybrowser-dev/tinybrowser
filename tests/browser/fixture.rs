@@ -128,6 +128,40 @@ pub(crate) fn base64_decode(input: &str) -> Vec<u8> {
     out
 }
 
+pub(crate) struct Screenshot {
+    width: u32,
+    pixels: Vec<u8>,
+}
+
+impl Screenshot {
+    pub(crate) fn decode(data: &str) -> Self {
+        let png = base64_decode(data);
+        let decoder = png::Decoder::new(std::io::Cursor::new(png));
+        let mut reader = decoder.read_info().expect("png header");
+        let mut pixels = vec![0; reader.output_buffer_size().expect("png buffer size")];
+        let info = reader.next_frame(&mut pixels).expect("png frame");
+        pixels.truncate(info.buffer_size());
+        Self {
+            width: info.width,
+            pixels,
+        }
+    }
+
+    pub(crate) fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y * self.width + x) * 4) as usize;
+        self.pixels[offset..offset + 4]
+            .try_into()
+            .expect("one pixel")
+    }
+
+    pub(crate) fn region(&self, x: u32, y: u32, width: u32, height: u32) -> Vec<[u8; 4]> {
+        (y..y + height)
+            .flat_map(|row| (x..x + width).map(move |column| (column, row)))
+            .map(|(column, row)| self.pixel(column, row))
+            .collect()
+    }
+}
+
 pub(crate) fn web_store_reachable() -> bool {
     use std::net::{TcpStream, ToSocketAddrs};
     let Ok(addresses) = "clients2.google.com:443".to_socket_addrs() else {
@@ -682,6 +716,11 @@ impl Page {
             client,
             session,
         }
+    }
+
+    pub(crate) fn screenshot(&mut self) -> Screenshot {
+        let shot = self.call("Page.captureScreenshot", &json!({}));
+        Screenshot::decode(shot["data"].as_str().expect("base64 png"))
     }
 
     pub(crate) fn evaluate(&mut self, expression: &str) -> Value {

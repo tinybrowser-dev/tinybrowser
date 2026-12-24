@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use crate::fixture::{
-    PIXEL, TestServer, evaluate, ok, open_page, poll_until, redirect, request_header, server,
+    PIXEL, Page, TestServer, evaluate, ok, open_page, poll_until, redirect, request_header, server,
 };
 
 // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
@@ -459,4 +459,51 @@ setTimeout(() => {
     assert!(!server.requested("/far.png"), "the image is far away");
     evaluate(&mut client, &session, "img.scrollIntoView()");
     server.wait("/far.png");
+}
+
+const BACKGROUND_TILES: &[u8] = br#"<!doctype html><style>
+body { margin: 0 }
+div { position: absolute; width: 288px; height: 32px; background-color: #ccc; image-rendering: pixelated }
+</style><body><script>
+const canvas = Object.assign(document.createElement('canvas'), {width: 16, height: 16});
+canvas.getContext('2d').fillRect(0, 0, 8, 8);
+const svg = 'data:image/svg+xml,' + encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="8" height="8"/></svg>');
+globalThis.cases = [
+  'background-size: 16px',
+  'background-position: 5px 3px',
+  'background-repeat: repeat-x; background-position: 0 7px',
+  'background-repeat: repeat-y; background-position: 9px 0',
+  'background-repeat: no-repeat; background-position: 50% 50%',
+  'background-repeat: space; background-size: 20px',
+  'background-repeat: round; background-size: 31px',
+  'background-size: 8px',
+  'border: 4px solid transparent; padding: 3px; background-origin: content-box',
+  'border: 4px solid transparent; padding: 3px; background-clip: content-box',
+];
+cases.forEach((style, row) => [svg, canvas.toDataURL()].forEach((url, column) => {
+  const box = document.body.appendChild(document.createElement('div'));
+  box.style.cssText = `left: ${column * 320}px; top: ${row * 50}px; ${style}`;
+  box.style.backgroundImage = `url("${url}")`;
+}));
+</script>"#;
+
+// https://drafts.csswg.org/css-backgrounds-3/#background-repeat
+#[test]
+fn svg_backgrounds_tile_like_raster_backgrounds() {
+    const CASES: u32 = 10;
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    let mut page = Page::open("tinybrowser-svg-background-tiles", BACKGROUND_TILES);
+    let shot = poll_until("both images painted", || {
+        let shot = page.screenshot();
+        (shot.pixel(2, 2) == BLACK && shot.pixel(322, 2) == BLACK).then_some(shot)
+    });
+    assert_eq!(shot.pixel(16 * 17 + 2, 16 + 2), BLACK, "the last tile");
+    for row in 0..CASES {
+        let top = row * 50;
+        let svg = shot.region(0, top, 302, 46);
+        let raster = shot.region(320, top, 302, 46);
+        let differing = svg.iter().zip(&raster).filter(|(a, b)| a != b).count();
+        assert_eq!(differing, 0, "case {row}");
+    }
 }

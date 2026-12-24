@@ -1064,6 +1064,7 @@ fn computed_pseudo_element(code: i32) -> Option<style::selector_parser::PseudoEl
         3 => Some(PseudoElement::Selection),
         4 => Some(PseudoElement::FirstLine),
         5 => Some(PseudoElement::FirstLetter),
+        7 => Some(PseudoElement::Placeholder),
         _ => None,
     }
 }
@@ -1078,6 +1079,7 @@ fn parse_pseudo_element(text: String) -> i32 {
         ComputedPseudoElement::Cascaded(PseudoElement::Selection) => 3,
         ComputedPseudoElement::Cascaded(PseudoElement::FirstLine) => 4,
         ComputedPseudoElement::Cascaded(PseudoElement::FirstLetter) => 5,
+        ComputedPseudoElement::Cascaded(PseudoElement::Placeholder) => 7,
         ComputedPseudoElement::Unsupported => 6,
         ComputedPseudoElement::Cascaded(_) | ComputedPseudoElement::Invalid => -1,
     }

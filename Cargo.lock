@@ -278,6 +278,7 @@ version = "0.3.0-beta.8"
 dependencies = [
  "anyrender",
  "anyrender_svg",
+ "anyrender_tiny_skia",
  "blitz-dom",
  "blitz-traits",
  "bytemuck",
