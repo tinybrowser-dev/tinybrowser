@@ -78,6 +78,9 @@ pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> 
         "input" => !is_hidden_input(base, node),
         "a" => attr(base, node, "href").is_some(),
         "button" | "select" | "textarea" => true,
+        "summary" => tree
+            .parent
+            .is_some_and(|parent| is_first_summary_child(base, parent, node)),
         _ => false,
     }
 }
@@ -994,7 +997,9 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbWebDriverActivateUser", 0, wrap_webdriver_activate_user),
             ("__tbShowFilePicker", 1, wrap_show_file_picker),
             ("__tbFilePickerElement", 1, wrap_file_picker_element),
-            ("__tbSetActive", 2, wrap_set_active),
+            ("__tbSetActive", 1, wrap_set_active),
+            ("__tbClearActive", 1, wrap_clear_active),
+            ("__tbSetHover", 3, wrap_set_hover),
             (
                 "__tbWebDriverSetActiveElement",
                 1,
@@ -1204,22 +1209,44 @@ fn focus_next(ctx: Ctx<'_>, backward: bool) -> Result<()> {
 }
 
 // https://drafts.csswg.org/selectors/#the-active-pseudo
-fn set_active<'js>(ctx: Ctx<'js>, element: Value<'js>, active: bool) -> Result<()> {
-    let Some(node) = host_node_id(&ctx, &element) else {
+fn set_active<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
+    with_document_of(&ctx, &element, |base, node| {
+        if base.get_node(node).is_some() {
+            base.set_active_node(node);
+        }
+    })
+}
+
+// https://drafts.csswg.org/selectors/#the-active-pseudo
+fn clear_active<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
+    with_document_of(&ctx, &element, |base, _| {
+        base.unactive_node();
+    })
+}
+
+// https://drafts.csswg.org/selectors/#the-hover-pseudo
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Blitz layout is f32; a point inside the viewport is exactly representable"
+)]
+fn set_hover<'js>(ctx: Ctx<'js>, document: Value<'js>, x: f64, y: f64) -> Result<()> {
+    with_document_of(&ctx, &document, |base, _| {
+        base.set_hover_to(x as f32, y as f32);
+    })
+}
+
+fn with_document_of<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    update: impl FnOnce(&mut blitz_dom::BaseDocument, BlitzId),
+) -> Result<()> {
+    let Some(node) = host_node_id(ctx, value) else {
         return Ok(());
     };
-    let world_rc = world_for_node(&ctx, node)?;
+    let world_rc = world_for_node(ctx, node)?;
     let world = world_rc.borrow_mut();
-    let Some(mut parsed) = world.document_mut(node) else {
-        return Ok(());
-    };
-    let Some(tree) = parsed.document.base.get_node_mut(node.node) else {
-        return Ok(());
-    };
-    if active {
-        tree.active();
-    } else {
-        tree.unactive();
+    if let Some(mut parsed) = world.document_mut(node) {
+        update(&mut parsed.document.base, node.node);
     }
     Ok(())
 }
@@ -1311,7 +1338,9 @@ crate::js::host_fn::host_fn!(wrap_consume_user_activation = consume_user_activat
 crate::js::host_fn::host_fn!(wrap_webdriver_activate_user = webdriver_activate_user(ctx, ) -> try ());
 crate::js::host_fn::host_fn!(wrap_show_file_picker = show_file_picker_for(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_file_picker_element = file_picker_element(ctx, picker: u64) -> try Value<'js>);
-crate::js::host_fn::host_fn!(wrap_set_active = set_active(ctx, element: Value<'js>, active: bool) -> try ());
+crate::js::host_fn::host_fn!(wrap_set_active = set_active(ctx, element: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_clear_active = clear_active(ctx, element: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_set_hover = set_hover(ctx, document: Value<'js>, x: f64, y: f64) -> try ());
 crate::js::host_fn::host_fn!(wrap_webdriver_set_active_element = webdriver_set_active_element(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_focus_next = focus_next(ctx, backward: bool) -> try ());
 crate::js::host_fn::host_fn!(wrap_webdriver_element = webdriver_element(ctx, remote_id: f64) -> try Value<'js>);

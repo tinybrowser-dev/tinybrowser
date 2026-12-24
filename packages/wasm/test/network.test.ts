@@ -437,6 +437,7 @@ describe("proxy network", () => {
       },
       makeRequest({
         method: "POST",
+        url: "https://example.com/page?only=styles&flag&q=a%20b",
         headers: [{ name: "cookie", value: "a=1" }],
         body: encoder.encode("request-body"),
         timeoutMs: 100n,
@@ -446,7 +447,7 @@ describe("proxy network", () => {
 
     expect(payload).toEqual({
       method: "POST",
-      url: "https://example.com/page",
+      url: "https://example.com/page?only=styles&flag&q=a%20b",
       headers: [["cookie", "a=1"]],
       body: btoa("request-body"),
       timeoutMs: 100,

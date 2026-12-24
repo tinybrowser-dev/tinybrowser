@@ -1,0 +1,257 @@
+// https://html.spec.whatwg.org/multipage/interaction.html#activation
+
+use serde_json::{Value, json};
+
+use crate::fixture::{Fixture, TestServer, evaluate, ok, open_page};
+
+struct Page {
+    _server: TestServer,
+    _fixture: Fixture,
+    client: cdp::Client,
+    session: String,
+}
+
+impl Page {
+    fn open(prefix: &str, html: &'static [u8]) -> Self {
+        let server = TestServer::start(vec![("/", ok("text/html", html))], None);
+        let (fixture, client, session) =
+            open_page(prefix, &format!("http://{}/", server.address()));
+        Self {
+            _server: server,
+            _fixture: fixture,
+            client,
+            session,
+        }
+    }
+
+    fn evaluate(&mut self, expression: &str) -> Value {
+        evaluate(&mut self.client, &self.session, expression)
+    }
+
+    fn input(&mut self, method: &str, params: &Value) {
+        self.client
+            .call(method, params, Some(&self.session))
+            .expect("input event");
+    }
+
+    fn press(&mut self, id: &str, key: &str) -> Value {
+        self.evaluate(&format!(
+            "document.getElementById('{id}').focus(); globalThis.log = []; 0"
+        ));
+        for kind in ["keyDown", "keyUp"] {
+            self.input("Input.dispatchKeyEvent", &json!({"type": kind, "key": key}));
+        }
+        self.evaluate("log.join(' ')")
+    }
+
+    fn move_to(&mut self, selector: &str) {
+        self.mouse("mouseMoved", selector);
+    }
+
+    fn click(&mut self, selector: &str) {
+        self.mouse("mousePressed", selector);
+        self.mouse("mouseReleased", selector);
+    }
+
+    fn mouse(&mut self, kind: &str, selector: &str) {
+        let point = self.evaluate(&format!(
+            "(() => {{ const r = document.querySelector('{selector}').getBoundingClientRect(); \
+             return [r.x + r.width / 2, r.y + r.height / 2]; }})()"
+        ));
+        self.input(
+            "Input.dispatchMouseEvent",
+            &json!({"type": kind, "x": point[0], "y": point[1], "button": "left", "clickCount": 1}),
+        );
+    }
+}
+
+const KEYBOARD: &[u8] = b"<!doctype html>\
+    <button id=button type=button>x</button>\
+    <button id=stopped type=button>x</button>\
+    <button id=released type=button>x</button>\
+    <button id=opener type=button>x</button><button id=item type=button>x</button>\
+    <details id=details><summary id=summary>x</summary></details>\
+    <a id=link href='#there'>x</a>\
+    <div id=plain tabindex=0>x</div>\
+    <form id=form><input id=box type=checkbox><input id=text>\
+    <button id=submit>x</button><button id=disabled disabled>x</button></form>\
+    <script>\
+    globalThis.log = [];\
+    const on = (id, type, listener) => document.getElementById(id).addEventListener(type, listener);\
+    addEventListener('click', event => log.push(`click:${event.target.id}:${event.isTrusted}:${event.detail}`));\
+    on('form', 'submit', event => { event.preventDefault(); log.push(`submit:${event.submitter.id}`); });\
+    on('stopped', 'keydown', event => event.preventDefault());\
+    on('released', 'keyup', event => event.preventDefault());\
+    on('opener', 'keydown', () => document.getElementById('item').focus());\
+    </script>";
+
+#[test]
+fn enter_and_space_activate_the_focused_element() {
+    let mut page = Page::open("tinybrowser-keyboard-activation", KEYBOARD);
+    for (id, key, expected) in [
+        ("button", "Enter", "click:button:true:0"),
+        ("button", " ", "click:button:true:0"),
+        ("stopped", "Enter", ""),
+        ("stopped", " ", ""),
+        ("released", "Enter", "click:released:true:0"),
+        ("released", " ", ""),
+        ("opener", "Enter", "click:item:true:0"),
+        ("opener", " ", ""),
+        ("plain", "Enter", ""),
+        ("plain", " ", ""),
+        ("link", " ", ""),
+        ("submit", "Enter", "click:submit:true:0 submit:submit"),
+        ("submit", " ", "click:submit:true:0 submit:submit"),
+        ("text", "Enter", "click:submit:true:0 submit:submit"),
+        ("box", "Enter", "click:submit:true:0 submit:submit"),
+    ] {
+        assert_eq!(page.press(id, key), json!(expected), "{key:?} on #{id}");
+    }
+    let state = "[document.getElementById('box').checked, document.getElementById('details').open, location.hash]";
+    assert_eq!(page.evaluate(state), json!([false, false, ""]));
+    assert_eq!(page.press("box", " "), json!("click:box:true:0"));
+    assert_eq!(
+        page.press("summary", "Enter"),
+        json!("click:summary:true:0")
+    );
+    assert_eq!(page.press("link", "Enter"), json!("click:link:true:0"));
+    assert_eq!(page.evaluate(state), json!([true, true, "#there"]));
+    assert_eq!(page.press("summary", " "), json!("click:summary:true:0"));
+    assert_eq!(page.evaluate(state), json!([true, false, "#there"]));
+}
+
+const STACKING: &[u8] = b"<!doctype html><style>\
+    section { position: relative; height: 40px }\
+    p, button { margin: 0; height: 20px; width: 100px }\
+    .abs { position: absolute; left: 0; top: 0 }\
+    .rel { position: relative }\
+    </style>\
+    <section><div><p class=abs></p><button class=rel id=a>x</button></div></section>\
+    <section><div><p class=rel></p><button class=abs id=b>x</button></div></section>\
+    <section><div><div><p class=abs></p></div><div><button class=rel id=c>x</button></div></div></section>\
+    <section><div><p class=abs style='z-index: 1'></p><button class=rel style='z-index: 1' id=d>x</button></div></section>\
+    <section><div><button class=abs style='z-index: 1' id=e>x</button><p class=rel></p></div></section>\
+    <section><div><button class=abs id=f>x</button><p class=rel style='z-index: -1'></p></div></section>\
+    <section style='display: flex'><div style='order: 1'><p class=abs></p><button class=rel id=g>x</button></div></section>";
+
+// https://www.w3.org/TR/CSS22/zindex.html
+#[test]
+fn positioned_boxes_of_a_static_parent_stack_in_tree_order() {
+    let mut page = Page::open("tinybrowser-stacking-order", STACKING);
+    assert_eq!(
+        page.evaluate(
+            "[...document.querySelectorAll('button')].filter(button => { \
+             const r = button.getBoundingClientRect(); \
+             return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) !== button; \
+             }).map(button => button.id)"
+        ),
+        json!([])
+    );
+    page.evaluate("addEventListener('click', event => globalThis.clicked = event.target.id); 0");
+    page.click("#a");
+    assert_eq!(page.evaluate("clicked"), json!("a"));
+}
+
+const HOVER: &[u8] = b"<!doctype html><style>\
+    ul { margin: 0; padding: 0; list-style: none }\
+    li { position: relative; height: 40px; width: 300px }\
+    .destroy { display: none; position: absolute; top: 0; right: 10px; bottom: 0; width: 40px; height: 40px }\
+    li:hover .destroy { display: block }\
+    ul:active { opacity: 0.5 }\
+    </style>\
+    <ul id=list><li class=one><label>one</label><button class=destroy>x</button></li></ul>\
+    <p id=away>away</p>\
+    <div id=host><b>slotted</b></div>\
+    <script>\
+    globalThis.log = [];\
+    const shadow = document.getElementById('host').attachShadow({mode: 'open'});\
+    shadow.innerHTML = '<p>shadow</p><section><slot></slot></section>';\
+    const matching = (root, pseudo) => [...root.querySelectorAll(`body *${pseudo}, section${pseudo}`)].map(e => e.localName).join(' ');\
+    const list = document.getElementById('list');\
+    const row = () => list.firstElementChild;\
+    const state = () => [row().matches(':hover'), getComputedStyle(row().lastElementChild).display];\
+    for (const type of ['mouseover', 'mouseenter', 'mouseout', 'mouseleave'])\
+      row().addEventListener(type, event => { if (event.target === row()) log.push(type); });\
+    list.addEventListener('click', event => {\
+      if (event.target.className === 'destroy') log.push('destroy');\
+      else row().replaceWith(row().cloneNode(true));\
+    });\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-hover
+#[test]
+fn a_pointer_move_updates_hover_and_the_styles_that_depend_on_it() {
+    let mut page = Page::open("tinybrowser-hover", HOVER);
+    assert_eq!(page.evaluate("state()"), json!([false, "none"]));
+    page.move_to("li");
+    assert_eq!(page.evaluate("state()"), json!([true, "block"]));
+    assert_eq!(
+        page.evaluate("log.join(' ')"),
+        json!("mouseover mouseenter")
+    );
+    page.move_to("label");
+    assert_eq!(
+        page.evaluate("log.join(' ')"),
+        json!("mouseover mouseenter mouseout")
+    );
+    page.move_to("#away");
+    assert_eq!(page.evaluate("state()"), json!([false, "none"]));
+    assert_eq!(
+        page.evaluate("log.join(' ')"),
+        json!("mouseover mouseenter mouseout mouseleave")
+    );
+    page.move_to("li");
+    page.click("li");
+    page.move_to("li");
+    assert_eq!(page.evaluate("state()"), json!([true, "block"]));
+    page.evaluate("log.length = 0");
+    page.move_to(".destroy");
+    page.click(".destroy");
+    assert_eq!(page.evaluate("log.join(' ')"), json!("destroy"));
+
+    page.move_to("#host b");
+    assert_eq!(
+        page.evaluate("[matching(document, ':hover'), matching(shadow, ':hover')]"),
+        json!(["div b", "section"])
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-active
+#[test]
+fn a_pressed_element_and_its_ancestors_match_active() {
+    let mut page = Page::open("tinybrowser-active", HOVER);
+    let state = "[matching(document, ':active'), getComputedStyle(list).opacity]";
+    assert_eq!(page.evaluate(state), json!(["", "1"]));
+    page.mouse("mousePressed", "label");
+    assert_eq!(page.evaluate(state), json!(["ul li label", "0.5"]));
+    page.mouse("mouseReleased", "label");
+    assert_eq!(page.evaluate(state), json!(["", "1"]));
+}
+
+const FRAGMENT: &[u8] = b"<!doctype html><a id=link href='#clicked'>x</a><script>\
+    globalThis.log = [];\
+    addEventListener('popstate', event => {\
+      log.push(`popstate:${event.state}:${location.hash}`);\
+      history.replaceState(log.length, '');\
+    });\
+    addEventListener('hashchange', () => log.push(`hashchange:${history.state}`));\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+#[test]
+fn a_fragment_link_fires_popstate_before_hashchange() {
+    let mut page = Page::open("tinybrowser-fragment-link", FRAGMENT);
+    page.click("#link");
+    assert_eq!(
+        page.evaluate("new Promise(done => setTimeout(() => done(log.join(' ')), 0))"),
+        json!("popstate:null:#clicked hashchange:1")
+    );
+    assert_eq!(
+        page.evaluate(
+            "log.length = 0; location.hash = 'script'; \
+             new Promise(done => setTimeout(() => done(log.join(' ')), 0))"
+        ),
+        json!("popstate:null:#script hashchange:1")
+    );
+    assert_eq!(page.evaluate("history.length"), json!(3));
+}

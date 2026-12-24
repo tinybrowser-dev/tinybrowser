@@ -1861,6 +1861,12 @@ impl Document {
     pub(crate) fn navigate_fragment(&mut self, url: &Url) {
         let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(url, false);
         self.finish_fragment_navigation(old_url, url, handling);
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+        let length = self.world.borrow().doc().history.length;
+        self.fire_js(|js| {
+            let state = js.restore_history(None, length)?;
+            js.fire_popstate(&state)
+        });
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
@@ -1872,9 +1878,6 @@ impl Document {
     ) {
         self.url = url.clone();
         let url = url.to_string();
-        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
-        let length = self.world.borrow().doc().history.length;
-        self.fire_js(|js| js.restore_history(None, length).map(|_| ()));
         self.record_event(RendererEvent::Browser(BrowserEvent::HistoryUpdated {
             url: url.clone(),
             state: None,
