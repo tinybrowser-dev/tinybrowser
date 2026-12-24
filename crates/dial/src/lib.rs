@@ -4,10 +4,7 @@
 pub mod body;
 pub mod dialer;
 
-pub use dialer::{
-    Admission, BodyStream, DialDelivery, DialOptions, Dialed, Dialer, StreamInput, Unlimited,
-    read_body,
-};
+pub use dialer::{BodyStream, DialDelivery, DialOptions, Dialed, Dialer, StreamInput, read_body};
 
 fn document_url(origin: &url::Origin) -> Option<Url> {
     net::origin_url(origin)

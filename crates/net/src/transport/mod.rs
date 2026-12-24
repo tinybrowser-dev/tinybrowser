@@ -28,6 +28,8 @@ pub(crate) mod native;
 #[cfg(feature = "native")]
 mod resolve;
 #[cfg(feature = "native")]
+mod sockets;
+#[cfg(feature = "native")]
 pub(crate) mod websocket;
 
 #[derive(Clone, Debug)]
