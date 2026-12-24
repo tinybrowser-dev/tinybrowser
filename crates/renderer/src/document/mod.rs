@@ -4314,6 +4314,7 @@ impl Document {
         if blocking {
             self.world.borrow().doc_mut().state.pending_blocking_script = Some(id);
         }
+        self.world.borrow().block_rendering_on_script(id);
         let options = self.world.borrow().subresource_options(id);
         let mut dial = QueuedDial::new(
             DialContext::ClassicScript { element: id, run },

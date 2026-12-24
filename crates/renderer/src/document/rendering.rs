@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::Document;
+use crate::js::world::has_render_blocking_token;
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — UA-defined: the rounds the resize observer loop runs before it reports the observations it skipped.
 const RESIZE_OBSERVER_DEPTH_LIMIT: u32 = 5;
@@ -159,13 +160,8 @@ impl Document {
                 })
         };
         let rendered = |id: blitz_dom::NodeId| {
-            let explicit = crate::dom::tree::attr(base, id, "blocking").is_some_and(|tokens| {
-                tokens
-                    .split_ascii_whitespace()
-                    .any(|token| token == "render")
-            });
             // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element — a parser-created style sheet link is implicitly potentially render-blocking.
-            explicit
+            has_render_blocking_token(base, id)
                 || (is_stylesheet_link(id)
                     && world.is_parser_inserted(crate::dom::tree::NodeId {
                         document: parsed.id,
@@ -179,18 +175,26 @@ impl Document {
         // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script marked render-blocking blocks until the document executes it.
         let rendered_node =
             |id: crate::dom::tree::NodeId| id.document == parsed.id && rendered(id.node);
-        if world
-            .doc()
-            .state
+        let state = &world.doc().state;
+        // https://html.spec.whatwg.org/multipage/dom.html#unblock-rendering — a script leaves the set when it executes or is disconnected.
+        let blocking_script = |id: crate::dom::tree::NodeId| {
+            state.render_blocking_scripts.contains(&id)
+                && id.document == parsed.id
+                && base
+                    .get_node(id.node)
+                    .is_some_and(|node| node.flags.is_in_document())
+        };
+        if state
             .pending_blocking_script
-            .is_some_and(rendered_node)
-            || world
-                .doc()
-                .state
-                .deferred_parser_scripts
+            .iter()
+            .chain(&state.deferred_parser_scripts)
+            .any(|script| blocking_script(*script) || rendered_node(*script))
+            || state
+                .in_order_scripts
                 .iter()
                 .copied()
-                .any(rendered_node)
+                .chain(self.dials.pending_classic_scripts())
+                .any(blocking_script)
         {
             return true;
         }
