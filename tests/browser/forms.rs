@@ -279,7 +279,7 @@ fn text_fields_are_sized_by_character_width_and_control_font() {
     for id in ["plain", "junk", "number"] {
         assert!((size(id, "width") - twenty).abs() < 1.0, "{id}");
     }
-    assert!(size("zero", "width") < twenty / 2.0);
+    assert!((size("zero", "width") - twenty).abs() < 1.0);
     let ten = size("thirty", "width") - twenty;
     assert!(ten > 40.0, "size widens the field, got {ten}");
     assert!((size("forty", "width") - twenty - 2.0 * ten).abs() < 1.0);
@@ -299,6 +299,11 @@ fn text_fields_are_sized_by_character_width_and_control_font() {
         assert_eq!(font, json!("13.3333px"), "{id}");
     }
 
+    assert_eq!(
+        page.evaluate("getComputedStyle(document.getElementById('area')).whiteSpace"),
+        json!("pre-wrap")
+    );
+
     page.evaluate("document.getElementById('plain').size = 30");
     let resized = page.evaluate("document.getElementById('plain').offsetWidth");
     let thirty = page.evaluate("document.getElementById('thirty').offsetWidth");
@@ -313,7 +318,10 @@ fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
     for (top, what) in [(0, "an input"), (100, "a textarea"), (200, "a kept value")] {
         let text = shot.region(0, top, 200, 40);
         assert!(text.contains(&[0, 0, 255, 255]), "{what} shows its value");
-        assert!(!text.contains(&[255, 0, 0, 255]), "{what} hides its placeholder");
+        assert!(
+            !text.contains(&[255, 0, 0, 255]),
+            "{what} hides its placeholder"
+        );
     }
 }
 
