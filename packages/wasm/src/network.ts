@@ -6,11 +6,13 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Url from "effect/http/Url";
 import * as Cookies from "effect/http/Cookies";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import type { HttpMethod } from "effect/http/HttpMethod";
@@ -94,6 +96,13 @@ function metadataFor(request: FetchRequest): RequestMetadata {
   };
 }
 
+// https://fetch.spec.whatwg.org/#concept-http-network-fetch
+function withoutFragment(url: URL): URL {
+  const sent = new URL(url);
+  sent.hash = "";
+  return sent;
+}
+
 function buildHttpRequest(
   request: FetchRequest,
   extraHeaders: ReadonlySet<string>,
@@ -117,7 +126,7 @@ function buildHttpRequest(
 
   const base = HttpClientRequest.modify(HttpClientRequest.empty, {
     method: request.method as HttpMethod,
-    url: url.href,
+    url: withoutFragment(url).href,
     ...(request.body === undefined
       ? {}
       : { body: HttpBody.raw(request.body) }),
@@ -399,6 +408,7 @@ function hopBodyBytes(
 
 function hopRequest(
   original: HttpClientRequest.HttpClientRequest,
+  url: URL,
   endpoint: string,
   headers: Readonly<Record<string, string>>,
   body: Uint8Array | undefined,
@@ -406,7 +416,7 @@ function hopRequest(
   const metadata = requestMetadataOf(original);
   const payload = JSON.stringify({
     method: original.method,
-    url: original.url,
+    url: url.href,
     headers: Object.entries(original.headers),
     body: body === undefined ? null : encodeBase64(body),
     timeoutMs:
@@ -519,7 +529,16 @@ function makeProxyHttpClient(
           }),
         });
       }
-      const hop = hopRequest(original, endpoint, headers, body);
+      const url = Url.make(original.url, original.urlParams, Option.getOrUndefined(original.hash));
+      if (Result.isFailure(url)) {
+        return yield* new HttpClientError.HttpClientError({
+          reason: new HttpClientError.InvalidUrlError({
+            request: original,
+            cause: url.failure,
+          }),
+        });
+      }
+      const hop = hopRequest(original, withoutFragment(url.success), endpoint, headers, body);
       const response = yield* http.execute(hop);
       if (response.status < 200 || response.status >= 300) {
         return yield* proxyFailure(

@@ -9,6 +9,8 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import {
   fetchHttpClientLayer,
@@ -526,6 +528,97 @@ describe("proxy network", () => {
         makeRequest(),
       ),
     ).toEqual({ tag: "err", val: "connect" });
+  });
+});
+
+const hopReply = () =>
+  new Response(
+    encodeHopFrame(
+      { status: 200, http2: false, headers: [] },
+      new Uint8Array(0),
+    ),
+    { headers: { "content-type": "application/octet-stream" } },
+  );
+
+function proxied(request: HttpClientRequest.HttpClientRequest) {
+  const sent: string[] = [];
+  const layer = ProxyHttpClient.layer({
+    endpoint: "https://proxy.example/hop",
+  }).pipe(
+    Layer.provide(
+      fetchHttpClientLayer(async (_url, init) => {
+        const payload: { url: string } = JSON.parse(String(init?.body));
+        sent.push(payload.url);
+        return hopReply();
+      }),
+    ),
+  );
+  return Effect.runPromise(
+    Effect.flatMap(HttpClient.HttpClient, (client) =>
+      client.execute(request),
+    ).pipe(
+      Effect.match({
+        onFailure: (error) => ({ sent, reason: error.reason._tag }),
+        onSuccess: () => ({ sent, reason: undefined }),
+      }),
+      Effect.provide(layer),
+    ),
+  );
+}
+
+describe("request URLs", () => {
+  test("sends no fragment, and keeps it for URL validation", async () => {
+    let sent: string | undefined;
+    let validated: string | undefined;
+    await exchange(
+      {
+        validateUrl: (url) => {
+          validated = url.href;
+        },
+      },
+      async (url) => {
+        sent = String(url);
+        return new Response("");
+      },
+      makeRequest({ url: "https://example.com/page?a=1#part" }),
+    );
+    expect(sent).toBe("https://example.com/page?a=1");
+    expect(validated).toBe("https://example.com/page?a=1#part");
+  });
+
+  test("sends no fragment through the proxy, not even an empty one", async () => {
+    let sent: unknown;
+    await proxyExchange(
+      {},
+      { endpoint: "https://proxy.example/hop" },
+      async (_url, init) => {
+        sent = JSON.parse(String(init?.body));
+        return hopReply();
+      },
+      makeRequest({ url: "https://example.com/page#" }),
+    );
+    expect(sent).toMatchObject({ url: "https://example.com/page" });
+  });
+
+  test("builds the hop URL from the URL, parameters and hash of the request", async () => {
+    expect(
+      await proxied(
+        HttpClientRequest.get("https://example.com/page?a=1#in-url", {
+          urlParams: { q: "x y" },
+          hash: "option",
+        }),
+      ),
+    ).toEqual({
+      sent: ["https://example.com/page?a=1&q=x+y"],
+      reason: undefined,
+    });
+  });
+
+  test("fails an invalid URL as InvalidUrlError without a hop", async () => {
+    expect(await proxied(HttpClientRequest.get("https://"))).toEqual({
+      sent: [],
+      reason: "InvalidUrlError",
+    });
   });
 });
 
