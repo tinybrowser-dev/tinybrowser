@@ -42,3 +42,9 @@ rustflags = ["-C", "target-feature=+simd128"]
 # `cargo build --release`.
 [unstable]
 build-std = ["std", "core", "alloc", "panic_abort"]
+# `optimize_for_size` swaps std's sorts, number formatting and a few string
+# loops for smaller ones: -420,224 B native. Pages that sort 3,000 boxes by
+# z-index or order run 1-2% more instructions, querySelectorAll 4%, and the
+# times stay within noise. The first three are the features cargo passes by
+# default.
+build-std-features = ["panic-unwind", "backtrace", "default", "optimize_for_size"]
