@@ -11,7 +11,9 @@ use rquickjs::{Ctx, Exception, Function, Result, Value, prelude::This};
 
 use crate::documents::JournalEntry;
 use crate::dom::input::InputType;
-use crate::dom::tree::{BlitzId, NodeId, attr, form_owner_of, html_namespace, is_connected};
+use crate::dom::tree::{
+    BlitzId, NodeId, attr, form_owner_of, html_namespace, is_connected, shadow_root_host,
+};
 use crate::js::World;
 use crate::js::world::EventTargetKey;
 
@@ -22,15 +24,63 @@ pub(crate) fn fixup_focus_after_removal(ctx: &Ctx<'_>, removed: NodeId) -> Resul
     let Some(active) = world.borrow().active_element(document) else {
         return Ok(());
     };
-    let mut cursor = Some(active);
-    while let Some(current) = cursor {
-        if current == removed {
-            world.borrow_mut().set_active_element(document, None);
-            return Ok(());
-        }
-        cursor = world.borrow().node_parent(current);
+    let inside = world.borrow().document(removed).is_some_and(|parsed| {
+        is_shadow_including_inclusive_ancestor(&parsed.document.base, removed.node, active.node)
+    });
+    if inside {
+        world.borrow_mut().set_active_element(document, None);
     }
     Ok(())
+}
+
+// https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-ancestor
+fn is_shadow_including_inclusive_ancestor(
+    base: &blitz_dom::BaseDocument,
+    ancestor: BlitzId,
+    node: BlitzId,
+) -> bool {
+    let mut cursor = Some(node);
+    while let Some(current) = cursor {
+        if current == ancestor {
+            return true;
+        }
+        cursor = shadow_root_host(base, current)
+            .or_else(|| base.get_node(current).and_then(|node| node.parent));
+    }
+    false
+}
+
+// https://dom.spec.whatwg.org/#concept-tree-root
+fn tree_root(base: &blitz_dom::BaseDocument, node: BlitzId) -> BlitzId {
+    let mut root = node;
+    while let Some(parent) = base.get_node(root).and_then(|node| node.parent) {
+        root = parent;
+    }
+    root
+}
+
+// https://dom.spec.whatwg.org/#retarget
+fn retarget(base: &blitz_dom::BaseDocument, node: BlitzId, against: BlitzId) -> BlitzId {
+    let mut current = node;
+    loop {
+        let root = tree_root(base, current);
+        match shadow_root_host(base, root) {
+            Some(host) if !is_shadow_including_inclusive_ancestor(base, root, against) => {
+                current = host;
+            }
+            _ => return current,
+        }
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#dom-documentorshadowroot-activeelement
+pub(crate) fn retargeted_focus(
+    base: &blitz_dom::BaseDocument,
+    focused: BlitzId,
+    tree: BlitzId,
+) -> Option<BlitzId> {
+    let candidate = retarget(base, focused, tree);
+    (tree_root(base, candidate) == tree).then_some(candidate)
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
@@ -50,7 +100,10 @@ pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> 
     let Some(element) = tree.data.downcast_element() else {
         return false;
     };
-    if !is_connected(base, node) || base.actually_disabled(node) {
+    if !is_connected(base, node)
+        || base.actually_disabled(node)
+        || delegating_shadow_root(base, node).is_some()
+    {
         return false;
     }
     // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
@@ -256,7 +309,8 @@ fn has_activation(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps
-pub(crate) fn focus_node(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
+pub(crate) fn focus_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
+    let node = focusable_area_of(ctx, target)?.unwrap_or(target);
     let world = world_for_node(ctx, node)?;
     let document = node.document_id();
     let previous = world.borrow().active_element(document);
@@ -301,16 +355,239 @@ pub(crate) fn focus_node(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-blur
-pub(crate) fn blur_node(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
-    let world = world_for_node(ctx, node)?;
-    let document = node.document_id();
-    if world.borrow().active_element(document) != Some(node) {
+pub(crate) fn blur_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
+    let world = world_for_node(ctx, target)?;
+    let document = target.document_id();
+    let Some(node) = world.borrow().active_element(document) else {
+        return Ok(());
+    };
+    let delegated = world.borrow().document(target).is_some_and(|parsed| {
+        let base = &parsed.document.base;
+        delegating_shadow_root(base, target.node)
+            .is_some_and(|shadow| is_shadow_including_inclusive_ancestor(base, shadow, node.node))
+    });
+    if node != target && !delegated {
         return Ok(());
     }
     world.borrow_mut().set_active_element(document, None);
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "blur", false, None)?;
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "focusout", true, None)?;
     Ok(())
+}
+
+enum MouseFocus {
+    Area(BlitzId),
+    NavigableContainer(BlitzId),
+    Viewport,
+}
+
+// https://w3c.github.io/uievents/#event-type-mousedown
+// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+fn mouse_focus_of(
+    base: &blitz_dom::BaseDocument,
+    target: BlitzId,
+    focused: Option<BlitzId>,
+) -> MouseFocus {
+    let mut cursor = Some(target);
+    while let Some(current) = cursor {
+        if delegating_shadow_root(base, current).is_some() {
+            return focusable_area(base, current, focused)
+                .map_or(MouseFocus::Viewport, MouseFocus::Area);
+        }
+        if matches!(
+            node_local_name(base, current).as_deref(),
+            Some("iframe" | "frame")
+        ) {
+            return MouseFocus::NavigableContainer(current);
+        }
+        if is_focusable_in(base, current) {
+            return MouseFocus::Area(current);
+        }
+        cursor = base
+            .get_node(current)
+            .and_then(blitz_dom::Node::flat_parent);
+    }
+    MouseFocus::Viewport
+}
+
+fn delegating_shadow_root(base: &blitz_dom::BaseDocument, node: BlitzId) -> Option<BlitzId> {
+    let shadow = base.get_node(node)?.element_data()?.shadow_root?;
+    matches!(
+        &base.get_node(shadow)?.data,
+        blitz_dom::NodeData::ShadowRoot { init, .. } if init.delegates_focus
+    )
+    .then_some(shadow)
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#get-the-focusable-area
+pub(crate) fn focusable_area(
+    base: &blitz_dom::BaseDocument,
+    target: BlitzId,
+    focused: Option<BlitzId>,
+) -> Option<BlitzId> {
+    if delegating_shadow_root(base, target).is_none() {
+        return is_focusable_in(base, target).then_some(target);
+    }
+    focused
+        .filter(|focused| is_shadow_including_inclusive_ancestor(base, target, *focused))
+        .or_else(|| focus_delegate(base, target))
+}
+
+pub(crate) fn focusable_area_of(ctx: &Ctx<'_>, target: NodeId) -> Result<Option<NodeId>> {
+    let world = world_for_node(ctx, target)?;
+    let world = world.borrow();
+    let focused = world.active_element(target.document_id());
+    let Some(parsed) = world.document(target) else {
+        return Ok(None);
+    };
+    Ok(focusable_area(
+        &parsed.document.base,
+        target.node,
+        focused.map(|focused| focused.node),
+    )
+    .map(|node| NodeId {
+        document: target.document,
+        node,
+    }))
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#focus-delegate
+fn focus_delegate(base: &blitz_dom::BaseDocument, target: BlitzId) -> Option<BlitzId> {
+    let root = delegating_shadow_root(base, target)?;
+    let mut descendants = Vec::new();
+    let mut stack = vec![root];
+    while let Some(current) = stack.pop() {
+        if current != root {
+            descendants.push(current);
+        }
+        if let Some(node) = base.get_node(current) {
+            stack.extend(node.children.iter().rev().copied());
+        }
+    }
+    let area = |node: BlitzId| focusable_area(base, node, None);
+    // https://html.spec.whatwg.org/multipage/interaction.html#autofocus-delegate
+    descendants
+        .iter()
+        .filter(|node| attr(base, **node, "autofocus").is_some())
+        .find_map(|node| area(*node))
+        .or_else(|| descendants.iter().find_map(|node| area(*node)))
+}
+
+// https://w3c.github.io/uievents/#event-type-mousedown
+fn mouse_focus<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return Ok(());
+    };
+    let world = world_for_node(&ctx, node)?;
+    let document = node.document_id();
+    let active = world.borrow().active_element(document);
+    let focus = {
+        let world = world.borrow();
+        let Some(parsed) = world.document(node) else {
+            return Ok(());
+        };
+        mouse_focus_of(
+            &parsed.document.base,
+            node.node,
+            active.map(|active| active.node),
+        )
+    };
+    match focus {
+        MouseFocus::Area(area) => focus_node(
+            &ctx,
+            NodeId {
+                document,
+                node: area,
+            },
+        ),
+        MouseFocus::NavigableContainer(container) => {
+            let container = NodeId {
+                document,
+                node: container,
+            };
+            if active == Some(container) {
+                return Ok(());
+            }
+            if let Some(active) = active {
+                blur_node(&ctx, active)?;
+            }
+            world
+                .borrow_mut()
+                .set_active_element(document, Some(container));
+            Ok(())
+        }
+        MouseFocus::Viewport => match active {
+            Some(active) => blur_node(&ctx, active),
+            None => Ok(()),
+        },
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
+fn focused_element<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Value<'js>> {
+    let Some(document) = host_node_id(&ctx, &document) else {
+        return Ok(Value::new_null(ctx));
+    };
+    let world = world(&ctx)?;
+    let focused = world.borrow().active_element(document.document_id());
+    if let Some(node) = focused
+        && world
+            .borrow()
+            .document(node)
+            .is_some_and(|parsed| is_connected(&parsed.document.base, node.node))
+    {
+        return wrap_node(&ctx, node);
+    }
+    super::node::document::body_or_document_element(&ctx, document)
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#activation
+fn arm_key_press<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return Ok(());
+    };
+    let world = world_for_node(&ctx, node)?;
+    if let Some(mut parsed) = world.borrow().document_mut(node) {
+        parsed.document.arm_key_press(node.node);
+    }
+    Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#activation
+fn take_key_press<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<bool> {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return Ok(false);
+    };
+    let world = world_for_node(&ctx, node)?;
+    let world = world.borrow();
+    Ok(world
+        .document_mut(node)
+        .is_some_and(|mut parsed| parsed.document.take_key_press() == Some(node.node)))
+}
+
+// https://drafts.csswg.org/css-scoping-1/#flat-tree
+fn flat_parent<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Value<'js>> {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return Ok(Value::new_null(ctx));
+    };
+    let world = world_for_node(&ctx, node)?;
+    let parent = world.borrow().document(node).and_then(|parsed| {
+        parsed
+            .document
+            .base
+            .get_node(node.node)
+            .and_then(blitz_dom::Node::flat_parent)
+    });
+    match parent {
+        Some(parent) => wrap_node(
+            &ctx,
+            NodeId {
+                document: node.document,
+                node: parent,
+            },
+        ),
+        None => Ok(Value::new_null(ctx)),
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-click
@@ -1000,6 +1277,11 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbSetActive", 1, wrap_set_active),
             ("__tbClearActive", 1, wrap_clear_active),
             ("__tbSetHover", 3, wrap_set_hover),
+            ("__tbFlatParent", 1, wrap_flat_parent),
+            ("__tbMouseFocus", 1, wrap_mouse_focus),
+            ("__tbFocusedElement", 1, wrap_focused_element),
+            ("__tbArmKeyPress", 1, wrap_arm_key_press),
+            ("__tbTakeKeyPress", 1, wrap_take_key_press),
             (
                 "__tbWebDriverSetActiveElement",
                 1,
@@ -1098,7 +1380,9 @@ fn webdriver_set_active_element<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Resu
 
 // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute
 fn sequential_tabindex(base: &blitz_dom::BaseDocument, node: BlitzId) -> Option<i64> {
-    if !is_focusable_in(base, node) {
+    // https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-order — a delegating host with a tabindex stands for its shadow tree
+    let scope = attr(base, node, "tabindex").is_some() && focus_delegate(base, node).is_some();
+    if !is_focusable_in(base, node) && !scope {
         return None;
     }
     let Some(raw) = attr(base, node, "tabindex") else {
@@ -1106,6 +1390,21 @@ fn sequential_tabindex(base: &blitz_dom::BaseDocument, node: BlitzId) -> Option<
     };
     let value = raw.trim_ascii().parse::<i64>().ok()?;
     (value >= 0).then_some(value)
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
+fn tab_stop_of(base: &blitz_dom::BaseDocument, active: NodeId, stops: &[NodeId]) -> NodeId {
+    let mut stop = active.node;
+    while !stops.iter().any(|node| node.node == stop) {
+        let Some(host) = shadow_root_host(base, tree_root(base, stop)) else {
+            return active;
+        };
+        stop = host;
+    }
+    NodeId {
+        document: active.document,
+        node: stop,
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation
@@ -1177,11 +1476,10 @@ fn focus_next(ctx: Ctx<'_>, backward: bool) -> Result<()> {
             )
         });
         let focusables: Vec<NodeId> = tab_stops.into_iter().map(|(_, _, node)| node).collect();
-        (
-            focusables,
-            representative_of,
-            world.active_element(document),
-        )
+        let current = world
+            .active_element(document)
+            .map(|active| tab_stop_of(base, active, &focusables));
+        (focusables, representative_of, current)
     };
     if focusables.is_empty() {
         return Ok(());
@@ -1341,6 +1639,11 @@ crate::js::host_fn::host_fn!(wrap_file_picker_element = file_picker_element(ctx,
 crate::js::host_fn::host_fn!(wrap_set_active = set_active(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_clear_active = clear_active(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_set_hover = set_hover(ctx, document: Value<'js>, x: f64, y: f64) -> try ());
+crate::js::host_fn::host_fn!(wrap_flat_parent = flat_parent(ctx, element: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_mouse_focus = mouse_focus(ctx, element: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_focused_element = focused_element(ctx, document: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_arm_key_press = arm_key_press(ctx, element: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_take_key_press = take_key_press(ctx, element: Value<'js>) -> try bool);
 crate::js::host_fn::host_fn!(wrap_webdriver_set_active_element = webdriver_set_active_element(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_focus_next = focus_next(ctx, backward: bool) -> try ());
 crate::js::host_fn::host_fn!(wrap_webdriver_element = webdriver_element(ctx, remote_id: f64) -> try Value<'js>);

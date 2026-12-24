@@ -34,7 +34,7 @@ import {
       restingPointers.delete(type);
       pointerStates.set(id, {
         x: 0, y: 0, buttons: 0, pressed: [], target, path, pointerType: type, pointerId,
-        isPrimary, clicks: 0, lastDown: null,
+        isPrimary, clicks: 0, lastDown: null, clickOrigin: null,
       });
     }
     return pointerStates.get(id);
@@ -134,19 +134,27 @@ import {
   // https://drafts.csswg.org/css-scoping-1/#flat-tree
   const flatPath = node => {
     const path = [];
-    for (let current = node; current;
-      current = current.nodeType === 11 ? current.host : current.assignedSlot || current.parentNode) {
+    for (let current = node; current; current = host.__tbFlatParent(current)) {
       if (current.nodeType === 1) path.push(current);
     }
     return path;
   };
+  // https://w3c.github.io/uievents/#event-type-click — Chromium sends none once the pressed element was removed
+  const clickTarget = (origin, release) => {
+    if (origin === null || !origin.isConnected) return null;
+    const pressed = flatPath(origin);
+    return flatPath(release).find(node => pressed.includes(node)) ?? null;
+  };
   // https://w3c.github.io/uievents/#events-mouseevent-event-order
   // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
-  const pointAt = (state, next, props) => {
+  const pointAt = (state, next, props, compatMouse = hovers(state)) => {
     const over = state.target !== null && state.target.isConnected ? state.target : null;
-    if (next !== null && over === next) return;
-    const entered = state.path.filter(node => node.isConnected);
     const path = flatPath(next);
+    if (next !== null && over === next && path.length === state.path.length
+        && path.every((node, index) => node === state.path[index])) return;
+    const entered = state.path.filter(node => node.isConnected);
+    const moved = over !== null && over === next;
+    const previous = moved ? path.find(node => node !== next && entered.includes(node)) ?? null : over;
     const left = entered.filter(node => !path.includes(node));
     const reached = path.filter(node => !entered.includes(node)).toReversed();
     state.target = next;
@@ -160,14 +168,14 @@ import {
       const inside = relatedTarget => Object.assign(across(relatedTarget), {
         bubbles: false, cancelable: false, composed: false,
       });
-      if (over !== null) fire(over, new Constructor(prefix + 'out', across(next)));
+      if (over !== null && !moved) fire(over, new Constructor(prefix + 'out', across(next)));
       for (const node of left) fire(node, new Constructor(prefix + 'leave', inside(next)));
-      if (next !== null) fire(next, new Constructor(prefix + 'over', across(over)));
-      for (const node of reached) fire(node, new Constructor(prefix + 'enter', inside(over)));
+      if (next !== null) fire(next, new Constructor(prefix + 'over', across(previous)));
+      for (const node of reached) fire(node, new Constructor(prefix + 'enter', inside(previous)));
     };
     boundary('pointer', __tbPointerEventConstructor, () => pointerInit(state, x, y, props));
     // https://w3c.github.io/pointerevents/#mapping-for-devices-that-do-not-support-hover
-    if (hovers(state)) {
+    if (compatMouse) {
       boundary('mouse', __tbMouseEventConstructor, () => mouseInit(x, y, state.buttons, props));
     }
   };
@@ -211,7 +219,7 @@ import {
       });
       const node = targetAt(state, state.x, state.y);
       pointAt(state, node, extra);
-      if (node && typeof node.focus === 'function') node.focus();
+      if (button === 0) state.clickOrigin = node;
       setActive(node);
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
       if (!fire(node, new __tbPointerEventConstructor('pointerdown', pointerInit(state, state.x, state.y, extra)))) {
@@ -219,6 +227,10 @@ import {
       }
       if (!preventMouseEvents.has(state.pointerType)) {
         const accepted = fire(node, new __tbMouseEventConstructor('mousedown', mouseInit(state.x, state.y, state.buttons, extra)));
+        // https://w3c.github.io/uievents/#event-type-mousedown
+        if (accepted) {
+          host.__tbMouseFocus(state.path.find(entry => entry.isConnected) ?? document.documentElement);
+        }
         // https://w3c.github.io/selection-api/#selectstart-event — UA-defined: a triple click selects the target's contents
         if (accepted && button === 0 && detail === 3 && node && node.nodeType === 1
             && !textControl(node.ownerDocument || document)) {
@@ -254,10 +266,12 @@ import {
       }
       preventMouseEvents.delete(state.pointerType);
       if (button === 0) {
+        const clicked = clickTarget(state.clickOrigin, node);
+        state.clickOrigin = null;
         // https://html.spec.whatwg.org/multipage/interaction.html#activation-behavior
-        fire(node, new __tbPointerEventConstructor('click', pointerInit(state, state.x, state.y, extra)));
+        fire(clicked, new __tbPointerEventConstructor('click', pointerInit(state, state.x, state.y, extra)));
         if (detail === 2) {
-          fire(node, new __tbMouseEventConstructor('dblclick', mouseInit(state.x, state.y, 0, extra)));
+          fire(clicked, new __tbMouseEventConstructor('dblclick', mouseInit(state.x, state.y, 0, extra)));
         }
       }
     } else if (item.type === 'pointerCancel') {
@@ -268,8 +282,10 @@ import {
       preventMouseEvents.delete(state.pointerType);
       state.buttons = 0;
       state.pressed.length = 0;
-      // https://w3c.github.io/pointerevents/#the-pointercancel-event
-      if (!hovers(state)) pointAt(state, null, {});
+      state.clickOrigin = null;
+      clearActive();
+      // https://w3c.github.io/pointerevents/#the-pointercancel-event — Chromium sends a mouse no boundary events
+      if (state.pointerType !== 'mouse') pointAt(state, null, {}, false);
     } else throw new TypeError('unknown pointer action type: ' + item.type);
   };
   // https://w3c.github.io/webdriver/#keyboard-actions
@@ -373,12 +389,13 @@ import {
         return null;
     }
   };
+  // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document — activeElement retargets, so input asks for the focused element itself
+  const focusedElement = doc => host.__tbFocusedElement(doc);
   // https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-synthetic-pointer-event
   const syntheticClick = (node, modifiers) => fire(node, new __tbPointerEventConstructor('click',
     Object.assign(mouseInit(0, 0, 0, { modifiers }), { pointerId: -1, pointerType: '' })));
-  let spaceNode = null;
   const textControl = (doc = document) => {
-    const element = activeDocument(doc).activeElement;
+    const element = focusedElement(activeDocument(doc));
     if (!element) return null;
     const editable = element.tagName === 'TEXTAREA'
       || (element.tagName === 'INPUT' && EDITABLE_TYPES.has(element.type));
@@ -390,7 +407,7 @@ import {
     ? element.type === 'submit'
     : element.tagName === 'INPUT' && (element.type === 'submit' || element.type === 'image');
   const defaultButton = form => {
-    const controls = form.ownerDocument.querySelectorAll('button, input');
+    const controls = form.getRootNode().querySelectorAll('button, input');
     for (const element of controls) {
       if (element.form === form && isSubmitButton(element)) return element;
     }
@@ -398,7 +415,7 @@ import {
   };
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
   const implicitSubmission = (doc = document) => {
-    const element = activeDocument(doc).activeElement;
+    const element = focusedElement(activeDocument(doc));
     if (!element || element.tagName !== 'INPUT' || element.disabled
         || !(EDITABLE_TYPES.has(element.type) || TOGGLE_TYPES.has(element.type))) return;
     const form = element.form;
@@ -496,7 +513,7 @@ import {
     fireInput(element, inputType, data);
   };
   const contentEditableHost = (doc = document) => {
-    const element = activeDocument(doc).activeElement;
+    const element = focusedElement(activeDocument(doc));
     if (!element || !element.isContentEditable) return null;
     return element;
   };
@@ -686,10 +703,10 @@ import {
   };
   // https://html.spec.whatwg.org/multipage/form-elements.html#the-input-element:radio-button-group
   const radioArrow = direction => {
-    const current = document.activeElement;
+    const current = focusedElement(document);
     if (!current || current.localName !== 'input' || current.type !== 'radio') return false;
     if (current.name === '') return true;
-    const radios = Array.from(document.querySelectorAll('input[type=radio]')).filter(radio =>
+    const radios = Array.from(current.getRootNode().querySelectorAll('input[type=radio]')).filter(radio =>
       radio.name === current.name && radio.form === current.form && !radio.disabled);
     const index = radios.indexOf(current);
     if (index < 0) return true;
@@ -704,8 +721,7 @@ import {
     const info = keyOf(value);
     const doc = target && target.doc ? target.doc : document;
     const keyTarget = () => target && target.node ? target.node
-      : (activeDocument(doc).activeElement
-         || activeDocument(doc).body || activeDocument(doc).documentElement);
+      : focusedElement(activeDocument(doc));
     const node = keyTarget();
     const mods = modifierInit(item.modifiers || 0);
     const resolveKey = () => (shiftDown && info.key.length === 1 && info.key >= 'a' && info.key <= 'z')
@@ -743,9 +759,10 @@ import {
         syntheticClick(node, item.modifiers);
         return;
       }
-      if (info.key === ' ' && (activation === 'button' || activation === 'toggle')) {
+      if (info.key === ' ' && (activation === 'button' || activation === 'toggle') && keyTarget() === node) {
         setActive(node);
-        spaceNode = node;
+        // https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps — Chromium drops a pending Space press with the focus
+        host.__tbArmKeyPress(node);
       } else if (value === '\uE004') {
         clearActive();
         host.__tbFocusNext(shiftDown);
@@ -788,11 +805,16 @@ import {
       const pressTarget = keyTarget();
       if (!fire(pressTarget, keyEvent('keypress'))) return;
       if (mods.ctrlKey || mods.altKey || mods.metaKey) return;
-      if (text === '\n') {
+      const pressed = keyActivation(pressTarget);
+      // https://html.spec.whatwg.org/multipage/interaction.html#activation — a button or checkbox is pressed even where it is editable
+      if (pressed === 'button' || pressed === 'toggle') {
+        if (text !== '\n') return;
+        if (pressed === 'button') syntheticClick(pressTarget, item.modifiers);
+        else implicitSubmission(doc);
+      } else if (text === '\n') {
         const element = textControl(doc);
         if (element && element.tagName === 'TEXTAREA') insertText('\n', doc);
         else if (!element && contentEditableHost(doc)) insertText('\n', doc);
-        else if (keyActivation(pressTarget) === 'button') syntheticClick(pressTarget, item.modifiers);
         else implicitSubmission(doc);
       } else {
         insertText(text, doc);
@@ -808,11 +830,9 @@ import {
       else if (value === '\uE00A' || value === '\uE052') altDown = false;
       else if (value === '\uE03D' || value === '\uE053') metaDown = false;
       const accepted = fire(node, keyEvent('keyup'));
-      if (info.key === ' ' && spaceNode !== null) {
-        const pressed = spaceNode;
-        spaceNode = null;
+      if (info.key === ' ' && host.__tbTakeKeyPress(node)) {
         clearActive();
-        if (accepted && pressed === node && keyActivation(node) !== null) {
+        if (accepted && keyActivation(node) !== null) {
           syntheticClick(node, item.modifiers);
         }
       }
@@ -899,7 +919,7 @@ import {
     return 'ok';
   };
   const activeDocument = (doc = document) => {
-    const element = doc.activeElement;
+    const element = focusedElement(doc);
     if (element && (element.localName === 'iframe' || element.localName === 'frame')
         && element.contentDocument) {
       return element.contentDocument;
@@ -914,7 +934,7 @@ import {
         return 'not_interactable';
       }
       try { element.focus(); } catch (error) {}
-      if (document.activeElement !== element) return 'not_interactable';
+      if (focusedElement(document) !== element) return 'not_interactable';
     }
     const decode = text => {
       const binary = globalThis.atob(text);
@@ -980,7 +1000,9 @@ import {
     } else if (element === doc.body || element === doc.documentElement) {
       node = null;
     } else {
-      const alreadyFocused = doc.activeElement === element;
+      // https://w3c.github.io/webdriver/#element-send-keys — a shadow host holds the focus its shadow tree has
+      const holdsFocus = () => focusedElement(doc) === element || doc.activeElement === element;
+      const alreadyFocused = holdsFocus();
       const selectionInside = () => {
         const docView = doc.defaultView;
         const selection = docView && typeof docView.getSelection === 'function' ? docView.getSelection() : null;
@@ -989,7 +1011,7 @@ import {
       };
       if (!alreadyFocused) {
         try { element.focus(); } catch (error) {}
-        if (doc.activeElement !== element) return 'not_interactable';
+        if (!holdsFocus()) return 'not_interactable';
         const editable = (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA')
           ? !element.readOnly && !element.disabled
           : element.isContentEditable;
@@ -1004,6 +1026,7 @@ import {
       if (element.isContentEditable && !selectionInside()) {
         placeContentEditableCaret(element, true);
       }
+      node = focusedElement(doc);
     }
     if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') {
       hookChangeOnBlur(element);
@@ -1050,7 +1073,6 @@ import {
     ctrlDown = false;
     altDown = false;
     metaDown = false;
-    spaceNode = null;
     clearActive();
   };
   const clearClickChain = () => {

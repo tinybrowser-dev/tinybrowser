@@ -688,10 +688,14 @@ impl Page {
         evaluate(&mut self.client, &self.session, expression)
     }
 
-    pub(crate) fn input(&mut self, method: &str, params: &Value) {
+    pub(crate) fn call(&mut self, method: &str, params: &Value) -> Value {
         self.client
             .call(method, params, Some(&self.session))
-            .expect("input event");
+            .expect("protocol command")
+    }
+
+    pub(crate) fn input(&mut self, method: &str, params: &Value) {
+        self.call(method, params);
     }
 
     pub(crate) fn press(&mut self, id: &str, key: &str) -> Value {
@@ -714,13 +718,25 @@ impl Page {
     }
 
     pub(crate) fn mouse(&mut self, kind: &str, selector: &str) {
-        let point = self.evaluate(&format!(
-            "(() => {{ const r = document.querySelector('{selector}').getBoundingClientRect(); \
+        self.mouse_on(kind, &format!("document.querySelector('{selector}')"));
+    }
+
+    pub(crate) fn mouse_on(&mut self, kind: &str, element: &str) {
+        let point = self.center(element);
+        self.mouse_at(kind, &point, 1);
+    }
+
+    pub(crate) fn center(&mut self, element: &str) -> Value {
+        self.evaluate(&format!(
+            "(() => {{ const r = ({element}).getBoundingClientRect(); \
              return [r.x + r.width / 2, r.y + r.height / 2]; }})()"
-        ));
+        ))
+    }
+
+    pub(crate) fn mouse_at(&mut self, kind: &str, point: &Value, click_count: u32) {
         self.input(
             "Input.dispatchMouseEvent",
-            &json!({"type": kind, "x": point[0], "y": point[1], "button": "left", "clickCount": 1}),
+            &json!({"type": kind, "x": point[0], "y": point[1], "button": "left", "clickCount": click_count}),
         );
     }
 }

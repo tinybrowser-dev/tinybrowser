@@ -55,6 +55,8 @@ pub struct SideTables {
     template_host: Option<(u32, blitz_traits::node_id::NodeId)>,
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     active_element: Option<blitz_traits::node_id::NodeId>,
+    // https://html.spec.whatwg.org/multipage/interaction.html#activation
+    key_press: Option<blitz_traits::node_id::NodeId>,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
     text_selections: HashMap<blitz_traits::node_id::NodeId, TextSelection>,
     // https://w3c.github.io/selection-api/#selection-interface
@@ -548,10 +550,24 @@ impl BlitzDocument {
         self.side.active_element
     }
 
+    // https://html.spec.whatwg.org/multipage/interaction.html#activation
+    pub fn arm_key_press(&mut self, node: blitz_traits::node_id::NodeId) {
+        self.side.key_press = Some(node);
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#activation
+    pub fn take_key_press(&mut self) -> Option<blitz_traits::node_id::NodeId> {
+        self.side.key_press.take()
+    }
+
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     // https://drafts.csswg.org/selectors-4/#the-focus-pseudo
     pub fn set_active_element(&mut self, node: Option<blitz_traits::node_id::NodeId>) {
         self.side.active_element = node;
+        if self.side.key_press.is_some() && self.side.key_press != node {
+            self.side.key_press = None;
+            self.base.unactive_node();
+        }
         match node {
             Some(focused) => {
                 self.base.set_focus_to(focused);

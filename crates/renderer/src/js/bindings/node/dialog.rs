@@ -6,7 +6,8 @@ use super::element::content_attr;
 use crate::dom::tree::{self, BlitzId, NodeId};
 use crate::dom_string::DomString;
 use crate::js::bindings::{
-    focus_node, is_focusable, remove_attribute_sync, set_attribute_sync, world_for_node,
+    focus_node, focusable_area_of, is_focusable, remove_attribute_sync, set_attribute_sync,
+    world_for_node,
 };
 use crate::js::events;
 use crate::js::world::EventTargetKey;
@@ -226,8 +227,8 @@ fn autofocus_descendant(ctx: &Ctx<'_>, id: NodeId) -> Result<Option<NodeId>> {
 
 fn first_focusable_descendant(ctx: &Ctx<'_>, id: NodeId) -> Result<Option<NodeId>> {
     for candidate in descendants_with(ctx, id, |_, _| true)? {
-        if is_focusable(ctx, candidate)? {
-            return Ok(Some(candidate));
+        if let Some(area) = focusable_area_of(ctx, candidate)? {
+            return Ok(Some(area));
         }
     }
     Ok(None)
