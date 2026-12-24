@@ -543,3 +543,63 @@ fn a_canceled_pointer_stops_being_active_and_a_pen_leaves() {
         );
     }
 }
+
+const CLOSED: &[u8] = b"<!doctype html><div id=host></div><input id=light>\
+    <script>\
+    globalThis.log = [];\
+    const root = host.attachShadow({mode: 'closed'});\
+    root.innerHTML = '<input id=first><input id=second>';\
+    const first = root.getElementById('first');\
+    const second = root.getElementById('second');\
+    const name = node => node === null ? null : node.id || node.localName;\
+    for (const type of ['focus', 'blur', 'focusin', 'focusout']) {\
+      for (const [where, node] of [['root', root], ['host', host]])\
+        node.addEventListener(type, event => log.push(`${where}:${type}:${name(event.target)}:${name(event.relatedTarget)}`), true);\
+    }\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/interaction.html#dom-documentorshadowroot-activeelement
+// https://dom.spec.whatwg.org/#retarget
+#[test]
+fn a_closed_shadow_tree_takes_typing_and_retargets_its_focus() {
+    let mut page = Page::open("tinybrowser-closed-shadow-focus", CLOSED);
+    let active = "[name(document.activeElement), name(root.activeElement)]";
+    assert_eq!(page.evaluate(active), json!(["body", null]));
+    page.evaluate("first.focus()");
+    assert_eq!(page.evaluate(active), json!(["host", "first"]));
+    assert_eq!(
+        page.evaluate("log.splice(0)"),
+        json!([
+            "host:focus:host:null",
+            "root:focus:first:null",
+            "host:focusin:host:null",
+            "root:focusin:first:null"
+        ])
+    );
+    for kind in ["keyDown", "keyUp"] {
+        page.input("Input.dispatchKeyEvent", &json!({"type": kind, "key": "a"}));
+    }
+    assert_eq!(page.evaluate("first.value"), json!("a"));
+
+    page.evaluate("second.focus()");
+    assert_eq!(
+        page.evaluate("log.splice(0)"),
+        json!([
+            "root:blur:first:second",
+            "root:focusout:first:second",
+            "root:focus:second:first",
+            "root:focusin:second:first"
+        ])
+    );
+    page.evaluate("light.focus()");
+    assert_eq!(page.evaluate(active), json!(["light", null]));
+    assert_eq!(
+        page.evaluate("log.splice(0)"),
+        json!([
+            "host:blur:host:light",
+            "root:blur:second:light",
+            "host:focusout:host:light",
+            "root:focusout:second:light"
+        ])
+    );
+}

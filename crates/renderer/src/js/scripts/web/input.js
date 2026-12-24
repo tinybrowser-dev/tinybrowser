@@ -386,11 +386,13 @@ import {
         return null;
     }
   };
+  // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document — activeElement retargets, so input asks for the focused element itself
+  const focusedElement = doc => host.__tbFocusedElement(doc);
   // https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-synthetic-pointer-event
   const syntheticClick = (node, modifiers) => fire(node, new __tbPointerEventConstructor('click',
     Object.assign(mouseInit(0, 0, 0, { modifiers }), { pointerId: -1, pointerType: '' })));
   const textControl = (doc = document) => {
-    const element = activeDocument(doc).activeElement;
+    const element = focusedElement(activeDocument(doc));
     if (!element) return null;
     const editable = element.tagName === 'TEXTAREA'
       || (element.tagName === 'INPUT' && EDITABLE_TYPES.has(element.type));
@@ -410,7 +412,7 @@ import {
   };
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
   const implicitSubmission = (doc = document) => {
-    const element = activeDocument(doc).activeElement;
+    const element = focusedElement(activeDocument(doc));
     if (!element || element.tagName !== 'INPUT' || element.disabled
         || !(EDITABLE_TYPES.has(element.type) || TOGGLE_TYPES.has(element.type))) return;
     const form = element.form;
@@ -508,7 +510,7 @@ import {
     fireInput(element, inputType, data);
   };
   const contentEditableHost = (doc = document) => {
-    const element = activeDocument(doc).activeElement;
+    const element = focusedElement(activeDocument(doc));
     if (!element || !element.isContentEditable) return null;
     return element;
   };
@@ -698,10 +700,10 @@ import {
   };
   // https://html.spec.whatwg.org/multipage/form-elements.html#the-input-element:radio-button-group
   const radioArrow = direction => {
-    const current = document.activeElement;
+    const current = focusedElement(document);
     if (!current || current.localName !== 'input' || current.type !== 'radio') return false;
     if (current.name === '') return true;
-    const radios = Array.from(document.querySelectorAll('input[type=radio]')).filter(radio =>
+    const radios = Array.from(current.getRootNode().querySelectorAll('input[type=radio]')).filter(radio =>
       radio.name === current.name && radio.form === current.form && !radio.disabled);
     const index = radios.indexOf(current);
     if (index < 0) return true;
@@ -716,8 +718,7 @@ import {
     const info = keyOf(value);
     const doc = target && target.doc ? target.doc : document;
     const keyTarget = () => target && target.node ? target.node
-      : (activeDocument(doc).activeElement
-         || activeDocument(doc).body || activeDocument(doc).documentElement);
+      : focusedElement(activeDocument(doc));
     const node = keyTarget();
     const mods = modifierInit(item.modifiers || 0);
     const resolveKey = () => (shiftDown && info.key.length === 1 && info.key >= 'a' && info.key <= 'z')
@@ -915,7 +916,7 @@ import {
     return 'ok';
   };
   const activeDocument = (doc = document) => {
-    const element = doc.activeElement;
+    const element = focusedElement(doc);
     if (element && (element.localName === 'iframe' || element.localName === 'frame')
         && element.contentDocument) {
       return element.contentDocument;
@@ -930,7 +931,7 @@ import {
         return 'not_interactable';
       }
       try { element.focus(); } catch (error) {}
-      if (document.activeElement !== element) return 'not_interactable';
+      if (focusedElement(document) !== element) return 'not_interactable';
     }
     const decode = text => {
       const binary = globalThis.atob(text);
@@ -996,7 +997,9 @@ import {
     } else if (element === doc.body || element === doc.documentElement) {
       node = null;
     } else {
-      const alreadyFocused = doc.activeElement === element;
+      // https://w3c.github.io/webdriver/#element-send-keys — a shadow host holds the focus its shadow tree has
+      const holdsFocus = () => focusedElement(doc) === element || doc.activeElement === element;
+      const alreadyFocused = holdsFocus();
       const selectionInside = () => {
         const docView = doc.defaultView;
         const selection = docView && typeof docView.getSelection === 'function' ? docView.getSelection() : null;
@@ -1005,7 +1008,7 @@ import {
       };
       if (!alreadyFocused) {
         try { element.focus(); } catch (error) {}
-        if (doc.activeElement !== element) return 'not_interactable';
+        if (!holdsFocus()) return 'not_interactable';
         const editable = (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA')
           ? !element.readOnly && !element.disabled
           : element.isContentEditable;
@@ -1020,6 +1023,7 @@ import {
       if (element.isContentEditable && !selectionInside()) {
         placeContentEditableCaret(element, true);
       }
+      node = focusedElement(doc);
     }
     if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') {
       hookChangeOnBlur(element);

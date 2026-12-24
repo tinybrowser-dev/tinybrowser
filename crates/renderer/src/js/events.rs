@@ -1282,7 +1282,8 @@ pub(crate) fn fire_trusted_focus(
     bubbles: bool,
     related: Option<NodeId>,
 ) -> Result<()> {
-    let event = realm_event(ctx, JsEvent::trusted(typ, bubbles, false))?;
+    // https://w3c.github.io/uievents/#events-focusevent
+    let event = realm_event(ctx, JsEvent::trusted_composed(typ, bubbles, false))?;
     set_exposed_event_prototype(ctx, &event, "FocusEvent")?;
     if let Some(related) = related {
         let value = bindings::wrap_node(ctx, related)?;

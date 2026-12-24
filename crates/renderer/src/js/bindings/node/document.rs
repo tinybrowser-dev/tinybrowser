@@ -20,6 +20,7 @@ use markup5ever::{LocalName, Namespace, QualName};
 
 use rquickjs::{Ctx, Exception, Function, Persistent, Result, Value, context::EvalOptions};
 
+use crate::js::bindings::focus::retargeted_focus;
 use crate::js::events;
 use crate::js::world::World;
 
@@ -29,7 +30,7 @@ use crate::dom::insertion::{
 };
 use crate::dom::tree::{
     BlitzId, NodeId, Sibling, html_namespace, is_connected, is_html_element, qualified_name,
-    sibling, svg_namespace,
+    shadow_root_host, sibling, svg_namespace,
 };
 
 use super::super::{adopt_into_document, custom_elements};
@@ -850,31 +851,33 @@ impl JsNode {
         }
     }
 
-    // https://dom.spec.whatwg.org/#dom-document-activeelement
+    // https://html.spec.whatwg.org/multipage/interaction.html#dom-documentorshadowroot-activeelement
     pub(super) fn active_element<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        let document = self.handle.get().0;
+        let tree = self.handle.get().0;
         let world = world(ctx)?;
-        let active = world.borrow().active_element(document.document_id());
-        if let Some(node) = active
-            && world
-                .borrow()
-                .document(node)
-                .is_some_and(|parsed| is_connected(&parsed.document.base, node.node))
-        {
-            return wrap_node(ctx, node);
-        }
-        let fallback = {
+        let active = world.borrow().active_element(tree.document_id());
+        let (candidate, in_shadow_tree) = {
             let world = world.borrow();
-            let Some(parsed) = world.document(document) else {
+            let Some(parsed) = world.document(tree) else {
                 return Ok(Value::new_null(ctx.clone()));
             };
-            document_first(&parsed, "body").or_else(|| {
-                document_first_child(&parsed, |data| matches!(data, NodeData::Element(_)))
-            })
+            let base = &parsed.document.base;
+            let focused = active.filter(|node| is_connected(base, node.node));
+            (
+                focused.map(|node| retargeted_focus(base, node.node, tree.node)),
+                shadow_root_host(base, tree.node).is_some(),
+            )
         };
-        match fallback {
-            Some(node) => wrap_node(ctx, node),
-            None => Ok(Value::new_null(ctx.clone())),
+        match candidate {
+            Some(Some(node)) => wrap_node(
+                ctx,
+                NodeId {
+                    document: tree.document,
+                    node,
+                },
+            ),
+            None if !in_shadow_tree => body_or_document_element(ctx, tree),
+            Some(None) | None => Ok(Value::new_null(ctx.clone())),
         }
     }
 
@@ -2815,4 +2818,24 @@ fn public_suffix(host: &str) -> Option<&str> {
 // https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
 fn page_hidden(ctx: &Ctx<'_>) -> bool {
     world(ctx).is_ok_and(|world| world.borrow().runtime.page_state.borrow().hidden)
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#dom-documentorshadowroot-activeelement
+pub(crate) fn body_or_document_element<'js>(
+    ctx: &Ctx<'js>,
+    document: NodeId,
+) -> Result<Value<'js>> {
+    let world = world(ctx)?;
+    let fallback = {
+        let world = world.borrow();
+        let Some(parsed) = world.document(document) else {
+            return Ok(Value::new_null(ctx.clone()));
+        };
+        document_first(&parsed, "body")
+            .or_else(|| document_first_child(&parsed, |data| matches!(data, NodeData::Element(_))))
+    };
+    match fallback {
+        Some(node) => wrap_node(ctx, node),
+        None => Ok(Value::new_null(ctx.clone())),
+    }
 }
