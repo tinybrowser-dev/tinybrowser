@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+
+import { superviseWorker } from "../lib/test-runner.mjs";
 
 const RUNNER = join(import.meta.dirname, "runner.mjs");
 const WORKER = join(import.meta.dirname, "test/fixture-worker.mjs");
@@ -135,4 +138,27 @@ test("runner kills workers on termination", async () => {
   } finally {
     rmSync(directory, { force: true, recursive: true });
   }
+});
+
+function exitedWorker() {
+  const stream = () => Object.assign(new EventEmitter(), { resume() {} });
+  return Object.assign(new EventEmitter(), { connected: true, stderr: stream(), stdout: stream() });
+}
+
+// https://nodejs.org/api/child_process.html#event-exit
+test("a result that arrives after the exit event still counts", async () => {
+  const worker = exitedWorker();
+  const supervised = superviseWorker(worker, { expectedId: "a", timeoutMs: 1_000 });
+  worker.emit("exit", 0, null);
+  worker.emit("message", { result: { id: "a", status: "PASS" }, type: "result" });
+  worker.emit("disconnect");
+  assert.deepEqual(await supervised, { id: "a", status: "PASS" });
+});
+
+test("a worker that exits without a result is a crash", async () => {
+  const worker = exitedWorker();
+  const supervised = superviseWorker(worker, { expectedId: "a", timeoutMs: 1_000 });
+  worker.emit("exit", 1, null);
+  worker.emit("disconnect");
+  assert.equal((await supervised).status, "CRASH");
 });

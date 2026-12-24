@@ -163,12 +163,16 @@ export function superviseWorker(
     worker.once("error", (error) => {
       finish({ id: expectedId, message: describe(error.stack ?? String(error)), status: "CRASH" });
     });
+    // https://nodejs.org/api/child_process.html#event-exit — the exit can come before the last message, the disconnect cannot.
     worker.once("exit", (code, signal) => {
-      finish({
-        id: expectedId,
-        message: describe(`worker exited before reporting (code=${code}, signal=${signal})`),
-        status: "CRASH",
-      });
+      const crash = () =>
+        finish({
+          id: expectedId,
+          message: describe(`worker exited before reporting (code=${code}, signal=${signal})`),
+          status: "CRASH",
+        });
+      if (worker.connected) worker.once("disconnect", crash);
+      else crash();
     });
   });
 }
