@@ -3402,7 +3402,8 @@ impl Document {
         {
             let mut shared = self.shared.lock();
             shared.close_target_ports(self.frame.into());
-            shared.detach_child_frames(self.frame);
+            let history = shared.history.nested_history_on_unload(self.frame);
+            shared.detach_child_frames(self.frame, history);
         }
         // https://drafts.csswg.org/cssom-view/#run-the-resize-steps — a resize of the previous document is not a change of the new one
         self.viewport_changes.resize_pending = false;

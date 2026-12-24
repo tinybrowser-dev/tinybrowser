@@ -3740,7 +3740,7 @@ impl Tab {
             BrowserEvent::FrameAdded { url, entry } => {
                 self.handle_frame_added(frame, url, *entry).await;
             }
-            BrowserEvent::FrameRemoved => self.handle_frame_removed(frame).await,
+            BrowserEvent::FrameRemoved { history } => self.on_frame_removed(frame, *history).await,
             BrowserEvent::HistoryRevision { revision } => {
                 self.history.acknowledge(*revision);
                 self.sync_histories().await;
@@ -4134,8 +4134,20 @@ impl Tab {
         self.record_event(TabEvent::Load).await;
     }
 
+    fn discard_frame_history(
+        &mut self,
+        frame: FrameId,
+        owner: FrameId,
+        history: renderer::NestedHistory,
+    ) {
+        match history {
+            renderer::NestedHistory::Destroyed => self.history.remove_frame(frame),
+            renderer::NestedHistory::Retained => self.history.retain_frame(frame, owner),
+        }
+    }
+
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
-    async fn handle_frame_removed(&mut self, frame: FrameId) {
+    async fn on_frame_removed(&mut self, frame: FrameId, history: renderer::NestedHistory) {
         let mut detached = match self.tabs.take_detached_frame(self.id, frame) {
             Ok(Some(detached)) => detached,
             Ok(None) => return,
@@ -4147,11 +4159,11 @@ impl Tab {
         let root = detached.remove(0);
         let parent = root.parent.unwrap_or(FrameId::MAIN);
         let url = root.url;
-        self.history.remove_frame(frame);
+        self.discard_frame_history(frame, parent, history);
         self.requested_navigations.remove(&frame);
         self.began_navigations.remove(&frame);
         for info in &detached {
-            self.history.remove_frame(info.id);
+            self.discard_frame_history(info.id, info.parent.unwrap_or(FrameId::MAIN), history);
             self.requested_navigations.remove(&info.id);
             self.began_navigations.remove(&info.id);
         }

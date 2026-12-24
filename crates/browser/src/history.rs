@@ -205,6 +205,8 @@ enum PendingChange {
 pub(crate) struct SessionHistory {
     entries: Vec<Entry>,
     frames: HashMap<FrameId, Vec<EntryId>>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps — the navigables nested in an unloaded document, each with the navigable that showed that document.
+    retained: BTreeMap<FrameId, FrameId>,
     pending: HashMap<FrameId, PendingChange>,
     evicted: Vec<EntryId>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-current-session-history-step
@@ -225,6 +227,7 @@ impl SessionHistory {
         let mut history = Self {
             entries: Vec::new(),
             frames: HashMap::new(),
+            retained: BTreeMap::new(),
             pending: HashMap::new(),
             evicted: Vec::new(),
             current_step: 0,
@@ -278,11 +281,18 @@ impl SessionHistory {
                 (frame, steps)
             })
             .collect();
+        let retained = self
+            .retained
+            .iter()
+            .filter(|(frame, _)| frames.contains_key(frame))
+            .map(|(frame, owner)| (*frame, *owner))
+            .collect();
         JointHistorySnapshot {
             revision: self.renderer_revision,
             history: JointHistory {
                 current_step,
                 frames,
+                retained,
             },
         }
     }
@@ -763,6 +773,9 @@ impl SessionHistory {
     pub(crate) fn moves_to(&self, target_step: u64) -> TraversalMoves {
         let mut moves = TraversalMoves::default();
         for frame in self.frames() {
+            if self.retained.contains_key(&frame) {
+                continue;
+            }
             let Some(entry) = self.active_entry_at(frame, target_step) else {
                 continue;
             };
@@ -832,10 +845,28 @@ impl SessionHistory {
         true
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps
+    pub(crate) fn retain_frame(&mut self, frame: FrameId, owner: FrameId) {
+        if self.frames.contains_key(&frame) {
+            self.pending.remove(&frame);
+            self.retained.insert(frame, owner);
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
     pub(crate) fn remove_frame(&mut self, frame: FrameId) {
         if frame == FrameId::MAIN {
             return;
+        }
+        self.retained.remove(&frame);
+        let nested: Vec<FrameId> = self
+            .retained
+            .iter()
+            .filter(|(_, owner)| **owner == frame)
+            .map(|(nested, _)| *nested)
+            .collect();
+        for nested in nested {
+            self.remove_frame(nested);
         }
         let Some(ids) = self.frames.remove(&frame) else {
             return;

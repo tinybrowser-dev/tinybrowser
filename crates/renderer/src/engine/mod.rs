@@ -35,8 +35,8 @@ use crate::js::{
 };
 use crate::messaging::{Delivery, SharedHandle};
 use crate::protocol::{
-    BrowserEvent, BrowserServices, EntryId, ExecutionTarget, FrameId, Mount, RendererEvent,
-    ResponseHead, TabError, UnloadCheck, Viewport,
+    BrowserEvent, BrowserServices, EntryId, ExecutionTarget, FrameId, Mount, NestedHistory,
+    RendererEvent, ResponseHead, TabError, UnloadCheck, Viewport,
 };
 use crate::storage::PendingStorageEvent;
 use crate::worker::{
@@ -2696,7 +2696,7 @@ impl Engine {
             let inline = self.adopt_inline_workers();
             // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable — removals are reported before the frames created after them, which start at the step the removals leave.
             let removed = self.runtime.shared.lock().take_removed_frames();
-            for (frame, container) in &removed {
+            for (frame, container, history) in &removed {
                 if let Some(container) = container {
                     self.runtime.registry.borrow_mut().forget_frame(*container);
                 }
@@ -2707,7 +2707,7 @@ impl Engine {
                 self.drop_frame_document(*frame);
                 self.pending_entries.remove(frame);
                 self.pending_events
-                    .push((*frame, BrowserEvent::FrameRemoved));
+                    .push((*frame, BrowserEvent::FrameRemoved { history: *history }));
                 self.runtime.services.frame_destroyed(*frame);
             }
             let adopted = self.adopt_pending_frames();
@@ -2728,7 +2728,7 @@ impl Engine {
                 || !streams.is_empty()
                 || !deliveries.is_empty();
             for container in removed_containers {
-                self.remove_subtree(container);
+                self.remove_subtree(container, NestedHistory::Destroyed);
             }
             self.apply_navigations(navigations);
             self.deferred_events.extend(
@@ -2780,7 +2780,7 @@ impl Engine {
         }
     }
 
-    fn remove_subtree(&mut self, container: crate::dom::tree::NodeId) {
+    fn remove_subtree(&mut self, container: crate::dom::tree::NodeId, history: NestedHistory) {
         let Some(child) = self
             .runtime
             .shared
@@ -2800,7 +2800,7 @@ impl Engine {
                 .collect()
         };
         for nested in descendants {
-            self.remove_subtree(nested);
+            self.remove_subtree(nested, history);
         }
         if let Some(parent) = self.runtime.shared.lock().tree.parent(child)
             && let Some(document) = self.frames.get_mut(&parent)
@@ -2814,14 +2814,17 @@ impl Engine {
             .forget_frame_world(self.runtime.engine_id, child);
         {
             let mut shared = self.runtime.shared.lock();
+            let owner = shared.tree.parent(child);
             shared.tree.remove(child);
-            shared.history.remove_frame(child);
+            if let Some(owner) = owner {
+                shared.discard_history(child, owner, history);
+            }
             shared.forget_document(child);
         }
         self.drop_frame_document(child);
         self.pending_entries.remove(&child);
         self.pending_events
-            .push((child, BrowserEvent::FrameRemoved));
+            .push((child, BrowserEvent::FrameRemoved { history }));
         self.runtime.services.frame_destroyed(child);
     }
 
@@ -2835,8 +2838,14 @@ impl Engine {
                 .filter_map(|&child| shared.tree.container(child))
                 .collect()
         };
+        let history = self
+            .runtime
+            .shared
+            .lock()
+            .history
+            .nested_history_on_unload(parent);
         for container in containers {
-            self.remove_subtree(container);
+            self.remove_subtree(container, history);
         }
     }
 
@@ -5062,6 +5071,7 @@ mod messaging_tests {
                     (FrameId::MAIN, vec![0]),
                     (child, vec![0, 1, 2, 3]),
                 ]),
+                retained: std::collections::BTreeMap::new(),
             },
         };
         engine.set_history(&joint(2), &[(child, None)]);

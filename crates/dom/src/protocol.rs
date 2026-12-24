@@ -513,7 +513,9 @@ pub enum BrowserEvent {
         entry: EntryId,
     },
     // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
-    FrameRemoved,
+    FrameRemoved {
+        history: NestedHistory,
+    },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — follows the history changes published before it, so the browser knows which of them its next snapshot includes.
     HistoryRevision {
         revision: u64,
@@ -590,7 +592,7 @@ impl BrowserEvent {
             Self::Navigated { .. }
                 | Self::NavigationStarted { .. }
                 | Self::FrameAdded { .. }
-                | Self::FrameRemoved
+                | Self::FrameRemoved { .. }
                 | Self::HistoryUpdated { .. }
         )
     }
@@ -1236,12 +1238,22 @@ impl ResponseHead {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document-and-its-descendants — unloading a document leaves its nested histories in the session history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NestedHistory {
+    Destroyed,
+    Retained,
+}
+
 // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JointHistory {
     pub current_step: u64,
     pub frames: BTreeMap<FrameId, Vec<u64>>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps — the navigables nested in an unloaded document, each with the navigable that showed that document.
+    pub retained: BTreeMap<FrameId, FrameId>,
 }
 
 impl Default for JointHistory {
@@ -1249,6 +1261,7 @@ impl Default for JointHistory {
         Self {
             current_step: 0,
             frames: BTreeMap::from([(FrameId::MAIN, vec![0])]),
+            retained: BTreeMap::new(),
         }
     }
 }
@@ -1306,6 +1319,16 @@ impl JointHistory {
     pub fn remove_frame(&mut self, frame: FrameId) {
         if frame == FrameId::MAIN || self.frames.remove(&frame).is_none() {
             return;
+        }
+        self.retained.remove(&frame);
+        let nested: Vec<FrameId> = self
+            .retained
+            .iter()
+            .filter(|(_, owner)| **owner == frame)
+            .map(|(nested, _)| *nested)
+            .collect();
+        for nested in nested {
+            self.remove_frame(nested);
         }
         if let Some(step) = self.used_steps().range(..=self.current_step).next_back() {
             self.current_step = *step;

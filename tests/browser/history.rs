@@ -403,3 +403,66 @@ fn a_new_frame_starts_its_history_at_the_current_step() {
     assert_eq!(load(&mut client, &replace, "about:blank"), 1);
     assert_eq!(load(&mut client, "", "/child2"), 2);
 }
+
+fn open_history_pages() -> (TestServer, cdp::Client, String, crate::fixture::Fixture) {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><body>")),
+            (
+                "/done",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script>window.__marker = 'done';</script>",
+                ),
+            ),
+            (
+                "/outer",
+                ok("text/html", b"<!doctype html><iframe src=/done></iframe>"),
+            ),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (fixture, client, session) =
+        open_page("tinybrowser-history-handling", &format!("{origin}/"));
+    (server, client, session, fixture)
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps
+// https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
+#[test]
+fn a_nested_history_outlives_its_document_but_not_its_iframe_element() {
+    let (_server, mut client, session, _fixture) = open_history_pages();
+    evaluate(
+        &mut client,
+        &session,
+        "window.frame = document.body.appendChild(document.createElement('iframe'));\
+         frame.src = '/outer';",
+    );
+    let nested = "frame.contentWindow.frames[0]?.__marker === 'done'";
+    wait_for_value(&mut client, &session, nested, &serde_json::json!(true));
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 1);
+    evaluate(
+        &mut client,
+        &session,
+        "frame.contentWindow.frames[0].history.pushState(1, '', '#one')",
+    );
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
+
+    evaluate(&mut client, &session, "frame.src = '/done'");
+    wait_for_value(
+        &mut client,
+        &session,
+        "frame.contentWindow.__marker === 'done'",
+        &serde_json::json!(true),
+    );
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 3);
+
+    evaluate(&mut client, &session, "frame.remove()");
+    wait_for_value(
+        &mut client,
+        &session,
+        "history.length",
+        &serde_json::json!(1),
+    );
+}
