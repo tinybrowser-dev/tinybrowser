@@ -846,7 +846,7 @@ fn a_traversal_restores_the_name_the_group_opens() {
                         fetch('/ready?where=back');\
                       } else {\
                         sessionStorage.setItem('came-back', '1');\
-                        location.href = '/two';\
+                        onload = function () { setTimeout(function () { location.href = '/two'; }); };\
                       }\
                       </script>",
                 ),
