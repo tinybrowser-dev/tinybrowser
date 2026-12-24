@@ -316,7 +316,6 @@ impl FrameTree {
         self.popup_sandbox = sandbox;
     }
 
-    #[cfg(test)]
     pub(crate) fn popup_sandbox(&self) -> SandboxFlags {
         self.popup_sandbox
     }

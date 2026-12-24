@@ -118,7 +118,15 @@ impl NavigationTask {
         result: Result<NavigationResponse, DialFailure>,
     ) -> Result<DialOutcome, DialFailure> {
         let response = match result {
-            Ok(response) if renderer_installs(&self.site, &response.outcome) => response,
+            Ok(response)
+                if renderer_installs(
+                    &self.site,
+                    &response.outcome,
+                    self.dial.tabs.popup_sandbox(self.tab),
+                ) =>
+            {
+                response
+            }
             result => {
                 self.settle_in_tab(result);
                 return Err(DialFailure::Cancelled);
@@ -257,10 +265,19 @@ impl NavigationTask {
     }
 }
 
-fn renderer_installs(site: &Site, outcome: &DialOutcome) -> bool {
+fn renderer_installs(
+    site: &Site,
+    outcome: &DialOutcome,
+    popup_sandbox: renderer::SandboxFlags,
+) -> bool {
     site.allows_url(&outcome.final_url)
         && !keeps_document(outcome.status)
         && !download::is_attachment(&outcome.headers)
+        && !renderer::opener_policy_forbids_sandbox(
+            &outcome.final_url,
+            &outcome.headers,
+            popup_sandbox,
+        )
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
@@ -335,7 +352,7 @@ mod tests {
                 address_space: net::AddressSpace::Public,
                 upgraded_redirect: None,
             };
-            renderer_installs(&site, &outcome)
+            renderer_installs(&site, &outcome, renderer::SandboxFlags::empty())
         };
         let attachment = [("Content-Disposition", "attachment")];
         assert!(installs("https://public.example/", 200, &[]));

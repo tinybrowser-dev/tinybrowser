@@ -3404,6 +3404,25 @@ impl Tab {
                     .await;
                 return;
             }
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
+            Ok(outcome)
+                if renderer::opener_policy_forbids_sandbox(
+                    &outcome.final_url,
+                    &outcome.headers,
+                    self.popup_sandbox,
+                ) =>
+            {
+                if let Some(meta) = &outcome.request_meta
+                    && matches!(outcome.body, NavBody::Stream(_))
+                {
+                    self.network.broker().fetch_error(
+                        meta,
+                        &outcome.final_url,
+                        "net::ERR_BLOCKED_BY_RESPONSE",
+                    );
+                }
+                Err(DialFailure::Blocked)
+            }
             other => other,
         };
         self.document = DocumentLoad::Loading;

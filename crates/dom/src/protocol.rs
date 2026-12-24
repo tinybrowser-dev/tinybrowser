@@ -867,7 +867,9 @@ pub struct Mount {
 pub enum CrossOriginOpenerPolicy {
     #[default]
     UnsafeNone,
+    SameOriginAllowPopups,
     SameOrigin,
+    NoopenerAllowPopups,
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#cross-origin-embedder-policies
@@ -1078,20 +1080,34 @@ impl ResponseSource {
     }
 }
 
-// https://fetch.spec.whatwg.org/#concept-header-list-get
-fn header_value_is(headers: &[(String, String)], name: &str, expected: &str) -> bool {
-    net::combined_header_in(headers, name)
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
-}
-
-// https://html.spec.whatwg.org/multipage/browsers.html#cross-origin-opener-policies
+// https://html.spec.whatwg.org/multipage/browsers.html#obtain-coop — the header is a structured item, so its parameters are not part of the token.
 #[must_use]
 fn cross_origin_opener_policy(headers: &[(String, String)]) -> CrossOriginOpenerPolicy {
-    if header_value_is(headers, "cross-origin-opener-policy", "same-origin") {
-        CrossOriginOpenerPolicy::SameOrigin
-    } else {
-        CrossOriginOpenerPolicy::UnsafeNone
+    let value = net::combined_header_in(headers, "cross-origin-opener-policy");
+    let token = value
+        .as_deref()
+        .and_then(|value| value.split(';').next())
+        .map(str::trim);
+    match token {
+        Some("same-origin") => CrossOriginOpenerPolicy::SameOrigin,
+        Some("same-origin-allow-popups") => CrossOriginOpenerPolicy::SameOriginAllowPopups,
+        Some("noopener-allow-popups") => CrossOriginOpenerPolicy::NoopenerAllowPopups,
+        Some(_) | None => CrossOriginOpenerPolicy::UnsafeNone,
     }
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching — a sandboxed top-level document cannot get the clean slate its opener policy asks for, so the response becomes a network error.
+#[must_use]
+pub fn opener_policy_forbids_sandbox(
+    url: &Url,
+    headers: &[(String, String)],
+    sandbox: SandboxFlags,
+) -> bool {
+    cross_origin_opener_policy(headers) != CrossOriginOpenerPolicy::UnsafeNone
+        && !SandboxFlags::from_csp_headers(headers)
+            .union(sandbox)
+            .is_empty()
+        && secure_context::is_potentially_trustworthy(url)
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#cross-origin-embedder-policies

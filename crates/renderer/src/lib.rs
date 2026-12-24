@@ -83,7 +83,7 @@ pub use protocol::{
     StorageChange, StorageError, StorageHost, StorageKey, StorageKind, StreamId, TabError,
     TabState, TargetName, TargetOrigin, TimeZone, TimerId, UnloadCheck, UploadCompletion, UploadId,
     UploadPart, Viewport, WebSocketEvent, WebSocketId, WebSocketOpenRequest, WebSocketPayload,
-    WebSocketTarget, WindowId, WorkerId, WorkerOwner, WorkerStart,
+    WebSocketTarget, WindowId, WorkerId, WorkerOwner, WorkerStart, opener_policy_forbids_sandbox,
 };
 pub use remote::RemoteValue;
 pub use storage::PendingStorageEvent;

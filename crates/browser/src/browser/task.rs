@@ -743,8 +743,7 @@ impl TabRegistry {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn sandbox(&self, id: TabId) -> renderer::SandboxFlags {
+    pub(crate) fn popup_sandbox(&self, id: TabId) -> renderer::SandboxFlags {
         self.lock()
             .get(&id)
             .map_or_default(|record| record.frames.popup_sandbox())
@@ -1998,17 +1997,17 @@ mod tests {
         let sandboxed = TabId::new(2);
         tabs.add_fixture(plain);
         tabs.add_fixture(sandboxed);
-        assert!(!tabs.sandbox(sandboxed).blocks_navigation());
+        assert!(!tabs.popup_sandbox(sandboxed).blocks_navigation());
         tabs.set_sandbox(
             sandboxed,
             renderer::SandboxFlags::parse(Some("allow-scripts allow-popups")),
         )
         .expect("a fixture tab accepts a sandbox");
-        assert!(tabs.sandbox(sandboxed).blocks_navigation());
-        assert!(tabs.sandbox(sandboxed).origin_is_opaque());
-        assert!(!tabs.sandbox(plain).blocks_navigation());
+        assert!(tabs.popup_sandbox(sandboxed).blocks_navigation());
+        assert!(tabs.popup_sandbox(sandboxed).origin_is_opaque());
+        assert!(!tabs.popup_sandbox(plain).blocks_navigation());
         tabs.remove(sandboxed);
-        assert!(!tabs.sandbox(sandboxed).blocks_navigation());
+        assert!(!tabs.popup_sandbox(sandboxed).blocks_navigation());
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags

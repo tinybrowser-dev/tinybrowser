@@ -946,6 +946,7 @@ dependencies = [
  "net",
  "parley",
  "rt",
+ "secure-context",
  "serde",
  "service-workers",
  "stylo",
