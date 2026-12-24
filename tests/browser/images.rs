@@ -432,3 +432,31 @@ fn a_source_replaced_in_the_same_task_is_not_requested() {
         Some(format!("http://{origin}").as_str())
     );
 }
+
+// https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
+#[test]
+fn a_loading_image_that_becomes_lazy_and_far_away_releases_the_document_load() {
+    let page = br"<!doctype html><body><div style='height: 20000px'></div>
+<img id=img src='/slow.png'>
+<script>
+setTimeout(() => {
+  img.loading = 'lazy';
+  img.src = '/far.png';
+}, 100);
+</script>";
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", page)),
+            ("/slow.png", ok("image/png", PIXEL)),
+            ("/far.png", ok("image/png", PIXEL)),
+        ],
+        Some("/slow.png"),
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-image-becomes-lazy",
+        &format!("http://{}/", server.address()),
+    );
+    assert!(!server.requested("/far.png"), "the image is far away");
+    evaluate(&mut client, &session, "img.scrollIntoView()");
+    server.wait("/far.png");
+}

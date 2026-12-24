@@ -434,6 +434,14 @@ impl Document {
             Task::NodeLoad(element) => {
                 self.fire_node_load(element);
             }
+            Task::ImageLoad(element, delay) => {
+                self.fire_node_load(element);
+                drop(delay);
+            }
+            Task::ImageError(element, delay) => {
+                self.fire_js_task(|js| js.fire_node_error(element));
+                drop(delay);
+            }
             Task::FrameLoad(container, delay) => {
                 self.run_frame_load(container);
                 drop(delay);
