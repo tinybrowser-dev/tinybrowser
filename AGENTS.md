@@ -36,4 +36,4 @@ We are building the smallest, lightest, and fastest browser for infrastructure: 
 - Forks and submodules: `third_party/README.md`.
 - New worktree: run `tools/worktree-init` after `git worktree add`. Don't use `git submodule update --init --recursive`, because it downloads everything again.
 - WPT runner and scores: `tools/wpt/README.md`. To find regressions, check CI runs with `gh run list --workflow=wpt.yml`.
-- Priorities: `docs/priorities.md`. Open bugs and missing features are GitHub issues.
+- Priorities: `docs/internal/priorities.md`. Open bugs and missing features are GitHub issues.

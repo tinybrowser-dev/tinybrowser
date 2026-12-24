@@ -61,130 +61,46 @@ const tab = browser.createUserContext().createTab()
 const result = await tab.navigate("https://example.com/", { waitUntil: "networkidle" })
 
 console.log(result.ok, result.reason, tab.title())`
-const wasmEffectQuickstart = `import { NodeFileSystem, NodePath } from "@effect/platform-node"
-import * as Effect from "effect/Effect"
-import * as Layer from "effect/Layer"
-
-import { instantiate } from "@tinybrowser/wasm/instantiate"
-import {
-  Network,
-  TinyBrowser,
-  Wasi,
-  WasmModule,
-  WebSocketFactory,
-  fetchHttpClientLayer,
-  headerWebSocket,
-} from "@tinybrowser/wasm"
-
-const Browser = TinyBrowser.layer({ instantiate }).pipe(
-  Layer.provide(WasmModule.layerFile(new URL(import.meta.resolve("@tinybrowser/wasm/core.wasm")))),
-  Layer.provide(Network.layer().pipe(Layer.provide(fetchHttpClientLayer(fetch)))),
-  Layer.provide(WebSocketFactory.layer(headerWebSocket)),
-  Layer.provide(NodeFileSystem.layer),
-  Layer.provide(NodePath.layer),
-  Layer.provide(Wasi.layerLogger),
-)
-
-const program = Effect.gen(function* () {
-  const browser = yield* TinyBrowser
-  const tab = browser.createUserContext().createTab()
-  const result = yield* Effect.promise(() => tab.navigate("https://example.com/"))
-  return [result.reason, tab.title()]
-})
-
-console.log(await Effect.runPromise(program.pipe(Effect.provide(Browser))))`
 const repoBlob = "https://github.com/tinybrowser-dev/tinybrowser/blob/main"
-const wasmDocs = `${repoBlob}/packages/wasm/README.md`
-const docsUrl = "https://tinybrowser.ericc.ch/#documentation"
+const docsBase = `${repoBlob}/docs`
 
-const waitModes = [
-  ["load", "the document's load event fired"],
-  ["domcontentloaded", "DOMContentLoaded fired"],
-  ["networkidle", "no in-flight fetches for 500 ms"],
-  ["quiet", "no in-flight fetches, and load fired or 350 ms passed since content committed"],
+const docGuides = [
+  [
+    "docs/installation.md",
+    "WebAssembly/SDK packages, native installers, platforms, env overrides, building from source",
+  ],
+  [
+    "docs/wasm.md",
+    "Embedding @tinybrowser/wasm in Node, Bun, Cloudflare Workers, and browsers (Effect & Promise)",
+  ],
+  [
+    "docs/snapshots.md",
+    "Linear-memory snapshots for serverless/cloning, virtual clock & RNG, plus portable storageState & tabState",
+  ],
+  [
+    "docs/automation.md",
+    "Native daemon, Playwright/Selenium over CDP & WebDriver (Classic + BiDi), Wasm servers, and @tinybrowser/sdk",
+  ],
+  [
+    "docs/extensions.md",
+    "Manifest V3 extensions on native CLI and Wasm with explicit permission grants",
+  ],
+  [
+    "docs/README.md",
+    "Documentation index and master source map (browser.wit, driver.ts, types.ts, src/cli.rs)",
+  ],
 ]
 
-const wasmApi = [
-  [
-    "createTinyBrowser({ instantiate, module, fetch, webSocket, files, wasi })",
-    "Promise API from @tinybrowser/wasm/promise. Boots one browser with the daemon option set: profile, identity, logLevel, fonts, and loadFonts are optional.",
-  ],
-  [
-    "TinyBrowser.layer({ instantiate })",
-    "Effect API from @tinybrowser/wasm. Needs WasmModule, Network, WebSocketFactory, Wasi, and FileSystem layers; the Promise API runs this layer on a ManagedRuntime.",
-  ],
-  [
-    "browser.createUserContext({ identity, storageState })",
-    'A cookie and storage jar. Tabs belong to a context. identity is "tinybrowser", "chrome", or { userAgent }.',
-  ],
-  [
-    "context.createTab()",
-    "Opens a tab on about:blank. Load a document with tab.setContent(html, url) or tab.navigate(url).",
-  ],
-  [
-    "tab.navigate(url, options) / tab.setContent(html, url, options)",
-    "Navigates, or loads an HTML string as the document.",
-  ],
-  [
-    "tab.traverseHistory(delta, options) / tab.reload(options)",
-    "History traversal and refetch of the current entry, same result shape. An empty history is navigation-failed.",
-  ],
-  [
-    "tab.waitForIdle({ waitUntil })",
-    "Pumps timers and fetches without a new navigation. Defaults to quiet.",
-  ],
-  ["tab.text()", "The rendered document's text."],
-  [
-    "tab.evaluate(expression, { frame, timeoutMs })",
-    "Runs JS in the page and returns a string. timeoutMs gives the call its own wall clock.",
-  ],
-  [
-    "await tab.captureScreenshot({ width, height, clip, format })",
-    'Encoded PNG or JPEG bytes. format is { tag: "png" } or { tag: "jpeg", quality }.',
-  ],
-  ["await tab.render(width, height)", "One-shot RGBA frame: { width, height, rgba }."],
-  [
-    "context.exportStorageState() / context.importStorageState(state)",
-    "Playwright-shaped cookies, origins, and optional IndexedDB.",
-  ],
-  [
-    "tab.exportTabState() / tab.restoreTabState(state)",
-    "URL, history, and sessionStorage. restoreTabState reloads the saved entry.",
-  ],
-  [
-    "browser.installExtension(source, { grant }) / browser.getExtensions()",
-    'source is { type: "archive", bytes } or { type: "files", files, rootPathForId }. grant is "declared" or { permissions, hostPermissions }; nothing is implicit.',
-  ],
-  [
-    "extension.triggerAction(tab) / extension.uninstall()",
-    "Opens the action popup as a tab tied to tab, or returns null when the extension declares no popup. navigate to chrome-extension://<id>/<page> to load an extension page.",
-  ],
-  [
-    "serveCdp(browser, { port }) / serveWebDriver(browser, { port })",
-    "Serves CDP or WebDriver (Classic and BiDi) on Node. The Effect API has layerCdpRoutes and layerWebDriverRoutes for any HttpServer.",
-  ],
-  [
-    "browser.cdpSocket(owner) / browser.bidiSocket()",
-    "In-process protocol sockets. Drive them with the typed clients in @tinybrowser/sdk.",
-  ],
-  ["await browser.close()", "Disposes the runtime, which closes contexts, tabs, and the engine."],
-]
+const agentPrompt = `Set up tinybrowser, a tiny embeddable browser for infrastructure and automation:
 
-const agentPrompt = `Install tinybrowser, a pretty tiny browser you can embed anywhere:
-
-1. To embed it (Cloudflare Workers, Node, Bun, or a web page), use the WebAssembly build:
+1. Read the docs index and source map first: ${docsBase}/README.md
+2. To embed in Node, Bun, Cloudflare Workers, or browsers:
    - \`npm install @tinybrowser/wasm\` (or \`bun add @tinybrowser/wasm\`)
-   - Read ${wasmDocs}. Use the Promise API (\`@tinybrowser/wasm/promise\`) or the Effect API (\`TinyBrowser.layer\`) and provide the module source, fetch, WebSocket factory, and file system for your runtime (Node, Bun, browser, or Workers).
-2. To drive it with Playwright, Selenium, CDP, or WebDriver, install the native binary:
-   - npm (no global install): npx tinybrowser --help
-   - macOS / Linux: ${unixCmd}
-   - Windows (PowerShell): ${winCmd}
-   - Ensure the install directory (~/.local/bin, %LOCALAPPDATA%\\tinybrowser\\bin, or $PREFIX/bin on Termux) is on PATH, then run \`tinybrowser --help\`, \`tinybrowser daemon --help\`, and \`tinybrowser daemon start --help\` to inspect all commands, endpoints, flags, and paths.
-   - Start the browser daemon once per profile with \`tinybrowser daemon start\` (or \`tinybrowser daemon start --port 4444\`). It stays open across tabs and commands and serves both CDP and W3C WebDriver on one loopback port. It waits until the server is bound and a renderer is verified ready, then prints \`{"profile","pid","host","port","url"}\` on stdout.
-   - Check or stop explicitly with \`tinybrowser daemon status\` and \`tinybrowser daemon stop\` (use \`tinybrowser daemon serve\` for foreground/supervisor mode).
-   - Install MV3 extensions with \`tinybrowser extension install --path <dir>\` (or \`--archive\`, \`--web-store\`), list them with \`tinybrowser extension list --json\`, open an action popup with \`tinybrowser extension trigger-action <id> --tab <target>\`, and remove one with \`tinybrowser extension uninstall <id>\`. A running daemon installs for the session; a stopped profile installs persistently.
-   - Connect over CDP (\`chromium.connectOverCDP("http://127.0.0.1:<port>")\`, using \`browser.contexts()[0].pages()[0]\`) or W3C WebDriver (\`POST http://127.0.0.1:<port>/session\`).
-3. Treat the source as ground truth. The documentation source pointers (${docsUrl}) map every topic to its file: \`crates/wasm/wit/browser.wit\` for the WIT interface, \`packages/wasm/README.md\` for the loaders and storage state, and \`tinybrowser --help\` for flags and paths.`
+   - Follow ${docsBase}/wasm.md (explicit deps, Effect & Promise APIs) and ${docsBase}/snapshots.md (linear-memory snapshots & portable state).
+3. To automate with Playwright, Selenium, CDP, WebDriver (Classic/BiDi), or \`@tinybrowser/sdk\`:
+   - Install the native binary (see ${docsBase}/installation.md): \`npx tinybrowser --help\`, \`${unixCmd}\`, or \`${winCmd}\`
+   - Run \`tinybrowser daemon start\` and follow ${docsBase}/automation.md (and ${docsBase}/extensions.md for MV3 extensions).
+4. Treat source code as ground truth via the source map in ${docsBase}/README.md and \`tinybrowser --help\`.`
 ---
 
 <Base title="tinybrowser">
@@ -204,24 +120,26 @@ const agentPrompt = `Install tinybrowser, a pretty tiny browser you can embed an
 
   <section class="hook-section">
     <p class="hook">
-      tinybrowser is an experimental browser you can embed anywhere.
+      tinybrowser is a tiny, embeddable browser built for infrastructure and automation. It compiles
+      to WebAssembly (WASI P2) so it runs in Cloudflare Workers, Node, Bun, and browsers — with
+      instant linear-memory snapshots that unlock serverless scale-to-zero and fast cloning.
+    </p>
+    <p class="hook">
+      There's also a ~{sizeMb} MB native binary that speaks Chrome DevTools Protocol and W3C
+      WebDriver (Classic + BiDi), so Playwright and Selenium work directly, alongside a typed SDK
+      and Manifest V3 extensions with explicit permission grants.
       {wptSubtests !== null && wptFiles !== null ? (
         <>
           {" "}
           Currently passing {formatPercent(wptSubtests)} of{" "}
-          <a href="/wpt">Web Platform Tests</a> subtests ( {formatPercent(wptFiles)} of files).
+          <a href="/wpt">Web Platform Tests</a> subtests ({formatPercent(wptFiles)} of files).
         </>
       ) : (
         <>
           {" "}
-          See the <a href="/wpt">Web Platform Tests</a> page for current coverage.{" "}
+          See the <a href="/wpt">Web Platform Tests</a> page for current coverage.
         </>
       )}
-    </p>
-    <p class="hook">
-      It compiles to WebAssembly, so it runs in Cloudflare Workers, Node, Bun, and browsers. There's
-      also a ~{sizeMb} MB native binary that speaks Chrome DevTools Protocol and W3C WebDriver
-      (Classic + BiDi), so Playwright and Selenium *should* work.
     </p>
     <p class="hook-note">
       WEE WOO: still very experimental. Not all Web APIs are implemented yet (check the
@@ -307,179 +225,59 @@ const agentPrompt = `Install tinybrowser, a pretty tiny browser you can embed an
 
   <section class="section docs" id="documentation">
     <h2>Documentation</h2>
-    <h3>WebAssembly</h3>
     <p>
-      <code>@tinybrowser/wasm</code> ships as a WASI Preview 2 component with two entries: the
-      Effect API at the package root, where the engine's dependencies are layers, and the Promise
-      API at <code>@tinybrowser/wasm/promise</code>. You pass the core modules, <code>fetch</code>,
-      the WebSocket factory, and the files protocol reads answer from. Nothing is fetched or
-      detected for you.
+      Full guides live in{" "}
+      <a href={`${docsBase}/README.md`} rel="noreferrer"><code>docs/</code></a> and point directly
+      to source code for exhaustive reference.
     </p>
+
+    <h3>WebAssembly quickstart</h3>
     <p>
-      It needs Node 22 or later, and <code>effect</code> ^4.2.1 is a peer dependency. Keep
-      <code>core.wasm</code> next to its two companion modules when you load them from a directory
-      or a URL.
+      <code>@tinybrowser/wasm</code> is explicit by design: pass the core modules,{" "}
+      <code>fetch</code>, WebSocket factory, and file map. Both an Effect API (
+      <code>@tinybrowser/wasm</code>) and a Promise API (<code>@tinybrowser/wasm/promise</code>) are
+      included.
     </p>
     <div class="install-head">
-      <span class="install-label">Node quickstart</span>
+      <span class="install-label">Node / Bun</span>
       <button type="button" class="copy-btn" data-copy={wasmQuickstart} data-label="Copy">
         Copy
       </button>
     </div>
     <CodeBlock code={wasmQuickstart} lang="js" />
-    <div class="install-head">
-      <span class="install-label">Effect quickstart</span>
-      <button type="button" class="copy-btn" data-copy={wasmEffectQuickstart} data-label="Copy">
-        Copy
-      </button>
-    </div>
-    <CodeBlock code={wasmEffectQuickstart} lang="js" />
-    <h4><code>waitUntil</code> modes</h4>
-    <div class="table-scroll">
-      <table>
-        <thead>
-          <tr>
-            <th>Mode</th>
-            <th>Resolves when</th>
-          </tr>
-        </thead>
-        <tbody>
-          {waitModes.map(([mode, when]) => <tr>
-            <td><code>{mode}</code></td>
-            <td>{when}</td>
-          </tr>)}
-        </tbody>
-      </table>
-    </div>
-    <p class="muted">
-      <code>navigate</code>, <code>setContent</code>, <code>traverseHistory</code>, and
-      <code>reload</code> default to <code>load</code>. <code>restoreTabState</code> and
-      <code>waitForIdle</code> default to <code>quiet</code>.
-    </p>
-    <h4>API</h4>
-    <div class="table-scroll">
-      <table>
-        <thead>
-          <tr>
-            <th>Call</th>
-            <th>What it does</th>
-          </tr>
-        </thead>
-        <tbody>
-          {wasmApi.map(([call, what]) => <tr>
-            <td><code>{call}</code></td>
-            <td>{what}</td>
-          </tr>)}
-        </tbody>
-      </table>
-    </div>
 
-    <h3>Daemon</h3>
+    <h3>Daemon &amp; Playwright quickstart</h3>
     <div class="install-head">
       <span class="install-label">Start the daemon</span>
       <button type="button" class="copy-btn" data-copy={startCmd} data-label="Copy">Copy</button>
     </div>
     <CodeBlock code={startCmd} lang="bash" />
-    <p>
-      To connect Playwright over CDP, pass the printed URL to <code>chromium.connectOverCDP</code>.
-    </p>
     <div class="install-head">
       <span class="install-label">Connect over CDP</span>
       <button type="button" class="copy-btn" data-copy={cdpCmd} data-label="Copy">Copy</button>
     </div>
     <CodeBlock code={cdpCmd} lang="js" />
     <p class="muted">
-      For WebDriver Classic, send <code>POST /session</code> to the same port. For BiDi, connect to
-      <code>ws://127.0.0.1:&lt;port&gt;/session</code>.
+      The same port serves WebDriver Classic (<code>POST /session</code>) and BiDi (
+      <code>ws://127.0.0.1:&lt;port&gt;/session</code>).
     </p>
 
-    <h3>Source reference</h3>
-
+    <h3>Guides</h3>
     <div class="table-scroll">
       <table>
         <thead>
           <tr>
-            <th>Need / trigger</th>
-            <th>File / URL</th>
+            <th>Guide</th>
+            <th>Covers</th>
           </tr>
         </thead>
         <tbody>
-          <tr>
-            <td>Exact WIT interface: types, resources, host imports</td>
+          {docGuides.map(([file, desc]) => <tr>
             <td>
-              <a href={`${repoBlob}/crates/wasm/wit/browser.wit`} rel="noreferrer">
-                <code>crates/wasm/wit/browser.wit</code>
-              </a>
+              <a href={`${repoBlob}/${file}`} rel="noreferrer"><code>{file}</code></a>
             </td>
-          </tr>
-          <tr>
-            <td>
-              WASM driver internals: <code>waitUntil</code>, pump budgets, wakeups, public types
-            </td>
-            <td>
-              <a href={`${repoBlob}/packages/wasm/src/driver.ts`} rel="noreferrer">
-                <code>packages/wasm/src/driver.ts</code>
-              </a>
-              ,
-              <a href={`${repoBlob}/packages/wasm/src/types.ts`} rel="noreferrer">
-                <code>packages/wasm/src/types.ts</code>
-              </a>
-            </td>
-          </tr>
-          <tr>
-            <td>
-              Layers for Node, Bun, browsers, and Workers, hop proxy, storage state JSON schemas
-            </td>
-            <td>
-              <a href={wasmDocs} rel="noreferrer">
-                <code>packages/wasm/README.md</code>
-              </a>
-            </td>
-          </tr>
-          <tr>
-            <td>Every CLI subcommand, flag, environment variable, and path</td>
-            <td>
-              <a href={`${repoBlob}/src/cli.rs`} rel="noreferrer"><code>src/cli.rs</code></a> or
-              <code>tinybrowser --help</code>
-            </td>
-          </tr>
-          <tr>
-            <td>
-              npm CLI optional platform packages, target mapping, SHA-256 fallback, cache paths
-            </td>
-            <td>
-              <a href={`${repoBlob}/packages/cli/README.md`} rel="noreferrer">
-                <code>packages/cli/README.md</code>
-              </a>
-              ,
-              <a href={`${repoBlob}/packages/cli/bin/tinybrowser.mjs`} rel="noreferrer">
-                <code>packages/cli/bin/tinybrowser.mjs</code>
-              </a>
-            </td>
-          </tr>
-          <tr>
-            <td>Hosted Executor MCP app: Cloudflare Workers, SQLite persistence</td>
-            <td>
-              <a href={`${repoBlob}/apps/executor/index.ts`} rel="noreferrer">
-                <code>apps/executor/index.ts</code>
-              </a>
-              ,
-              <a href={`${repoBlob}/apps/executor/README.md`} rel="noreferrer">
-                <code>apps/executor/README.md</code>
-              </a>
-            </td>
-          </tr>
-          <tr>
-            <td>Live Web Platform Tests coverage and failing tests</td>
-            <td>
-              <a href="/wpt"><code>/wpt</code></a>,{" "}
-              <a
-                href="https://raw.githubusercontent.com/tinybrowser-dev/tinybrowser-wpt-results/main/latest.json"
-                rel="noreferrer"
-                ><code>latest.json</code></a
-              >
-            </td>
-          </tr>
+            <td>{desc}</td>
+          </tr>)}
         </tbody>
       </table>
     </div>
