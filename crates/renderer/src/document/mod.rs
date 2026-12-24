@@ -251,6 +251,9 @@ enum Task {
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
     // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
     NodeLoad(crate::dom::tree::NodeId),
+    // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data — the guard delays the load event until the task has run.
+    ImageLoad(crate::dom::tree::NodeId, LoadDelayGuard),
+    ImageError(crate::dom::tree::NodeId, LoadDelayGuard),
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps — the guard delays the load event of the container's document until the task has run.
     FrameLoad(crate::dom::tree::NodeId, LoadDelayGuard),
     NodeError(crate::dom::tree::NodeId),
@@ -6490,18 +6493,22 @@ impl Document {
                 node: settlement.node,
             };
             match settlement.outcome {
-                blitz_dom::ImageOutcome::Started => {
-                    let delay = self.load_delay.guard();
-                    self.image_load_delays.insert(element, delay);
+                blitz_dom::ImageOutcome::Started { delays_load_event } => {
+                    if delays_load_event {
+                        let delay = self.load_delay.guard();
+                        self.image_load_delays.insert(element, delay);
+                    } else {
+                        self.image_load_delays.remove(&element);
+                    }
                 }
                 blitz_dom::ImageOutcome::Loaded => {
                     self.image_load_delays.remove(&element);
-                    self.queue_image_event(Task::NodeLoad(element));
+                    self.queue_image_event(Task::ImageLoad(element, delay));
                     settled_image = true;
                 }
                 blitz_dom::ImageOutcome::Failed => {
                     self.image_load_delays.remove(&element);
-                    self.queue_image_event(Task::NodeError(element));
+                    self.queue_image_event(Task::ImageError(element, delay));
                     settled_image = true;
                 }
                 blitz_dom::ImageOutcome::Aborted => {

@@ -369,6 +369,32 @@ impl Document {
         self.adopt_js_work();
     }
 
+    fn deliver_worker_message(
+        &mut self,
+        worker: crate::worker::WorkerId,
+        message: &crate::messaging::SerializedMessage,
+    ) {
+        if let Some(Err(_)) = self.with_message_buffers(message, || {
+            self.js
+                .get()
+                .map(|js| js.deliver_worker_event(worker.get(), &message.data, &message.ports))
+        }) {
+            self.record_event(RendererEvent::ScriptFailed);
+        }
+    }
+
+    fn deliver_worker_error(&mut self, error: &crate::worker::WorkerError) {
+        self.fire_js(|js| {
+            js.deliver_worker_error(
+                error.worker.get(),
+                &error.message,
+                &error.filename,
+                error.lineno,
+                error.colno,
+            )
+        });
+    }
+
     fn run_task(&mut self, task: Task) {
         match task {
             Task::Timer(id) => self.run_timer_task(id),
@@ -409,30 +435,22 @@ impl Document {
             }
             Task::PortClosed { endpoint } => self.deliver_port_close(endpoint),
             Task::WorkerMessage { worker, message } => {
-                if let Some(Err(_)) = self.with_message_buffers(&message, || {
-                    self.js.get().map(|js| {
-                        js.deliver_worker_event(worker.get(), &message.data, &message.ports)
-                    })
-                }) {
-                    self.record_event(RendererEvent::ScriptFailed);
-                }
+                self.deliver_worker_message(worker, &message);
             }
-            Task::WorkerError(error) => {
-                self.fire_js(|js| {
-                    js.deliver_worker_error(
-                        error.worker.get(),
-                        &error.message,
-                        &error.filename,
-                        error.lineno,
-                        error.colno,
-                    )
-                });
-            }
+            Task::WorkerError(error) => self.deliver_worker_error(&error),
             Task::WorkerLoadFailed(worker) => {
                 self.fire_js(|js| js.deliver_worker_load_error(worker.get()));
             }
             Task::NodeLoad(element) => {
                 self.fire_node_load(element);
+            }
+            Task::ImageLoad(element, delay) => {
+                self.fire_node_load(element);
+                drop(delay);
+            }
+            Task::ImageError(element, delay) => {
+                self.fire_js_task(|js| js.fire_node_error(element));
+                drop(delay);
             }
             Task::FrameLoad(container, delay) => {
                 self.run_frame_load(container);
