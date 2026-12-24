@@ -24,6 +24,7 @@ blitz-traits = "=0.3.0-beta.8"
 encoding_rs = "0.8"
 extensions = { workspace = true }
 html5ever = { workspace = true }
+icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 # ECMA-262 local time is the host zone. WASI libc ships no tzdb, and minimal
 # native hosts may lack /usr/share/zoneinfo, so the engine carries the IANA
 # database itself.

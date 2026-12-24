@@ -1,4 +1,4 @@
-import { __tbIDLDescriptor, __tbInstallGlobal } from '../bindings.js';
+import { __tbIDLDescriptor, __tbIDLUnsignedLong, __tbInstallGlobal } from '../bindings.js';
 import { TypeError, __tbApply, __tbDefineProperty } from '../primordials.js';
 
 // https://w3c.github.io/selection-api/#selection-interface
@@ -245,11 +245,15 @@ import { TypeError, __tbApply, __tbDefineProperty } from '../primordials.js';
       setRange(end, end, currentDirection());
     }
     // https://w3c.github.io/selection-api/#dom-selection-extend
-    extend(node, offset) {
+    extend(node, offset = 0) {
+      const index = __tbIDLUnsignedLong(offset);
       if (!inDocumentTree(node)) return;
       const range = requireRange();
+      if (index > lengthOf(node)) {
+        throw new DOMException('offset is past the node length', 'IndexSizeError');
+      }
       const anchor = anchorPoint(range, currentDirection());
-      const focus = point(node, offset);
+      const focus = point(node, index);
       // https://w3c.github.io/selection-api/#dom-selection-extend
       if (!sameNode(focus.node.getRootNode(), range.startContainer.getRootNode())) {
         setRange(focus, focus, 'forward');
@@ -303,11 +307,28 @@ import { TypeError, __tbApply, __tbDefineProperty } from '../primordials.js';
     writable: true, enumerable: true, configurable: true,
   });
 
+  // https://drafts.csswg.org/css-ui-4/#content-selection — Chromium leaves unselectable text out of the string
+  const selectedText = range => {
+    const { startContainer, startOffset, endContainer, endOffset } = range;
+    const part = node => node.data.slice(
+      node === startContainer ? startOffset : 0,
+      node === endContainer ? endOffset : node.data.length,
+    );
+    const root = range.commonAncestorContainer;
+    if (root.nodeType === Node.TEXT_NODE) return host.__tbSelectable(root) ? part(root) : '';
+    const walker = documentOf().createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_CDATA_SECTION);
+    let text = '';
+    for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+      if (range.intersectsNode(node) && host.__tbSelectable(node)) text += part(node);
+    }
+    return text;
+  };
+
   // https://w3c.github.io/selection-api/#dom-selection-stringifier
   __tbDefineProperty(Selection.prototype, 'toString', {
     value: function toString() {
       const range = currentRange();
-      return range === null ? '' : range.toString();
+      return range === null ? '' : selectedText(range);
     },
     writable: true, enumerable: true, configurable: true,
   });

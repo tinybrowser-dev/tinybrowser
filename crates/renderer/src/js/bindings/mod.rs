@@ -31,6 +31,7 @@ mod mutation;
 mod node;
 mod origin;
 mod performance;
+mod pointer;
 pub(crate) use node::document::{prepare_classic_script, prepare_parked_classic_script};
 mod parsing;
 mod range;
@@ -1026,6 +1027,7 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
     cssom_host::install(ctx)?;
     origin::install(ctx)?;
     selection::install(ctx)?;
+    pointer::install(ctx)?;
     Ok(())
 }
 
@@ -1065,6 +1067,7 @@ fn computed_pseudo_element(code: i32) -> Option<style::selector_parser::PseudoEl
         3 => Some(PseudoElement::Selection),
         4 => Some(PseudoElement::FirstLine),
         5 => Some(PseudoElement::FirstLetter),
+        7 => Some(PseudoElement::Placeholder),
         _ => None,
     }
 }
@@ -1079,6 +1082,7 @@ fn parse_pseudo_element(text: String) -> i32 {
         ComputedPseudoElement::Cascaded(PseudoElement::Selection) => 3,
         ComputedPseudoElement::Cascaded(PseudoElement::FirstLine) => 4,
         ComputedPseudoElement::Cascaded(PseudoElement::FirstLetter) => 5,
+        ComputedPseudoElement::Cascaded(PseudoElement::Placeholder) => 7,
         ComputedPseudoElement::Unsupported => 6,
         ComputedPseudoElement::Cascaded(_) | ComputedPseudoElement::Invalid => -1,
     }

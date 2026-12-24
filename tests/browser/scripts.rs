@@ -1,0 +1,178 @@
+use serde_json::json;
+
+use crate::fixture::{TestServer, evaluate, ok, open_page, poll_until, server};
+
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+// https://url.spec.whatwg.org/#concept-url-blob-entry
+const BLOB_SCRIPTS: &str = r#"<!doctype html><body>
+<script>
+window.log = [];
+window.events = {};
+window.url = (source, type = 'text/javascript') =>
+  URL.createObjectURL(new Blob([source], { type }));
+window.note = (name, event) => (events[name] ??= []).push(event.type);
+window.tag = (name, attributes) =>
+  `<script ${attributes} src="${url(`log.push('${name}')`)}" onload="note('${name}', event)" onerror="note('${name}', event)"><\/script>`;
+window.insert = (name, settings = {}, source = `log.push('${name}')`, type = undefined) => {
+  const script = document.createElement('script');
+  script.onload = script.onerror = event => note(name, event);
+  Object.assign(script, settings);
+  script.src = url(source, type);
+  document.body.append(script);
+  return script;
+};
+document.write(tag('parser deferred', 'defer'));
+document.write(tag('parser module', 'type="module"'));
+document.write(tag('parser async', 'async'));
+document.write(tag('parser blocking', ''));
+document.write("<script>log.push('after parser blocking')<\/script>");
+</script>
+<script>
+for (const name of ['ordered first', 'ordered second']) insert(name, { async: false });
+insert('async');
+insert('module', { type: 'module' });
+const imported = url("export default 'imported'");
+insert('importing module', { type: 'module' },
+  `import value from '${imported}'; log.push(value)`);
+
+for (const [name, settings] of [['revoked after', {}], ['module revoked after', { type: 'module' }]]) {
+  URL.revokeObjectURL(insert(name, settings).src);
+}
+const changed = insert('changed after');
+changed.src = url("log.push('the second source')");
+
+for (const [name, type] of [['revoked before', 'text/javascript'], ['module revoked before', 'module']]) {
+  const script = document.createElement('script');
+  script.type = type;
+  script.onload = script.onerror = event => note(name, event);
+  script.src = url("log.push('revoked')");
+  URL.revokeObjectURL(script.src);
+  document.body.append(script);
+}
+const revoked = url("log.push('revoked')");
+URL.revokeObjectURL(revoked);
+document.write(`<script src="${revoked}" onerror="note('parser revoked', event)"><\/script>`);
+document.write("<script>log.push('after parser revoked')<\/script>");
+insert('module without a script type', { type: 'module' }, "log.push('untyped')", 'text/plain');
+</script>
+"#;
+
+#[test]
+fn a_script_runs_from_a_blob_url() {
+    let (listener, origin) = server();
+    let _server = TestServer::serve_on(
+        listener,
+        vec![("/", ok("text/html", BLOB_SCRIPTS.as_bytes()))],
+    );
+    let (_fixture, mut client, session) =
+        open_page("tinybrowser-blob-script", &format!("http://{origin}/"));
+
+    let loaded = [
+        "async",
+        "changed after",
+        "importing module",
+        "module",
+        "module revoked after",
+        "ordered first",
+        "ordered second",
+        "parser async",
+        "parser blocking",
+        "parser deferred",
+        "parser module",
+        "revoked after",
+    ];
+    let failed = [
+        "module revoked before",
+        "module without a script type",
+        "parser revoked",
+        "revoked before",
+    ];
+    let mut expected: serde_json::Map<String, serde_json::Value> = loaded
+        .iter()
+        .map(|name| ((*name).to_owned(), json!(["load"])))
+        .collect();
+    expected.extend(
+        failed
+            .iter()
+            .map(|name| ((*name).to_owned(), json!(["error"]))),
+    );
+    let expected = serde_json::Value::Object(expected);
+    poll_until("every load and error event", || {
+        (evaluate(&mut client, &session, "events") == expected).then_some(())
+    });
+
+    let log: Vec<String> =
+        serde_json::from_value(evaluate(&mut client, &session, "log")).expect("the log");
+    let position = |entry: &str| {
+        log.iter()
+            .position(|logged| logged == entry)
+            .unwrap_or_else(|| panic!("{entry} ran: {log:?}"))
+    };
+    assert!(
+        position("parser blocking") < position("after parser blocking"),
+        "{log:?}"
+    );
+    assert!(
+        position("parser deferred") < position("parser module"),
+        "{log:?}"
+    );
+    assert!(
+        position("ordered first") < position("ordered second"),
+        "{log:?}"
+    );
+    assert!(
+        position("after parser revoked") < position("parser deferred"),
+        "{log:?}"
+    );
+    for ran in [
+        "async",
+        "changed after",
+        "imported",
+        "module",
+        "module revoked after",
+        "parser async",
+        "revoked after",
+    ] {
+        position(ran);
+    }
+    assert!(
+        !log.iter()
+            .any(|entry| ["the second source", "revoked", "untyped"].contains(&entry.as_str())),
+        "{log:?}"
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
+#[test]
+fn a_worker_imports_a_script_from_a_blob_url() {
+    let page = r#"<!doctype html><body>
+<script>
+const url = (source, type = 'text/javascript') =>
+  URL.createObjectURL(new Blob([source], { type }));
+const revoked = url('self.ran = "revoked"');
+URL.revokeObjectURL(revoked);
+const worker = new Worker(url(`
+  const outcome = [];
+  for (const source of ${JSON.stringify([
+    url('self.ran = "imported"'), revoked, url('self.ran = "plain"', 'text/plain')])}) {
+    try {
+      importScripts(source);
+      outcome.push(self.ran);
+    } catch (error) {
+      outcome.push(error.name);
+    }
+  }
+  postMessage(outcome);
+`));
+worker.onmessage = event => { window.outcome = event.data; };
+</script>
+"#;
+    let (listener, origin) = server();
+    let _server = TestServer::serve_on(listener, vec![("/", ok("text/html", page.as_bytes()))]);
+    let (_fixture, mut client, session) =
+        open_page("tinybrowser-blob-import", &format!("http://{origin}/"));
+    let expected = json!(["imported", "NetworkError", "NetworkError"]);
+    poll_until("the worker's imports", || {
+        (evaluate(&mut client, &session, "window.outcome") == expected).then_some(())
+    });
+}

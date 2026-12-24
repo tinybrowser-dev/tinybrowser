@@ -84,6 +84,7 @@ fn install_control_state(globals: &Object<'_>) -> Result<()> {
             ("__tbIsActuallyDisabled", 1, wrap_is_actually_disabled),
             ("__tbMarkUserEdited", 1, wrap_mark_user_edited),
             ("__tbCommitChange", 1, wrap_commit_change),
+            ("__tbGraphemeBoundary", 3, wrap_grapheme_boundary),
             ("__tbBadInput", 1, wrap_bad_input),
             ("__tbSetBadInput", 2, wrap_set_bad_input),
             ("__tbCustomValidity", 1, wrap_custom_validity),
@@ -153,6 +154,19 @@ fn mark_user_edited<'js>(ctx: Ctx<'js>, element: Value<'js>) {
             control.value_before_user_edit.get_or_insert(value);
         });
     }
+}
+
+// https://unicode.org/reports/tr29/#Grapheme_Cluster_Boundaries
+fn grapheme_boundary(text: rquickjs::String<'_>, offset: u32, forward: bool) -> Result<u32> {
+    let text = text.to_utf16()?;
+    let index = if forward {
+        offset
+    } else {
+        offset.saturating_sub(1)
+    };
+    let cluster = crate::dom::grapheme::cluster_at_utf16(&text, index as usize);
+    let boundary = if forward { cluster.end } else { cluster.start };
+    Ok(u32::try_from(boundary).unwrap_or(u32::MAX))
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#common-input-element-events — like Chromium and Firefox, a commit compares against the value before the first uncommitted user edit
@@ -733,6 +747,13 @@ pub(super) fn form_navigate<'js>(
         content_type,
     };
     let referrer_policy = noreferrer.then_some(net::ReferrerPolicy::NoReferrer);
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm
+    let replaces = {
+        let owner = owner.borrow();
+        (owner.doc().lifecycle == crate::js::world::DocumentLifecycle::Loading)
+            .then(|| owner.frame())
+            .flatten()
+    };
     let _ = crate::js::world::World::open_navigable(
         &world_rc,
         crate::js::world::NavigationIntent {
@@ -742,6 +763,7 @@ pub(super) fn form_navigate<'js>(
             payload: &payload,
             referrer_policy,
             form: Some(node),
+            replaces,
         },
     );
     Ok(())
@@ -775,6 +797,7 @@ crate::js::host_fn::host_fn!(wrap_number_buffer_state_js = number_buffer_state_j
 crate::js::host_fn::host_fn!(wrap_user_edited = user_edited(ctx, element: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_actually_disabled = is_actually_disabled(ctx, element: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_mark_user_edited = mark_user_edited(ctx, element: Value<'js>) -> ());
+crate::js::host_fn::host_fn!(wrap_grapheme_boundary = grapheme_boundary(text: rquickjs::String<'js>, offset: u32, forward: bool) -> try u32);
 crate::js::host_fn::host_fn!(wrap_commit_change = commit_change(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_bad_input = bad_input(ctx, element: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_set_bad_input = set_bad_input(ctx, element: Value<'js>, value: bool) -> ());
