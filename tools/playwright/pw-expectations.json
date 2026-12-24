@@ -63,10 +63,6 @@
     "expected": "FAIL",
     "reason": "TimeoutError: locator.click: Timeout 1500ms exceeded."
   },
-  "page-click.spec.ts::should click on checkbox input and toggle": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
   "page-click.spec.ts::should click svg": {
     "expected": "FAIL",
     "reason": "TimeoutError: page.click: Timeout 1500ms exceeded."
@@ -82,10 +78,6 @@
   "page-click.spec.ts::should not hang when frame is detached": {
     "expected": "FAIL",
     "reason": "Error: frame.goto: Frame was detached"
-  },
-  "page-click.spec.ts::should not wait with noAutoWaiting 2": {
-    "expected": "FAIL",
-    "reason": "TypeError: Cannot read properties of undefined (reading 'message')"
   },
   "page-click.spec.ts::should report nice error when element is detached and force-clicked": {
     "expected": "FAIL",

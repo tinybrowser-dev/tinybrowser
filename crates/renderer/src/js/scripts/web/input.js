@@ -131,6 +131,8 @@ import {
     if (hovers(state)) host.__tbSetHover(document, x, y);
     return node;
   };
+  // https://dom.spec.whatwg.org/#connected — document.open() destroys the old nodes, and reading a property of one throws
+  const isConnected = node => host.__tbIsConnected(node);
   // https://drafts.csswg.org/css-scoping-1/#flat-tree
   const flatPath = node => {
     const path = [];
@@ -141,18 +143,18 @@ import {
   };
   // https://w3c.github.io/uievents/#event-type-click — Chromium sends none once the pressed element was removed
   const clickTarget = (origin, release) => {
-    if (origin === null || !origin.isConnected) return null;
+    if (origin === null || !isConnected(origin)) return null;
     const pressed = flatPath(origin);
     return flatPath(release).find(node => pressed.includes(node)) ?? null;
   };
   // https://w3c.github.io/uievents/#events-mouseevent-event-order
   // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
   const pointAt = (state, next, props, compatMouse = hovers(state)) => {
-    const over = state.target !== null && state.target.isConnected ? state.target : null;
+    const over = state.target !== null && isConnected(state.target) ? state.target : null;
     const path = flatPath(next);
     if (next !== null && over === next && path.length === state.path.length
         && path.every((node, index) => node === state.path[index])) return;
-    const entered = state.path.filter(node => node.isConnected);
+    const entered = state.path.filter(isConnected);
     const moved = over !== null && over === next;
     const previous = moved ? path.find(node => node !== next && entered.includes(node)) ?? null : over;
     const left = entered.filter(node => !path.includes(node));
@@ -229,7 +231,7 @@ import {
         const accepted = fire(node, new __tbMouseEventConstructor('mousedown', mouseInit(state.x, state.y, state.buttons, extra)));
         // https://w3c.github.io/uievents/#event-type-mousedown
         if (accepted) {
-          host.__tbMouseFocus(state.path.find(entry => entry.isConnected) ?? document.documentElement);
+          host.__tbMouseFocus(state.path.find(isConnected) ?? document.documentElement);
         }
         // https://w3c.github.io/selection-api/#selectstart-event — UA-defined: a triple click selects the target's contents
         if (accepted && button === 0 && detail === 3 && node && node.nodeType === 1

@@ -1,6 +1,6 @@
 use super::node::element::is_first_summary_child;
 use super::{
-    LegacyNullString, events, host_node_id, webdriver_element, webdriver_node,
+    LegacyNullString, events, host_node_id, owning_world, webdriver_element, webdriver_node,
     webdriver_node_reference, world, world_for_node, wrap_node,
 };
 use enumerated::Enumerated;
@@ -563,6 +563,19 @@ fn take_key_press<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<bool> {
     Ok(world
         .document_mut(node)
         .is_some_and(|mut parsed| parsed.document.take_key_press() == Some(node.node)))
+}
+
+// https://dom.spec.whatwg.org/#connected
+fn node_is_connected<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return false;
+    };
+    owning_world(&ctx, node).is_some_and(|world| {
+        world
+            .borrow()
+            .document(node)
+            .is_some_and(|parsed| is_connected(&parsed.document.base, node.node))
+    })
 }
 
 // https://drafts.csswg.org/css-scoping-1/#flat-tree
@@ -1278,6 +1291,7 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbClearActive", 1, wrap_clear_active),
             ("__tbSetHover", 3, wrap_set_hover),
             ("__tbFlatParent", 1, wrap_flat_parent),
+            ("__tbIsConnected", 1, wrap_node_is_connected),
             ("__tbMouseFocus", 1, wrap_mouse_focus),
             ("__tbFocusedElement", 1, wrap_focused_element),
             ("__tbArmKeyPress", 1, wrap_arm_key_press),
@@ -1640,6 +1654,7 @@ crate::js::host_fn::host_fn!(wrap_set_active = set_active(ctx, element: Value<'j
 crate::js::host_fn::host_fn!(wrap_clear_active = clear_active(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_set_hover = set_hover(ctx, document: Value<'js>, x: f64, y: f64) -> try ());
 crate::js::host_fn::host_fn!(wrap_flat_parent = flat_parent(ctx, element: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_node_is_connected = node_is_connected(ctx, element: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_mouse_focus = mouse_focus(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_focused_element = focused_element(ctx, document: Value<'js>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_arm_key_press = arm_key_press(ctx, element: Value<'js>) -> try ());

@@ -517,3 +517,25 @@ fn a_closed_shadow_tree_takes_typing_and_retargets_its_focus() {
         ])
     );
 }
+
+const REOPENED: &[u8] = b"<!doctype html><button id=button>x</button>";
+
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-open
+#[test]
+fn input_reaches_a_document_that_was_reopened_under_the_pointer() {
+    let mut page = Page::open("tinybrowser-input-reopened", REOPENED);
+    page.click("#button");
+    page.mouse("mousePressed", "#button");
+    page.evaluate(
+        "document.open(); document.write('<!doctype html><button id=button>y</button>'); document.close(); \
+         globalThis.log = []; \
+         for (const type of ['pointerover', 'mousedown', 'click']) \
+           button.addEventListener(type, () => log.push(type)); 0",
+    );
+    page.mouse("mouseReleased", "#button");
+    page.click("#button");
+    assert_eq!(
+        page.evaluate("log.join(' ')"),
+        json!("pointerover mousedown click")
+    );
+}
