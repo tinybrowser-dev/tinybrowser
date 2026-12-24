@@ -32,6 +32,7 @@ mod scheduler;
 mod script_worlds;
 mod secure_context;
 mod stylesheets;
+mod user_input;
 mod webdriver;
 mod websocket;
 mod window;

@@ -30,7 +30,7 @@ import {
       if (isPrimary) primaryPointers.set(type, pointerId);
       pointerIds.push(id);
       pointerStates.set(id, {
-        x: 0, y: 0, buttons: 0, pressed: [], target: null, pointerType: type, pointerId,
+        x: 0, y: 0, buttons: 0, pressed: [], target: null, path: [], pointerType: type, pointerId,
         isPrimary, clicks: 0, lastDown: null,
       });
     }
@@ -74,7 +74,7 @@ import {
   let activeNode = null;
   const clearActive = () => {
     if (activeNode !== null) {
-      host.__tbSetActive(activeNode, false);
+      host.__tbClearActive(activeNode);
       activeNode = null;
     }
   };
@@ -83,7 +83,7 @@ import {
     if (!node) return;
     let target = node;
     if (node.localName === 'label') target = node.control || node;
-    host.__tbSetActive(target, true);
+    host.__tbSetActive(target);
     activeNode = target;
   };
   // https://w3c.github.io/uievents/#dom-mouseevent-buttons
@@ -123,13 +123,48 @@ import {
   };
   // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
   const hovers = state => state.pointerType !== 'touch';
-  const enter = (state, node, x, y, props) => {
-    fire(node, new __tbPointerEventConstructor('pointerover', pointerInit(state, x, y, props)));
-    fire(node, new __tbPointerEventConstructor('pointerenter', pointerInit(state, x, y, props)));
+  const targetAt = (state, x, y) => {
+    const node = at(x, y);
+    if (hovers(state)) host.__tbSetHover(document, x, y);
+    return node;
   };
-  const leave = (state, node, x, y, props) => {
-    fire(node, new __tbPointerEventConstructor('pointerout', pointerInit(state, x, y, props)));
-    fire(node, new __tbPointerEventConstructor('pointerleave', pointerInit(state, x, y, props)));
+  // https://drafts.csswg.org/css-scoping-1/#flat-tree
+  const flatPath = node => {
+    const path = [];
+    for (let current = node; current;
+      current = current.nodeType === 11 ? current.host : current.assignedSlot || current.parentNode) {
+      if (current.nodeType === 1) path.push(current);
+    }
+    return path;
+  };
+  // https://w3c.github.io/uievents/#events-mouseevent-event-order
+  // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
+  const pointAt = (state, next, props) => {
+    const over = state.target !== null && state.target.isConnected ? state.target : null;
+    if (over === next) return;
+    const entered = state.path.filter(node => node.isConnected);
+    const path = flatPath(next);
+    const left = entered.filter(node => !path.includes(node));
+    const reached = path.filter(node => !entered.includes(node)).toReversed();
+    state.target = next;
+    state.path = path;
+    const { x, y } = state;
+    const boundary = (prefix, Constructor, init) => {
+      const crossing = { button: prefix === 'pointer' ? -1 : 0, detail: 0 };
+      const across = relatedTarget => Object.assign(init(), crossing, { relatedTarget });
+      const inside = relatedTarget => Object.assign(across(relatedTarget), {
+        bubbles: false, cancelable: false, composed: false,
+      });
+      if (over !== null) fire(over, new Constructor(prefix + 'out', across(next)));
+      for (const node of left) fire(node, new Constructor(prefix + 'leave', inside(next)));
+      if (next !== null) fire(next, new Constructor(prefix + 'over', across(over)));
+      for (const node of reached) fire(node, new Constructor(prefix + 'enter', inside(over)));
+    };
+    boundary('pointer', __tbPointerEventConstructor, () => pointerInit(state, x, y, props));
+    // https://w3c.github.io/pointerevents/#mapping-for-devices-that-do-not-support-hover
+    if (hovers(state)) {
+      boundary('mouse', __tbMouseEventConstructor, () => mouseInit(x, y, state.buttons, props));
+    }
   };
   // https://w3c.github.io/uievents/#dom-uievent-detail — UA-defined: a click within 500 ms and 4 CSS px of the last one increments the detail
   const DOUBLE_CLICK_MS = 500;
@@ -148,26 +183,12 @@ import {
       // https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin — the tick prelude resolves the origin into viewport coordinates
       const x = item.x || 0;
       const y = item.y || 0;
-      const fromX = state.x, fromY = state.y;
       state.x = x; state.y = y;
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-do-not-support-hover
       if (!hovers(state) && !state.buttons) return;
-      const props = pointerProps(state, item);
-      const next = at(x, y);
-      if (state.target !== next) {
-        if (state.target) {
-          leave(state, state.target, fromX, fromY, props);
-          fire(state.target, new __tbMouseEventConstructor('mouseout', mouseInit(fromX, fromY, state.buttons)));
-          fire(state.target, new __tbMouseEventConstructor('mouseleave', mouseInit(fromX, fromY, state.buttons)));
-        }
-        if (state.target || !hovers(state)) {
-          enter(state, next, x, y, props);
-          fire(next, new __tbMouseEventConstructor('mouseover', mouseInit(x, y, state.buttons)));
-          fire(next, new __tbMouseEventConstructor('mouseenter', mouseInit(x, y, state.buttons)));
-        }
-      }
-      state.target = next;
-      const moveExtra = Object.assign(props, item.modifiers ? { modifiers: item.modifiers } : null);
+      const moveExtra = Object.assign(pointerProps(state, item), { modifiers: item.modifiers || 0 });
+      const next = targetAt(state, x, y);
+      pointAt(state, next, moveExtra);
       fire(next, new __tbPointerEventConstructor('pointermove', pointerInit(state, x, y, moveExtra)));
       if (!preventMouseEvents.has(state.pointerType)) {
         fire(next, new __tbMouseEventConstructor('mousemove', mouseInit(x, y, state.buttons, moveExtra)));
@@ -180,11 +201,11 @@ import {
       const detail = item.clickCount || clickCount(state, button);
       state.buttons |= buttonBit(button);
       state.pressed.push(button);
-      const props = pointerProps(state, item);
-      const extra = Object.assign(props, { button: button, detail: detail, modifiers: item.modifiers || 0 });
-      const node = at(state.x, state.y);
-      if (!hovers(state) && state.target !== node) enter(state, node, state.x, state.y, props);
-      state.target = node;
+      const extra = Object.assign(pointerProps(state, item), {
+        button: button, detail: detail, modifiers: item.modifiers || 0,
+      });
+      const node = targetAt(state, state.x, state.y);
+      pointAt(state, node, extra);
       if (node && typeof node.focus === 'function') node.focus();
       setActive(node);
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
@@ -218,8 +239,10 @@ import {
       if (pressed !== -1) state.pressed.splice(pressed, 1);
       extra.pressure = item.pressure === undefined ? 0 : item.pressure;
       clearActive();
-      const node = at(state.x, state.y);
+      const node = targetAt(state, state.x, state.y);
+      pointAt(state, node, extra);
       fire(node, new __tbPointerEventConstructor('pointerup', pointerInit(state, state.x, state.y, extra)));
+      if (!hovers(state) && !state.buttons) pointAt(state, null, extra);
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
       if (!preventMouseEvents.has(state.pointerType)) {
         fire(node, new __tbMouseEventConstructor('mouseup', mouseInit(state.x, state.y, state.buttons, extra)));
@@ -232,10 +255,6 @@ import {
           fire(node, new __tbMouseEventConstructor('dblclick', mouseInit(state.x, state.y, 0, extra)));
         }
       }
-      if (!hovers(state) && !state.buttons) {
-        leave(state, node, state.x, state.y, extra);
-        state.target = null;
-      }
     } else if (item.type === 'pointerCancel') {
       fire(at(state.x, state.y), new __tbPointerEventConstructor('pointercancel', pointerInit(state, state.x, state.y)));
       if (!preventMouseEvents.has(state.pointerType)) {
@@ -244,6 +263,8 @@ import {
       preventMouseEvents.delete(state.pointerType);
       state.buttons = 0;
       state.pressed.length = 0;
+      // https://w3c.github.io/pointerevents/#the-pointercancel-event
+      if (!hovers(state)) pointAt(state, null, {});
     } else throw new TypeError('unknown pointer action type: ' + item.type);
   };
   // https://w3c.github.io/webdriver/#keyboard-actions
@@ -325,6 +346,32 @@ import {
     'text', 'search', 'tel', 'url', 'email', 'password',
     'date', 'month', 'week', 'time', 'datetime-local', 'number',
   ]);
+  const TOGGLE_TYPES = new Set(['checkbox', 'radio']);
+  const BUTTON_TYPES = new Set(['button', 'submit', 'reset', 'image', 'color', 'file']);
+  // https://html.spec.whatwg.org/multipage/interaction.html#activation — the spec leaves the keys to the browser. As in Chromium, Enter follows a link and presses a button, and Space presses a button or a checkbox when it is released.
+  const keyActivation = node => {
+    if (!node || node.nodeType !== 1 || node.matches(':disabled')) return null;
+    switch (node.localName) {
+      case 'button':
+        return 'button';
+      case 'summary': {
+        const details = node.parentElement;
+        return details && details.localName === 'details'
+          && details.querySelector(':scope > summary') === node ? 'button' : null;
+      }
+      case 'input':
+        return BUTTON_TYPES.has(node.type) ? 'button' : TOGGLE_TYPES.has(node.type) ? 'toggle' : null;
+      case 'a':
+      case 'area':
+        return node.hasAttribute('href') && !node.isContentEditable ? 'link' : null;
+      default:
+        return null;
+    }
+  };
+  // https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-synthetic-pointer-event
+  const syntheticClick = (node, modifiers) => fire(node, new __tbPointerEventConstructor('click',
+    Object.assign(mouseInit(0, 0, 0, { modifiers }), { pointerId: -1, pointerType: '' })));
+  let spaceNode = null;
   const textControl = (doc = document) => {
     const element = activeDocument(doc).activeElement;
     if (!element) return null;
@@ -348,15 +395,13 @@ import {
   const implicitSubmission = (doc = document) => {
     const element = activeDocument(doc).activeElement;
     if (!element || element.tagName !== 'INPUT' || element.disabled
-        || !EDITABLE_TYPES.has(element.type)) return;
+        || !(EDITABLE_TYPES.has(element.type) || TOGGLE_TYPES.has(element.type))) return;
     const form = element.form;
     if (form === null) return;
     const button = defaultButton(form);
     if (button !== null) {
       if (button.matches(':disabled')) return;
-      fire(button, new __tbMouseEventConstructor('click', {
-        bubbles: true, cancelable: true, composed: true, view: globalThis,
-      }));
+      syntheticClick(button);
       return;
     }
     let blocking = 0;
@@ -653,9 +698,10 @@ import {
     const value = item.value === undefined ? '' : String(item.value);
     const info = keyOf(value);
     const doc = target && target.doc ? target.doc : document;
-    const node = target && target.node ? target.node
+    const keyTarget = () => target && target.node ? target.node
       : (activeDocument(doc).activeElement
          || activeDocument(doc).body || activeDocument(doc).documentElement);
+    const node = keyTarget();
     const mods = modifierInit(item.modifiers || 0);
     const resolveKey = () => (shiftDown && info.key.length === 1 && info.key >= 'a' && info.key <= 'z')
       ? info.key.toUpperCase()
@@ -687,13 +733,14 @@ import {
       else if (value === '\uE00A' || value === '\uE052') altDown = true;
       else if (value === '\uE03D' || value === '\uE053') metaDown = true;
       if (!fire(node, keyEvent('keydown'))) return;
-      if (value === '\uE00D') {
-        const focused = activeDocument(doc).activeElement;
-        if (focused && focused.localName === 'input'
-            && (focused.type === 'checkbox' || focused.type === 'radio')
-            && !focused.disabled) {
-          setActive(focused);
-        }
+      const activation = keyActivation(node);
+      if (activation === 'link' && info.key === 'Enter') {
+        syntheticClick(node, item.modifiers);
+        return;
+      }
+      if (info.key === ' ' && (activation === 'button' || activation === 'toggle')) {
+        setActive(node);
+        spaceNode = node;
       } else if (value === '\uE004') {
         clearActive();
         host.__tbFocusNext(shiftDown);
@@ -733,12 +780,14 @@ import {
         : (value === '\uE006' || value === '\uE007') ? '\n'
         : (!specialKeys[value] || printable.length === 1) ? printable : null;
       if (text === null) return;
-      if (!fire(node, keyEvent('keypress'))) return;
+      const pressTarget = keyTarget();
+      if (!fire(pressTarget, keyEvent('keypress'))) return;
       if (mods.ctrlKey || mods.altKey || mods.metaKey) return;
       if (text === '\n') {
         const element = textControl(doc);
         if (element && element.tagName === 'TEXTAREA') insertText('\n', doc);
         else if (!element && contentEditableHost(doc)) insertText('\n', doc);
+        else if (keyActivation(pressTarget) === 'button') syntheticClick(pressTarget, item.modifiers);
         else implicitSubmission(doc);
       } else {
         insertText(text, doc);
@@ -749,12 +798,19 @@ import {
       if (keyIdx === -1) return;
       pressedKeys.splice(keyIdx, 1);
       pressedKeySources.delete(value);
-      if (value === '\uE00D') clearActive();
       if (value === '\uE008' || value === '\uE050') shiftDown = false;
       else if (value === '\uE009' || value === '\uE051') ctrlDown = false;
       else if (value === '\uE00A' || value === '\uE052') altDown = false;
       else if (value === '\uE03D' || value === '\uE053') metaDown = false;
-      fire(node, keyEvent('keyup'));
+      const accepted = fire(node, keyEvent('keyup'));
+      if (info.key === ' ' && spaceNode !== null) {
+        const pressed = spaceNode;
+        spaceNode = null;
+        clearActive();
+        if (accepted && pressed === node && keyActivation(node) !== null) {
+          syntheticClick(node, item.modifiers);
+        }
+      }
     }
   };
   const wheelItem = item => {
@@ -984,6 +1040,7 @@ import {
     ctrlDown = false;
     altDown = false;
     metaDown = false;
+    spaceNode = null;
     clearActive();
   };
   const clearClickChain = () => {
