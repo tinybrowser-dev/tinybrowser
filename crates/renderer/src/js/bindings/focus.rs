@@ -386,6 +386,17 @@ pub(crate) fn focus_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-blur
 pub(crate) fn blur_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
     let world = world_for_node(ctx, target)?;
+    // https://html.spec.whatwg.org/multipage/interaction.html#unfocusing-steps — a navigable container gives the focus back to its own document
+    let holding = {
+        let world = world.borrow();
+        world
+            .frame_for_container(target)
+            .filter(|child| world.focus_chain_includes(*child))
+            .and(world.frame())
+    };
+    if let Some(parent) = holding {
+        return focus_frame(ctx, &world, parent);
+    }
     let document = target.document_id();
     let Some(node) = world.borrow().active_element(document) else {
         return Ok(());
@@ -644,6 +655,23 @@ pub(crate) fn focus_frame(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>, frame: Fram
         events::fire_trusted_window_focus(ctx, &window, "focus")?;
     }
     Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#get-the-focusable-area — a navigable container stands for its content navigable's document
+pub(crate) fn focus_container(ctx: &Ctx<'_>, container: NodeId) -> Result<bool> {
+    let world = world_for_node(ctx, container)?;
+    let child = {
+        let world = world.borrow();
+        let rendered = world
+            .document(container)
+            .is_some_and(|parsed| is_rendered(&parsed.document.base, container.node));
+        world.frame_for_container(container).filter(|_| rendered)
+    };
+    let Some(child) = child else {
+        return Ok(false);
+    };
+    focus_frame(ctx, &world, child)?;
+    Ok(true)
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps

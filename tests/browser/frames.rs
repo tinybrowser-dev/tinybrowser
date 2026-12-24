@@ -474,6 +474,16 @@ fn input_reaches_the_document_of_the_frame_under_the_pointer_or_with_the_focus()
     key(&mut page, "Tab", 8);
     assert_eq!(page.evaluate("document.activeElement.id"), json!("a"));
     reports(&mut page, "");
+    assert_eq!(
+        page.evaluate("document.getElementById('c').focus(); document.activeElement.id"),
+        json!("c")
+    );
+    assert_eq!(reports(&mut page, "c:focus"), json!(["c:focus:window"]));
+    assert_eq!(
+        page.evaluate("document.getElementById('c').blur(); document.activeElement.localName"),
+        json!("body")
+    );
+    assert_eq!(reports(&mut page, "c:blur"), json!(["c:blur:window"]));
     click_at(&mut page, 5, 95);
     assert_eq!(
         reports(&mut page, "top:pointerdown"),
