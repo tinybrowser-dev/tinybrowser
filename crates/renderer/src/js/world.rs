@@ -1608,10 +1608,24 @@ pub(crate) struct DocumentState {
     pub(crate) deferred_parser_scripts: std::collections::VecDeque<NodeId>,
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-in-order-as-soon-as-possible
     pub(crate) in_order_scripts: std::collections::VecDeque<NodeId>,
+    // https://html.spec.whatwg.org/multipage/dom.html#block-rendering — the scripts that joined the render-blocking element set when they were prepared.
+    pub(crate) render_blocking_scripts: HashSet<NodeId>,
     // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element — a script's result while its execution is deferred.
     pub(crate) classic_script_results: HashMap<NodeId, ClassicScriptResult>,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end — `document.close()` finished the tokenizer; the document still owes the end steps.
     pub(crate) parser_end_pending: HashSet<u32>,
+}
+
+// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#blocking-attributes
+pub(crate) fn has_render_blocking_token(
+    base: &blitz_dom::BaseDocument,
+    element: blitz_dom::NodeId,
+) -> bool {
+    crate::dom::tree::attr(base, element, "blocking").is_some_and(|tokens| {
+        tokens
+            .split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("render"))
+    })
 }
 
 // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
@@ -1701,6 +1715,7 @@ impl DocumentState {
         self.pending_blocking_script = None;
         self.deferred_parser_scripts.clear();
         self.in_order_scripts.clear();
+        self.render_blocking_scripts.clear();
         self.classic_script_results.clear();
         self.parser_end_pending.clear();
     }
@@ -3546,7 +3561,21 @@ impl World {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/dom.html#block-rendering
+    pub(crate) fn block_rendering_on_script(&self, script: NodeId) {
+        let blocks = self.document(script).is_some_and(|parsed| {
+            let base = &parsed.document.base;
+            parsed.content_type == "text/html"
+                && base.find_body_node().is_none()
+                && has_render_blocking_token(base, script.node)
+        });
+        if blocks {
+            self.doc_mut().state.render_blocking_scripts.insert(script);
+        }
+    }
+
     pub(crate) fn queue_script(&mut self, element: NodeId, run: ScriptRunMode) {
+        self.block_rendering_on_script(element);
         self.outbox.borrow_mut().push_back(RealmRequest::Script {
             element,
             run,
@@ -3561,6 +3590,7 @@ impl World {
         run: ScriptRunMode,
         script: super::Script,
     ) {
+        self.block_rendering_on_script(element);
         self.outbox.borrow_mut().push_back(RealmRequest::Script {
             element,
             run,

@@ -42,7 +42,7 @@ pub struct DocumentLoadState {
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loops
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScheduleState {
-    pub pending_dials: bool,
+    pub pending_dials: usize,
     pub active_workers: bool,
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
     pub next_task_nanos: Option<u64>,

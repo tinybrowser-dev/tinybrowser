@@ -164,6 +164,26 @@ test("a worker that exits without a result is a crash", async () => {
   assert.equal((await supervised).status, "CRASH");
 });
 
+// https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+test("a test that waits for a reply sees the event right after it", async () => {
+  const socket = Object.assign(new EventTarget(), { send() {}, close() {} });
+  const connection = new ProtocolConnection(socket, Date.now() + 1_000);
+  const receive = (message) => {
+    socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }));
+  };
+  const reply = connection.send("Runtime.evaluate");
+  setImmediate(() => {
+    receive({ id: 1, result: {} });
+    receive({ method: "Network.responseReceived", params: {} });
+    socket.dispatchEvent(new Event("close"));
+  });
+  await reply;
+  const seen = [];
+  connection.listen((message) => seen.push(message.method));
+  await connection.closed;
+  assert.deepEqual(seen, ["Network.responseReceived"]);
+});
+
 test("a wait that starts late ends at the deadline of the test", async () => {
   const socket = Object.assign(new EventTarget(), { send() {}, close() {} });
   const started = Date.now();

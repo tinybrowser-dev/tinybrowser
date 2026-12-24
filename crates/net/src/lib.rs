@@ -57,6 +57,8 @@ pub use protocol::{
 pub use referrer::{Referrer, ReferrerClient, ReferrerPolicy, determine_referrer};
 #[cfg(feature = "native")]
 pub use transport::native::{NativeOptions, native_transport};
+#[cfg(feature = "native")]
+pub use transport::sockets::{SocketLimit, SocketSlot};
 
 pub use request_body::{
     RequestAborted, RequestBody, RequestChunk, RequestStream, RequestStreamBody, request_stream,

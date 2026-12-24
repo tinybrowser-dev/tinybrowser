@@ -85,10 +85,8 @@ impl DialLedger {
         taken
     }
 
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.queued.is_empty()
-            || !self.in_flight.is_empty()
-            || self.pending.load(Ordering::Acquire) > 0
+    pub(crate) fn pending_count(&self) -> usize {
+        self.queued.len() + self.in_flight.len() + self.pending.load(Ordering::Acquire)
     }
 
     pub(crate) fn has_queued(&self) -> bool {
@@ -164,6 +162,15 @@ impl DialLedger {
         self.contexts()
             .filter(|context| matches!(context, DialContext::JsFetch { .. }))
             .count()
+    }
+
+    pub(crate) fn pending_classic_scripts(
+        &self,
+    ) -> impl Iterator<Item = crate::dom::tree::NodeId> + '_ {
+        self.contexts().filter_map(|context| match context {
+            DialContext::ClassicScript { element, .. } => Some(*element),
+            _ => None,
+        })
     }
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#the-document-object

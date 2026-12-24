@@ -2,6 +2,7 @@ use rt::SyncMutex;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +22,7 @@ use crate::wire::{
 };
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct — UA-defined: each embedded renderer is one OS thread with its own event loop and stack, so the cap bounds the stack and event-loop state the embedded carrier reserves.
-const EMBEDDED_RENDERER_LIMIT: usize = 8;
+const DEFAULT_RENDERER_LIMIT: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
 // https://html.spec.whatwg.org/multipage/browsers.html#top-level-browsing-context — a page runs the same Rust DOM and layout code on an embedded renderer thread as in the renderer process, whose main thread gets the platform default stack, so this thread reserves the same amount: deep document walks and serializations recurse past a smaller one.
 const EMBEDDED_RENDERER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -30,6 +31,7 @@ pub struct EmbeddedCarrier {
     prompt_handler: Option<Arc<PromptHandler>>,
     turn_budget: std::time::Duration,
     expose_gc: bool,
+    renderer_limit: NonZeroUsize,
 }
 
 impl Default for EmbeddedCarrier {
@@ -45,7 +47,15 @@ impl EmbeddedCarrier {
             prompt_handler: None,
             turn_budget: renderer::TURN_SCRIPT_BUDGET,
             expose_gc: false,
+            renderer_limit: DEFAULT_RENDERER_LIMIT,
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — every group needs its own renderer, so a page that opens more `noopener` windows than this fails to navigate the rest.
+    #[must_use]
+    pub const fn with_renderer_limit(mut self, renderer_limit: NonZeroUsize) -> Self {
+        self.renderer_limit = renderer_limit;
+        self
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a host that drives the clock must regain control between page turns.
@@ -72,7 +82,7 @@ impl EmbeddedCarrier {
 
 impl RendererCarrier for EmbeddedCarrier {
     fn renderer_limit(&self) -> usize {
-        EMBEDDED_RENDERER_LIMIT
+        self.renderer_limit.get()
     }
 
     fn prompt_handler(&self) -> Option<Arc<PromptHandler>> {
@@ -522,6 +532,7 @@ async fn wait_for_deadline(deadline: Option<Instant>, manual: bool) {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
+    use std::num::NonZeroUsize;
     use std::pin::Pin;
     use std::sync::Arc;
     use std::time::Duration;
@@ -530,7 +541,7 @@ mod tests {
     use tokio::sync::watch;
     use tokio::task::LocalSet;
 
-    use super::{EMBEDDED_RENDERER_LIMIT, EmbeddedCarrier};
+    use super::{DEFAULT_RENDERER_LIMIT, EmbeddedCarrier};
     use crate::actor::{ExecuteScriptOptions, GotoOutcome, RunUntilJsTrueOptions, TabEvent};
     use crate::browser::{Browser, BrowserOptions};
     use crate::carrier::{RendererCarrier, RendererLink};
@@ -1502,7 +1513,7 @@ mod tests {
                         .expect("60 seconds is positive"),
                 );
                 let handle = browser.handle();
-                for round in 0..=EMBEDDED_RENDERER_LIMIT {
+                for round in 0..=DEFAULT_RENDERER_LIMIT.get() {
                     let context = handle.create_user_context().await.expect("a user context");
                     let tab = handle
                         .create_tab(&context)
@@ -1550,7 +1561,7 @@ mod tests {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
                 let handle = browser.handle();
                 let mut tabs = Vec::new();
-                for _ in 0..EMBEDDED_RENDERER_LIMIT {
+                for _ in 0..DEFAULT_RENDERER_LIMIT.get() {
                     let context = handle.create_user_context().await.expect("a user context");
                     let tab = handle.create_tab(&context).await.expect("a tab");
                     tab.goto("https://example.test/a").await.expect("a page");
@@ -1629,7 +1640,7 @@ mod tests {
                 let browser = open(Arc::new(EmbeddedCarrier::new()));
                 let handle = browser.handle();
                 let mut tabs = Vec::new();
-                for _ in 0..EMBEDDED_RENDERER_LIMIT {
+                for _ in 0..DEFAULT_RENDERER_LIMIT.get() {
                     let context = handle.create_user_context().await.expect("a user context");
                     let tab = handle.create_tab(&context).await.expect("a tab");
                     tab.goto("https://example.test/a").await.expect("a page");
@@ -1721,32 +1732,16 @@ mod tests {
         .await;
     }
 
-    struct LimitedCarrier(EmbeddedCarrier, usize);
-
-    impl RendererCarrier for LimitedCarrier {
-        fn renderer_limit(&self) -> usize {
-            self.1
-        }
-
-        fn prompt_handler(&self) -> Option<Arc<PromptHandler>> {
-            self.0.prompt_handler()
-        }
-
-        fn spawn(
-            &self,
-            kill: watch::Receiver<bool>,
-        ) -> Pin<Box<dyn Future<Output = std::io::Result<RendererLink>> + Send + '_>> {
-            self.0.spawn(kill)
-        }
-    }
-
     // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — independently created tabs spend one renderer each, a popup shares its opener's renderer, and closing tabs return their slots to the budget.
     #[tokio::test(flavor = "current_thread")]
     async fn independent_tabs_spend_a_renderer_each_and_closing_reclaims_it() {
         run_embedded(
             Duration::from_secs(60),
             async {
-                let browser = open(Arc::new(LimitedCarrier(EmbeddedCarrier::new(), 2)));
+                let browser = open(Arc::new(
+                    EmbeddedCarrier::new()
+                        .with_renderer_limit(NonZeroUsize::new(2).expect("a limit")),
+                ));
                 let handle = browser.handle();
                 let first = open_page(&browser, "https://example.test/a").await;
                 let second = open_page(&browser, "https://example.test/b").await;

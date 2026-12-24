@@ -5418,7 +5418,7 @@ async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::Schedu
             Ok(renderer::ScheduleState {
                 next_task_nanos: None,
                 next_frame_nanos: None,
-                pending_dials: false,
+                pending_dials: 0,
                 pending_images: false,
                 active_workers: pending,
             }),

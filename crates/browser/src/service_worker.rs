@@ -1307,7 +1307,7 @@ impl ServiceWorkerBroker {
         for (port, assignment) in targets {
             match rt::timeout(Duration::from_millis(5), port.schedule_state(assignment)).await {
                 Ok(Ok(other)) => {
-                    merged.pending_dials |= other.pending_dials;
+                    merged.pending_dials += other.pending_dials;
                     merged.pending_images |= other.pending_images;
                     merged.active_workers |= other.active_workers;
                     merged.next_task_nanos = match (merged.next_task_nanos, other.next_task_nanos) {
@@ -1322,7 +1322,7 @@ impl ServiceWorkerBroker {
                 }
                 Ok(Err(_)) => {}
                 Err(_) => {
-                    merged.pending_dials = true;
+                    merged.active_workers = true;
                 }
             }
         }

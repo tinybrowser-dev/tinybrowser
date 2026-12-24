@@ -65,8 +65,11 @@ impl BodyStreams {
         }
     }
 
-    pub(crate) fn is_reading(&self) -> bool {
-        self.open.values().any(|state| *state == BodyState::Reading)
+    pub(crate) fn reading_count(&self) -> usize {
+        self.open
+            .values()
+            .filter(|state| **state == BodyState::Reading)
+            .count()
     }
 }
 
