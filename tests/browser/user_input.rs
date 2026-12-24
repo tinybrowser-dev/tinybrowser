@@ -607,3 +607,70 @@ fn a_text_field_fires_change_when_the_user_commits_an_edit() {
     page.evaluate("document.activeElement.value = 'other'; document.activeElement.blur(); 0");
     assert_eq!(page.evaluate(take), json!("input:a change:a blur:a"));
 }
+
+// https://html.spec.whatwg.org/multipage/form-elements.html#send-select-update-notifications
+const SELECT: &[u8] = b"<!doctype html>\
+    <form id=form><select id=menu><option>apple</option><option disabled>avocado</option>\
+    <optgroup label=g disabled><option>apricot</option></optgroup>\
+    <option>banana</option><option hidden>blueberry</option><option>cherry</option>\
+    <option>apex</option></select></form>\
+    <select id=list multiple size=3><option>a</option><option>b</option>\
+    <option disabled>x</option><option>c</option><option>d</option></select>\
+    <script>\
+    globalThis.log = [];\
+    for (const select of document.querySelectorAll('select')) {\
+      for (const type of ['input', 'change']) {\
+        select.addEventListener(type, () => log.push(\
+          `${type}:${Array.from(select.selectedOptions, o => o.value).join(',')}`));\
+      }\
+    }\
+    document.getElementById('form').addEventListener('submit', event => {\
+      event.preventDefault(); log.push('submit');\
+    });\
+    </script>";
+
+#[test]
+fn a_focused_select_changes_its_selection_from_the_keyboard() {
+    const CONTROL: u32 = 2;
+    const SHIFT: u32 = 8;
+    let mut page = Page::open("tinybrowser-select-keys", SELECT);
+    let both = |value: &str| json!(format!("input:{value} change:{value}"));
+    for (key, value) in [
+        ("ArrowDown", "banana"),
+        ("ArrowDown", "cherry"),
+        ("ArrowUp", "banana"),
+        ("ArrowRight", "cherry"),
+        ("ArrowLeft", "banana"),
+        ("End", "apex"),
+        ("Home", "apple"),
+        ("PageDown", "banana"),
+        ("PageUp", "apple"),
+        ("c", "cherry"),
+    ] {
+        assert_eq!(page.press("menu", key), both(value), "{key}");
+    }
+    assert_eq!(page.press("menu", "ArrowUp"), both("banana"));
+    assert_eq!(page.press("menu", "Enter"), json!("submit"));
+    page.press("menu", "Home");
+    assert_eq!(page.press("menu", "ArrowUp"), json!(""), "at the first option");
+
+    page.evaluate("document.getElementById('list').focus(); 0");
+    let mut key = |name: &str, modifiers: u32| {
+        page.evaluate("globalThis.log = []; 0");
+        for kind in ["keyDown", "keyUp"] {
+            page.input(
+                "Input.dispatchKeyEvent",
+                &json!({"type": kind, "key": name, "modifiers": modifiers}),
+            );
+        }
+        page.evaluate("log.join(' ')")
+    };
+    assert_eq!(key("ArrowDown", 0), both("a"));
+    assert_eq!(key("ArrowDown", SHIFT), both("a,b"));
+    assert_eq!(key("ArrowDown", SHIFT), both("a,b,c"));
+    assert_eq!(key("ArrowUp", SHIFT), both("a,b"));
+    assert_eq!(key("End", 0), both("d"));
+    assert_eq!(key("ArrowUp", CONTROL), json!(""));
+    assert_eq!(key(" ", CONTROL), both("c,d"));
+    assert_eq!(key("Home", 0), both("a"));
+}

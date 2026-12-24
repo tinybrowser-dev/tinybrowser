@@ -417,8 +417,10 @@ import {
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
   const implicitSubmission = (doc = document) => {
     const element = focusedElement(activeDocument(doc));
-    if (!element || element.tagName !== 'INPUT' || element.disabled
-        || !(EDITABLE_TYPES.has(element.type) || TOGGLE_TYPES.has(element.type))) return;
+    if (!element || element.disabled) return;
+    const submits = element.tagName === 'SELECT' || (element.tagName === 'INPUT'
+      && (EDITABLE_TYPES.has(element.type) || TOGGLE_TYPES.has(element.type)));
+    if (!submits) return;
     host.__tbCommitChange(element);
     const form = element.form;
     if (form === null) return;
@@ -717,6 +719,182 @@ import {
     next.click();
     return true;
   };
+  // https://html.spec.whatwg.org/multipage/form-elements.html#send-select-update-notifications
+  const selectednessOf = select => Array.from(select.options, option => option.selected);
+  const notifySelectUpdate = (select, before) => {
+    if (selectednessOf(select).every((selected, index) => selected === before[index])) return;
+    fire(select, new __tbEventConstructor('input', { bubbles: true, composed: true }));
+    fire(select, new __tbEventConstructor('change', { bubbles: true }));
+  };
+  // https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+  const isListBox = select => select.multiple || select.size > 1;
+  const selectListItems = select => {
+    const options = new Set(select.options);
+    return Array.from(select.querySelectorAll('optgroup, hr, option'))
+      .filter(item => item.tagName !== 'OPTION' || options.has(item));
+  };
+  const isSelectableOption = (select, item) => item.tagName === 'OPTION' && !item.matches(':disabled')
+    && !(isListBox(select) ? getComputedStyle(item).display === 'none' : item.hidden);
+  const nextSelectableOption = (select, items, index, direction, skip) => {
+    let found = null;
+    for (let i = index + direction; i >= 0 && i < items.length; i += direction) {
+      skip -= 1;
+      if (!isSelectableOption(select, items[i])) continue;
+      found = items[i];
+      if (skip <= 0) break;
+    }
+    return found;
+  };
+  const selectOnly = (select, chosen) => {
+    for (const option of select.options) {
+      if (option !== chosen && option.selected) option.selected = false;
+    }
+    chosen.selected = true;
+  };
+  const listBoxStates = host.slots('list box selection state');
+  const listBoxState = (select, direction) => {
+    const flags = selectednessOf(select);
+    const state = listBoxStates.get(select);
+    if (state && state.flags.length === flags.length
+        && state.flags.every((selected, index) => selected === flags[index])) return state;
+    const selected = Array.from(select.selectedOptions);
+    const start = (direction > 0 ? selected[selected.length - 1] : selected[0]) || null;
+    return { anchor: start, end: start, active: true, nonContiguous: false, cache: flags, flags: flags };
+  };
+  const saveListBoxState = (select, state) => {
+    state.flags = selectednessOf(select);
+    listBoxStates.set(select, state);
+  };
+  const toggleListBoxOption = (select, state) => {
+    const before = selectednessOf(select);
+    const option = state.end;
+    if (!option.matches(':disabled')) option.selected = !option.selected;
+    state.anchor = option;
+    state.active = option.selected;
+    state.cache = selectednessOf(select);
+    saveListBoxState(select, state);
+    notifySelectUpdate(select, before);
+  };
+  const moveListBoxSelection = (select, state, end, modifiers) => {
+    const before = selectednessOf(select);
+    state.nonContiguous = select.multiple && modifiers.ctrlKey;
+    const selectNew = !select.multiple || modifiers.shiftKey || !state.nonContiguous;
+    const deselectOthers = !select.multiple || (!modifiers.shiftKey && selectNew);
+    if (selectNew) state.active = true;
+    state.end = end;
+    const options = Array.from(select.options);
+    if (!state.anchor || deselectOthers || !options.includes(state.anchor)) {
+      if (deselectOthers) {
+        for (const option of options) if (option !== end && option.selected) option.selected = false;
+      }
+      state.anchor = end;
+      state.cache = selectednessOf(select);
+    }
+    if (selectNew) {
+      const from = options.indexOf(state.anchor);
+      const to = options.indexOf(end);
+      options.forEach((option, index) => {
+        if (option.matches(':disabled')) return;
+        const inRange = index >= Math.min(from, to) && index <= Math.max(from, to);
+        const selected = inRange ? state.active : !deselectOthers && !!state.cache[index];
+        if (option.selected !== selected) option.selected = selected;
+      });
+    }
+    if (end.scrollIntoView) end.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    saveListBoxState(select, state);
+    notifySelectUpdate(select, before);
+  };
+  const SELECT_KEY_DIRECTIONS = { ArrowDown: 1, ArrowUp: -1, PageDown: 1, PageUp: -1, Home: -1, End: 1 };
+  const menuListKeyDown = (select, key, modifiers) => {
+    if (modifiers.shiftKey || modifiers.ctrlKey || modifiers.altKey || modifiers.metaKey) return false;
+    const items = selectListItems(select);
+    const current = items.indexOf(select.options[select.selectedIndex]);
+    let option;
+    if (key === 'ArrowDown' || key === 'ArrowRight') option = nextSelectableOption(select, items, current, 1, 1);
+    else if (key === 'ArrowUp' || key === 'ArrowLeft') option = nextSelectableOption(select, items, current, -1, 1);
+    else if (key === 'PageDown') option = nextSelectableOption(select, items, current, 1, 3);
+    else if (key === 'PageUp') option = nextSelectableOption(select, items, current, -1, 3);
+    else if (key === 'Home') option = nextSelectableOption(select, items, -1, 1, 1);
+    else if (key === 'End') option = nextSelectableOption(select, items, items.length, -1, 1);
+    else return false;
+    if (option) {
+      const before = selectednessOf(select);
+      selectOnly(select, option);
+      notifySelectUpdate(select, before);
+    }
+    return true;
+  };
+  const listBoxKeyDown = (select, key, modifiers) => {
+    const direction = SELECT_KEY_DIRECTIONS[key];
+    const state = listBoxState(select, direction || 1);
+    if (key === ' ' && select.multiple && modifiers.ctrlKey && state.end) {
+      toggleListBoxOption(select, state);
+      return true;
+    }
+    if (!direction) return false;
+    const items = selectListItems(select);
+    const current = items.indexOf(state.end);
+    let end;
+    if (key === 'Home') end = nextSelectableOption(select, items, -1, 1, 1);
+    else if (key === 'End') end = nextSelectableOption(select, items, items.length, -1, 1);
+    else if (key === 'PageDown' || key === 'PageUp') {
+      const edge = direction > 0 ? 0 : items.length - 1;
+      const pageSize = (select.size || 4) - 1;
+      const skip = pageSize + (direction > 0 ? current : edge - current);
+      end = nextSelectableOption(select, items, edge, direction, skip);
+    } else {
+      const from = current < 0 && direction < 0 ? items.length : current;
+      end = nextSelectableOption(select, items, from, direction, 1);
+    }
+    if (!end) return false;
+    moveListBoxSelection(select, state, end, modifiers);
+    return true;
+  };
+  const selectKeyDown = (select, key, modifiers) => isListBox(select)
+    ? listBoxKeyDown(select, key, modifiers) : menuListKeyDown(select, key, modifiers);
+  const typeAheadStates = host.slots('select type-ahead state');
+  const TYPE_AHEAD_TIMEOUT = 1000;
+  const foldForTypeAhead = text => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+  const selectTypeAhead = (select, character, time) => {
+    const state = typeAheadStates.get(select) || { buffer: '', repeating: '', time: time };
+    if (time - state.time > TYPE_AHEAD_TIMEOUT) state.buffer = '';
+    state.time = time;
+    state.buffer += character;
+    typeAheadStates.set(select, state);
+    let prefix = character;
+    let offset = 1;
+    if (character !== state.repeating) {
+      prefix = state.buffer;
+      if (state.buffer.length > 1) {
+        state.repeating = '';
+        offset = 0;
+      } else {
+        state.repeating = character;
+      }
+    }
+    const items = selectListItems(select);
+    const current = Math.max(0, items.indexOf(select.options[select.selectedIndex]));
+    const wanted = foldForTypeAhead(prefix);
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[(current + offset + i) % items.length];
+      if (item.tagName !== 'OPTION' || item.matches(':disabled')
+          || !foldForTypeAhead(item.label.trimStart()).startsWith(wanted)) continue;
+      const before = selectednessOf(select);
+      selectOnly(select, item);
+      if (isListBox(select)) {
+        saveListBoxState(select, {
+          anchor: item, end: item, active: true, nonContiguous: false, cache: selectednessOf(select),
+        });
+      }
+      notifySelectUpdate(select, before);
+      return;
+    }
+  };
+  const selectKeyPress = (select, text, time) => {
+    const state = select.multiple ? listBoxState(select, 1) : null;
+    if (text === ' ' && state && state.nonContiguous && state.end) toggleListBoxOption(select, state);
+    else selectTypeAhead(select, text, time);
+  };
   // https://w3c.github.io/webdriver/#keyboard-actions
   const keyItem = (item, down, target, source) => {
     const value = item.value === undefined ? '' : String(item.value);
@@ -769,6 +947,8 @@ import {
         clearActive();
         host.__tbFocusNext(shiftDown);
         return;
+      } else if (node && node.tagName === 'SELECT' && selectKeyDown(node, info.key, mods)) {
+        return;
       } else if (value === '\uE015') {
         radioArrow(1);
         return;
@@ -805,8 +985,13 @@ import {
         : (!specialKeys[value] || printable.length === 1) ? printable : null;
       if (text === null) return;
       const pressTarget = keyTarget();
-      if (!fire(pressTarget, keyEvent('keypress'))) return;
+      const keypress = keyEvent('keypress');
+      if (!fire(pressTarget, keypress)) return;
       if (mods.ctrlKey || mods.altKey || mods.metaKey) return;
+      if (pressTarget && pressTarget.tagName === 'SELECT' && text !== '\n') {
+        selectKeyPress(pressTarget, text, keypress.timeStamp);
+        return;
+      }
       const pressed = keyActivation(pressTarget);
       // https://html.spec.whatwg.org/multipage/interaction.html#activation — a button or checkbox is pressed even where it is editable
       if (pressed === 'button' || pressed === 'toggle') {
