@@ -137,10 +137,18 @@ impl Sidecar {
         let head = received
             .await
             .map_err(|error| transport(&format!("sidecar thread: {error}")))??;
+        let body = match head.framing {
+            BodyFraming::Empty | BodyFraming::Length(0) => http_body_util::Empty::new()
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+            BodyFraming::Chunked | BodyFraming::Length(_) | BodyFraming::UntilClose => {
+                SidecarBody(body).boxed_unsync()
+            }
+        };
         Ok(SidecarResponse {
             status: head.status,
             headers: head.headers,
-            body: SidecarBody(body).boxed_unsync(),
+            body,
         })
     }
 }
