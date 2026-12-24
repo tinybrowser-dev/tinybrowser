@@ -363,13 +363,16 @@ fn default_partition_key(request: &mut DialRequest, current: Option<String>) {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+struct SyncedState(Option<String>);
+
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
 struct PendingFrameInstall {
     head: ResponseHead,
     body: Vec<u8>,
     referrer: Option<Url>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
-    history: Option<crate::protocol::HistorySnapshot>,
+    history: Option<SyncedState>,
 }
 
 pub(crate) struct FailedDial {
@@ -1764,6 +1767,7 @@ impl Document {
         self.load_html("", ContentScriptSource::Keep);
         self.defer_js = false;
         self.initial_blank.active = true;
+        self.initial_blank.document_shown = true;
         let world = self.world.borrow();
         let doc = world.doc();
         self.initial_blank.origin = Some(InheritedOrigin {
@@ -1775,6 +1779,15 @@ impl Document {
     #[must_use]
     pub(crate) fn is_initial_blank(&self) -> bool {
         self.initial_blank.active
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the initial about:blank stays the active document until a response commits, so every navigation before that replaces its entry.
+    pub(crate) fn shows_initial_blank(&self) -> bool {
+        self.initial_blank.document_shown
+    }
+
+    pub(crate) fn leave_initial_blank(&mut self) {
+        self.initial_blank.document_shown = false;
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
@@ -1862,9 +1875,8 @@ impl Document {
         let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(url, false);
         self.finish_fragment_navigation(&old_url, url, handling);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
-        let length = self.world.borrow().doc().history.length;
         self.fire_js(|js| {
-            let state = js.restore_history(None, length)?;
+            let state = js.restore_history(None)?;
             js.fire_popstate(&state)
         });
         self.world.borrow().scroll_to_document_fragment();
@@ -1916,27 +1928,33 @@ impl Document {
         }
     }
 
-    pub(crate) fn set_history(&mut self, history: &crate::protocol::HistorySnapshot) {
-        self.world.borrow().doc_mut().history = history.clone();
+    pub(crate) fn set_history_state(&mut self, state: Option<String>) {
+        self.world.borrow().doc_mut().history.state = state;
     }
 
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
-    pub(crate) fn update_history_mirror(&mut self, history: &crate::protocol::HistorySnapshot) {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+    pub(crate) fn update_history_state(&mut self, state: Option<String>) {
         if let Some(pending) = self.pending_frame_install.as_mut() {
-            pending.history = Some(history.clone());
+            pending.history = Some(SyncedState(state));
             return;
         }
-        self.set_history(history);
         if let Some(js) = self.js.get() {
-            let _ = js.restore_history(history.state.as_deref(), history.length);
+            let _ = js.restore_history(state.as_deref());
         }
+        self.set_history_state(state);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    pub(crate) fn has_unpublished_history(&self) -> bool {
+        self.world.borrow().has_unrecorded_history_update()
+            || self.events.iter().any(|(_, event)| event.changes_history())
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
     pub(crate) fn traverse_history(
         &mut self,
         url: &str,
-        history: &crate::protocol::HistorySnapshot,
+        state: Option<&str>,
     ) -> Result<(), TabError> {
         let url = Url::parse(url).map_err(|_| TabError::InvalidUrl {
             spec: url.to_owned(),
@@ -1945,20 +1963,20 @@ impl Document {
             return Err(TabError::InvalidUrl { spec: url.into() });
         }
         let previous_url = self.url.clone();
-        let previous_history = self.world.borrow().doc().history.clone();
+        let previous_state = self.world.borrow().doc().history.state.clone();
         self.apply_document_url_same_origin(url.as_str());
-        self.world.borrow().doc_mut().history = history.clone();
+        self.set_history_state(state.map(str::to_owned));
         let restored_state = self
             .js
             .get()
-            .map(|js| js.restore_history(history.state.as_deref(), history.length))
+            .map(|js| js.restore_history(state))
             .transpose();
         match restored_state {
             Ok(Some(state)) => self.fire_js(|js| js.fire_popstate(&state)),
             Ok(None) => {}
             Err(error) => {
                 self.apply_document_url_same_origin(previous_url.as_str());
-                self.world.borrow().doc_mut().history = previous_history;
+                self.set_history_state(previous_state);
                 return Err(TabError::from(error));
             }
         }
@@ -2659,7 +2677,7 @@ impl Document {
     pub(crate) fn mount(&mut self, mount: &Mount) {
         // https://w3c.github.io/hr-time/#dfn-time-origin
         self.begin_navigation();
-        self.set_history(&mount.head.history);
+        self.set_history_state(mount.head.history.state.clone());
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
         self.set_document_referrer(mount.head.referrer.clone());
         self.install_tab_state(&mount.tab);
@@ -2776,6 +2794,7 @@ impl Document {
             parsed.content_type = crate::xml::document_content_type(header);
         }
         let window = std::mem::replace(&mut self.initial_blank.window, WindowObject::New);
+        self.initial_blank.document_shown = false;
         let document = self.world.borrow_mut().replace_document(parsed, window);
         self.register_document(document);
         self.apply_viewport();
@@ -2915,6 +2934,8 @@ impl Document {
             url: url.to_string(),
             outgoing_name,
         }));
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+        self.shared.lock().history.commit(self.frame);
     }
 
     pub(crate) fn install_frame_response(
@@ -3600,6 +3621,7 @@ impl Document {
             let has_init_scripts = !self.world.borrow().win().init_scripts.borrow().is_empty();
             let skip_js =
                 (self.defer_js && !has_init_scripts) || self.skip_nested_html_realm(&parsed);
+            self.initial_blank.document_shown = false;
             let document = self.world.borrow_mut().replace_document(parsed, window);
             self.register_document(document);
             self.apply_viewport();
@@ -4857,8 +4879,8 @@ impl Document {
         } = *pending;
         self.set_document_referrer(referrer);
         self.install_frame_response(&head, &body, None);
-        if let Some(history) = history {
-            self.update_history_mirror(&history);
+        if let Some(SyncedState(state)) = history {
+            self.update_history_state(state);
         }
         true
     }

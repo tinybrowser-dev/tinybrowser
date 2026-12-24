@@ -2175,7 +2175,7 @@ impl Tab {
             .unwrap_or_else(|| Site::opaque(self.id));
         let mount = Mount {
             head: ResponseHead {
-                history: self.history.renderer_snapshot(),
+                history: self.history.mount_snapshot(),
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings_for_mount(),
@@ -2312,7 +2312,7 @@ impl Tab {
             .unwrap_or_else(|| Site::opaque(self.id));
         let mount = Mount {
             head: ResponseHead {
-                history: history.renderer_snapshot(),
+                history: history.mount_snapshot(),
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings_for_mount(),
@@ -3072,7 +3072,7 @@ impl Tab {
         let previous_main = self.tabs.main_document(self.id);
         let mount = Mount {
             head: ResponseHead {
-                history: history.renderer_snapshot(),
+                history: history.mount_snapshot(),
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings_for_mount(),
@@ -3255,7 +3255,6 @@ impl Tab {
         self.navigation.clear_failure();
         let url = self.document_url.clone();
         self.record_commit(&url).await;
-        self.sync_histories().await;
         self.record_event(TabEvent::Navigated).await;
     }
 
@@ -3578,7 +3577,7 @@ impl Tab {
             return None;
         }
         let head = ResponseHead {
-            history: history.renderer_snapshot(),
+            history: history.mount_snapshot(),
             viewport: Some(self.viewport),
             init_scripts: self.init_scripts_for_mount(),
             bindings: self.bindings_for_mount(),
@@ -3695,9 +3694,6 @@ impl Tab {
         .await;
         self.history
             .begin(frame, url, replace, entry, None, pending);
-        if !pending {
-            self.sync_histories().await;
-        }
     }
 
     async fn record_or_hold_binding(&mut self, frame: FrameId, name: &str, payload: &str) {
@@ -3745,6 +3741,10 @@ impl Tab {
                 self.handle_frame_added(frame, url, *entry).await;
             }
             BrowserEvent::FrameRemoved => self.handle_frame_removed(frame).await,
+            BrowserEvent::HistoryRevision { revision } => {
+                self.history.acknowledge(*revision);
+                self.sync_histories().await;
+            }
             BrowserEvent::HistoryUpdated {
                 url,
                 state,
@@ -4076,14 +4076,12 @@ impl Tab {
                 .tabs
                 .frame_parent(self.id, frame)
                 .unwrap_or(FrameId::MAIN);
-            // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted — the commit is reported before the history sync, which waits for the renderer and so for the new document's scripts.
             self.record_event(TabEvent::FrameNavigated {
                 frame,
                 parent,
                 url: url_str,
             })
             .await;
-            self.sync_histories().await;
             return;
         }
         self.commit_main_navigation(navigable, outgoing_name).await;
@@ -4157,7 +4155,6 @@ impl Tab {
             self.requested_navigations.remove(&info.id);
             self.began_navigations.remove(&info.id);
         }
-        self.sync_histories().await;
         self.record_event(TabEvent::FrameDetached {
             frame,
             parent,
@@ -4178,7 +4175,6 @@ impl Tab {
             logging::debug!(target: "browser::tab", "frame {frame:?} added after it left the tab");
             return;
         };
-        self.sync_histories().await;
         self.record_event(attached).await;
     }
 
@@ -4235,7 +4231,6 @@ impl Tab {
             kind,
         })
         .await;
-        self.sync_histories().await;
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#determining-the-origin
@@ -4269,21 +4264,12 @@ impl Tab {
                 .renderer_request(command::HistoryEvicted { entries: evicted })
                 .await;
         }
-        let snapshots: Vec<(FrameId, renderer::HistorySnapshot)> = self
-            .history
-            .frames()
-            .into_iter()
-            .filter_map(|frame| {
-                self.history
-                    .renderer_snapshot_for(frame)
-                    .map(|snapshot| (frame, snapshot))
+        let _result = self
+            .renderer_request(command::SetHistory {
+                history: self.history.joint_snapshot(),
+                states: self.history.frame_states(),
             })
-            .collect();
-        for (frame, history) in snapshots {
-            let _result = self
-                .renderer_request(command::SetHistory { frame, history })
-                .await;
-        }
+            .await;
     }
 
     fn history_commit(&mut self, url: &NavigableUrl, state: &renderer::TabState) -> Commit {
@@ -4413,7 +4399,8 @@ impl Tab {
                 .cloned()
                 .ok_or(TabError::UnknownHistoryEntry { entry: entry.get() })?;
             if same_document {
-                let Some(history) = self.history.renderer_snapshot_for_entry(entry) else {
+                let Some(history) = self.history.renderer_snapshot_for_entry(entry, target_step)
+                else {
                     return Ok(());
                 };
                 let result = self
@@ -4457,7 +4444,7 @@ impl Tab {
             let Some(url) = self.history.entry_url(entry).cloned() else {
                 continue;
             };
-            let Some(history) = self.history.renderer_snapshot_for_entry(entry) else {
+            let Some(history) = self.history.renderer_snapshot_for_entry(entry, target_step) else {
                 continue;
             };
             self.history.discard_pending(frame);
@@ -4543,7 +4530,10 @@ impl Tab {
         let Some(url) = self.history.entry_url(entry).cloned() else {
             return Ok(());
         };
-        let Some(history) = self.history.renderer_snapshot_for_entry(entry) else {
+        let Some(history) = self
+            .history
+            .renderer_snapshot_for_entry(entry, self.history.current_step())
+        else {
             return Ok(());
         };
         self.history.discard_pending(frame);

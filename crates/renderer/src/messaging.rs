@@ -598,6 +598,8 @@ pub(crate) enum Delivery {
 
 pub(crate) struct Shared {
     pub(crate) tree: FrameTree,
+    // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
+    pub(crate) history: crate::tab_history::TabHistory,
     pub(crate) ports: PortTable,
     pub(crate) deliveries: Vec<Delivery>,
     pub(crate) focused_frame: FrameId,
@@ -612,6 +614,7 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             tree: FrameTree::default(),
+            history: crate::tab_history::TabHistory::default(),
             ports: PortTable::default(),
             deliveries: Vec::new(),
             focused_frame: FrameId::MAIN,
@@ -678,6 +681,7 @@ impl Shared {
         }
         for child in &removed {
             let container = self.tree.remove(*child).map(|origin| origin.container);
+            self.history.remove_frame(*child);
             self.forget_document(*child);
             self.close_target_ports((*child).into());
             self.removed_frames.push((*child, container));
@@ -687,9 +691,14 @@ impl Shared {
     pub(crate) fn remove_child_navigable(&mut self, frame: FrameId, container: NodeId) {
         self.detach_child_frames(frame);
         self.tree.remove(frame);
+        self.history.remove_frame(frame);
         self.forget_document(frame);
         self.close_target_ports(frame.into());
         self.removed_frames.push((frame, Some(container)));
+    }
+
+    pub(crate) fn has_removed_frames(&self) -> bool {
+        !self.removed_frames.is_empty()
     }
 
     pub(crate) fn take_removed_frames(&mut self) -> Vec<(FrameId, Option<NodeId>)> {

@@ -376,10 +376,9 @@ fn navigate_to_fragment(
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
 fn sync_fragment_state(ctx: &Ctx<'_>, caller: &Rc<RefCell<World>>, owner: &Rc<RefCell<World>>) {
     let update = |ctx: &Ctx<'_>| -> Result<()> {
-        let length = owner.borrow().doc().history.length;
         let restore: rquickjs::Function =
             crate::js::bridge::object(ctx)?.get("__tbHistoryRestore")?;
-        let _: Value = restore.call((Option::<String>::None, length))?;
+        let _: Value = restore.call((Option::<String>::None,))?;
         crate::js::events::fire_trusted_popstate(ctx, Value::new_null(ctx.clone()))
     };
     let result = if Rc::ptr_eq(caller, owner) {

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -422,6 +423,15 @@ pub enum RendererEvent {
 }
 
 impl RendererEvent {
+    // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
+    #[must_use]
+    pub const fn changes_history(&self) -> bool {
+        match self {
+            Self::Browser(event) => event.changes_history(),
+            Self::Timer(..) | Self::Fetch { .. } | Self::FetchFailed | Self::ScriptFailed => false,
+        }
+    }
+
     #[must_use]
     pub fn into_browser(self) -> Option<BrowserEvent> {
         match self {
@@ -504,6 +514,10 @@ pub enum BrowserEvent {
     },
     // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
     FrameRemoved,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — follows the history changes published before it, so the browser knows which of them its next snapshot includes.
+    HistoryRevision {
+        revision: u64,
+    },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
     HistoryUpdated {
@@ -565,6 +579,21 @@ pub enum BrowserEvent {
     WorkerStopped {
         worker: WorkerId,
     },
+}
+
+impl BrowserEvent {
+    // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
+    #[must_use]
+    pub const fn changes_history(&self) -> bool {
+        matches!(
+            self,
+            Self::Navigated { .. }
+                | Self::NavigationStarted { .. }
+                | Self::FrameAdded { .. }
+                | Self::FrameRemoved
+                | Self::HistoryUpdated { .. }
+        )
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
@@ -1207,25 +1236,95 @@ impl ResponseHead {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct HistorySnapshot {
-    pub length: usize,
-    pub index: usize,
-    pub state: Option<String>,
+// https://html.spec.whatwg.org/multipage/history.html#joint-session-history
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JointHistory {
+    pub current_step: u64,
+    pub frames: BTreeMap<FrameId, Vec<u64>>,
 }
 
-impl HistorySnapshot {
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-    pub fn apply(&mut self, state: Option<String>, handling: HistoryHandling) {
-        self.state = state;
+impl Default for JointHistory {
+    fn default() -> Self {
+        Self {
+            current_step: 0,
+            frames: BTreeMap::from([(FrameId::MAIN, vec![0])]),
+        }
+    }
+}
+
+impl JointHistory {
+    fn used_steps(&self) -> BTreeSet<u64> {
+        self.frames.values().flatten().copied().collect()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-the-history-object-length-and-index
+    #[must_use]
+    pub fn length(&self) -> usize {
+        self.used_steps().len()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-the-history-object-length-and-index
+    #[must_use]
+    pub fn index(&self) -> usize {
+        self.used_steps()
+            .range(..=self.current_step)
+            .count()
+            .saturating_sub(1)
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#clear-the-forward-session-history
+    pub fn navigate(&mut self, frame: FrameId, handling: HistoryHandling) {
+        if !self.frames.contains_key(&frame) {
+            self.add_frame(frame);
+            return;
+        }
         match handling {
             HistoryHandling::Push => {
-                self.index = self.index.saturating_add(1);
-                self.length = self.index.saturating_add(1);
+                let current = self.current_step;
+                for steps in self.frames.values_mut() {
+                    steps.retain(|step| *step <= current);
+                }
+                self.current_step = current.saturating_add(1);
+                self.frames
+                    .entry(frame)
+                    .or_default()
+                    .push(self.current_step);
             }
             HistoryHandling::Replace => {}
         }
     }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
+    pub fn add_frame(&mut self, frame: FrameId) {
+        let current = self.current_step;
+        self.frames.entry(frame).or_insert_with(|| vec![current]);
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
+    pub fn remove_frame(&mut self, frame: FrameId) {
+        if frame == FrameId::MAIN || self.frames.remove(&frame).is_none() {
+            return;
+        }
+        if let Some(step) = self.used_steps().range(..=self.current_step).next_back() {
+            self.current_step = *step;
+        }
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct JointHistorySnapshot {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — the last history revision of the renderer that this snapshot includes.
+    pub revision: u64,
+    pub history: JointHistory,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HistorySnapshot {
+    pub joint: JointHistorySnapshot,
+    pub state: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
