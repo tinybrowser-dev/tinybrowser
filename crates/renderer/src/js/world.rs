@@ -1667,6 +1667,7 @@ pub(crate) enum ScriptRunMode {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ControlState {
     pub(crate) user_edited: bool,
+    pub(crate) value_before_user_edit: Option<String>,
     pub(crate) bad_input: bool,
     pub(crate) custom_validity: Vec<u16>,
     pub(crate) number_buffer: Option<String>,

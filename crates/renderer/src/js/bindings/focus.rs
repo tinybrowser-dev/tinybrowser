@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use super::node::element::is_first_summary_child;
 use super::{
-    LegacyNullString, events, host_node_id, owning_world, webdriver_element, webdriver_node,
-    webdriver_node_reference, world, world_for_node, wrap_node,
+    LegacyNullString, commit_user_change, events, host_node_id, owning_world, webdriver_element,
+    webdriver_node, webdriver_node_reference, world, world_for_node, wrap_node,
 };
 use enumerated::Enumerated;
 
@@ -337,6 +337,7 @@ pub(crate) fn focus_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
     // https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps
     world.borrow_mut().set_active_element(document, None);
     if let Some(previous) = previous {
+        commit_user_change(ctx, previous)?;
         events::fire_trusted_focus(
             ctx,
             EventTargetKey::Node(previous),
@@ -366,6 +367,9 @@ pub(crate) fn focus_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
         return Ok(());
     }
     world.borrow_mut().set_active_element(document, Some(node));
+    world
+        .borrow()
+        .with_control_mut(node, |control| control.value_before_user_edit = None);
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "focus", false, previous)?;
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "focusin", true, previous)?;
     Ok(())
@@ -387,6 +391,7 @@ pub(crate) fn blur_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
         return Ok(());
     }
     world.borrow_mut().set_active_element(document, None);
+    commit_user_change(ctx, node)?;
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "blur", false, None)?;
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "focusout", true, None)?;
     Ok(())
@@ -618,6 +623,18 @@ fn mouse_focus<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
             None => Ok(()),
         },
     }
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
+fn focus_if_focusable<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<bool> {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return Ok(false);
+    };
+    if focusable_area_of(&ctx, node)?.is_none() {
+        return Ok(false);
+    }
+    focus_node(&ctx, node)?;
+    Ok(true)
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
@@ -1401,6 +1418,7 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
                 wrap_webdriver_set_active_element
             ),
             ("__tbFocusNext", 1, wrap_focus_next),
+            ("__tbFocusIfFocusable", 1, wrap_focus_if_focusable),
         ],
     );
     super::held_keys::install(ctx)
@@ -1812,6 +1830,7 @@ crate::js::host_fn::host_fn!(wrap_arm_key_press = arm_key_press(ctx, element: Va
 crate::js::host_fn::host_fn!(wrap_take_key_press = take_key_press(ctx, element: Value<'js>) -> try bool);
 crate::js::host_fn::host_fn!(wrap_webdriver_set_active_element = webdriver_set_active_element(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_focus_next = focus_next(ctx, backward: bool) -> try ());
+crate::js::host_fn::host_fn!(wrap_focus_if_focusable = focus_if_focusable(ctx, element: Value<'js>) -> try bool);
 crate::js::host_fn::host_fn!(wrap_webdriver_element = webdriver_element(ctx, remote_id: f64) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_webdriver_node_reference = webdriver_node_reference(ctx, value: Value<'js>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_webdriver_node = webdriver_node(ctx, remote_id: f64) -> try Value<'js>);

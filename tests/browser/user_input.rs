@@ -539,3 +539,249 @@ fn input_reaches_a_document_that_was_reopened_under_the_pointer() {
         json!("pointerover mousedown click")
     );
 }
+
+// https://html.spec.whatwg.org/multipage/input.html#common-input-element-events
+const COMMIT: &[u8] = b"<!doctype html>\
+    <form id=form><input id=a><input id=b value=old><textarea id=c></textarea>\
+    <button id=submit>x</button></form>\
+    <script>\
+    globalThis.log = [];\
+    for (const type of ['input', 'change', 'blur']) {\
+      for (const id of ['a', 'b', 'c']) {\
+        document.getElementById(id).addEventListener(type, () => log.push(`${type}:${id}`));\
+      }\
+    }\
+    document.getElementById('form').addEventListener('submit', event => {\
+      event.preventDefault(); log.push('submit');\
+    });\
+    </script>";
+
+#[test]
+fn a_text_field_fires_change_when_the_user_commits_an_edit() {
+    let mut page = Page::open("tinybrowser-change-commit", COMMIT);
+    let take = "log.splice(0).join(' ')";
+
+    page.click("#a");
+    page.input("Input.insertText", &json!({"text": "x"}));
+    page.click("#b");
+    assert_eq!(page.evaluate(take), json!("input:a change:a blur:a"));
+    assert_eq!(page.press("b", "Delete"), json!("input:b"));
+    for kind in ["keyDown", "keyUp"] {
+        page.input(
+            "Input.dispatchKeyEvent",
+            &json!({"type": kind, "key": "Tab"}),
+        );
+    }
+    assert_eq!(page.evaluate(take), json!("input:b change:b blur:b"));
+
+    page.input("Input.insertText", &json!({"text": "z"}));
+    page.evaluate("document.getElementById('c').blur(); 0");
+    assert_eq!(page.evaluate(take), json!("input:c change:c blur:c"));
+
+    assert_eq!(page.press("a", "Enter"), json!("submit"));
+    page.input("Input.insertText", &json!({"text": "q"}));
+    assert_eq!(page.press("a", "Enter"), json!("change:a submit"));
+    page.evaluate("log = []; 0");
+    page.input("Input.insertText", &json!({"text": "r"}));
+    for kind in ["keyDown", "keyUp"] {
+        page.input(
+            "Input.dispatchKeyEvent",
+            &json!({"type": kind, "key": "Enter"}),
+        );
+    }
+    assert_eq!(page.evaluate(take), json!("input:a change:a submit"));
+    page.evaluate("document.activeElement.blur(); 0");
+    assert_eq!(page.evaluate(take), json!("blur:a"));
+
+    page.evaluate("const a = document.getElementById('a'); a.focus(); a.value = 'script'; 0");
+    page.evaluate("document.activeElement.blur(); 0");
+    assert_eq!(page.evaluate(take), json!("blur:a"));
+
+    page.evaluate("const f = document.getElementById('a'); f.focus(); log = []; 0");
+    page.input("Input.insertText", &json!({"text": "!"}));
+    page.evaluate("document.activeElement.value = 'script'; document.activeElement.blur(); 0");
+    assert_eq!(page.evaluate(take), json!("input:a blur:a"));
+
+    page.evaluate("const g = document.getElementById('a'); g.focus(); log = []; 0");
+    page.input("Input.insertText", &json!({"text": "!"}));
+    page.evaluate("document.activeElement.value = 'other'; document.activeElement.blur(); 0");
+    assert_eq!(page.evaluate(take), json!("input:a change:a blur:a"));
+}
+
+// https://html.spec.whatwg.org/multipage/form-elements.html#send-select-update-notifications
+const SELECT: &[u8] = b"<!doctype html>\
+    <form id=form><select id=menu><option>apple</option><option disabled>avocado</option>\
+    <optgroup label=g disabled><option>apricot</option></optgroup>\
+    <option>banana</option><option hidden>blueberry</option><option>cherry</option>\
+    <option>apex</option></select></form>\
+    <select id=list multiple size=3><option>a</option><option>b</option>\
+    <option disabled>x</option><option>c</option><option>d</option></select>\
+    <script>\
+    globalThis.log = [];\
+    for (const select of document.querySelectorAll('select')) {\
+      for (const type of ['input', 'change']) {\
+        select.addEventListener(type, () => log.push(\
+          `${type}:${Array.from(select.selectedOptions, o => o.value).join(',')}`));\
+      }\
+    }\
+    document.getElementById('form').addEventListener('submit', event => {\
+      event.preventDefault(); log.push('submit');\
+    });\
+    </script>";
+
+#[test]
+fn a_focused_select_changes_its_selection_from_the_keyboard() {
+    const CONTROL: u32 = 2;
+    const SHIFT: u32 = 8;
+    let mut page = Page::open("tinybrowser-select-keys", SELECT);
+    let both = |value: &str| json!(format!("input:{value} change:{value}"));
+    for (key, value) in [
+        ("ArrowDown", "banana"),
+        ("ArrowDown", "cherry"),
+        ("ArrowUp", "banana"),
+        ("ArrowRight", "cherry"),
+        ("ArrowLeft", "banana"),
+        ("End", "apex"),
+        ("Home", "apple"),
+        ("PageDown", "banana"),
+        ("PageUp", "apple"),
+        ("c", "cherry"),
+    ] {
+        assert_eq!(page.press("menu", key), both(value), "{key}");
+    }
+    assert_eq!(page.press("menu", "ArrowUp"), both("banana"));
+    assert_eq!(page.press("menu", "Enter"), json!("submit"));
+    page.press("menu", "Home");
+    assert_eq!(
+        page.press("menu", "ArrowUp"),
+        json!(""),
+        "at the first option"
+    );
+
+    page.evaluate("document.getElementById('list').focus(); 0");
+    let mut key = |name: &str, modifiers: u32| {
+        page.evaluate("globalThis.log = []; 0");
+        for kind in ["keyDown", "keyUp"] {
+            page.input(
+                "Input.dispatchKeyEvent",
+                &json!({"type": kind, "key": name, "modifiers": modifiers}),
+            );
+        }
+        page.evaluate("log.join(' ')")
+    };
+    assert_eq!(key("ArrowDown", 0), both("a"));
+    assert_eq!(key("ArrowDown", SHIFT), both("a,b"));
+    assert_eq!(key("ArrowDown", SHIFT), both("a,b,c"));
+    assert_eq!(key("ArrowUp", SHIFT), both("a,b"));
+    assert_eq!(key("End", 0), both("d"));
+    assert_eq!(key("ArrowUp", CONTROL), json!(""));
+    assert_eq!(key(" ", CONTROL), both("c,d"));
+    assert_eq!(key("Home", 0), both("a"));
+}
+
+// https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range)
+const STEPPING: &[u8] = b"<!doctype html><style>\
+    input[type=range] { display: block; width: 200px; height: 20px; padding: 0; border: 0; margin: 0 }\
+    </style>\
+    <input id=number type=number min=1 max=9 step=3>\
+    <input id=range type=range>\
+    <input id=rtl type=range dir=rtl>\
+    <input id=vertical type=range style='writing-mode: vertical-lr; width: 20px; height: 200px'>\
+    <input id=fraction type=range min=0 max=1 step=0.1 value=0.2>\
+    <script>\
+    globalThis.log = [];\
+    for (const input of document.querySelectorAll('input')) {\
+      for (const type of ['input', 'change']) {\
+        input.addEventListener(type, () => log.push(`${type}:${input.value}`));\
+      }\
+    }\
+    </script>";
+
+#[test]
+fn number_and_range_inputs_step_by_keyboard_and_drag() {
+    let mut page = Page::open("tinybrowser-stepping", STEPPING);
+    let both = |value: &str| json!(format!("input:{value} change:{value}"));
+    for (id, key, expected) in [
+        ("number", "ArrowUp", both("1")),
+        ("number", "ArrowUp", both("4")),
+        ("number", "ArrowDown", both("1")),
+        ("number", "ArrowDown", json!("")),
+        ("range", "ArrowUp", both("51")),
+        ("range", "ArrowDown", both("50")),
+        ("range", "ArrowRight", both("51")),
+        ("range", "ArrowLeft", both("50")),
+        ("range", "PageUp", both("60")),
+        ("range", "PageDown", both("50")),
+        ("range", "End", both("100")),
+        ("range", "End", json!("")),
+        ("range", "Home", both("0")),
+        ("rtl", "ArrowLeft", both("51")),
+        ("rtl", "ArrowRight", both("50")),
+        ("vertical", "ArrowDown", both("51")),
+        ("vertical", "ArrowUp", both("50")),
+        ("fraction", "ArrowUp", both("0.3")),
+    ] {
+        assert_eq!(page.press(id, key), expected, "{key} on #{id}");
+    }
+
+    for (id, start, end) in [("range", "25", "75"), ("rtl", "75", "25")] {
+        page.evaluate("log = []; 0");
+        let element = format!("document.getElementById('{id}')");
+        let center = page.center(&element);
+        let at = |offset: f64| json!([center[0].as_f64().expect("x") + offset, center[1]]);
+        page.mouse_at("mousePressed", &at(-50.0), 1);
+        assert_eq!(
+            page.evaluate("log.splice(0).join(' ')"),
+            json!(format!("input:{start}"))
+        );
+        page.mouse_at("mouseMoved", &at(50.0), 1);
+        page.mouse_at("mouseMoved", &at(50.0), 1);
+        assert_eq!(
+            page.evaluate("log.splice(0).join(' ')"),
+            json!(format!("input:{end}"))
+        );
+        page.mouse_at("mouseReleased", &at(50.0), 1);
+        assert_eq!(
+            page.evaluate("log.splice(0).join(' ')"),
+            json!(format!("change:{end}"))
+        );
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fe-maxlength
+const MAXLENGTH: &[u8] = b"<!doctype html>\
+    <input id=short maxlength=2><textarea id=area maxlength=3></textarea>\
+    <input id=long maxlength=2 value=abcd><input id=number type=number maxlength=1>\
+    <script>\
+    globalThis.log = [];\
+    for (const id of ['short', 'area', 'long']) {\
+      document.getElementById(id).addEventListener('input', event => log.push(`input:${event.data}`));\
+    }\
+    </script>";
+
+#[test]
+fn typed_and_inserted_text_stops_at_maxlength() {
+    let mut page = Page::open("tinybrowser-maxlength", MAXLENGTH);
+    let mut insert = |id: &str, text: &str| {
+        page.evaluate(&format!(
+            "document.getElementById('{id}').focus(); globalThis.log = []; 0"
+        ));
+        page.input("Input.insertText", &json!({"text": text}));
+        page.evaluate(&format!(
+            "[document.getElementById('{id}').value, log.join(' ')]"
+        ))
+    };
+    assert_eq!(insert("short", "a"), json!(["a", "input:a"]));
+    assert_eq!(insert("short", "\u{1f600}"), json!(["a", ""]));
+    assert_eq!(insert("short", "bcd"), json!(["ab", "input:b"]));
+    assert_eq!(insert("short", "e"), json!(["ab", ""]));
+    assert_eq!(insert("area", "a\r\nbc"), json!(["a\nb", "input:a\nb"]));
+    assert_eq!(insert("long", "e"), json!(["abcd", ""]));
+    assert_eq!(insert("number", "12"), json!(["12", ""]));
+    page.evaluate("const s = document.getElementById('short'); s.focus(); s.select(); 0");
+    page.input("Input.insertText", &json!({"text": "xyz"}));
+    assert_eq!(
+        page.evaluate("document.getElementById('short').value"),
+        json!("xy")
+    );
+}
