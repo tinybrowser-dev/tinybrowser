@@ -208,6 +208,13 @@ pub(crate) fn evaluate_shim(ctx: &Ctx<'_>, shim: &CompiledScript) -> Result<()> 
     evaluate_with_host(ctx, &object(ctx)?, shim)
 }
 
+pub(crate) fn evaluate_compressed_shim(
+    ctx: &Ctx<'_>,
+    shim: &super::shims::CompressedScript,
+) -> Result<()> {
+    evaluate_shim(ctx, &shim.decompress(ctx)?)
+}
+
 pub(super) fn evaluate_bundle(ctx: &Ctx<'_>, bundle: &super::shims::Bundle) -> Result<()> {
     let host = object(ctx)?;
     for script in bundle.scripts {

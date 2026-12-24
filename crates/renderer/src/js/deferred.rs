@@ -1,17 +1,16 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rquickjs::{
-    Atom, CompiledScript, Ctx, Exception, Function, IntoAtom, Object, Persistent, Result,
-};
+use rquickjs::{Atom, Ctx, Exception, Function, IntoAtom, Object, Persistent, Result};
 
 use super::bindings::world;
 use super::bridge;
+use super::shims::CompressedScript;
 use super::world::GlobalKind;
 
 // https://tc39.es/proposal-defer-import-eval/ — a module evaluated when something first reads one of these names.
 pub(crate) struct DeferredModule {
-    pub(crate) script: &'static CompiledScript,
+    pub(crate) script: &'static CompressedScript,
     pub(crate) globals: &'static [DeferredGlobal],
     pub(crate) members: &'static [DeferredMember],
     pub(crate) host: &'static [&'static str],
@@ -77,7 +76,7 @@ pub(crate) fn define<'js>(
             if evaluated.replace(true) {
                 return Ok(());
             }
-            let outcome = bridge::evaluate_shim(ctx, module.script);
+            let outcome = bridge::evaluate_compressed_shim(ctx, module.script);
             if outcome.is_err() {
                 evaluated.set(false);
             }

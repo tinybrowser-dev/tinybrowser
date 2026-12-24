@@ -8,6 +8,8 @@ use rquickjs::{CatchResultExt, Context, Runtime, context::EvalOptions};
 
 const CORE: &[&str] = &["primordials.js", "remote_object.js", "bindings.js"];
 
+const INTL: &str = "intl.js";
+
 const STANDALONE: &[&str] = &[
     "brands.js",
     "chrome.js",
@@ -17,7 +19,7 @@ const STANDALONE: &[&str] = &[
     "events/event_ctor.js",
     "events/event_target_ctor.js",
     "events/security_policy_violation_event.js",
-    "intl.js",
+    INTL,
     "parsing/dom_parser_ctor.js",
 ];
 
@@ -123,18 +125,30 @@ fn compile_modules(scripts: &Path, out: &Path, contracts: &mut Contracts) {
         check_imports(&modules, &loaded, &deferred);
     }
 
-    write_bytecode(out, &modules);
-    let mut statics = String::from("shims! {\n");
-    for name in modules.keys() {
-        writeln!(
-            statics,
-            "    {} = \"{}\";",
-            static_name(name),
-            bytecode_name(name)
-        )
-        .expect("write shim static");
+    let on_demand: BTreeSet<&str> = deferred.iter().copied().chain([INTL]).collect();
+    for name in orders.iter().flat_map(|order| &order.modules) {
+        assert!(
+            !on_demand.contains(name.as_str()),
+            "{name} is deferred in one bundle and loaded at once in another"
+        );
     }
-    statics.push_str("}\n");
+    write_bytecode(out, &modules, &on_demand);
+    let mut statics = String::new();
+    for (embed, compressed) in [("shims", false), ("compressed_shims", true)] {
+        writeln!(statics, "{embed}! {{").expect("write shim static");
+        for name in modules.keys() {
+            if on_demand.contains(name) == compressed {
+                writeln!(
+                    statics,
+                    "    {} = \"{}\";",
+                    static_name(name),
+                    bytecode_name(name)
+                )
+                .expect("write shim static");
+            }
+        }
+        statics.push_str("}\n");
+    }
     for name in &deferred {
         writeln!(statics, "{}", deferred_static(name, &modules[name])).expect("write shim static");
     }
@@ -322,7 +336,11 @@ fn bytecode_name(module: &str) -> String {
     module.replace('/', "_").replace(".js", ".qbc")
 }
 
-fn write_bytecode(out: &Path, modules: &BTreeMap<&str, webidl_bindgen::Javascript>) {
+fn write_bytecode(
+    out: &Path,
+    modules: &BTreeMap<&str, webidl_bindgen::Javascript>,
+    on_demand: &BTreeSet<&str>,
+) {
     let host_endian = if 1_u16.to_ne_bytes()[0] == 1 {
         "little"
     } else {
@@ -348,8 +366,12 @@ fn write_bytecode(out: &Path, modules: &BTreeMap<&str, webidl_bindgen::Javascrip
                 .compile_script(source, options)
                 .catch(&ctx)
                 .unwrap_or_else(|err| panic!("compile {name}: {err}"));
-            fs::write(out.join(bytecode_name(name)), script.as_bytes())
-                .expect("write shim bytecode");
+            let bytecode = if on_demand.contains(name) {
+                compress(script.as_bytes())
+            } else {
+                script.as_bytes().to_vec()
+            };
+            fs::write(out.join(bytecode_name(name)), bytecode).expect("write shim bytecode");
         }
     });
 }
