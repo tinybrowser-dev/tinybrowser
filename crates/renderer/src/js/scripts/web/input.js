@@ -20,6 +20,7 @@ import {
   const pressedKeys = [];
   const pressedKeySources = new __tbPrivateMap();
   const primaryPointers = new __tbPrivateMap();
+  const restingPointers = new __tbPrivateMap();
   const preventMouseEvents = new __tbPrivateSet();
   let nextPointerId = 1;
   const pointerState = (id, pointerType) => {
@@ -29,8 +30,10 @@ import {
       const isPrimary = !primaryPointers.has(type);
       if (isPrimary) primaryPointers.set(type, pointerId);
       pointerIds.push(id);
+      const { target, path } = restingPointers.get(type) ?? { target: null, path: [] };
+      restingPointers.delete(type);
       pointerStates.set(id, {
-        x: 0, y: 0, buttons: 0, pressed: [], target: null, path: [], pointerType: type, pointerId,
+        x: 0, y: 0, buttons: 0, pressed: [], target, path, pointerType: type, pointerId,
         isPrimary, clicks: 0, lastDown: null,
       });
     }
@@ -1032,6 +1035,11 @@ import {
     }
   };
   const resetInputState = () => {
+    // https://w3c.github.io/webdriver/#release-actions — only the input state is reset; the pointer still rests on its target and leaves it on the next move
+    for (const id of pointerIds) {
+      const state = pointerStates.get(id);
+      if (hovers(state)) restingPointers.set(state.pointerType, { target: state.target, path: state.path });
+    }
     pointerStates.clear();
     pointerIds.length = 0;
     pressedKeys.length = 0;
