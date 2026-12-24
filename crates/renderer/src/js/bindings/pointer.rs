@@ -139,6 +139,16 @@ pub(super) fn capture(ctx: &Ctx<'_>, element: NodeId, pointer_id: i32) -> Result
     })?
     .flatten();
     match found {
+        // https://w3c.github.io/pointerevents/#setting-pointer-capture — a pointer of another document is active but not in this one
+        None if world_for_node(ctx, element)?
+            .borrow()
+            .runtime
+            .documents
+            .borrow()
+            .has_active_pointer(pointer_id) =>
+        {
+            Ok(())
+        }
         None => Err(throw_dom(
             ctx,
             "NotFoundError",

@@ -411,6 +411,7 @@ import {
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover — the pointer is in this frame's child, so this document only sees it enter the container
       state.x = item.x;
       state.y = item.y;
+      activate(state);
       if (hovers(state)) pointAt(state, targetAt(state, item.x, item.y), screenPoint(item));
     } else if (item.type === 'pointerLeave') {
       host.__tbSetHover(document, -1, -1);
