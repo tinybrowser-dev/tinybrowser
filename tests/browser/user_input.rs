@@ -1,69 +1,8 @@
 // https://html.spec.whatwg.org/multipage/interaction.html#activation
 
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::fixture::{Fixture, TestServer, evaluate, ok, open_page};
-
-struct Page {
-    _server: TestServer,
-    _fixture: Fixture,
-    client: cdp::Client,
-    session: String,
-}
-
-impl Page {
-    fn open(prefix: &str, html: &'static [u8]) -> Self {
-        let server = TestServer::start(vec![("/", ok("text/html", html))], None);
-        let (fixture, client, session) =
-            open_page(prefix, &format!("http://{}/", server.address()));
-        Self {
-            _server: server,
-            _fixture: fixture,
-            client,
-            session,
-        }
-    }
-
-    fn evaluate(&mut self, expression: &str) -> Value {
-        evaluate(&mut self.client, &self.session, expression)
-    }
-
-    fn input(&mut self, method: &str, params: &Value) {
-        self.client
-            .call(method, params, Some(&self.session))
-            .expect("input event");
-    }
-
-    fn press(&mut self, id: &str, key: &str) -> Value {
-        self.evaluate(&format!(
-            "document.getElementById('{id}').focus(); globalThis.log = []; 0"
-        ));
-        for kind in ["keyDown", "keyUp"] {
-            self.input("Input.dispatchKeyEvent", &json!({"type": kind, "key": key}));
-        }
-        self.evaluate("log.join(' ')")
-    }
-
-    fn move_to(&mut self, selector: &str) {
-        self.mouse("mouseMoved", selector);
-    }
-
-    fn click(&mut self, selector: &str) {
-        self.mouse("mousePressed", selector);
-        self.mouse("mouseReleased", selector);
-    }
-
-    fn mouse(&mut self, kind: &str, selector: &str) {
-        let point = self.evaluate(&format!(
-            "(() => {{ const r = document.querySelector('{selector}').getBoundingClientRect(); \
-             return [r.x + r.width / 2, r.y + r.height / 2]; }})()"
-        ));
-        self.input(
-            "Input.dispatchMouseEvent",
-            &json!({"type": kind, "x": point[0], "y": point[1], "button": "left", "clickCount": 1}),
-        );
-    }
-}
+use crate::fixture::Page;
 
 const KEYBOARD: &[u8] = b"<!doctype html>\
     <button id=button type=button>x</button>\

@@ -20,6 +20,27 @@ impl Document {
             || self.animation_events_pending()
             || self.scroll_events_pending()
             || self.layout_changes_pending()
+            || self.hover_refresh_pending()
+    }
+
+    // https://drafts.csswg.org/selectors-4/#the-hover-pseudo
+    fn hover_refresh_pending(&self) -> bool {
+        let world = self.world.borrow();
+        world
+            .main_document()
+            .is_some_and(|parsed| parsed.document.base.hover_refresh_pending())
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — the layout may have moved something else under a resting pointer; the next update lays out what the new hover state changes.
+    pub(crate) fn refresh_hover(&mut self) {
+        if !self.hover_refresh_pending() {
+            return;
+        }
+        let _passes = self.settle_layout();
+        let world = self.world.borrow();
+        if let Some(mut parsed) = world.main_document_mut() {
+            parsed.document.base.refresh_hover();
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks

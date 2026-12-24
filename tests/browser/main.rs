@@ -21,6 +21,7 @@ mod fonts;
 mod forms;
 mod frames;
 mod history;
+mod hover_state;
 mod images;
 mod inline_rects;
 mod modes;
