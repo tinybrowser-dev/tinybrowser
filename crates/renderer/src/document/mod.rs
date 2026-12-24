@@ -6127,6 +6127,36 @@ impl Document {
     ) -> Option<blitz_traits::net::Bytes> {
         // https://w3c.github.io/FileAPI/#blob-url-entry — a blob URL names bytes the document already holds, so it never reaches the network.
         if url.scheme() == "blob"
+    // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data — the fetch starts in a microtask, so a request that the same script replaced is never sent.
+    fn image_request_replaced(
+        &self,
+        request: &blitz_traits::net::Request,
+        newer: &VecDeque<(crate::render::BlitzFetch, crate::render::BlitzHandler)>,
+    ) -> bool {
+        if request.kind != blitz_traits::net::RequestKind::Image {
+            return false;
+        }
+        let restarted = newer.iter().any(|(fetch, _)| {
+            fetch.request.kind == request.kind
+                && fetch.request.url == request.url
+                && fetch.request.crossorigin == request.crossorigin
+        });
+        restarted
+            || self
+                .world
+                .borrow()
+                .main_document_mut()
+                .is_some_and(|mut parsed| {
+                    parsed
+                        .document
+                        .base
+                        .forget_unawaited_image_request(&blitz_dom::ImageKey {
+                            url: request.url.clone(),
+                            crossorigin: request.crossorigin,
+                        })
+                })
+    }
+
             && let Some(bytes) = self.world.borrow().object_url_bytes(url.as_str())
         {
             return Some(blitz_traits::net::Bytes::from(bytes));
@@ -6138,7 +6168,12 @@ impl Document {
     }
 
     fn drain_blitz_fetches(&mut self) {
-        while let Ok((fetch, handler)) = self.blitz_fetch_rx.try_recv() {
+        let mut queued: VecDeque<_> =
+            std::iter::from_fn(|| self.blitz_fetch_rx.try_recv().ok()).collect();
+        while let Some((fetch, handler)) = queued.pop_front() {
+            if self.image_request_replaced(&fetch.request, &queued) {
+                continue;
+            }
             let incoming = fetch.request;
             let element = self.subresource_element(incoming.node);
             let (policy, destination) = subresource_request(
