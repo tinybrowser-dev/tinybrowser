@@ -603,7 +603,7 @@ impl Document {
                 old_url,
                 url,
                 handling,
-            } => self.apply_fragment_navigation(old_url, &url, handling),
+            } => self.apply_fragment_navigation(&old_url, &url, handling),
             RealmRequest::HistoryTraverse { delta } => {
                 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
                 self.frame_traversals.push(delta);
@@ -746,7 +746,7 @@ impl Document {
 
     fn apply_fragment_navigation(
         &mut self,
-        old_url: String,
+        old_url: &url::Url,
         url: &url::Url,
         handling: crate::protocol::HistoryHandling,
     ) {

@@ -85,6 +85,26 @@ fn a_fragment_navigation_scrolls_and_targets_after_popstate() {
     }
 }
 
+const HASH_CHANGE: &[u8] = b"<!doctype html><a id=link href='#a'>x</a><script>\
+    globalThis.log = [];\
+    addEventListener('popstate', () => log.push(`popstate:${location.hash}`));\
+    addEventListener('hashchange', event =>\
+      log.push(`hashchange:${new URL(event.oldURL).hash}>${new URL(event.newURL).hash}`));\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+#[test]
+fn hashchange_fires_only_when_the_fragment_changes() {
+    let mut page = Page::open("tinybrowser-hashchange", HASH_CHANGE);
+    page.click("#link");
+    assert_eq!(
+        page.evaluate(SETTLED_LOG),
+        json!("popstate:#a hashchange:>#a")
+    );
+    page.click("#link");
+    assert_eq!(page.evaluate(SETTLED_LOG), json!("popstate:#a"));
+}
+
 const DOCUMENT: &[u8] = b"<!doctype html><title>document</title>";
 
 fn documents() -> TestServer {

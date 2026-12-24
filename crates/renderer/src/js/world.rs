@@ -1461,7 +1461,7 @@ pub(crate) enum RealmRequest {
     StopLoading,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
     FragmentNavigation {
-        old_url: String,
+        old_url: Url,
         url: Url,
         handling: crate::protocol::HistoryHandling,
     },
@@ -3110,11 +3110,11 @@ impl World {
         &mut self,
         url: &Url,
         force_replace: bool,
-    ) -> (String, crate::protocol::HistoryHandling) {
+    ) -> (Url, crate::protocol::HistoryHandling) {
         let (old_url, origin, domain, replace) = {
             let doc = self.doc.borrow();
             (
-                doc.document_url.as_str().to_owned(),
+                doc.document_url.clone(),
                 doc.origin.clone(),
                 Rc::clone(&doc.domain),
                 force_replace || doc.document_url == *url,
