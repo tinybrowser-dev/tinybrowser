@@ -3593,7 +3593,7 @@ impl Engine {
         let replace = self
             .frames
             .get(&frame)
-            .is_some_and(Document::is_initial_blank);
+            .is_some_and(Document::shows_initial_blank);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a newer navigation replaces one still waiting on its unload check.
         self.pending_unloads
             .retain(|pending| pending.frame != frame);

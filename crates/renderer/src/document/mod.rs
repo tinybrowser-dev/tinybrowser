@@ -1764,6 +1764,7 @@ impl Document {
         self.load_html("", ContentScriptSource::Keep);
         self.defer_js = false;
         self.initial_blank.active = true;
+        self.initial_blank.document_shown = true;
         let world = self.world.borrow();
         let doc = world.doc();
         self.initial_blank.origin = Some(InheritedOrigin {
@@ -1775,6 +1776,11 @@ impl Document {
     #[must_use]
     pub(crate) fn is_initial_blank(&self) -> bool {
         self.initial_blank.active
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the initial about:blank stays the active document until a response commits, so every navigation before that replaces its entry.
+    pub(crate) fn shows_initial_blank(&self) -> bool {
+        self.initial_blank.document_shown
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
@@ -2770,6 +2776,7 @@ impl Document {
             parsed.content_type = crate::xml::document_content_type(header);
         }
         let window = std::mem::replace(&mut self.initial_blank.window, WindowObject::New);
+        self.initial_blank.document_shown = false;
         let document = self.world.borrow_mut().replace_document(parsed, window);
         self.register_document(document);
         self.apply_viewport();
@@ -3594,6 +3601,7 @@ impl Document {
             let has_init_scripts = !self.world.borrow().win().init_scripts.borrow().is_empty();
             let skip_js =
                 (self.defer_js && !has_init_scripts) || self.skip_nested_html_realm(&parsed);
+            self.initial_blank.document_shown = false;
             let document = self.world.borrow_mut().replace_document(parsed, window);
             self.register_document(document);
             self.apply_viewport();
