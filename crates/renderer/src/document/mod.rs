@@ -617,6 +617,7 @@ impl SubresourceBytes {
 
 // https://fetch.spec.whatwg.org/#concept-request-client
 struct BlitzRequest {
+    id: u64,
     handler: crate::render::BlitzHandler,
     key: blitz_dom::ImageKey,
     referrer_policy: Option<blitz_traits::net::ReferrerPolicy>,
@@ -688,13 +689,14 @@ pub(crate) struct Document {
     image_load_delays: HashMap<crate::dom::tree::NodeId, LoadDelayGuard>,
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
     connected_images: HashSet<crate::dom::tree::NodeId>,
-    // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
-    linked_sheets: HashMap<crate::dom::tree::NodeId, String>,
+    // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+    link_sheet_requests: HashMap<crate::dom::tree::NodeId, u64>,
+    // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+    fetched_link_sheets: Vec<crate::dom::tree::NodeId>,
     // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
     modulepreload_links: HashMap<crate::dom::tree::NodeId, String>,
     modulepreload_candidates: HashSet<crate::dom::tree::NodeId>,
     modulepreload_pending_roots: Vec<crate::dom::tree::NodeId>,
-    stylesheet_generation: u64,
     modulepreload_generation: u64,
     modulepreload_mutation_generation: u64,
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
@@ -1131,11 +1133,11 @@ impl Document {
             deferred_image_events: VecDeque::new(),
             image_load_delays: HashMap::new(),
             connected_images: HashSet::new(),
-            linked_sheets: HashMap::new(),
+            link_sheet_requests: HashMap::new(),
+            fetched_link_sheets: Vec::new(),
             modulepreload_links: HashMap::new(),
             modulepreload_candidates: HashSet::new(),
             modulepreload_pending_roots: Vec::new(),
-            stylesheet_generation: 0,
             modulepreload_generation: 0,
             modulepreload_mutation_generation: 0,
             initial_blank: InitialBlank::new(),
@@ -4923,6 +4925,38 @@ impl Document {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+    fn start_link_sheet_request(&mut self, link: crate::dom::tree::NodeId, request: u64) {
+        self.link_sheet_requests.insert(link, request);
+        self.fetched_link_sheets.retain(|fetched| *fetched != link);
+    }
+
+    // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+    fn link_sheet_request_superseded(&self, request: &BlitzRequest) -> bool {
+        request.destination == Some(net::csp::Destination::StyleSheet)
+            && request
+                .node
+                .is_some_and(|link| self.link_sheet_requests.get(&link) != Some(&request.id))
+    }
+
+    fn stylesheet_delivered(&mut self, url: &str, link: Option<crate::dom::tree::NodeId>) {
+        // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+        if let Some(link) = link {
+            self.link_sheet_requests.remove(&link);
+            self.fetched_link_sheets.push(link);
+        }
+        self.stylesheet_settled(url, link);
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-deferred-scripts
+    fn stylesheet_settled(&mut self, url: &str, link: Option<crate::dom::tree::NodeId>) {
+        self.untrack_pending_stylesheet(url, link);
+        self.tasks.push(
+            crate::task_queue::TaskSource::Networking,
+            Task::StylesheetSettled,
+        );
+    }
+
     fn deliver_blitz_resource(
         &mut self,
         outcome: &DialOutcome,
@@ -4985,7 +5019,7 @@ impl Document {
                     .insert(request.key.url.to_string(), policy);
             }
         }
-        if !succeeded {
+        if !succeeded || self.link_sheet_request_superseded(&request) {
             self.fail_blitz_request(request);
             return;
         }
@@ -5002,13 +5036,8 @@ impl Document {
             shared,
             blitz_traits::net::ResponseInfo { origin_clean },
         );
-        // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-deferred-scripts
         if destination == Some(net::csp::Destination::StyleSheet) {
-            self.untrack_pending_stylesheet(request.key.url.as_str(), request.node);
-            self.tasks.push(
-                crate::task_queue::TaskSource::Networking,
-                Task::StylesheetSettled,
-            );
+            self.stylesheet_delivered(request.key.url.as_str(), request.node);
         }
     }
 
@@ -5327,59 +5356,31 @@ impl Document {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
     fn note_linked_stylesheets(&mut self) {
-        let (generation, arrivals, stale) = {
+        if self.fetched_link_sheets.is_empty() {
+            return;
+        }
+        let (installed, waiting) = {
             let world = self.world.borrow();
             let Some(parsed) = world.main_document() else {
                 return;
             };
             let base = &parsed.document.base;
-            let generation = base.stylesheet_generation();
-            if generation == self.stylesheet_generation {
-                return;
-            }
-            let document = parsed.id;
-            let linked = |id: blitz_dom::NodeId| {
-                crate::dom::tree::is_stylesheet_link(base, id)
-                    && base.node_has_stylesheet(id)
-                    && crate::dom::tree::is_connected(base, id)
-            };
-            let arrivals: Vec<(crate::dom::tree::NodeId, String)> = base
-                .stylesheet_owner_nodes()
-                .filter(|id| linked(*id))
-                .filter_map(|id| {
-                    crate::dom::tree::attr(base, id, "href")
-                        .and_then(|href| base.resolve_url(href))
-                        .map(|url| {
-                            (
-                                crate::dom::tree::NodeId { document, node: id },
-                                url.as_str().to_owned(),
-                            )
-                        })
+            std::mem::take(&mut self.fetched_link_sheets)
+                .into_iter()
+                .filter(|link| {
+                    link.document == parsed.id
+                        && crate::dom::tree::is_stylesheet_link(base, link.node)
+                        && crate::dom::tree::is_connected(base, link.node)
                 })
-                .collect();
-            let stale: Vec<crate::dom::tree::NodeId> = self
-                .linked_sheets
-                .keys()
-                .copied()
-                .filter(|node| node.document != document || !linked(node.node))
-                .collect();
-            (generation, arrivals, stale)
+                .partition::<Vec<_>, _>(|link| base.node_has_stylesheet(link.node))
         };
-        self.stylesheet_generation = generation;
-        for node in stale {
-            self.linked_sheets.remove(&node);
-        }
-        for (element, url) in arrivals {
-            if self.linked_sheets.get(&element) == Some(&url) {
-                continue;
-            }
-            self.linked_sheets.insert(element, url);
+        self.fetched_link_sheets = waiting;
+        for link in installed {
             self.tasks.push(
                 crate::task_queue::TaskSource::Networking,
-                Task::NodeLoad(element),
+                Task::NodeLoad(link),
             );
         }
     }
@@ -6111,6 +6112,24 @@ impl Document {
         self.set_ready_state(ReadyState::Complete);
     }
 
+    fn held_subresource(
+        &self,
+        url: &url::Url,
+        crossorigin: Option<blitz_traits::net::CorsSetting>,
+        destination: Option<net::csp::Destination>,
+    ) -> Option<blitz_traits::net::Bytes> {
+        // https://w3c.github.io/FileAPI/#blob-url-entry — a blob URL names bytes the document already holds, so it never reaches the network.
+        if url.scheme() == "blob"
+            && let Some(bytes) = self.world.borrow().object_url_bytes(url.as_str())
+        {
+            return Some(blitz_traits::net::Bytes::from(bytes));
+        }
+        if destination.is_some_and(net::csp::Destination::is_image) {
+            return None;
+        }
+        self.subresource_bytes.get(&(url.clone(), crossorigin))
+    }
+
     fn drain_blitz_fetches(&mut self) {
         while let Ok((fetch, handler)) = self.blitz_fetch_rx.try_recv() {
             let incoming = fetch.request;
@@ -6119,21 +6138,19 @@ impl Document {
                 incoming.kind,
                 crate::protocol::cross_origin(incoming.crossorigin),
             );
-            // https://w3c.github.io/FileAPI/#blob-url-entry — a blob URL names bytes the document already holds, so it never reaches the network.
-            if incoming.url.scheme() == "blob"
-                && let Some(bytes) = self.world.borrow().object_url_bytes(incoming.url.as_str())
+            // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+            if destination == Some(net::csp::Destination::StyleSheet)
+                && let Some(link) = element
+            {
+                self.start_link_sheet_request(link, fetch.id);
+            }
+            if let Some(bytes) =
+                self.held_subresource(&incoming.url, incoming.crossorigin, destination)
             {
                 self.blitz_response_pending = true;
-                handler.bytes(
-                    incoming.url.to_string(),
-                    blitz_traits::net::Bytes::from(bytes),
-                );
+                handler.bytes(incoming.url.to_string(), bytes);
                 if destination == Some(net::csp::Destination::StyleSheet) {
-                    self.untrack_pending_stylesheet(incoming.url.as_str(), element);
-                    self.tasks.push(
-                        crate::task_queue::TaskSource::Networking,
-                        Task::StylesheetSettled,
-                    );
+                    self.stylesheet_delivered(incoming.url.as_str(), element);
                 }
                 continue;
             }
@@ -6142,23 +6159,8 @@ impl Document {
                 crossorigin: incoming.crossorigin,
             };
             let image_initiator = self.image_initiator(element);
-            if !destination.is_some_and(net::csp::Destination::is_image)
-                && let Some(cached) = self
-                    .subresource_bytes
-                    .get(&(incoming.url.clone(), incoming.crossorigin))
-            {
-                self.blitz_response_pending = true;
-                handler.bytes(incoming.url.to_string(), cached);
-                if destination == Some(net::csp::Destination::StyleSheet) {
-                    self.untrack_pending_stylesheet(incoming.url.as_str(), element);
-                    self.tasks.push(
-                        crate::task_queue::TaskSource::Networking,
-                        Task::StylesheetSettled,
-                    );
-                }
-                continue;
-            }
             let request = BlitzRequest {
+                id: fetch.id,
                 handler,
                 key,
                 referrer_policy: incoming.referrer_policy,
@@ -6261,28 +6263,32 @@ impl Document {
     }
 
     fn fail_blitz_request(&mut self, request: BlitzRequest) {
-        // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
-        if request.destination == Some(net::csp::Destination::StyleSheet) {
-            self.untrack_pending_stylesheet(request.key.url.as_str(), request.node);
-        }
+        let superseded = self.link_sheet_request_superseded(&request);
         let BlitzRequest {
             handler,
+            key,
             node,
             destination,
             ..
         } = request;
         self.blitz_response_pending = true;
-        handler.bytes(String::new(), blitz_traits::net::Bytes::new());
-        // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-deferred-scripts
-        if destination == Some(net::csp::Destination::StyleSheet) {
-            self.tasks.push(
-                crate::task_queue::TaskSource::Networking,
-                Task::StylesheetSettled,
-            );
+        if superseded {
+            handler.error(key.url.to_string(), "superseded".to_owned());
+        } else {
+            // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet — Chromium and WPT keep an empty sheet for a link that failed; the spec gives it none.
+            handler.bytes(String::new(), blitz_traits::net::Bytes::new());
         }
-        if !destination.is_some_and(net::csp::Destination::is_image)
-            && let Some(node) = node
-        {
+        // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+        if destination == Some(net::csp::Destination::StyleSheet) {
+            self.stylesheet_settled(key.url.as_str(), node);
+        }
+        if superseded || destination.is_some_and(net::csp::Destination::is_image) {
+            return;
+        }
+        if let Some(node) = node {
+            if destination == Some(net::csp::Destination::StyleSheet) {
+                self.link_sheet_requests.remove(&node);
+            }
             self.tasks.push(
                 crate::task_queue::TaskSource::Networking,
                 Task::NodeError(node),
