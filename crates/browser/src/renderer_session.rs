@@ -1160,7 +1160,10 @@ impl Session {
     fn collect_when_quiet(&mut self, now: Instant, ran: bool) -> Option<Instant> {
         if ran
             || !self.group.has_released_realms()
-            || self.engines.values().any(Engine::has_pending_dials)
+            || self
+                .engines
+                .values()
+                .any(|engine| engine.pending_dials() > 0)
         {
             self.quiet_since = None;
             return None;

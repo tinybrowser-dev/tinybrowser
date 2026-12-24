@@ -1,9 +1,11 @@
 mod engine;
 mod journal;
+mod manual_clock;
 mod services;
 mod sidecar;
 mod suite;
 mod template;
+mod trickle;
 mod watchdog;
 mod wrapper;
 

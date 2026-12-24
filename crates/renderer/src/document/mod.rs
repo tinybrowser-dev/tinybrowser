@@ -6503,11 +6503,13 @@ impl Document {
                     }
                 }
                 blitz_dom::ImageOutcome::Loaded => {
+                    let delay = self.load_delay.guard();
                     self.image_load_delays.remove(&element);
                     self.queue_image_event(Task::ImageLoad(element, delay));
                     settled_image = true;
                 }
                 blitz_dom::ImageOutcome::Failed => {
+                    let delay = self.load_delay.guard();
                     self.image_load_delays.remove(&element);
                     self.queue_image_event(Task::ImageError(element, delay));
                     settled_image = true;

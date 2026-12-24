@@ -29,8 +29,8 @@ impl SharedHandle {
         shared.keepalive_fetches = shared.keepalive_fetches.saturating_sub(1);
     }
 
-    pub(crate) fn has_keepalive_fetches(&self) -> bool {
-        self.lock().keepalive_fetches > 0
+    pub(crate) fn keepalive_fetches(&self) -> usize {
+        self.lock().keepalive_fetches
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#port-message-queue

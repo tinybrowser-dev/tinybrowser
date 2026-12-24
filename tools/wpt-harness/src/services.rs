@@ -9,8 +9,10 @@ use http_body_util::BodyExt;
 use net::{NetError, TransportError, WireRequest, WireResponse};
 use url::Url;
 
+use crate::manual_clock::ManualClock;
 use crate::sidecar::{self, Sidecar};
 use crate::template::{self, Context};
+use crate::trickle::Trickle;
 use crate::wrapper::Wrapper;
 
 pub const BASE: &str = "http://web-platform.test:8000/";
@@ -147,6 +149,19 @@ struct Served {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    trickle: Option<Trickle>,
+}
+
+impl Served {
+    fn pipe_error(message: String) -> Self {
+        eprintln!("wpt-harness: {message}");
+        Self {
+            status: 500,
+            headers: with_content_type(Vec::new(), "text/plain".to_owned()),
+            body: message.into_bytes(),
+            trickle: None,
+        }
+    }
 }
 
 pub(crate) struct Origin {
@@ -233,6 +248,7 @@ impl Origin {
                 status: 200,
                 headers: vec![("content-type".to_owned(), "text/javascript".to_owned())],
                 body: REPORT.as_bytes().to_vec(),
+                trickle: None,
             });
         }
         if path == "/resources/testdriver-vendor.js" {
@@ -240,6 +256,7 @@ impl Origin {
                 status: 200,
                 headers: vec![("content-type".to_owned(), "text/javascript".to_owned())],
                 body: TESTDRIVER_VENDOR.as_bytes().to_vec(),
+                trickle: None,
             });
         }
         let relative = Path::new(path.trim_start_matches('/'));
@@ -259,7 +276,10 @@ impl Origin {
             url,
             headers: request_headers,
         };
-        let pipes = Pipes::from_url(url);
+        let pipes = match Pipes::from_url(url) {
+            Ok(pipes) => pipes,
+            Err(error) => return Ok(Served::pipe_error(format!("{path}: {error}"))),
+        };
         if let Some((wrapper, source)) = Wrapper::for_url(&path) {
             let file = self.root.join(&source);
             let Ok(body) = std::fs::read(&file) else {
@@ -276,6 +296,7 @@ impl Origin {
                 status: 200,
                 headers: with_content_type(headers.list, content_type),
                 body: html.into_bytes(),
+                trickle: pipes.trickle,
             });
         }
         let file = self.root.join(relative);
@@ -307,6 +328,7 @@ impl Origin {
                         status: 500,
                         headers: with_content_type(headers.list, content_type),
                         body: error.into_bytes(),
+                        trickle: None,
                     });
                 }
             }
@@ -317,6 +339,7 @@ impl Origin {
             status: 200,
             headers: with_content_type(headers.list, content_type),
             body,
+            trickle: pipes.trickle,
         })
     }
 }
@@ -324,13 +347,15 @@ impl Origin {
 struct Pipes {
     headers: Vec<(String, String)>,
     substitute: bool,
+    trickle: Option<Trickle>,
 }
 
 impl Pipes {
-    fn from_url(url: &Url) -> Self {
+    fn from_url(url: &Url) -> Result<Self, String> {
         let mut pipes = Self {
             headers: Vec::new(),
             substitute: false,
+            trickle: None,
         };
         for (key, value) in url.query_pairs() {
             if key != "pipe" {
@@ -339,6 +364,11 @@ impl Pipes {
             for pipe in value.split('|') {
                 if pipe == "sub" {
                     pipes.substitute = true;
+                } else if let Some(steps) = pipe
+                    .strip_prefix("trickle(")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                {
+                    pipes.trickle = Some(Trickle::parse(steps)?);
                 } else if let Some(arguments) = pipe
                     .strip_prefix("header(")
                     .and_then(|rest| rest.strip_suffix(')'))
@@ -350,11 +380,25 @@ impl Pipes {
                 }
             }
         }
-        pipes
+        Ok(pipes)
     }
 
     fn apply(&self, list: &mut Vec<(String, String)>) -> bool {
         list.extend(self.headers.iter().cloned());
+        // https://web-platform-tests.org/writing-tests/server-pipes.html#trickle — a trickled response is not cached unless its own headers say otherwise.
+        let cached = ["cache-control", "pragma", "expires"].iter().any(|cache| {
+            list.iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(cache))
+        });
+        if self.trickle.is_some() && !cached {
+            for (name, value) in [
+                ("cache-control", "no-cache, no-store, must-revalidate"),
+                ("pragma", "no-cache"),
+                ("expires", "0"),
+            ] {
+                list.push((name.to_owned(), value.to_owned()));
+            }
+        }
         self.substitute
     }
 }
@@ -374,11 +418,20 @@ fn connect(reason: &str) -> NetError {
 pub(crate) struct FrameTransport {
     origin: Arc<Origin>,
     sidecar: Option<Sidecar>,
+    clock: Option<Arc<ManualClock>>,
 }
 
 impl FrameTransport {
-    pub(crate) fn new(origin: Arc<Origin>, sidecar: Option<Sidecar>) -> Self {
-        Self { origin, sidecar }
+    pub(crate) fn new(
+        origin: Arc<Origin>,
+        sidecar: Option<Sidecar>,
+        clock: Option<Arc<ManualClock>>,
+    ) -> Self {
+        Self {
+            origin,
+            sidecar,
+            clock,
+        }
     }
 }
 
@@ -417,9 +470,16 @@ impl net::Transport for FrameTransport {
                     .append(&name, value)
                     .map_err(|_| connect("invalid response header"))?;
             }
-            let body = http_body_util::Full::new(Bytes::from(served.body))
-                .map_err(|infallible| match infallible {})
-                .boxed_unsync();
+            let content = Bytes::from(served.body);
+            let body = match served.trickle {
+                Some(trickle) => trickle
+                    .body(content, self.clock.clone())
+                    .map_err(|infallible| match infallible {})
+                    .boxed_unsync(),
+                None => http_body_util::Full::new(content)
+                    .map_err(|infallible| match infallible {})
+                    .boxed_unsync(),
+            };
             Ok(WireResponse {
                 status: served.status,
                 headers: mapped,
