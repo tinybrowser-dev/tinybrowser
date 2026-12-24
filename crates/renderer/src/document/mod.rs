@@ -608,6 +608,11 @@ const SUBRESOURCE_ENTRY_MAX: usize = 2 * 1024 * 1024;
 // https://html.spec.whatwg.org/multipage/rendering.html#the-noscript-element — scripting is enabled, so the element is not rendered; the namespace guard keeps an SVG `noscript` visible.
 const NOSCRIPT_HIDDEN_CSS: &str = "@namespace html url(http://www.w3.org/1999/xhtml);\nhtml|noscript { display: none !important; }";
 
+enum HeldSubresource {
+    Blob(crate::protocol::BlobRecord),
+    Delivered(blitz_traits::net::Bytes),
+}
+
 // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
 #[derive(Default)]
 struct SubresourceBytes {
@@ -5114,25 +5119,6 @@ impl Document {
         }
     }
 
-    // https://w3c.github.io/FileAPI/#blob-url-entry — the entry's type is the response's Content-Type.
-    fn deliver_blob_object(&mut self, url: &Url, request: BlitzRequest) {
-        let record = self.world.borrow().object_url(url.as_str());
-        let Some(record) = record else {
-            self.fail_blitz_request(request);
-            return;
-        };
-        let headers = [("content-type".to_owned(), record.content_type)];
-        if !self.object_resource_is_image(request.node, &headers, &record.contents) {
-            self.fail_blitz_request(request);
-            return;
-        }
-        self.blitz_response_pending = true;
-        request.handler.bytes(
-            url.to_string(),
-            blitz_traits::net::Bytes::from(record.contents),
-        );
-    }
-
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element — only an image is represented; SVG is an XML type the spec loads in a child navigable, which `<object>` does not have, so it is represented as an image.
     fn object_resource_is_image(
         &self,
@@ -6229,17 +6215,41 @@ impl Document {
         url: &url::Url,
         crossorigin: Option<blitz_traits::net::CorsSetting>,
         destination: Option<net::csp::Destination>,
-    ) -> Option<blitz_traits::net::Bytes> {
+    ) -> Option<HeldSubresource> {
         // https://w3c.github.io/FileAPI/#blob-url-entry — a blob URL names bytes the document already holds, so it never reaches the network.
         if url.scheme() == "blob"
-            && let Some(bytes) = self.world.borrow().object_url_bytes(url.as_str())
+            && let Some(record) = self.world.borrow().object_url(url.as_str())
         {
-            return Some(blitz_traits::net::Bytes::from(bytes));
+            return Some(HeldSubresource::Blob(record));
         }
         if destination.is_some_and(net::csp::Destination::settles_as_image) {
             return None;
         }
-        self.subresource_bytes.get(&(url.clone(), crossorigin))
+        self.subresource_bytes
+            .get(&(url.clone(), crossorigin))
+            .map(HeldSubresource::Delivered)
+    }
+
+    fn deliver_held_subresource(&mut self, held: HeldSubresource, request: BlitzRequest) {
+        let bytes = match held {
+            HeldSubresource::Blob(record) => {
+                // https://w3c.github.io/FileAPI/#blob-url-entry — the entry's type is the response's Content-Type.
+                if request.destination == Some(net::csp::Destination::Object) {
+                    let headers = [("content-type".to_owned(), record.content_type)];
+                    if !self.object_resource_is_image(request.node, &headers, &record.contents) {
+                        self.fail_blitz_request(request);
+                        return;
+                    }
+                }
+                blitz_traits::net::Bytes::from(record.contents)
+            }
+            HeldSubresource::Delivered(bytes) => bytes,
+        };
+        self.blitz_response_pending = true;
+        request.handler.bytes(request.key.url.to_string(), bytes);
+        if request.destination == Some(net::csp::Destination::StyleSheet) {
+            self.stylesheet_delivered(request.key.url.as_str(), request.node);
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data — the fetch starts in a microtask, so a request that the same script replaced is never sent.
@@ -6291,16 +6301,7 @@ impl Document {
             {
                 self.start_link_sheet_request(link, fetch.id);
             }
-            if let Some(bytes) =
-                self.held_subresource(&incoming.url, incoming.crossorigin, destination)
-            {
-                self.blitz_response_pending = true;
-                handler.bytes(incoming.url.to_string(), bytes);
-                if destination == Some(net::csp::Destination::StyleSheet) {
-                    self.stylesheet_delivered(incoming.url.as_str(), element);
-                }
-                continue;
-            }
+            let held = self.held_subresource(&incoming.url, incoming.crossorigin, destination);
             let key = blitz_dom::ImageKey {
                 url: incoming.url.clone(),
                 crossorigin: incoming.crossorigin,
@@ -6324,7 +6325,13 @@ impl Document {
             }
             // https://w3c.github.io/webappsec-csp/#should-block-request
             if let Some(destination) = destination {
-                let violations = self.subresource_violations(&incoming.url, destination);
+                let mut violations = self.subresource_violations(&incoming.url, destination);
+                // https://w3c.github.io/webappsec-csp/#report-violation — bytes already delivered were reported when they were fetched; only a policy added since can block them.
+                if matches!(held, Some(HeldSubresource::Delivered(_))) {
+                    violations.retain(|violation| {
+                        violation.disposition == net::csp::Disposition::Enforce
+                    });
+                }
                 let target = element.or_else(|| self.document_node());
                 if !violations.is_empty()
                     && let Some(target) = target
@@ -6336,9 +6343,8 @@ impl Document {
                     continue;
                 }
             }
-            if destination == Some(net::csp::Destination::Object) && incoming.url.scheme() == "blob"
-            {
-                self.deliver_blob_object(&incoming.url, request);
+            if let Some(held) = held {
+                self.deliver_held_subresource(held, request);
                 continue;
             }
             let (referrer, referrer_policy) =
