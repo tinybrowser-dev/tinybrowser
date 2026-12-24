@@ -1,7 +1,8 @@
 use serde_json::json;
 
 use crate::fixture::{
-    PIXEL, Page, TestServer, evaluate, ok, open_page, poll_until, redirect, request_header, server,
+    Fixture, PIXEL, Page, TestServer, evaluate, ok, open_page, poll_until, redirect,
+    request_header, server,
 };
 
 // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
@@ -506,4 +507,194 @@ fn svg_backgrounds_tile_like_raster_backgrounds() {
         let differing = svg.iter().zip(&raster).filter(|(a, b)| a != b).count();
         assert_eq!(differing, 0, "case {row}");
     }
+}
+
+const OBJECT_PAGE: &str = r#"<!doctype html><body>
+<style>img { width: 50px; height: 50px }</style>
+<script>
+window.__events = {};
+window.record = event => (window.__events[event.target.id] ??= []).push(event.type);
+document.addEventListener('load', event => event.target.tagName === 'OBJECT' && record(event), true);
+document.addEventListener('error', event => event.target.tagName === 'OBJECT' && record(event), true);
+window.svg = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='100' height='80'/>";
+</script>
+<object id="svg" type="image/svg+xml" data="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='100' height='80'/>"><img></object>
+<object id="png" data="/pixel.png"><img></object>
+<object id="block" style="display: block" data="/pixel.png"><img></object>
+<object id="untyped" data="/unknown.png"><img></object>
+<object id="missing" data="/missing.png"><img></object>
+<object id="html" data="/page.html"><img></object>
+<object id="unsupported" type="text/html" data="/pixel.png?unsupported"><img></object>
+<object id="empty" data=""><img></object>
+<object id="outer" data="/missing.png"><object id="inner" data="/pixel.png?inner"><img></object></object>
+<object id="shown" data="/pixel.png"><object id="hidden" data="/pixel.png?hidden"><img></object></object>
+<object id="nested" data="/pixel.png"><div><p style="width: 40px">text</p></div></object>
+<video><object id="media" data="/pixel.png?media"></object></video>
+<script>
+const blob = URL.createObjectURL(new Blob([Uint8Array.from(atob(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+), c => c.charCodeAt(0))], { type: 'image/png' }));
+const fromBlob = document.createElement('object');
+fromBlob.id = 'blob';
+fromBlob.data = blob;
+document.body.append(fromBlob);
+window.shape = id => {
+  const object = document.getElementById(id);
+  const fallback = object.querySelector('img');
+  return [object.getBoundingClientRect().width, fallback ? fallback.getBoundingClientRect().width : null];
+};
+</script>
+"#;
+
+fn open_object_page(prefix: &str) -> (TestServer, Fixture, cdp::Client, String) {
+    let (listener, origin) = server();
+    let server = TestServer::serve_on(
+        listener,
+        vec![
+            ("/", ok("text/html", OBJECT_PAGE.as_bytes())),
+            ("/pixel.png", ok("image/png", PIXEL)),
+            ("/pixel.png?inner", ok("image/png", PIXEL)),
+            ("/pixel.png?hidden", ok("image/png", PIXEL)),
+            ("/unknown.png", ok("", PIXEL)),
+            ("/page.html", ok("text/html", b"<p>page")),
+        ],
+    );
+    let (fixture, client, session) = open_page(prefix, &format!("http://{origin}/"));
+    (server, fixture, client, session)
+}
+
+fn object_state(client: &mut cdp::Client, session: &str, id: &str) -> serde_json::Value {
+    evaluate(
+        client,
+        session,
+        &format!("[window.__events['{id}'] ?? [], ...shape('{id}')]"),
+    )
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element
+#[test]
+fn an_object_represents_its_image_and_otherwise_its_children() {
+    let (server, _fixture, mut client, session) = open_object_page("tinybrowser-object-image");
+    for (id, expected) in [
+        ("svg", json!([["load"], 100, 0])),
+        ("png", json!([["load"], 1, 0])),
+        ("block", json!([["load"], 1, 0])),
+        ("untyped", json!([["load"], 1, 0])),
+        ("missing", json!([["error"], 50, 50])),
+        ("html", json!([["error"], 50, 50])),
+        ("unsupported", json!([[], 50, 50])),
+        ("empty", json!([[], 50, 50])),
+        ("outer", json!([["error"], 1, 0])),
+        ("inner", json!([["load"], 1, 0])),
+        ("shown", json!([["load"], 1, 0])),
+        ("blob", json!([["load"], 1, null])),
+    ] {
+        assert_eq!(object_state(&mut client, &session, id), expected, "{id}");
+    }
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "[window.__events.media ?? [], window.__events.hidden?.includes('load') ?? false]"
+        ),
+        json!([[], false])
+    );
+    assert!(!server.requested("/pixel.png?unsupported"));
+    assert!(!server.requested("/pixel.png?media"));
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element
+#[test]
+fn an_object_determines_what_it_represents_again_when_its_data_changes() {
+    let (_server, _fixture, mut client, session) = open_object_page("tinybrowser-object-changes");
+    let paragraph = "document.querySelector('#nested p').getBoundingClientRect().width";
+    for (data, width) in [("/pixel.png", 0), ("/missing.png", 40), ("/pixel.png", 0)] {
+        evaluate(
+            &mut client,
+            &session,
+            &format!("document.getElementById('nested').data = '{data}'"),
+        );
+        poll_until(&format!("the paragraph with {data}"), || {
+            (evaluate(&mut client, &session, paragraph) == json!(width)).then_some(())
+        });
+    }
+
+    let mut change = |script: &str, id: &str, expected: serde_json::Value| {
+        evaluate(&mut client, &session, script);
+        let what = format!("{id} after {script}");
+        poll_until(&what, || {
+            (object_state(&mut client, &session, id) == expected).then_some(())
+        });
+    };
+    change(
+        "delete window.__events.svg; document.getElementById('svg').data = '/missing.png'",
+        "svg",
+        json!([["error"], 50, 50]),
+    );
+    change(
+        "delete window.__events.svg; document.getElementById('svg').data = window.svg",
+        "svg",
+        json!([["load"], 100, 0]),
+    );
+    change(
+        "delete window.__events.svg; document.getElementById('svg').removeAttribute('data')",
+        "svg",
+        json!([[], 50, 50]),
+    );
+    change(
+        "document.getElementById('empty').setAttribute('data', '/pixel.png')",
+        "empty",
+        json!([["load"], 1, 0]),
+    );
+    change(
+        "document.getElementById('shown').data = '/missing.png'",
+        "hidden",
+        json!([["load"], 1, 0]),
+    );
+    change(
+        "window.removed = document.getElementById('png'); removed.remove();
+         document.body.append(removed); delete window.__events.png",
+        "png",
+        json!([["load"], 1, 0]),
+    );
+}
+
+// https://w3c.github.io/webappsec-csp/#directive-object-src
+#[test]
+fn an_object_is_fetched_under_object_src() {
+    let page = r#"<!doctype html><body>
+<script>
+window.__violations = [];
+addEventListener('securitypolicyviolation', event => __violations.push(event.effectiveDirective));
+</script>
+<img id="img" src="/pixel.png">
+<object id="object" data="/pixel.png?object"><p style="width: 40px">fallback</p></object>
+"#;
+    let (listener, origin) = server();
+    let server = TestServer::serve_on(
+        listener,
+        vec![
+            (
+                "/",
+                ok("text/html", page.as_bytes())
+                    .header("content-security-policy", "object-src 'none'"),
+            ),
+            ("/pixel.png", ok("image/png", PIXEL)),
+        ],
+    );
+    let (_fixture, mut client, session) =
+        open_page("tinybrowser-object-csp", &format!("http://{origin}/"));
+    poll_until("the violation", || {
+        (evaluate(&mut client, &session, "__violations") == json!(["object-src"])).then_some(())
+    });
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "[document.getElementById('img').naturalWidth,
+              document.querySelector('p').getBoundingClientRect().width]"
+        ),
+        json!([1, 40])
+    );
+    assert!(!server.requested("/pixel.png?object"));
 }

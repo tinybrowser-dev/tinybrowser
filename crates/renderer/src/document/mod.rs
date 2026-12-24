@@ -430,6 +430,10 @@ fn subresource_request(
             crate::protocol::RequestPolicy::Font,
             Some(net::csp::Destination::Font),
         ),
+        RequestKind::Object => (
+            crate::protocol::RequestPolicy::Object,
+            Some(net::csp::Destination::Object),
+        ),
         RequestKind::Other => (
             crate::protocol::RequestPolicy::Fetch(net::CorsRequest {
                 mode: net::CorsMode::NoCors,
@@ -439,6 +443,33 @@ fn subresource_request(
             None,
         ),
     }
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element — the "determine the resource type" steps.
+fn object_resource_type(
+    headers: &[(String, String)],
+    type_attribute: Option<&net::mime::MimeType>,
+    body: &[u8],
+) -> Option<net::mime::MimeType> {
+    let octet_stream = |mime: &net::mime::MimeType| mime.essence() == "application/octet-stream";
+    let content_type = net::combined_header_in(headers, "content-type")
+        .and_then(|value| ::dom::sniff::extract_mime_type(&value));
+    if let Some(content_type) = content_type {
+        let binary = octet_stream(&content_type)
+            || (content_type.essence() == "text/plain"
+                && ::dom::sniff::sniff_mime(body, Some(&content_type), false, true)
+                    != "text/plain");
+        if !binary {
+            return Some(content_type);
+        }
+        return type_attribute
+            .filter(|mime| !octet_stream(mime) && mime.image() && !mime.xml())
+            .cloned();
+    }
+    let tentative = type_attribute.cloned().or_else(|| {
+        net::mime::parse_mime_type(&::dom::sniff::sniff_mime(body, None, false, false))
+    });
+    tentative.filter(|mime| !octet_stream(mime))
 }
 
 fn frame_host(new_frames: &Rc<RefCell<Vec<CreatedFrame>>>) -> crate::js::world::ChildFrameHost {
@@ -4535,6 +4566,7 @@ impl Document {
             Some(net::csp::Destination::Img) => "img",
             Some(net::csp::Destination::StyleSheet) => "link",
             Some(net::csp::Destination::Font) => "css",
+            Some(net::csp::Destination::Object) => "object",
             Some(
                 net::csp::Destination::Connect
                 | net::csp::Destination::Script
@@ -5053,13 +5085,20 @@ impl Document {
                     .insert(request.key.url.to_string(), policy);
             }
         }
+        let succeeded = succeeded
+            && (destination != Some(net::csp::Destination::Object)
+                || self.object_resource_is_image(
+                    request.node,
+                    &outcome.headers,
+                    body.unwrap_or_default(),
+                ));
         if !succeeded || self.link_sheet_request_superseded(&request) {
             self.fail_blitz_request(request);
             return;
         }
         self.blitz_response_pending = true;
         let shared = blitz_traits::net::Bytes::from(body.unwrap_or_default().to_vec());
-        if !destination.is_some_and(net::csp::Destination::is_image) {
+        if !destination.is_some_and(net::csp::Destination::settles_as_image) {
             self.subresource_bytes.insert(
                 (request.key.url.clone(), request.key.crossorigin),
                 shared.clone(),
@@ -5073,6 +5112,43 @@ impl Document {
         if destination == Some(net::csp::Destination::StyleSheet) {
             self.stylesheet_delivered(request.key.url.as_str(), request.node);
         }
+    }
+
+    // https://w3c.github.io/FileAPI/#blob-url-entry — the entry's type is the response's Content-Type.
+    fn deliver_blob_object(&mut self, url: &Url, request: BlitzRequest) {
+        let record = self.world.borrow().object_url(url.as_str());
+        let Some(record) = record else {
+            self.fail_blitz_request(request);
+            return;
+        };
+        let headers = [("content-type".to_owned(), record.content_type)];
+        if !self.object_resource_is_image(request.node, &headers, &record.contents) {
+            self.fail_blitz_request(request);
+            return;
+        }
+        self.blitz_response_pending = true;
+        request.handler.bytes(
+            url.to_string(),
+            blitz_traits::net::Bytes::from(record.contents),
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element — only an image is represented; SVG is an XML type the spec loads in a child navigable, which `<object>` does not have, so it is represented as an image.
+    fn object_resource_is_image(
+        &self,
+        element: Option<crate::dom::tree::NodeId>,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> bool {
+        let type_attribute = element.and_then(|element| {
+            let world = self.world.borrow();
+            let parsed = world.document(element)?;
+            crate::dom::tree::attr(&parsed.document.base, element.node, "type")
+                .and_then(net::mime::parse_mime_type)
+        });
+        object_resource_type(headers, type_attribute.as_ref(), body).is_some_and(|resource| {
+            resource.image() && (!resource.xml() || resource.essence() == "image/svg+xml")
+        })
     }
 
     pub(in crate::document) fn fail_dial(&mut self, fail: &FailedDial) {
@@ -6160,7 +6236,7 @@ impl Document {
         {
             return Some(blitz_traits::net::Bytes::from(bytes));
         }
-        if destination.is_some_and(net::csp::Destination::is_image) {
+        if destination.is_some_and(net::csp::Destination::settles_as_image) {
             return None;
         }
         self.subresource_bytes.get(&(url.clone(), crossorigin))
@@ -6260,6 +6336,11 @@ impl Document {
                     continue;
                 }
             }
+            if destination == Some(net::csp::Destination::Object) && incoming.url.scheme() == "blob"
+            {
+                self.deliver_blob_object(&incoming.url, request);
+                continue;
+            }
             let (referrer, referrer_policy) =
                 self.blitz_fetch_referrer(incoming.style_sheet.clone(), request.referrer_policy);
             let mut dial = QueuedDial::new(
@@ -6353,7 +6434,7 @@ impl Document {
         if destination == Some(net::csp::Destination::StyleSheet) {
             self.stylesheet_settled(key.url.as_str(), node);
         }
-        if superseded || destination.is_some_and(net::csp::Destination::is_image) {
+        if superseded || destination.is_some_and(net::csp::Destination::settles_as_image) {
             return;
         }
         if let Some(node) = node {

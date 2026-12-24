@@ -339,6 +339,7 @@ mod tests {
                 crossorigin: Some(net::cors::CrossOrigin::Anonymous),
             },
             RequestPolicy::Font,
+            RequestPolicy::Object,
             RequestPolicy::FrameLoad,
             RequestPolicy::CspReportTo,
             RequestPolicy::CspReportUri,

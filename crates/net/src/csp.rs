@@ -120,12 +120,13 @@ pub enum Destination {
     Font,
     Frame,
     Worker,
+    Object,
 }
 
 impl Destination {
     #[must_use]
-    pub fn is_image(self) -> bool {
-        self == Self::Img
+    pub fn settles_as_image(self) -> bool {
+        matches!(self, Self::Img | Self::Object)
     }
 }
 
@@ -141,6 +142,7 @@ enum Effective {
     FontSrc,
     FrameSrc,
     WorkerSrc,
+    ObjectSrc,
 }
 
 impl Effective {
@@ -155,6 +157,7 @@ impl Effective {
             Self::FontSrc => "font-src",
             Self::FrameSrc => "frame-src",
             Self::WorkerSrc => "worker-src",
+            Self::ObjectSrc => "object-src",
         }
     }
 
@@ -171,6 +174,7 @@ impl Effective {
             // https://w3c.github.io/webappsec-csp/#directive-fallback-list
             Self::FrameSrc => &["frame-src", "child-src", "default-src"],
             Self::WorkerSrc => &["worker-src", "child-src", "script-src", "default-src"],
+            Self::ObjectSrc => &["object-src", "default-src"],
         }
     }
 }
@@ -185,6 +189,7 @@ impl Destination {
             Self::Font => Effective::FontSrc,
             Self::Frame => Effective::FrameSrc,
             Self::Worker => Effective::WorkerSrc,
+            Self::Object => Effective::ObjectSrc,
         }
     }
 }
@@ -864,7 +869,8 @@ fn inline_check_blocks(effective: Effective, list: &[String], inline: &InlineScr
         | Effective::ImgSrc
         | Effective::FontSrc
         | Effective::FrameSrc
-        | Effective::WorkerSrc => false,
+        | Effective::WorkerSrc
+        | Effective::ObjectSrc => false,
     }
 }
 
