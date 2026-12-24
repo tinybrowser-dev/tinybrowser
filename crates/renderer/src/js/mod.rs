@@ -183,6 +183,7 @@ const ISOLATED_DEFERRED_INTERFACES: &[&str] = &[
     "FileReader",
     "FileList",
     "XMLHttpRequest",
+    "XMLHttpRequestEventTarget",
     "XMLHttpRequestUpload",
     "ProgressEvent",
     "WebSocket",

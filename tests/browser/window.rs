@@ -1697,3 +1697,59 @@ fn a_number_passed_for_a_handle_or_an_index_is_converted_by_web_idl() {
         ])
     );
 }
+
+// https://xhr.spec.whatwg.org/#xmlhttprequesteventtarget
+#[test]
+fn xml_http_request_event_target_is_the_parent_of_both_request_interfaces() {
+    let mut page = Page::open("tinybrowser-xhr-event-target", b"<!doctype html>");
+    let checks = r"(() => {
+      const proto = XMLHttpRequestEventTarget.prototype;
+      let illegal = [];
+      for (const make of [XMLHttpRequestEventTarget, XMLHttpRequestUpload]) {
+        try { new make(); } catch (error) { illegal.push(error.name); }
+      }
+      const request = new XMLHttpRequest();
+      const order = [];
+      request.addEventListener('load', () => order.push('first'));
+      request.onload = () => order.push('handler');
+      request.addEventListener('load', () => order.push('last'));
+      request.dispatchEvent(new Event('load'));
+      request.upload.onerror = () => false;
+      const cancelled = !request.upload.dispatchEvent(new Event('error', { cancelable: true }));
+      request.onabort = 5;
+      return [
+        Object.getPrototypeOf(XMLHttpRequest) === XMLHttpRequestEventTarget,
+        Object.getPrototypeOf(XMLHttpRequestUpload.prototype) === proto,
+        Object.getPrototypeOf(XMLHttpRequestEventTarget) === EventTarget,
+        illegal,
+        ['onload', 'onerror', 'onabort', 'onprogress', 'onloadstart', 'onloadend', 'ontimeout']
+          .every(name => Object.hasOwn(proto, name) && !Object.hasOwn(XMLHttpRequest.prototype, name)),
+        Object.hasOwn(XMLHttpRequest.prototype, 'onreadystatechange'),
+        order,
+        cancelled,
+        request.onabort,
+        String(request.upload),
+      ];
+    })()";
+    let expected = json!([
+        true,
+        true,
+        true,
+        ["TypeError", "TypeError"],
+        true,
+        true,
+        ["first", "handler", "last"],
+        true,
+        null,
+        "[object XMLHttpRequestUpload]"
+    ]);
+    assert_eq!(page.evaluate(checks), expected, "window");
+    let worker = format!(
+        "new Promise(resolve => {{
+          const source = `postMessage(eval(${{JSON.stringify({checks:?})}}))`;
+          const worker = new Worker(URL.createObjectURL(new Blob([source])));
+          worker.onmessage = event => resolve(event.data);
+        }})"
+    );
+    assert_eq!(page.evaluate(&worker), expected, "dedicated worker");
+}
