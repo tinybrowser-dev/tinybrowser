@@ -3834,6 +3834,7 @@ fn open_window(
             payload: &payload,
             referrer_policy: None,
             form: None,
+            replaces: None,
         },
     )?;
     Some(WindowOpenAnswer {

@@ -35,8 +35,8 @@ use crate::js::{
 };
 use crate::messaging::{Delivery, SharedHandle};
 use crate::protocol::{
-    BrowserEvent, BrowserServices, EntryId, ExecutionTarget, FrameId, Mount, NestedHistory,
-    RendererEvent, ResponseHead, TabError, UnloadCheck, Viewport,
+    BrowserEvent, BrowserServices, EntryId, ExecutionTarget, FrameId, MainNavigationHistory, Mount,
+    NestedHistory, RendererEvent, ResponseHead, TabError, UnloadCheck, Viewport,
 };
 use crate::storage::PendingStorageEvent;
 use crate::worker::{
@@ -1199,11 +1199,18 @@ impl Engine {
         };
         // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
         if frame == FrameId::MAIN {
+            let history = if navigation.kind == NavigationKind::Reload {
+                MainNavigationHistory::Reload
+            } else if replace {
+                MainNavigationHistory::Replace
+            } else {
+                MainNavigationHistory::Auto
+            };
             self.pending_events.push((
                 frame,
                 BrowserEvent::MainNavigationStarted {
                     url: url.to_string(),
-                    reload: navigation.kind == NavigationKind::Reload,
+                    history,
                 },
             ));
             return;
@@ -2275,7 +2282,7 @@ impl Engine {
             .ok_or(TabError::UnknownFrame {
                 frame: FrameId::MAIN.get(),
             })?;
-        document.navigate_fragment(&url);
+        document.navigate_fragment(&url, false);
         Ok(())
     }
 
@@ -2901,7 +2908,7 @@ impl Engine {
             )
             && let Some(document) = self.frames.get_mut(&child)
         {
-            document.navigate_fragment(&url);
+            document.navigate_fragment(&url, navigation.replace);
             return NavOutcome::Fragment;
         }
         self.runtime.shared.lock().history.cancel_commit(child);
@@ -3673,7 +3680,8 @@ impl Engine {
         }
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload — a reload adds no entry.
-        let replace = navigation.kind == NavigationKind::Reload
+        let replace = navigation.replace
+            || navigation.kind == NavigationKind::Reload
             || self
                 .frames
                 .get(&frame)

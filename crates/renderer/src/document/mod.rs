@@ -1788,7 +1788,7 @@ impl Document {
     }
 
     pub(crate) fn leave_initial_blank(&mut self) {
-        self.world.borrow().doc_mut().lifecycle = DocumentLifecycle::Later;
+        self.world.borrow().doc_mut().lifecycle = DocumentLifecycle::CompletelyLoaded;
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
@@ -1872,8 +1872,8 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
-    pub(crate) fn navigate_fragment(&mut self, url: &Url) {
-        let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(url, false);
+    pub(crate) fn navigate_fragment(&mut self, url: &Url, replace: bool) {
+        let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(url, replace);
         self.finish_fragment_navigation(&old_url, url, handling);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
         self.fire_js(|js| {
@@ -3116,6 +3116,8 @@ impl Document {
         self.parser_end_waiting = false;
         self.stream_guard = None;
         self.loading_stopped = true;
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — Chromium counts a stopped document as loaded.
+        self.world.borrow().doc_mut().finish_loading();
         // https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness — Chromium completes the document and skips the load event when loading is stopped.
         self.set_ready_state(ReadyState::Complete);
         self.record_event(RendererEvent::Browser(BrowserEvent::LoadStopped));
@@ -6120,6 +6122,8 @@ impl Document {
             url: self.url.to_string(),
         }));
         self.fire_js(crate::js::JsRealm::fire_load);
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading
+        self.world.borrow().doc_mut().finish_loading();
         // https://w3c.github.io/navigation-timing/#marking-navigation-timing
         if self.js.get().is_some() {
             self.fire_js(crate::js::JsRealm::fire_navigation_timing_entry);

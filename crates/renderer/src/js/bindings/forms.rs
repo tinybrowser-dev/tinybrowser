@@ -690,6 +690,13 @@ pub(super) fn form_navigate<'js>(
         content_type,
     };
     let referrer_policy = noreferrer.then_some(net::ReferrerPolicy::NoReferrer);
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm
+    let replaces = {
+        let owner = owner.borrow();
+        (owner.doc().lifecycle == crate::js::world::DocumentLifecycle::Loading)
+            .then(|| owner.frame())
+            .flatten()
+    };
     let _ = crate::js::world::World::open_navigable(
         &world_rc,
         crate::js::world::NavigationIntent {
@@ -699,6 +706,7 @@ pub(super) fn form_navigate<'js>(
             payload: &payload,
             referrer_policy,
             form: Some(node),
+            replaces,
         },
     );
     Ok(())

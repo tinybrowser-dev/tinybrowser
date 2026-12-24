@@ -504,8 +504,7 @@ pub enum BrowserEvent {
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
     MainNavigationStarted {
         url: String,
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
-        reload: bool,
+        history: MainNavigationHistory,
     },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#session-history-entry
     FrameAdded {
@@ -1236,6 +1235,15 @@ impl ResponseHead {
     pub fn has_csp(&self) -> bool {
         !self.source.policy().csp.is_empty() || !self.source.policy().sandbox.is_empty()
     }
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MainNavigationHistory {
+    Auto,
+    Replace,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
+    Reload,
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable

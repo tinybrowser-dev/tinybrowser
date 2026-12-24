@@ -409,6 +409,29 @@ fn open_history_pages() -> (TestServer, cdp::Client, String, crate::fixture::Fix
         vec![
             ("/", ok("text/html", b"<!doctype html><body>")),
             (
+                "/submit",
+                ok(
+                    "text/html",
+                    b"<!doctype html><body onload='document.forms[0].submit()'>\
+                      <form method=post action=/done></form>",
+                ),
+            ),
+            (
+                "/assign",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script>onload = () => location.assign('/done');</script>",
+                ),
+            ),
+            (
+                "/replace",
+                ok(
+                    "text/html",
+                    b"<!doctype html><body><script>\
+                      onload = () => setTimeout(() => location.replace('/done'));</script>",
+                ),
+            ),
+            (
                 "/done",
                 ok(
                     "text/html",
@@ -426,6 +449,71 @@ fn open_history_pages() -> (TestServer, cdp::Client, String, crate::fixture::Fix
     let (fixture, client, session) =
         open_page("tinybrowser-history-handling", &format!("{origin}/"));
     (server, client, session, fixture)
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+#[test]
+fn a_history_update_on_the_initial_about_blank_replaces_its_entry() {
+    let (_server, mut client, session, _fixture) = open_history_pages();
+    let lengths = evaluate(
+        &mut client,
+        &session,
+        "(() => {\
+             const frame = document.body.appendChild(document.createElement('iframe'));\
+             const inner = frame.contentWindow;\
+             const seen = [history.length];\
+             inner.history.pushState(1, '', 'about:blank#pushed');\
+             seen.push(history.length);\
+             inner.location.hash = 'fragment';\
+             seen.push(history.length);\
+             inner.history.pushState(2, '', 'about:blank#again');\
+             seen.push(history.length);\
+             return seen.join();\
+         })()",
+    );
+    assert_eq!(lengths, "1,1,1,1");
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 1);
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#location-object-navigate
+#[test]
+fn a_navigation_before_the_load_event_ends_replaces_its_entry() {
+    let (_server, mut client, session, _fixture) = open_history_pages();
+    let arrived = "location.pathname === '/done' && window.__marker === 'done'";
+    for (page, length) in [("/submit", 2), ("/assign", 3)] {
+        evaluate(&mut client, &session, &format!("location.href = '{page}'"));
+        wait_for_value(&mut client, &session, arrived, &serde_json::json!(true));
+        assert_eq!(evaluate(&mut client, &session, "history.length"), length);
+    }
+
+    evaluate(&mut client, &session, "location.href = '/'");
+    wait_for_value(
+        &mut client,
+        &session,
+        "location.pathname === '/' && document.readyState === 'complete'",
+        &serde_json::json!(true),
+    );
+    evaluate(
+        &mut client,
+        &session,
+        "window.frame = document.body.appendChild(document.createElement('iframe'));\
+         frame.src = '/done';",
+    );
+    let marker = "frame.contentWindow.__marker === 'done' && \
+                  frame.contentWindow.location.pathname === '/done'";
+    wait_for_value(&mut client, &session, marker, &serde_json::json!(true));
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 4);
+    for (page, length) in [("/submit", 5), ("/assign", 6), ("/replace", 7)] {
+        evaluate(
+            &mut client,
+            &session,
+            &format!("delete frame.contentWindow.__marker; frame.src = '{page}'"),
+        );
+        wait_for_value(&mut client, &session, marker, &serde_json::json!(true));
+        assert_eq!(evaluate(&mut client, &session, "history.length"), length);
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps
@@ -465,29 +553,4 @@ fn a_nested_history_outlives_its_document_but_not_its_iframe_element() {
         "history.length",
         &serde_json::json!(1),
     );
-}
-
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
-#[test]
-fn a_history_update_on_the_initial_about_blank_replaces_its_entry() {
-    let (_server, mut client, session, _fixture) = open_history_pages();
-    let lengths = evaluate(
-        &mut client,
-        &session,
-        "(() => {\
-             const frame = document.body.appendChild(document.createElement('iframe'));\
-             const inner = frame.contentWindow;\
-             const seen = [history.length];\
-             inner.history.pushState(1, '', 'about:blank#pushed');\
-             seen.push(history.length);\
-             inner.location.hash = 'fragment';\
-             seen.push(history.length);\
-             inner.history.pushState(2, '', 'about:blank#again');\
-             seen.push(history.length);\
-             return seen.join();\
-         })()",
-    );
-    assert_eq!(lengths, "1,1,1,1");
-    assert_eq!(evaluate(&mut client, &session, "history.length"), 1);
 }

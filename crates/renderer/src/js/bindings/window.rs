@@ -252,6 +252,7 @@ fn navigate_location_from(
         source,
         user_activated,
         NavigationKind::Navigate,
+        false,
     );
     if !same_engine {
         owner.borrow().runtime.wake.notify_one();
@@ -266,7 +267,9 @@ fn navigate_location(
     source: Option<FrameId>,
     user_activated: bool,
     kind: NavigationKind,
+    replace: bool,
 ) {
+    let replace = replace || location_must_replace(owner, user_activated);
     let mut navigation = crate::js::world::FrameNavigation::get(
         crate::js::world::NavigationTarget::Target(crate::protocol::TargetName::Current),
         spec,
@@ -276,7 +279,14 @@ fn navigate_location(
     if let Some(source) = source {
         navigation = navigation.with_source(source);
     }
+    navigation.replace = replace;
     owner.borrow_mut().queue_frame_navigation(navigation);
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#location-object-navigate
+fn location_must_replace(owner: &Rc<RefCell<World>>, user_activated: bool) -> bool {
+    !user_activated
+        && owner.borrow().doc().lifecycle == crate::js::world::DocumentLifecycle::Loading
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
@@ -360,7 +370,9 @@ fn navigate_to_fragment(
     if owner.borrow().is_unloading() {
         return;
     }
-    let (old_url, handling) = owner.borrow_mut().apply_fragment_url(url, force_replace);
+    let user_activated = caller.borrow().user_activation_active();
+    let replace = force_replace || location_must_replace(owner, user_activated);
+    let (old_url, handling) = owner.borrow_mut().apply_fragment_url(url, replace);
     owner.borrow_mut().outbox.borrow_mut().push_back(
         crate::js::world::RealmRequest::FragmentNavigation {
             old_url,
@@ -560,6 +572,7 @@ fn navigate_scripted_location<'js>(
             source,
             user_activated,
             NavigationKind::Navigate,
+            replace,
         );
     }
     Ok(())
@@ -580,6 +593,7 @@ fn navigate_scripted_reload(ctx: &Ctx<'_>, owner: &Rc<RefCell<World>>) -> Result
         source,
         user_activated,
         NavigationKind::Reload,
+        true,
     );
     Ok(())
 }
