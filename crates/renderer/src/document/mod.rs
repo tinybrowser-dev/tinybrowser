@@ -1897,17 +1897,22 @@ impl Document {
             handling,
             kind: crate::protocol::HistoryUpdateKind::Fragment,
         }));
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
-        if old_url.fragment() != url.fragment() {
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
-            self.tasks.push(
-                crate::task_queue::TaskSource::DomManipulation,
-                Task::FragmentHashChange {
-                    old_url: old_url.to_string(),
-                    url: url.to_string(),
-                },
-            );
+        self.queue_hash_change(old_url, url);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+    fn queue_hash_change(&mut self, old_url: &Url, url: &Url) {
+        if old_url.fragment() == url.fragment() {
+            return;
         }
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
+        self.tasks.push(
+            crate::task_queue::TaskSource::DomManipulation,
+            Task::FragmentHashChange {
+                old_url: old_url.to_string(),
+                url: url.to_string(),
+            },
+        );
     }
 
     // https://drafts.csswg.org/selectors-4/#the-target-pseudo
@@ -1972,14 +1977,17 @@ impl Document {
             .get()
             .map(|js| js.restore_history(state))
             .transpose();
-        match restored_state {
-            Ok(Some(state)) => self.fire_js(|js| js.fire_popstate(&state)),
-            Ok(None) => {}
+        let restored_state = match restored_state {
+            Ok(state) => state,
             Err(error) => {
                 self.apply_document_url_same_origin(previous_url.as_str());
                 self.set_history_state(previous_state);
                 return Err(TabError::from(error));
             }
+        };
+        self.queue_hash_change(&previous_url, &url);
+        if let Some(state) = restored_state {
+            self.fire_js(|js| js.fire_popstate(&state));
         }
         Ok(())
     }
