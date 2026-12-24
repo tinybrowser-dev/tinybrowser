@@ -34,7 +34,7 @@ import {
       restingPointers.delete(type);
       pointerStates.set(id, {
         x: 0, y: 0, buttons: 0, pressed: [], target, path, pointerType: type, pointerId,
-        isPrimary, clicks: 0, lastDown: null, clickOrigin: null, selecting: null,
+        isPrimary, clicks: 0, lastDown: null, pressOrigins: [], selecting: null,
         captured: null,
       });
     }
@@ -346,16 +346,16 @@ import {
       const node = state.captured ?? hit;
       pointAt(state, node, extra);
       // https://w3c.github.io/pointerevents/#implicit-pointer-capture
-      if (!hovers(state) && node) host.__tbSetPendingCapture(document, state.pointerId, node);
-      if (button === 0) {
-        state.clickOrigin = node;
-        state.selecting = null;
-      }
+      // https://w3c.github.io/pointerevents/#chorded-button-interactions
+      const chorded = state.buttons !== buttonBit(button);
+      if (!hovers(state) && !chorded && node) host.__tbSetPendingCapture(document, state.pointerId, node);
+      state.pressOrigins[button] = node;
+      if (button === 0) state.selecting = null;
       setActive(node);
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
-      if (!fire(node, new __tbPointerEventConstructor('pointerdown', pointerInit(state, state.x, state.y, extra)))) {
-        preventMouseEvents.add(state.pointerType);
-      }
+      const delivered = fire(node, new __tbPointerEventConstructor(chorded ? 'pointermove' : 'pointerdown',
+        pointerInit(state, state.x, state.y, extra)));
+      if (!delivered && !chorded) preventMouseEvents.add(state.pointerType);
       if (!preventMouseEvents.has(state.pointerType)) {
         const accepted = fire(node, new __tbMouseEventConstructor('mousedown', mouseInit(state.x, state.y, state.buttons, extra)));
         // https://w3c.github.io/uievents/#event-type-mousedown
@@ -389,7 +389,9 @@ import {
       const captured = state.captured;
       const node = captured ?? hit;
       pointAt(state, node, extra);
-      fire(node, new __tbPointerEventConstructor('pointerup', pointerInit(state, state.x, state.y, extra)));
+      // https://w3c.github.io/pointerevents/#chorded-button-interactions
+      fire(node, new __tbPointerEventConstructor(state.buttons ? 'pointermove' : 'pointerup',
+        pointerInit(state, state.x, state.y, extra)));
       if (!hovers(state) && !state.buttons) {
         releaseCapture(state, extra);
         pointAt(state, null, extra);
@@ -398,19 +400,18 @@ import {
       if (!preventMouseEvents.has(state.pointerType)) {
         fire(hovers(state) ? node : hit, new __tbMouseEventConstructor('mouseup', mouseInit(state.x, state.y, state.buttons, extra)));
       }
-      preventMouseEvents.delete(state.pointerType);
+      if (!state.buttons) preventMouseEvents.delete(state.pointerType);
       // https://w3c.github.io/pointerevents/#implicit-release-of-pointer-capture — Chromium releases a mouse after its mouseup
       if (!state.buttons) releaseCapture(state, extra);
-      if (button === 0) {
-        // https://w3c.github.io/pointerevents/#the-click-auxclick-and-contextmenu-events
-        const clicked = captured !== null && state.clickOrigin !== null
-          ? captured : clickTarget(state.clickOrigin, node);
-        state.clickOrigin = null;
-        // https://html.spec.whatwg.org/multipage/interaction.html#activation-behavior
-        fire(clicked, new __tbPointerEventConstructor('click', pointerInit(state, state.x, state.y, extra)));
-        if (detail === 2) {
-          fire(clicked, new __tbMouseEventConstructor('dblclick', mouseInit(state.x, state.y, 0, extra)));
-        }
+      // https://w3c.github.io/pointerevents/#the-click-auxclick-and-contextmenu-events
+      const origin = state.pressOrigins[button] ?? null;
+      state.pressOrigins[button] = null;
+      const clicked = captured !== null && origin !== null ? captured : clickTarget(origin, node);
+      // https://html.spec.whatwg.org/multipage/interaction.html#activation-behavior
+      fire(clicked, new __tbPointerEventConstructor(button === 0 ? 'click' : 'auxclick',
+        pointerInit(state, state.x, state.y, extra)));
+      if (button === 0 && detail === 2) {
+        fire(clicked, new __tbMouseEventConstructor('dblclick', mouseInit(state.x, state.y, 0, extra)));
       }
       if (captured !== null && !state.buttons && hovers(state) && isConnected(hit)) pointAt(state, hit, extra);
       deactivate(state);
@@ -424,7 +425,7 @@ import {
       preventMouseEvents.delete(state.pointerType);
       state.buttons = 0;
       state.pressed.length = 0;
-      state.clickOrigin = null;
+      state.pressOrigins.length = 0;
       state.selecting = null;
       clearActive();
       activate(state);

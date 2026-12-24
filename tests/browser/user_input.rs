@@ -742,3 +742,32 @@ fn a_captured_pointer_sends_its_events_to_the_capture_target() {
     page.mouse_at("mouseReleased", &shadowed, 1);
     assert_eq!(page.evaluate("log.includes('lost:inner')"), json!(true));
 }
+
+// https://w3c.github.io/pointerevents/#chorded-button-interactions
+#[test]
+fn a_second_button_moves_the_pointer_and_its_release_is_an_auxclick() {
+    let mut page = Page::open(
+        "tinybrowser-chorded-buttons",
+        b"<!doctype html><div id=box style='width:100px;height:100px'></div>\
+          <script>\
+          globalThis.log = [];\
+          for (const type of ['pointerdown', 'pointermove', 'pointerup', 'click', 'auxclick'])\
+            box.addEventListener(type, event => log.push(type + ':' + event.button));\
+          </script>",
+    );
+    for (kind, button) in [
+        ("mousePressed", "left"),
+        ("mousePressed", "right"),
+        ("mouseReleased", "right"),
+        ("mouseReleased", "left"),
+    ] {
+        page.input(
+            "Input.dispatchMouseEvent",
+            &json!({"type": kind, "x": 50, "y": 50, "button": button, "clickCount": 1}),
+        );
+    }
+    assert_eq!(
+        page.evaluate("log.filter(entry => entry !== 'pointermove:-1').join(' ')"),
+        json!("pointerdown:0 pointermove:2 pointermove:2 auxclick:2 pointerup:0 click:0")
+    );
+}
