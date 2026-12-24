@@ -91,8 +91,9 @@ impl Engine {
             timeout,
         };
         for event in events {
-            self.route_input(&chain, event, deadline)?;
+            let routed = self.route_input(&chain, event, deadline);
             self.reconcile_frames();
+            routed?;
         }
         Ok(())
     }
