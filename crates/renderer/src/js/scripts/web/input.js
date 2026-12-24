@@ -17,8 +17,6 @@ import {
   const uploadPaths = host.slots('input upload paths');
   const pointerStates = new __tbPrivateMap();
   const pointerIds = [];
-  const pressedKeys = [];
-  const pressedKeySources = new __tbPrivateMap();
   const primaryPointers = new __tbPrivateMap();
   const restingPointers = new __tbPrivateMap();
   const preventMouseEvents = new __tbPrivateSet();
@@ -49,17 +47,13 @@ import {
     }
     return found || document.documentElement || document.body;
   };
-  let shiftDown = false;
-  let ctrlDown = false;
-  let altDown = false;
-  let metaDown = false;
   const modifierInit = mask => {
-    const m = mask || 0;
+    const m = (mask || 0) | host.__tbHeldModifiers();
     return {
-      altKey: altDown || !!(m & 1),
-      ctrlKey: ctrlDown || !!(m & 2),
-      metaKey: metaDown || !!(m & 4),
-      shiftKey: shiftDown || !!(m & 8),
+      altKey: !!(m & 1),
+      ctrlKey: !!(m & 2),
+      metaKey: !!(m & 4),
+      shiftKey: !!(m & 8),
     };
   };
   const mouseInit = (x, y, buttons, extra) => Object.assign({
@@ -110,6 +104,9 @@ import {
     }
     return [round(tx * 180 / PI), round(ty * 180 / PI)];
   };
+  // https://drafts.csswg.org/cssom-view/#dom-mouseevent-screenx — a frame's client coordinates are its own, its screen coordinates the top-level ones
+  const screenPoint = item =>
+    item.screenX === undefined ? null : { screenX: item.screenX, screenY: item.screenY };
   // https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerdown-action
   const pointerProps = (state, item) => {
     const altitude = item.altitudeAngle === undefined ? PI / 2 : item.altitudeAngle;
@@ -122,6 +119,7 @@ import {
       tangentialPressure: item.tangentialPressure || 0,
       twist: item.twist || 0,
       tiltX: tilt[0], tiltY: tilt[1], altitudeAngle: altitude, azimuthAngle: azimuth,
+      ...screenPoint(item),
     };
   };
   // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
@@ -284,7 +282,18 @@ import {
   const isRange = node => !!node && node.tagName === 'INPUT' && node.type === 'range'
     && !node.matches(':disabled');
   const pointerItem = (state, item) => {
-    if (item.type === 'pointerMove') {
+    if (item.type === 'pointerPosition') {
+      state.x = item.x;
+      state.y = item.y;
+    } else if (item.type === 'pointerOver') {
+      // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover — the pointer is in this frame's child, so this document only sees it enter the container
+      state.x = item.x;
+      state.y = item.y;
+      if (hovers(state)) pointAt(state, targetAt(state, item.x, item.y), screenPoint(item));
+    } else if (item.type === 'pointerLeave') {
+      host.__tbSetHover(document, -1, -1);
+      pointAt(state, null, screenPoint(item));
+    } else if (item.type === 'pointerMove') {
       // https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin — the tick prelude resolves the origin into viewport coordinates
       const x = item.x || 0;
       const y = item.y || 0;
@@ -498,7 +507,7 @@ import {
     if (!element) return null;
     const editable = element.tagName === 'TEXTAREA'
       || (element.tagName === 'INPUT' && EDITABLE_TYPES.has(element.type));
-    if (!editable || element.disabled || element.readOnly) return null;
+    if (!editable || element.matches(':disabled') || element.readOnly) return null;
     return element;
   };
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#default-button
@@ -515,7 +524,7 @@ import {
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
   const implicitSubmission = (doc = document) => {
     const element = focusedElement(activeDocument(doc));
-    if (!element || element.disabled) return;
+    if (!element || element.matches(':disabled')) return;
     const submits = element.tagName === 'SELECT' || (element.tagName === 'INPUT'
       && (EDITABLE_TYPES.has(element.type) || TOGGLE_TYPES.has(element.type)));
     if (!submits) return;
@@ -859,7 +868,7 @@ import {
     if (!current || current.localName !== 'input' || current.type !== 'radio') return false;
     if (current.name === '') return true;
     const radios = Array.from(current.getRootNode().querySelectorAll('input[type=radio]')).filter(radio =>
-      radio.name === current.name && radio.form === current.form && !radio.disabled);
+      radio.name === current.name && radio.form === current.form && !radio.matches(':disabled'));
     const index = radios.indexOf(current);
     if (index < 0) return true;
     const next = radios[(index + direction + radios.length) % radios.length];
@@ -1052,7 +1061,7 @@ import {
       : focusedElement(activeDocument(doc));
     const node = keyTarget();
     const mods = modifierInit(item.modifiers || 0);
-    const resolveKey = () => (shiftDown && info.key.length === 1 && info.key >= 'a' && info.key <= 'z')
+    const resolveKey = () => (modifierInit().shiftKey && info.key.length === 1 && info.key >= 'a' && info.key <= 'z')
       ? info.key.toUpperCase()
       : info.key;
     const keyEvent = type => {
@@ -1064,6 +1073,7 @@ import {
       return new __tbKeyboardEventConstructor(type, Object.assign({
         bubbles: true,
         cancelable: true,
+        composed: true,
         key: resolvedKey,
         code: info.code,
         location: info.location,
@@ -1073,14 +1083,7 @@ import {
       }, modifierInit(item.modifiers || 0)));
     };
     if (down) {
-      if (!pressedKeys.includes(value)) {
-        pressedKeys.push(value);
-        pressedKeySources.set(value, source);
-      }
-      if (value === '\uE008' || value === '\uE050') shiftDown = true;
-      else if (value === '\uE009' || value === '\uE051') ctrlDown = true;
-      else if (value === '\uE00A' || value === '\uE052') altDown = true;
-      else if (value === '\uE03D' || value === '\uE053') metaDown = true;
+      host.__tbKeyDown(value, source);
       if (!fire(node, keyEvent('keydown'))) return;
       const activation = keyActivation(node);
       if (activation === 'link' && info.key === 'Enter') {
@@ -1093,7 +1096,7 @@ import {
         host.__tbArmKeyPress(node);
       } else if (value === '\uE004') {
         clearActive();
-        host.__tbFocusNext(shiftDown);
+        host.__tbFocusNext(mods.shiftKey);
         return;
       } else if (node && node.tagName === 'SELECT' && selectKeyDown(node, info.key, mods)) {
         return;
@@ -1164,14 +1167,7 @@ import {
       }
     } else {
       // https://w3c.github.io/webdriver/#dfn-dispatch-a-keyup-action
-      const keyIdx = pressedKeys.indexOf(value);
-      if (keyIdx === -1) return;
-      pressedKeys.splice(keyIdx, 1);
-      pressedKeySources.delete(value);
-      if (value === '\uE008' || value === '\uE050') shiftDown = false;
-      else if (value === '\uE009' || value === '\uE051') ctrlDown = false;
-      else if (value === '\uE00A' || value === '\uE052') altDown = false;
-      else if (value === '\uE03D' || value === '\uE053') metaDown = false;
+      if (!host.__tbKeyUp(value)) return;
       const accepted = fire(node, keyEvent('keyup'));
       if (info.key === ' ' && host.__tbTakeKeyPress(node)) {
         clearActive();
@@ -1181,18 +1177,8 @@ import {
       }
     }
   };
-  const wheelItem = item => {
-    const x = item.x || 0;
-    const y = item.y || 0;
-    const dx = item.deltaX || 0;
-    const dy = item.deltaY || 0;
-    const node = at(x, y);
-    if (!node) return;
-    // https://w3c.github.io/uievents/#events-wheel
-    const accepted = fire(node, new __tbWheelEventConstructor('wheel', mouseInit(x, y, 0, {
-      deltaX: dx, deltaY: dy,
-    })));
-    if (!accepted) return;
+  // https://drafts.csswg.org/cssom-view/#scrolling-events — answers whether no box of this frame could take the scroll
+  const scrollFrom = (node, dx, dy) => {
     for (let current = node; current && current.nodeType === 1; current = current.parentElement) {
       if (current === document.documentElement || current === document.body) break;
       const canScrollY = dy !== 0 && current.scrollHeight > current.clientHeight;
@@ -1201,10 +1187,26 @@ import {
         const beforeX = current.scrollLeft;
         const beforeY = current.scrollTop;
         current.scrollBy(dx, dy);
-        if (current.scrollLeft !== beforeX || current.scrollTop !== beforeY) return;
+        if (current.scrollLeft !== beforeX || current.scrollTop !== beforeY) return false;
       }
     }
-    if (typeof globalThis.scrollBy === 'function') globalThis.scrollBy(dx, dy);
+    const beforeX = globalThis.scrollX;
+    const beforeY = globalThis.scrollY;
+    globalThis.scrollBy(dx, dy);
+    return globalThis.scrollX === beforeX && globalThis.scrollY === beforeY;
+  };
+  const wheelItem = item => {
+    const x = item.x || 0;
+    const y = item.y || 0;
+    const dx = item.deltaX || 0;
+    const dy = item.deltaY || 0;
+    const node = at(x, y);
+    if (!node) return false;
+    // https://w3c.github.io/uievents/#events-wheel
+    const accepted = fire(node, new __tbWheelEventConstructor('wheel', mouseInit(x, y, 0, {
+      deltaX: dx, deltaY: dy, ...screenPoint(item),
+    })));
+    return accepted && scrollFrom(node, dx, dy);
   };
   // https://w3c.github.io/webdriver/#element-click
   host.__tbWebDriverElementClick = function(element) {
@@ -1306,7 +1308,7 @@ import {
     if (sameSelection) {
       fire(element, new __tbEventConstructor('cancel', { bubbles: true }));
     } else {
-      fire(element, new __tbEventConstructor('input', { bubbles: true }));
+      fire(element, new __tbEventConstructor('input', { bubbles: true, composed: true }));
       fire(element, new __tbEventConstructor('change', { bubbles: true }));
     }
     return 'ok';
@@ -1347,12 +1349,12 @@ import {
         try { element.focus(); } catch (error) {}
         if (!holdsFocus()) return 'not_interactable';
         const editable = (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA')
-          ? !element.readOnly && !element.disabled
+          ? !element.readOnly && !element.matches(':disabled')
           : element.isContentEditable;
         if (editable) {
           if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') {
             try { element.setSelectionRange(element.value.length, element.value.length); } catch (error) {}
-          } else if (!selectionInside()) {
+          } else {
             placeContentEditableCaret(element, false);
           }
         }
@@ -1382,10 +1384,11 @@ import {
       else throw new TypeError('unknown key action type: ' + item.type);
     } else if (source.type === 'wheel') {
       if (item.type !== 'scroll') throw new TypeError('unknown wheel action type: ' + item.type);
-      wheelItem(item);
+      return wheelItem(item);
     } else if (source.type !== 'none') {
       throw new TypeError('unknown action source type: ' + source.type);
     }
+    return false;
   };
   const resetInputState = () => {
     // https://w3c.github.io/webdriver/#release-actions — only the input state is reset; the pointer still rests on its target and leaves it on the next move
@@ -1395,14 +1398,9 @@ import {
     }
     pointerStates.clear();
     pointerIds.length = 0;
-    pressedKeys.length = 0;
-    pressedKeySources.clear();
+    host.__tbForgetKeys();
     primaryPointers.clear();
     preventMouseEvents.clear();
-    shiftDown = false;
-    ctrlDown = false;
-    altDown = false;
-    metaDown = false;
     clearActive();
   };
   const clearClickChain = () => {
@@ -1415,8 +1413,8 @@ import {
     }
   };
   const releaseAll = () => {
-    for (const value of pressedKeys.toReversed()) {
-      keyItem({ type: 'keyUp', value }, false, null, pressedKeySources.get(value));
+    for (const [value, source] of host.__tbPressedKeys().toReversed()) {
+      keyItem({ type: 'keyUp', value }, false, null, source);
     }
     for (const id of pointerIds.slice()) {
       const state = pointerStates.get(id);
@@ -1431,11 +1429,11 @@ import {
     const state = pointerStates.get(id);
     return state ? [state.x, state.y] : [0, 0];
   };
-  host.__tbWebDriverDispatchInput = entries => {
-    for (const entry of entries) {
-      if (entry.kind === 'clearClickChain') clearClickChain();
-      else if (entry.kind === 'releaseAll') releaseAll();
-      else dispatchAction(entry.source, entry.item);
-    }
+  host.__tbWebDriverDispatchInput = entry => {
+    if (entry.kind === 'clearClickChain') clearClickChain();
+    else if (entry.kind === 'releaseAll') releaseAll();
+    else if (entry.kind === 'scrollFrom') return scrollFrom(entry.node, entry.deltaX, entry.deltaY);
+    else return dispatchAction(entry.source, entry.item);
+    return false;
   };
 }

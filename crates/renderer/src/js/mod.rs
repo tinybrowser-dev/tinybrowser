@@ -59,6 +59,7 @@ pub(crate) use runtime::{FrameRuntime, SharedRuntime};
 pub(crate) use world::{FrameNavigation, NavigationTarget, RealmRegistry};
 
 use crate::body_streams::BodyEvent;
+use crate::engine::input::FrameInput;
 use crate::protocol::TimeZone;
 use crate::scheduler::SchedulerTaskId;
 use crate::time_zone::{self, TimeZoneCell};
@@ -1708,19 +1709,13 @@ impl JsRealm {
     // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
     pub(crate) fn dispatch_input(
         &self,
-        events: &[crate::InputEvent],
+        input: &FrameInput,
         deadline: Option<Instant>,
-    ) -> Result<(), JsError> {
+    ) -> Result<bool, JsError> {
         self.with_budget(deadline, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let dispatch: Function = bridge::object(&ctx)?.get("__tbWebDriverDispatchInput")?;
-                let entries = rquickjs::Array::new(ctx.clone())?;
-                for (index, event) in events.iter().enumerate() {
-                    let entry = build_input_entry(&ctx, event)?;
-                    entries.set(index, entry)?;
-                }
-                let _: Value = dispatch.call((entries,))?;
-                Ok(())
+                Ok(dispatch.call((build_frame_entry(&ctx, input)?,))?)
             })
         })
     }
@@ -5180,6 +5175,84 @@ fn pointer_source<'js>(
         source.set("parameters", params)?;
     }
     Ok(source)
+}
+
+fn build_frame_entry<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    input: &FrameInput,
+) -> rquickjs::Result<rquickjs::Object<'js>> {
+    match input {
+        FrameInput::Event { event, screen } => {
+            let entry = build_input_entry(ctx, event)?;
+            if let Some(screen) = screen
+                && entry.contains_key("item")?
+            {
+                set_screen_point(&entry.get("item")?, *screen)?;
+            }
+            Ok(entry)
+        }
+        FrameInput::PointerOverContainer {
+            id,
+            pointer_type,
+            point,
+            screen,
+        } => {
+            let entry = pointer_entry(ctx, id, pointer_type.as_deref(), "pointerOver")?;
+            let item: rquickjs::Object = entry.get("item")?;
+            item.set("x", point[0])?;
+            item.set("y", point[1])?;
+            set_screen_point(&item, *screen)?;
+            Ok(entry)
+        }
+        FrameInput::PointerPosition {
+            id,
+            pointer_type,
+            point,
+        } => {
+            let entry = pointer_entry(ctx, id, pointer_type.as_deref(), "pointerPosition")?;
+            let item: rquickjs::Object = entry.get("item")?;
+            item.set("x", point[0])?;
+            item.set("y", point[1])?;
+            Ok(entry)
+        }
+        FrameInput::PointerLeave {
+            id,
+            pointer_type,
+            screen,
+        } => {
+            let entry = pointer_entry(ctx, id, pointer_type.as_deref(), "pointerLeave")?;
+            set_screen_point(&entry.get("item")?, *screen)?;
+            Ok(entry)
+        }
+        FrameInput::ScrollFrom { container, delta } => {
+            let entry = rquickjs::Object::new(ctx.clone())?;
+            entry.set("kind", "scrollFrom")?;
+            entry.set("node", bindings::wrap_node(ctx, *container)?)?;
+            entry.set("deltaX", delta[0])?;
+            entry.set("deltaY", delta[1])?;
+            Ok(entry)
+        }
+    }
+}
+
+fn pointer_entry<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    id: &str,
+    pointer_type: Option<&str>,
+    kind: &str,
+) -> rquickjs::Result<rquickjs::Object<'js>> {
+    let entry = rquickjs::Object::new(ctx.clone())?;
+    entry.set("source", pointer_source(ctx, id, pointer_type)?)?;
+    let item = rquickjs::Object::new(ctx.clone())?;
+    item.set("type", kind)?;
+    entry.set("item", item)?;
+    Ok(entry)
+}
+
+// https://drafts.csswg.org/cssom-view/#dom-mouseevent-screenx
+fn set_screen_point(item: &rquickjs::Object<'_>, screen: [f64; 2]) -> rquickjs::Result<()> {
+    item.set("screenX", screen[0])?;
+    item.set("screenY", screen[1])
 }
 
 fn build_input_entry<'js>(

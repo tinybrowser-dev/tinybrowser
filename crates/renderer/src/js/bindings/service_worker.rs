@@ -253,19 +253,20 @@ fn install_service_worker_ports(
     let focus_world = Rc::downgrade(world);
     host.set(
         "__tbFocusWindow",
-        rquickjs::prelude::Func::from(move || {
+        rquickjs::prelude::Func::from(move |ctx: Ctx<'_>| -> rquickjs::Result<()> {
             let Some(focus_world) = focus_world.upgrade() else {
-                return;
+                return Ok(());
             };
             let (frame, services) = {
                 let world = focus_world.borrow();
                 let Some(frame) = world.frame() else {
-                    return;
+                    return Ok(());
                 };
-                world.runtime.shared.lock().focused_frame = frame;
                 (frame, Arc::clone(&world.runtime.services))
             };
+            super::focus::focus_frame(&ctx, &focus_world, frame)?;
             services.service_worker_focus_frame(frame);
+            Ok(())
         }),
     )?;
 

@@ -890,3 +890,93 @@ fn deletion_and_arrows_move_by_whole_characters() {
     press(&mut page, "Delete", 0);
     assert_eq!(page.evaluate(text), json!("ae\u{301}"));
 }
+
+const SHADOW_KEYS: &[u8] = b"<!doctype html>\
+    <input id=first><div id=host></div><div id=delegating></div><div id=skipped tabindex=-1></div><input id=last>\
+    <script>\
+    const host = document.getElementById('host');\
+    host.innerHTML = '<input id=slotted slot=in><input id=unslotted slot=none>';\
+    const root = host.attachShadow({mode: 'open'});\
+    root.innerHTML = '<input id=a><slot name=in tabindex=0></slot><div id=nested></div><input id=b><input id=early tabindex=1>';\
+    root.getElementById('nested').attachShadow({mode: 'closed'}).innerHTML = '<input id=inner>';\
+    document.getElementById('delegating').attachShadow({mode: 'open', delegatesFocus: true}).innerHTML = '<input id=delegate>';\
+    document.getElementById('skipped').attachShadow({mode: 'open'}).innerHTML = '<input id=negative>';\
+    globalThis.log = [];\
+    for (const type of ['keydown', 'keypress', 'beforeinput', 'input', 'keyup'])\
+      document.addEventListener(type, event => log.push(`${type}:${event.target.id}:${event.composed}`));\
+    const deepest = () => {\
+      let element = document.activeElement;\
+      while (element.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;\
+      return element.id || element.localName;\
+    };\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-order
+// https://w3c.github.io/uievents/#events-keyboard-event-order
+#[test]
+fn keys_cross_shadow_boundaries_and_tab_walks_the_flat_tree() {
+    let mut page = Page::open("tinybrowser-shadow-keys", SHADOW_KEYS);
+    let tab = |page: &mut Page, modifiers: u32| {
+        for kind in ["keyDown", "keyUp"] {
+            page.input(
+                "Input.dispatchKeyEvent",
+                &json!({"type": kind, "key": "Tab", "modifiers": modifiers}),
+            );
+        }
+        page.evaluate("deepest()")
+    };
+    let order = [
+        "first", "early", "a", "slotted", "nested", "b", "delegate", "last",
+    ];
+    for expected in order {
+        assert_eq!(tab(&mut page, 0), json!(expected));
+    }
+    for expected in order.iter().rev().skip(1) {
+        assert_eq!(tab(&mut page, 8), json!(expected));
+    }
+    page.evaluate("skipped.shadowRoot.getElementById('negative').focus(); 0");
+    assert_eq!(tab(&mut page, 0), json!("last"));
+    page.evaluate("host.shadowRoot.getElementById('a').focus(); log.length = 0; 0");
+    for kind in ["keyDown", "keyUp"] {
+        page.input("Input.dispatchKeyEvent", &json!({"type": kind, "key": "x"}));
+    }
+    assert_eq!(
+        page.evaluate("log.join(' ')"),
+        json!(
+            "keydown:host:true keypress:host:true beforeinput:host:true input:host:true keyup:host:true"
+        )
+    );
+}
+
+const EDITING_HOSTS: &[u8] = b"<!doctype html>\
+    <input id=first><div id=plain contenteditable>abc</div>\
+    <div id=nested contenteditable>\n  <p><b>def</b></p></div>\
+    <div id=empty contenteditable></div>";
+
+// https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
+#[test]
+fn focusing_an_editing_host_without_the_pointer_puts_the_caret_at_its_start() {
+    let mut page = Page::open("tinybrowser-editing-host-caret", EDITING_HOSTS);
+    let press = |page: &mut Page, key: &str| {
+        for kind in ["keyDown", "keyUp"] {
+            page.input("Input.dispatchKeyEvent", &json!({"type": kind, "key": key}));
+        }
+    };
+    page.evaluate("first.focus(); 0");
+    for typed in ["x", "y", "z"] {
+        press(&mut page, "Tab");
+        press(&mut page, typed);
+    }
+    assert_eq!(
+        page.evaluate(
+            "[plain.textContent, nested.querySelector('b').textContent, empty.textContent]"
+        ),
+        json!(["xabc", "ydef", "z"])
+    );
+    page.evaluate("plain.focus(); 0");
+    press(&mut page, "w");
+    assert_eq!(page.evaluate("plain.textContent"), json!("wxabc"));
+    page.evaluate("getSelection().collapse(plain.lastChild, 2); first.focus(); plain.focus(); 0");
+    press(&mut page, "v");
+    assert_eq!(page.evaluate("plain.textContent"), json!("wxabvc"));
+}
