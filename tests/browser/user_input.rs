@@ -539,3 +539,71 @@ fn input_reaches_a_document_that_was_reopened_under_the_pointer() {
         json!("pointerover mousedown click")
     );
 }
+
+// https://html.spec.whatwg.org/multipage/input.html#common-input-element-events
+const COMMIT: &[u8] = b"<!doctype html>\
+    <form id=form><input id=a><input id=b value=old><textarea id=c></textarea>\
+    <button id=submit>x</button></form>\
+    <script>\
+    globalThis.log = [];\
+    for (const type of ['input', 'change', 'blur']) {\
+      for (const id of ['a', 'b', 'c']) {\
+        document.getElementById(id).addEventListener(type, () => log.push(`${type}:${id}`));\
+      }\
+    }\
+    document.getElementById('form').addEventListener('submit', event => {\
+      event.preventDefault(); log.push('submit');\
+    });\
+    </script>";
+
+#[test]
+fn a_text_field_fires_change_when_the_user_commits_an_edit() {
+    let mut page = Page::open("tinybrowser-change-commit", COMMIT);
+    let take = "log.splice(0).join(' ')";
+
+    page.click("#a");
+    page.input("Input.insertText", &json!({"text": "x"}));
+    page.click("#b");
+    assert_eq!(page.evaluate(take), json!("input:a change:a blur:a"));
+    assert_eq!(page.press("b", "Delete"), json!("input:b"));
+    for kind in ["keyDown", "keyUp"] {
+        page.input(
+            "Input.dispatchKeyEvent",
+            &json!({"type": kind, "key": "Tab"}),
+        );
+    }
+    assert_eq!(page.evaluate(take), json!("input:b change:b blur:b"));
+
+    page.input("Input.insertText", &json!({"text": "z"}));
+    page.evaluate("document.getElementById('c').blur(); 0");
+    assert_eq!(page.evaluate(take), json!("input:c change:c blur:c"));
+
+    assert_eq!(page.press("a", "Enter"), json!("submit"));
+    page.input("Input.insertText", &json!({"text": "q"}));
+    assert_eq!(page.press("a", "Enter"), json!("change:a submit"));
+    page.evaluate("log = []; 0");
+    page.input("Input.insertText", &json!({"text": "r"}));
+    for kind in ["keyDown", "keyUp"] {
+        page.input(
+            "Input.dispatchKeyEvent",
+            &json!({"type": kind, "key": "Enter"}),
+        );
+    }
+    assert_eq!(page.evaluate(take), json!("input:a change:a submit"));
+    page.evaluate("document.activeElement.blur(); 0");
+    assert_eq!(page.evaluate(take), json!("blur:a"));
+
+    page.evaluate("const a = document.getElementById('a'); a.focus(); a.value = 'script'; 0");
+    page.evaluate("document.activeElement.blur(); 0");
+    assert_eq!(page.evaluate(take), json!("blur:a"));
+
+    page.evaluate("const f = document.getElementById('a'); f.focus(); log = []; 0");
+    page.input("Input.insertText", &json!({"text": "!"}));
+    page.evaluate("document.activeElement.value = 'script'; document.activeElement.blur(); 0");
+    assert_eq!(page.evaluate(take), json!("input:a blur:a"));
+
+    page.evaluate("const g = document.getElementById('a'); g.focus(); log = []; 0");
+    page.input("Input.insertText", &json!({"text": "!"}));
+    page.evaluate("document.activeElement.value = 'other'; document.activeElement.blur(); 0");
+    assert_eq!(page.evaluate(take), json!("input:a change:a blur:a"));
+}

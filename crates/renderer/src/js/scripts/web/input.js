@@ -1,19 +1,18 @@
 import {
-  Array, Object, Set, String, TypeError, Uint8Array, __tbApply, __tbMath, __tbPrivateMap,
+  Array, Object, Set, String, TypeError, Uint8Array, __tbMath, __tbPrivateMap,
   __tbPrivateSet,
 } from '../primordials.js';
 import { __tbEventConstructor } from './constructors.js';
 import { __tbDataTransferConstructor } from './file.js';
 import {
   __tbInputEventConstructor, __tbKeyboardEventConstructor, __tbMouseEventConstructor,
-  __tbNodeAddEventListener, __tbPointerEventConstructor, __tbStaticRange,
+  __tbPointerEventConstructor, __tbStaticRange,
   __tbWheelEventConstructor,
 } from './ui_events.js';
 
 // https://w3c.github.io/webdriver/#perform-actions
 {
   const { atan, cos, sin, tan, round, abs, PI } = __tbMath;
-  const changeState = host.slots('input change state');
   const uploadPaths = host.slots('input upload paths');
   const pointerStates = new __tbPrivateMap();
   const pointerIds = [];
@@ -420,6 +419,7 @@ import {
     const element = focusedElement(activeDocument(doc));
     if (!element || element.tagName !== 'INPUT' || element.disabled
         || !(EDITABLE_TYPES.has(element.type) || TOGGLE_TYPES.has(element.type))) return;
+    host.__tbCommitChange(element);
     const form = element.form;
     if (form === null) return;
     const button = defaultButton(form);
@@ -971,15 +971,6 @@ import {
     return 'ok';
   };
   // https://w3c.github.io/webdriver/#element-send-keys
-  const hookChangeOnBlur = element => {
-    if (changeState.has(element)) return;
-    changeState.set(element, { baseline: element.value });
-    __tbApply(__tbNodeAddEventListener, element, ['blur', () => {
-      if (element.value !== changeState.get(element).baseline) {
-        fire(element, new __tbEventConstructor('change', { bubbles: true }));
-      }
-    }]);
-  };
   host.__tbWebDriverSendKeys = function(element, text) {
     if (!element || typeof element.focus !== 'function') return 'not_interactable';
     const doc = element.ownerDocument || document;
@@ -1029,10 +1020,6 @@ import {
         placeContentEditableCaret(element, true);
       }
       node = focusedElement(doc);
-    }
-    if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') {
-      hookChangeOnBlur(element);
-      changeState.get(element).baseline = element.value;
     }
     const target = { node: node, doc: eventDoc };
     for (const character of String(text)) {

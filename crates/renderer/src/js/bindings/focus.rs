@@ -1,7 +1,7 @@
 use super::node::element::is_first_summary_child;
 use super::{
-    LegacyNullString, events, host_node_id, owning_world, webdriver_element, webdriver_node,
-    webdriver_node_reference, world, world_for_node, wrap_node,
+    LegacyNullString, commit_user_change, events, host_node_id, owning_world, webdriver_element,
+    webdriver_node, webdriver_node_reference, world, world_for_node, wrap_node,
 };
 use enumerated::Enumerated;
 
@@ -320,6 +320,7 @@ pub(crate) fn focus_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
     // https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps
     world.borrow_mut().set_active_element(document, None);
     if let Some(previous) = previous {
+        commit_user_change(ctx, previous)?;
         events::fire_trusted_focus(
             ctx,
             EventTargetKey::Node(previous),
@@ -349,6 +350,9 @@ pub(crate) fn focus_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
         return Ok(());
     }
     world.borrow_mut().set_active_element(document, Some(node));
+    world
+        .borrow()
+        .with_control_mut(node, |control| control.value_before_user_edit = None);
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "focus", false, previous)?;
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "focusin", true, previous)?;
     Ok(())
@@ -370,6 +374,7 @@ pub(crate) fn blur_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
         return Ok(());
     }
     world.borrow_mut().set_active_element(document, None);
+    commit_user_change(ctx, node)?;
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "blur", false, None)?;
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "focusout", true, None)?;
     Ok(())
