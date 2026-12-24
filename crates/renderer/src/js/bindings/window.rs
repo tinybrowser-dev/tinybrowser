@@ -11,7 +11,7 @@ use crate::dom::tree::NodeId;
 use rquickjs::{Class, Ctx, Exception, Function, Object, Persistent, Result, Value};
 
 use crate::js::events::JsEvent;
-use crate::js::world::{EventTargetKey, World};
+use crate::js::world::{EventTargetKey, NavigationKind, World};
 use crate::protocol::FrameId;
 
 fn world_for_window_this<'js>(ctx: &Ctx<'js>, this: &Object<'js>) -> Result<Rc<RefCell<World>>> {
@@ -246,7 +246,13 @@ fn navigate_location_from(
     let same_engine = caller.borrow().runtime.engine_id == owner.borrow().runtime.engine_id;
     let source = same_engine.then(|| caller.borrow().frame()).flatten();
     let user_activated = caller.borrow().user_activation_active();
-    navigate_location(owner, spec, source, user_activated);
+    navigate_location(
+        owner,
+        spec,
+        source,
+        user_activated,
+        NavigationKind::Navigate,
+    );
     if !same_engine {
         owner.borrow().runtime.wake.notify_one();
     }
@@ -259,11 +265,13 @@ fn navigate_location(
     spec: String,
     source: Option<FrameId>,
     user_activated: bool,
+    kind: NavigationKind,
 ) {
     let mut navigation = crate::js::world::FrameNavigation::get(
         crate::js::world::NavigationTarget::Target(crate::protocol::TargetName::Current),
         spec,
     )
+    .with_kind(kind)
     .with_user_activation(user_activated);
     if let Some(source) = source {
         navigation = navigation.with_source(source);
@@ -361,6 +369,7 @@ fn navigate_to_fragment(
         },
     );
     sync_fragment_state(ctx, caller, owner);
+    owner.borrow().scroll_to_document_fragment();
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
@@ -546,7 +555,13 @@ fn navigate_scripted_location<'js>(
     if only_fragment_changed(owner, &url) {
         navigate_to_fragment(ctx, &caller, owner, &url, replace);
     } else {
-        navigate_location(owner, url.as_str().to_owned(), source, user_activated);
+        navigate_location(
+            owner,
+            url.as_str().to_owned(),
+            source,
+            user_activated,
+            NavigationKind::Navigate,
+        );
     }
     Ok(())
 }
@@ -560,7 +575,13 @@ fn navigate_scripted_reload(ctx: &Ctx<'_>, owner: &Rc<RefCell<World>>) -> Result
     let source = caller.borrow().frame();
     let user_activated = caller.borrow().user_activation_active();
     let current = owner.borrow().doc().document_url.as_str().to_owned();
-    navigate_location(owner, current, source, user_activated);
+    navigate_location(
+        owner,
+        current,
+        source,
+        user_activated,
+        NavigationKind::Reload,
+    );
     Ok(())
 }
 

@@ -759,8 +759,19 @@ pub(crate) struct PlannedNavigation {
     order: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NavigationKind {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    Navigate,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
+    Reload,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
+    Traverse,
+}
+
 #[derive(Clone)]
 pub(crate) struct FrameNavigation {
+    pub(crate) kind: NavigationKind,
     pub(crate) target: NavigationTarget,
     pub(crate) spec: String,
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
@@ -784,6 +795,7 @@ pub(crate) struct FrameNavigation {
 impl FrameNavigation {
     pub(crate) fn get(target: NavigationTarget, spec: String) -> Self {
         Self {
+            kind: NavigationKind::Navigate,
             target,
             spec,
             srcdoc: None,
@@ -804,6 +816,11 @@ impl FrameNavigation {
         let mut navigation = Self::get(target, String::new());
         navigation.srcdoc = Some(markup);
         navigation
+    }
+
+    pub(crate) fn with_kind(mut self, kind: NavigationKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     pub(crate) fn with_referrer_policy(mut self, policy: Option<ReferrerPolicy>) -> Self {
@@ -1444,7 +1461,7 @@ pub(crate) enum RealmRequest {
     StopLoading,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
     FragmentNavigation {
-        old_url: String,
+        old_url: Url,
         url: Url,
         handling: crate::protocol::HistoryHandling,
     },
@@ -3093,11 +3110,11 @@ impl World {
         &mut self,
         url: &Url,
         force_replace: bool,
-    ) -> (String, crate::protocol::HistoryHandling) {
+    ) -> (Url, crate::protocol::HistoryHandling) {
         let (old_url, origin, domain, replace) = {
             let doc = self.doc.borrow();
             (
-                doc.document_url.as_str().to_owned(),
+                doc.document_url.clone(),
                 doc.origin.clone(),
                 Rc::clone(&doc.domain),
                 force_replace || doc.document_url == *url,
@@ -3116,8 +3133,13 @@ impl World {
             doc.domain = domain;
             doc.history.apply(None, handling);
         }
-        self.apply_fragment_target(url);
         (old_url, handling)
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-the-fragment-identifier
+    pub(crate) fn scroll_to_document_fragment(&self) {
+        let url = self.doc.borrow().document_url.clone();
+        self.apply_fragment_target(&url);
     }
 
     // https://drafts.csswg.org/selectors-4/#the-target-pseudo

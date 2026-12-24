@@ -22,7 +22,7 @@ use crate::document::{CreatedFrame, Document, EventOverflow, WindowMessage, abou
 use crate::js::FrameRuntime;
 use crate::js::Stop;
 use crate::js::node_wrappers::NodeWrappers;
-use crate::js::world::same_document_url;
+use crate::js::world::{NavigationKind, same_document_url};
 
 pub const DEFAULT_VIEWPORT: Viewport = Viewport::DEFAULT;
 
@@ -63,6 +63,14 @@ struct PendingWork {
     navigations: Vec<(FrameId, FrameNavigation)>,
     traversals: Vec<(FrameId, Vec<i32>)>,
     streams: Vec<(FrameId, bool)>,
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+fn is_fragment_navigation(document_url: &Url, url: &Url, navigation: &FrameNavigation) -> bool {
+    navigation.kind == NavigationKind::Navigate
+        && navigation.method == net::Method::GET
+        && url.fragment().is_some()
+        && same_document_url(document_url, url)
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
@@ -1195,6 +1203,7 @@ impl Engine {
                 frame,
                 BrowserEvent::MainNavigationStarted {
                     url: url.to_string(),
+                    reload: navigation.kind == NavigationKind::Reload,
                 },
             ));
             return;
@@ -1297,6 +1306,11 @@ impl Engine {
         // https://fetch.spec.whatwg.org/#concept-request-reload-navigation-flag
         // https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag
         let cache = reload.unwrap_or(net::RequestCache::ForceCache);
+        let kind = if reload.is_some() {
+            NavigationKind::Reload
+        } else {
+            NavigationKind::Traverse
+        };
         let cached = self
             .entry_cache
             .get(&entry)
@@ -1313,6 +1327,7 @@ impl Engine {
                 let mut navigation =
                     FrameNavigation::get(NavigationTarget::Frame(frame), url.into());
                 navigation.cache = cache;
+                navigation.kind = kind;
                 self.navigate_frame(frame, embedder.unwrap_or(frame), &navigation);
                 return;
             }
@@ -1342,6 +1357,7 @@ impl Engine {
                 *policy = None;
             }
             navigation.cache = cache;
+            navigation.kind = kind;
             self.navigate_frame(frame, embedder.unwrap_or(frame), &navigation);
         } else if let Some(document) = self.frames.get_mut(&frame) {
             document.set_history(history);
@@ -2814,10 +2830,13 @@ impl Engine {
             }
             return NavOutcome::KeptDocument;
         };
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
-        if url.fragment().is_some()
-            && let Some(document) = self.frames.get(&child)
-            && same_document_url(&document.world().borrow().doc().document_url, &url)
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+        if let Some(document) = self.frames.get(&child)
+            && is_fragment_navigation(
+                &document.world().borrow().doc().document_url,
+                &url,
+                navigation,
+            )
             && let Some(document) = self.frames.get_mut(&child)
         {
             document.navigate_fragment(&url);
@@ -3590,10 +3609,12 @@ impl Engine {
             navigation.sandbox = crate::document::sandboxing_flags(&embedder.world(), container);
         }
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-        let replace = self
-            .frames
-            .get(&frame)
-            .is_some_and(Document::is_initial_blank);
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload — a reload adds no entry.
+        let replace = navigation.kind == NavigationKind::Reload
+            || self
+                .frames
+                .get(&frame)
+                .is_some_and(Document::is_initial_blank);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a newer navigation replaces one still waiting on its unload check.
         self.pending_unloads
             .retain(|pending| pending.frame != frame);
@@ -3666,8 +3687,11 @@ impl Engine {
         if url.scheme() == "javascript" {
             return false;
         }
-        !(url.fragment().is_some()
-            && same_document_url(&target.world().borrow().doc().document_url, &url))
+        !is_fragment_navigation(
+            &target.world().borrow().doc().document_url,
+            &url,
+            navigation,
+        )
     }
 
     fn publish_streams(&mut self, streams: Vec<(FrameId, bool)>) {

@@ -1860,35 +1860,41 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
     pub(crate) fn navigate_fragment(&mut self, url: &Url) {
         let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(url, false);
-        self.finish_fragment_navigation(old_url, url, handling);
+        self.finish_fragment_navigation(&old_url, url, handling);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
         let length = self.world.borrow().doc().history.length;
         self.fire_js(|js| {
             let state = js.restore_history(None, length)?;
             js.fire_popstate(&state)
         });
+        self.world.borrow().scroll_to_document_fragment();
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
     pub(crate) fn finish_fragment_navigation(
         &mut self,
-        old_url: String,
+        old_url: &Url,
         url: &Url,
         handling: crate::protocol::HistoryHandling,
     ) {
         self.url = url.clone();
-        let url = url.to_string();
         self.record_event(RendererEvent::Browser(BrowserEvent::HistoryUpdated {
-            url: url.clone(),
+            url: url.to_string(),
             state: None,
             handling,
             kind: crate::protocol::HistoryUpdateKind::Fragment,
         }));
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
-        self.tasks.push(
-            crate::task_queue::TaskSource::DomManipulation,
-            Task::FragmentHashChange { old_url, url },
-        );
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+        if old_url.fragment() != url.fragment() {
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
+            self.tasks.push(
+                crate::task_queue::TaskSource::DomManipulation,
+                Task::FragmentHashChange {
+                    old_url: old_url.to_string(),
+                    url: url.to_string(),
+                },
+            );
+        }
     }
 
     // https://drafts.csswg.org/selectors-4/#the-target-pseudo

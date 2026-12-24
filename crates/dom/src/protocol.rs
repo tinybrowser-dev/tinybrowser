@@ -494,6 +494,8 @@ pub enum BrowserEvent {
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
     MainNavigationStarted {
         url: String,
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
+        reload: bool,
     },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#session-history-entry
     FrameAdded {
