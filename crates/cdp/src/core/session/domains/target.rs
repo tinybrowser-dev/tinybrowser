@@ -2,29 +2,28 @@ use browser::{NewTabOptions, TabId, TabPlacement, UserContextId};
 use cdp_protocol::browser::BrowserContextId;
 use cdp_protocol::target as cdp;
 
-use crate::core::dispatch::{
-    DispatchError, DispatchResult, Request, Target, reply, target_id, target_info,
-};
-use crate::core::session::{Session, cdp_context_id, user_context_from_cdp};
+use crate::core::dispatch::{DispatchError, Request, Target, reply, target_id};
+use crate::core::session::browser_target::{BrowserReply, BrowserTarget};
+use crate::core::session::{resolve_user_context, user_context_from_cdp};
 use crate::core::targets::create_page_target;
 
-impl Session {
-    pub(super) async fn target(
+impl BrowserTarget {
+    pub(super) async fn target_domain(
         &mut self,
         command: cdp::Command,
         target: &Target,
-        request: Request<'_>,
-    ) -> Result<DispatchResult, DispatchError> {
-        match command {
+        request: &Request,
+    ) -> Result<BrowserReply, DispatchError> {
+        let outcome = match command {
             cdp::Command::SetAutoAttach(params) => {
                 // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-setAutoAttach — a page has no child targets to attach
                 if let Target::Browser = target {
-                    self.set_auto_attach(&params, request.session);
+                    self.set_auto_attach(&params, request.session());
                 }
                 reply::<cdp::SetAutoAttachParams>(cdp::SetAutoAttachResult {})
             }
             cdp::Command::SetDiscoverTargets(params) => {
-                self.set_discover_targets(&params, request.session);
+                self.set_discover_targets(&params, request.session());
                 reply::<cdp::SetDiscoverTargetsParams>(cdp::SetDiscoverTargetsResult {})
             }
             cdp::Command::GetTargetInfo(params) => {
@@ -32,18 +31,19 @@ impl Session {
             }
             cdp::Command::GetTargets(_) => reply::<cdp::GetTargetsParams>(self.target_list()?),
             cdp::Command::CreateTarget(params) => {
-                reply::<cdp::CreateTargetParams>(self.create_target(params, request.session).await?)
+                reply::<cdp::CreateTargetParams>(self.create_target(&params).await?)
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-closeTarget
             cdp::Command::CloseTarget(params) => {
                 let id = target_id(&params.target_id.0)?;
-                self.close_tab_id(id, request.session).await?;
+                self.close_tab(id).await?;
                 reply::<cdp::CloseTargetParams>(cdp::CloseTargetResult { success: true })
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-createBrowserContext
             cdp::Command::CreateBrowserContext(_) => {
                 target.browser()?;
                 let user_context = self
+                    .connection
                     .browser
                     .create_user_context()
                     .await
@@ -54,14 +54,14 @@ impl Session {
             }
             cdp::Command::DisposeBrowserContext(params) => {
                 target.browser()?;
-                self.dispose_browser_context(&params, request.session)
-                    .await?;
+                self.dispose_browser_context(&params).await?;
                 reply::<cdp::DisposeBrowserContextParams>(cdp::DisposeBrowserContextResult {})
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getBrowserContexts
             cdp::Command::GetBrowserContexts(_) => {
                 target.browser()?;
                 let mut ids: Vec<String> = self
+                    .connection
                     .browser
                     .user_contexts()
                     .map_err(|error| DispatchError::Failed(error.to_string()))?
@@ -84,10 +84,12 @@ impl Session {
                     ));
                 }
                 let tab = self
+                    .connection
                     .browser
                     .tab(id)
                     .map_err(|error| DispatchError::Failed(error.to_string()))?;
-                let session_id = self.mint(Target::Page(tab));
+                let session_id = self.mint_session_id();
+                self.attach_page(Some(session_id.clone()), tab);
                 reply::<cdp::AttachToTargetParams>(cdp::AttachToTargetResult {
                     session_id: cdp::SessionId(session_id),
                 })
@@ -95,36 +97,31 @@ impl Session {
             // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-attachToBrowserTarget
             cdp::Command::AttachToBrowserTarget(_) => {
                 target.browser()?;
-                let session_id = self.mint(Target::Browser);
+                let session_id = self.mint_session_id();
+                self.attach_browser(Some(session_id.clone()));
                 reply::<cdp::AttachToBrowserTargetParams>(cdp::AttachToBrowserTargetResult {
                     session_id: cdp::SessionId(session_id),
                 })
             }
             cdp::Command::DetachFromTarget(params) => {
                 if let Some(session) = params.session_id {
-                    self.detach_session(&session.0).await;
+                    self.end_session(&Some(session.0)).await;
                 }
                 reply::<cdp::DetachFromTargetParams>(cdp::DetachFromTargetResult {})
             }
-        }
+        };
+        outcome.map(BrowserReply::Immediate)
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-setAutoAttach
     fn set_auto_attach(&mut self, params: &cdp::SetAutoAttachParams, session: Option<&str>) {
-        self.auto_attach = params.auto_attach;
-        self.auto_attach_reply_to = session.map(str::to_owned);
         if !params.auto_attach {
+            self.auto_attach = None;
             return;
         }
-        for id in self.browser.all_tabs().unwrap_or_default() {
-            if self.auto_attached_tabs.contains(&id) {
-                continue;
-            }
-            if let Ok(tab) = self.browser.tab(id) {
-                let session_id = self.mint(Target::Page(tab.clone()));
-                self.auto_attached_tabs.insert(id);
-                self.push_attached(session, &session_id, &tab);
-            }
+        self.auto_attach = Some(session.map(str::to_owned));
+        for tab in self.connection.browser.all_tabs().unwrap_or_default() {
+            self.auto_attach_tab(tab, session);
         }
     }
 
@@ -134,18 +131,13 @@ impl Session {
         params: &cdp::SetDiscoverTargetsParams,
         session: Option<&str>,
     ) {
-        self.discover_targets = params.discover;
-        self.discover_targets_reply_to = if params.discover {
-            session.map(str::to_owned)
-        } else {
-            None
-        };
         if !params.discover {
+            self.discover_targets = None;
             return;
         }
-        for id in self.browser.all_tabs().unwrap_or_default() {
-            let context_id = self.context_of(id);
-            let target_info = target_info(&self.browser, id, &context_id);
+        self.discover_targets = Some(session.map(str::to_owned));
+        for tab in self.connection.browser.all_tabs().unwrap_or_default() {
+            let target_info = self.target_info(tab);
             self.push_event(session, &cdp::TargetCreatedEvent { target_info });
         }
     }
@@ -157,8 +149,7 @@ impl Session {
         params: cdp::GetTargetInfoParams,
     ) -> Result<cdp::GetTargetInfoResult, DispatchError> {
         if let Target::Page(tab) = target {
-            let mut target_info =
-                target_info(&self.browser, tab.id(), &cdp_context_id(tab.user_context()));
+            let mut target_info = self.target_info(tab.id());
             target_info.attached = true;
             return Ok(cdp::GetTargetInfoResult { target_info });
         }
@@ -178,6 +169,7 @@ impl Session {
         if let Some(worker) = raw.0.strip_prefix("service-worker-")
             && let Ok(worker) = worker.parse::<u64>()
             && let Some(service_worker) = self
+                .connection
                 .browser
                 .extension_service_workers()
                 .into_iter()
@@ -192,9 +184,8 @@ impl Session {
             .parse::<u32>()
             .map(TabId::new)
             .map_err(|_| DispatchError::InvalidParams("targetId".to_owned()))?;
-        let context_id = self.context_of(id);
         Ok(cdp::GetTargetInfoResult {
-            target_info: target_info(&self.browser, id, &context_id),
+            target_info: self.target_info(id),
         })
     }
 
@@ -202,14 +193,14 @@ impl Session {
     fn target_list(&self) -> Result<cdp::GetTargetsResult, DispatchError> {
         let mut target_infos = Vec::new();
         for id in self
+            .connection
             .browser
             .all_tabs()
             .map_err(|error| DispatchError::Failed(error.to_string()))?
         {
-            let context_id = self.context_of(id);
-            target_infos.push(target_info(&self.browser, id, &context_id));
+            target_infos.push(self.target_info(id));
         }
-        for service_worker in self.browser.extension_service_workers() {
+        for service_worker in self.connection.browser.extension_service_workers() {
             let id = format!("service-worker-{}", service_worker.worker);
             target_infos.push(service_worker_info(id, service_worker));
         }
@@ -218,11 +209,11 @@ impl Session {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-createTarget
     async fn create_target(
-        &mut self,
-        params: cdp::CreateTargetParams,
-        session: Option<&str>,
+        &self,
+        params: &cdp::CreateTargetParams,
     ) -> Result<cdp::CreateTargetResult, DispatchError> {
-        let user_context = self.resolve_user_context(
+        let user_context = resolve_user_context(
+            &self.connection.browser,
             params.browser_context_id.as_ref().map(|id| id.0.as_str()),
             &UserContextId::default_context(),
         )?;
@@ -236,12 +227,7 @@ impl Session {
             active: params.background != Some(true),
             index: None,
         };
-        let tab = create_page_target(&self.browser, options, &params.url).await?;
-        if self.auto_attach {
-            let session_id = self.mint(Target::Page(tab.clone()));
-            self.auto_attached_tabs.insert(tab.id());
-            self.push_attached(session, &session_id, &tab);
-        }
+        let tab = create_page_target(&self.connection.browser, options, &params.url).await?;
         Ok(cdp::CreateTargetResult {
             target_id: cdp::TargetId(tab.id().to_string()),
         })
@@ -251,7 +237,6 @@ impl Session {
     async fn dispose_browser_context(
         &mut self,
         params: &cdp::DisposeBrowserContextParams,
-        session: Option<&str>,
     ) -> Result<(), DispatchError> {
         let raw = params.browser_context_id.0.as_str();
         let Some(user_context) = user_context_from_cdp(raw) else {
@@ -264,8 +249,13 @@ impl Session {
                 "cannot dispose default browser context".to_owned(),
             ));
         }
-        for id in self.browser.tabs(&user_context).unwrap_or_default() {
-            if let Err(error) = self.close_tab_id(id, session).await {
+        for id in self
+            .connection
+            .browser
+            .tabs(&user_context)
+            .unwrap_or_default()
+        {
+            if let Err(error) = self.close_tab(id).await {
                 logging::warn!(
                     target: "cdp",
                     "closing tab {id} of a disposed browser context failed: {}",
@@ -273,22 +263,11 @@ impl Session {
                 );
             }
         }
-        self.browser
+        self.connection
+            .browser
             .remove_user_context(&user_context)
             .await
             .map_err(|error| DispatchError::Failed(error.to_string()))
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-detachFromTarget
-    async fn detach_session(&mut self, session: &str) {
-        if let Some(target) = self.sessions.remove(session)
-            && let Target::Page(tab) = target
-        {
-            self.stop_owned_screencast(&tab, Some(session)).await;
-            self.crashed_sessions
-                .remove(&(tab.id(), Some(session.to_owned())));
-        }
-        self.unsubscribe_session(session);
     }
 }
 

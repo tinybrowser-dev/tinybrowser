@@ -4,15 +4,13 @@ use std::sync::Arc;
 use browser::{DomNode, DomReply, DomRequest, FrameId, RemoteValue, TabHandle};
 use cdp_protocol::dom as cdp;
 use cdp_protocol::page::FrameId as ProtocolFrameId;
-use cdp_protocol::runtime::{
-    ExecutionContextId, RemoteObject, RemoteObjectId, RemoteObjectSubtype, RemoteObjectType,
-};
+use cdp_protocol::runtime::{RemoteObject, RemoteObjectId, RemoteObjectSubtype, RemoteObjectType};
 
 use crate::core::dispatch::{
-    DispatchError, DispatchResult, Target, cdp_frame_id, dom_request, engine_id, json_string,
-    protocol_integer, reply,
+    DispatchError, Outcome, cdp_frame_id, dom_request, engine_id, json_string, protocol_integer,
+    reply,
 };
-use crate::core::session::Session;
+use crate::core::session::PageSession;
 use crate::core::{FileReadError, FileReader};
 
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-focus
@@ -23,13 +21,9 @@ const FOCUS: &str =
 const REMOVE_NODE: &str =
     "if (!el || !el.parentNode) return false; el.parentNode.removeChild(el); return true;";
 
-impl Session {
-    pub(super) async fn dom(
-        &mut self,
-        command: cdp::Command,
-        target: &Target,
-    ) -> Result<DispatchResult, DispatchError> {
-        let tab = target.page()?;
+impl PageSession {
+    pub(super) async fn dom(&self, command: cdp::Command) -> Outcome {
+        let tab = &self.tab;
         match command {
             // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-enable — the domain sends no events, so no child nodes are ever pushed
             cdp::Command::Enable(_) => reply::<cdp::EnableParams>(cdp::EnableResult {}),
@@ -59,7 +53,9 @@ impl Session {
                 reply::<cdp::GetAttributesParams>(attributes(tab, &node).await?)
             }
             cdp::Command::ResolveNode(params) => {
-                let world = self.isolated_world(tab, params.execution_context_id);
+                let world = params
+                    .execution_context_id
+                    .and_then(|context| self.state().contexts.isolated_world(context));
                 let node = NodeTarget::new(params.node_id, params.backend_node_id, None)?;
                 reply::<cdp::ResolveNodeParams>(resolve_node(tab, &node, world).await?)
             }
@@ -118,22 +114,10 @@ impl Session {
                 reply::<cdp::RemoveNodeParams>(cdp::RemoveNodeResult {})
             }
             cdp::Command::SetFileInputFiles(params) => {
-                set_file_input_files(tab, params, Arc::clone(&self.files)).await?;
+                set_file_input_files(tab, params, Arc::clone(&self.connection.files)).await?;
                 reply::<cdp::SetFileInputFilesParams>(cdp::SetFileInputFilesResult {})
             }
         }
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-resolveNode
-    fn isolated_world(
-        &self,
-        tab: &TabHandle,
-        context: Option<ExecutionContextId>,
-    ) -> Option<String> {
-        self.isolated_contexts
-            .get(&context?)
-            .filter(|(owner, _, _)| *owner == tab.id())
-            .map(|(_, _, name)| name.clone())
     }
 }
 

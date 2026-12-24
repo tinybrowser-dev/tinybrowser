@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use renderer::FrameId;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use url::Url;
 
 pub use net::wildcard_matches;
@@ -17,6 +17,7 @@ pub use net::wildcard_matches;
 use crate::actor::TabId;
 use crate::automation::AutomationSessionId;
 use crate::context::UserContextId;
+use crate::tab_subscribers::TabSubscribers;
 
 const NETWORK_EVENT_CAPACITY: usize = 1024;
 const MAX_CACHED_BODIES: usize = 64;
@@ -447,6 +448,19 @@ pub enum NetworkEvent {
     },
 }
 
+impl NetworkEvent {
+    #[must_use]
+    pub const fn tab(&self) -> Option<TabId> {
+        match self {
+            Self::BeforeRequestSent { tab, .. }
+            | Self::ResponseStarted { tab, .. }
+            | Self::AuthRequired { tab, .. }
+            | Self::ResponseCompleted { tab, .. }
+            | Self::FetchError { tab, .. } => *tab,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum InterceptDecision {
     ContinueRequest {
@@ -681,6 +695,7 @@ pub struct NetworkBroker {
     next_intercept: AtomicU64,
     state: SyncMutex<BrokerState>,
     events: broadcast::Sender<NetworkEvent>,
+    tab_subscribers: TabSubscribers<NetworkEvent>,
 }
 
 impl Default for NetworkBroker {
@@ -698,6 +713,7 @@ impl NetworkBroker {
             next_intercept: AtomicU64::new(1),
             state: SyncMutex::new(BrokerState::default()),
             events,
+            tab_subscribers: TabSubscribers::new(NETWORK_EVENT_CAPACITY),
         }
     }
 
@@ -707,13 +723,29 @@ impl NetworkBroker {
     }
 
     #[must_use]
+    pub fn subscribe_tab(&self, tab: TabId) -> mpsc::Receiver<NetworkEvent> {
+        self.tab_subscribers.subscribe(tab)
+    }
+
+    fn has_subscribers(&self) -> bool {
+        self.events.receiver_count() > 0 || !self.tab_subscribers.is_empty()
+    }
+
+    fn emit(&self, event: NetworkEvent) {
+        if let Some(tab) = event.tab() {
+            self.tab_subscribers.send(tab, &event);
+        }
+        let _ = self.events.send(event);
+    }
+
+    #[must_use]
     pub fn next_request_id(&self) -> NetworkRequestId {
         NetworkRequestId(self.next_request.fetch_add(1, Ordering::Relaxed))
     }
 
     #[must_use]
     pub fn is_active(&self) -> bool {
-        if self.events.receiver_count() > 0 {
+        if self.has_subscribers() {
             return true;
         }
         let state = self.state.lock();
@@ -764,32 +796,6 @@ impl NetworkBroker {
             let mut state = self.state.lock();
             state.intercepts.retain(|rule| rule.owner != owner);
             state.drain_unblocked_where(|_, item_owner| item_owner == owner)
-        };
-        continue_unblocked(unblocked);
-    }
-
-    pub fn clear_owner_tab(&self, owner: AutomationSessionId, tab: TabId) {
-        let unblocked = {
-            let mut state = self.state.lock();
-            state.blocked_urls.remove(&(owner, tab));
-            let mut removed_ids = Vec::new();
-            state.intercepts.retain(|rule| {
-                let drop_rule = rule.owner == owner
-                    && matches!(&rule.scope, InterceptScope::Tabs(tabs) if tabs.len() == 1 && tabs[0] == tab);
-                if drop_rule {
-                    removed_ids.push(rule.id);
-                    false
-                } else {
-                    true
-                }
-            });
-            if removed_ids.is_empty() {
-                Vec::new()
-            } else {
-                state.drain_unblocked_where(|item_id, item_owner| {
-                    item_owner == owner && removed_ids.contains(&item_id)
-                })
-            }
         };
         continue_unblocked(unblocked);
     }
@@ -869,7 +875,7 @@ impl NetworkBroker {
     }
 
     pub fn record_body(&self, request_id: NetworkRequestId, tab: Option<TabId>, body: &[u8]) {
-        if self.events.receiver_count() == 0 || body.len() > MAX_CACHED_BODY_BYTES {
+        if !self.has_subscribers() || body.len() > MAX_CACHED_BODY_BYTES {
             return;
         }
         let mut state = self.state.lock();
@@ -890,7 +896,7 @@ impl NetworkBroker {
         tab: Option<TabId>,
         request: &net::DialRequest,
     ) {
-        if self.events.receiver_count() == 0
+        if !self.has_subscribers()
             || !request.has_body()
             || request.body.len() > MAX_CACHED_BODY_BYTES
         {
@@ -924,6 +930,7 @@ impl NetworkBroker {
     }
 
     pub fn clear_tab(&self, tab: TabId) {
+        self.tab_subscribers.remove(tab);
         let removed: Vec<PendingIntercept> = {
             let mut state = self.state.lock();
             state
@@ -954,7 +961,7 @@ impl NetworkBroker {
     }
 
     pub(crate) fn emit_before_request_unblocked(&self, meta: &RequestMeta) {
-        let _ = self.events.send(NetworkEvent::BeforeRequestSent {
+        self.emit(NetworkEvent::BeforeRequestSent {
             request_id: meta.request_id,
             tab: meta.tab,
             frame: meta.frame,
@@ -1011,7 +1018,7 @@ impl NetworkBroker {
             broker: self,
             request_id: meta.request_id,
         });
-        let _ = self.events.send(NetworkEvent::BeforeRequestSent {
+        self.emit(NetworkEvent::BeforeRequestSent {
             request_id: meta.request_id,
             tab: meta.tab,
             frame: meta.frame,
@@ -1070,7 +1077,7 @@ impl NetworkBroker {
     }
 
     pub(crate) fn emit_response_started_unblocked(&self, req: &RequestMeta, resp: &ResponseMeta) {
-        let _ = self.events.send(NetworkEvent::ResponseStarted {
+        self.emit(NetworkEvent::ResponseStarted {
             request_id: req.request_id,
             tab: req.tab,
             frame: req.frame,
@@ -1136,7 +1143,7 @@ impl NetworkBroker {
             broker: self,
             request_id: req.request_id,
         });
-        let _ = self.events.send(NetworkEvent::ResponseStarted {
+        self.emit(NetworkEvent::ResponseStarted {
             request_id: req.request_id,
             tab: req.tab,
             frame: req.frame,
@@ -1254,7 +1261,7 @@ impl NetworkBroker {
                 broker: self,
                 request_id: req.request_id,
             });
-            let _ = self.events.send(NetworkEvent::AuthRequired {
+            self.emit(NetworkEvent::AuthRequired {
                 request_id: req.request_id,
                 tab: req.tab,
                 frame: req.frame,
@@ -1329,7 +1336,7 @@ impl NetworkBroker {
         resp: &ResponseMeta,
         encoded_data_length: usize,
     ) {
-        let _ = self.events.send(NetworkEvent::ResponseCompleted {
+        self.emit(NetworkEvent::ResponseCompleted {
             request_id: req.request_id,
             tab: req.tab,
             frame: req.frame,
@@ -1352,7 +1359,7 @@ impl NetworkBroker {
     }
 
     pub(crate) fn fetch_error(&self, req: &RequestMeta, url: &Url, error_text: &str) {
-        let _ = self.events.send(NetworkEvent::FetchError {
+        self.emit(NetworkEvent::FetchError {
             request_id: req.request_id,
             tab: req.tab,
             frame: req.frame,

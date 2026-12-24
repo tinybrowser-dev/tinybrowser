@@ -4,15 +4,9 @@ use cdp_protocol::accessibility as cdp;
 use cdp_protocol::dom::BackendNodeId;
 use serde_json::{Value, json};
 
-use crate::core::dispatch::{
-    DispatchError, DispatchResult, Target, dom_request, protocol_integer, reply,
-};
+use crate::core::dispatch::{DispatchError, Outcome, dom_request, protocol_integer, reply};
 
-pub(super) async fn execute(
-    command: cdp::Command,
-    target: &Target,
-) -> Result<DispatchResult, DispatchError> {
-    let tab = target.page()?;
+pub(super) async fn execute(command: cdp::Command, tab: &TabHandle) -> Outcome {
     match command {
         // https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-enable — the domain has no events to start
         cdp::Command::Enable(_) => reply::<cdp::EnableParams>(cdp::EnableResult {}),

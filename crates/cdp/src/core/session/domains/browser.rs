@@ -1,41 +1,48 @@
 use cdp_protocol::browser as cdp;
 
-use crate::core::dispatch::{DispatchError, DispatchResult, Request, Target, reply};
-use crate::core::session::Session;
+use crate::core::dispatch::{DispatchError, Request, reply};
+use crate::core::session::browser_target::{BrowserReply, BrowserTarget};
 
-impl Session {
+impl BrowserTarget {
     pub(super) async fn browser_domain(
         &mut self,
         command: cdp::Command,
-        target: &Target,
-        request: Request<'_>,
-    ) -> Result<DispatchResult, DispatchError> {
-        target.browser()?;
-        match command {
+        request: &Request,
+    ) -> Result<BrowserReply, DispatchError> {
+        let outcome = match command {
             // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-getVersion
             cdp::Command::GetVersion(_) => reply::<cdp::GetVersionParams>(cdp::GetVersionResult {
                 protocol_version: "1.3".to_owned(),
-                product: self.browser.identity().as_identity().product.clone(),
+                product: self
+                    .connection
+                    .browser
+                    .identity()
+                    .as_identity()
+                    .product
+                    .clone(),
                 revision: "0".to_owned(),
-                user_agent: self.browser.identity().user_agent().as_str().to_owned(),
+                user_agent: self
+                    .connection
+                    .browser
+                    .identity()
+                    .user_agent()
+                    .as_str()
+                    .to_owned(),
                 js_version: "QuickJS".to_owned(),
             }),
             // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-close
             cdp::Command::Close(_) => {
-                let result = self.browser.close().await;
-                self.screencast.clear();
-                self.sessions.clear();
-                self.stop_subscriptions();
-                self.tab = None;
-                result.map_err(|error| DispatchError::Failed(error.to_string()))?;
-                reply::<cdp::CloseParams>(cdp::CloseResult {})
+                self.close_browser().await?;
+                return reply::<cdp::CloseParams>(cdp::CloseResult {})
+                    .map(BrowserReply::BrowserClosed);
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-cancelDownload
             cdp::Command::CancelDownload(params) => {
                 let download = browser::DownloadId::parse(&params.guid).ok_or_else(|| {
                     DispatchError::InvalidParams("guid is not a download id".to_owned())
                 })?;
-                self.browser
+                self.connection
+                    .browser
                     .cancel_download(download)
                     .map_err(|error| DispatchError::InvalidParams(error.to_string()))?;
                 reply::<cdp::CancelDownloadParams>(cdp::CancelDownloadResult {})
@@ -76,12 +83,14 @@ impl Session {
                     }
                     cdp::SetDownloadBehaviorBehavior::Default => None,
                 };
-                self.browser
+                self.connection
+                    .browser
                     .set_download_behavior(target, behavior)
                     .map_err(|error| DispatchError::Failed(error.to_string()))?;
-                self.set_download_events(request.session, params.events_enabled == Some(true));
+                self.set_download_events(request.session(), params.events_enabled == Some(true));
                 reply::<cdp::SetDownloadBehaviorParams>(cdp::SetDownloadBehaviorResult {})
             }
-        }
+        };
+        outcome.map(BrowserReply::Immediate)
     }
 }

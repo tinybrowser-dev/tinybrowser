@@ -2,28 +2,24 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     AuthAction, AuthCredentials, InterceptDecision, InterceptPhase, InterceptResolveError,
-    InterceptScope, NetworkRequestId, TabHandle, UrlPattern,
+    InterceptScope, NetworkRequestId, UrlPattern,
 };
 use cdp_protocol::fetch as cdp;
 
-use crate::core::dispatch::{DispatchError, DispatchResult, Target, reply};
-use crate::core::session::Session;
+use crate::core::dispatch::{DispatchError, Outcome, reply};
+use crate::core::session::PageSession;
 
-impl Session {
-    pub(super) fn fetch(
-        &mut self,
-        command: cdp::Command,
-        target: &Target,
-    ) -> Result<DispatchResult, DispatchError> {
-        let tab = target.page()?;
+impl PageSession {
+    pub(super) fn fetch(&self, command: cdp::Command) -> Outcome {
         match command {
             cdp::Command::Enable(params) => {
-                self.fetch_enable(tab, params)?;
+                self.fetch_enable(params)?;
                 reply::<cdp::EnableParams>(cdp::EnableResult {})
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-disable
             cdp::Command::Disable(_) => {
-                self.clear_fetch_intercepts(tab.id());
+                self.clear_fetch_intercepts();
+                self.update_network_subscription();
                 reply::<cdp::DisableParams>(cdp::DisableResult {})
             }
             cdp::Command::ContinueRequest(params) => {
@@ -53,11 +49,7 @@ impl Session {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-enable
     // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/protocol/fetch_handler.cc — absent patterns mean one "*" pattern at the Request stage
-    fn fetch_enable(
-        &mut self,
-        tab: &TabHandle,
-        params: cdp::EnableParams,
-    ) -> Result<(), DispatchError> {
+    fn fetch_enable(&self, params: cdp::EnableParams) -> Result<(), DispatchError> {
         let handle_auth = params.handle_auth_requests.unwrap_or(false);
         let patterns = params.patterns.unwrap_or_else(|| {
             vec![cdp::RequestPattern {
@@ -71,10 +63,7 @@ impl Session {
                 "Can't specify empty patterns with handleAuth set".to_owned(),
             ));
         }
-        self.clear_fetch_intercepts(tab.id());
-        if self.network_rx.is_none() {
-            self.network_rx = Some(self.automation.subscribe_network());
-        }
+        self.clear_fetch_intercepts();
         let ids = patterns
             .into_iter()
             .map(|pattern| {
@@ -89,15 +78,25 @@ impl Session {
                 };
                 self.automation.add_intercept(
                     phases,
-                    InterceptScope::Tabs(vec![tab.id()]),
+                    InterceptScope::Tabs(vec![self.tab.id()]),
                     vec![UrlPattern::Wildcard(
                         pattern.url_pattern.unwrap_or_else(|| "*".to_owned()),
                     )],
                 )
             })
             .collect();
-        self.fetch_intercepts.insert(tab.id(), ids);
+        self.state().fetch_intercepts = ids;
+        self.update_network_subscription();
         Ok(())
+    }
+
+    fn clear_fetch_intercepts(&self) {
+        let ids = std::mem::take(&mut self.state().fetch_intercepts);
+        for id in ids {
+            if !self.automation.remove_intercept(id) {
+                logging::warn!(target: "cdp", "Fetch intercept {id:?} was already removed");
+            }
+        }
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-continueRequest

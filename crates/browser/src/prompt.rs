@@ -6,11 +6,12 @@ use rt::SyncMutex;
 use std::collections::HashMap;
 
 use renderer::{FrameId, PromptKind, PromptOutcome};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::actor::TabId;
 use crate::automation::AutomationSessionId;
 use crate::context::UserContextId;
+use crate::tab_subscribers::TabSubscribers;
 
 const PROMPT_EVENT_CAPACITY: usize = 256;
 
@@ -247,6 +248,7 @@ impl PromptState {
 pub struct PromptBroker {
     state: SyncMutex<PromptState>,
     events: broadcast::Sender<PromptEvent>,
+    tab_subscribers: TabSubscribers<PromptEvent>,
 }
 
 impl Default for PromptBroker {
@@ -262,12 +264,23 @@ impl PromptBroker {
         Self {
             state: SyncMutex::new(PromptState::default()),
             events,
+            tab_subscribers: TabSubscribers::new(PROMPT_EVENT_CAPACITY),
         }
     }
 
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<PromptEvent> {
         self.events.subscribe()
+    }
+
+    #[must_use]
+    pub fn subscribe_tab(&self, tab: TabId) -> mpsc::Receiver<PromptEvent> {
+        self.tab_subscribers.subscribe(tab)
+    }
+
+    fn emit(&self, event: PromptEvent) {
+        self.tab_subscribers.send(event.tab(), &event);
+        let _ = self.events.send(event);
     }
 
     pub fn set_default_behavior(
@@ -398,7 +411,7 @@ impl PromptBroker {
             (PromptOutcome::Dismissed, None)
         };
         let _ = pending.responder.send(outcome);
-        let _ = self.events.send(PromptEvent::Closed {
+        self.emit(PromptEvent::Closed {
             tab: pending.info.tab,
             frame: pending.info.frame,
             kind: pending.info.kind,
@@ -421,6 +434,7 @@ impl PromptBroker {
         if let Some(pending) = pending {
             self.dismiss_pending(pending);
         }
+        self.tab_subscribers.remove(tab);
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
@@ -436,11 +450,11 @@ impl PromptBroker {
             state.deferred.remove(&tab).unwrap_or_default()
         };
         for event in deferred {
-            let _ = self.events.send(event);
+            self.emit(event);
         }
     }
 
-    fn emit_event(&self, event: PromptEvent) {
+    fn emit_unless_gated(&self, event: PromptEvent) {
         let tab = event.tab();
         {
             let mut state = self.state.lock();
@@ -449,12 +463,12 @@ impl PromptBroker {
                 return;
             }
         }
-        let _ = self.events.send(event);
+        self.emit(event);
     }
 
     fn dismiss_pending(&self, pending: PendingPrompt) {
         let _ = pending.responder.send(PromptOutcome::Dismissed);
-        let _ = self.events.send(PromptEvent::Closed {
+        self.emit(PromptEvent::Closed {
             tab: pending.info.tab,
             frame: pending.info.frame,
             kind: pending.info.kind,
@@ -508,7 +522,7 @@ impl PromptBroker {
                     let _ = previous.responder.send(PromptOutcome::Dismissed);
                 }
             }
-            let _ = self.events.send(PromptEvent::Opened {
+            self.emit(PromptEvent::Opened {
                 info,
                 handler: behavior,
                 held: true,
@@ -516,7 +530,7 @@ impl PromptBroker {
             return rx.await.unwrap_or(PromptOutcome::Dismissed);
         }
         // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-user-prompt-opened
-        self.emit_event(PromptEvent::Opened {
+        self.emit_unless_gated(PromptEvent::Opened {
             info,
             handler: behavior,
             held: false,
@@ -526,7 +540,7 @@ impl PromptBroker {
             PromptBehavior::Accept | PromptBehavior::AcceptAndNotify
         );
         let user_text = if accepted { default_value } else { None };
-        self.emit_event(PromptEvent::Closed {
+        self.emit_unless_gated(PromptEvent::Closed {
             tab,
             frame,
             kind,

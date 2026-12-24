@@ -8,6 +8,8 @@ use cdp_protocol as protocol;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use crate::core::files::BoxFuture;
+
 pub(crate) const MAX_SCREENSHOT_DIM: f64 = 4096.0;
 
 #[derive(Clone)]
@@ -40,61 +42,78 @@ impl Target {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Request<'a> {
-    pub(crate) id: &'a Value,
-    pub(crate) session: Option<&'a str>,
-}
-
-impl Request<'_> {
-    pub(crate) fn to_owned(self) -> OwnedRequest {
-        OwnedRequest {
-            id: self.id.clone(),
-            session: self.session.map(str::to_owned),
-        }
-    }
-}
-
-pub(crate) struct OwnedRequest {
+// https://chromedevtools.github.io/devtools-protocol/
+pub(crate) struct Request {
     id: Value,
+    method: String,
     session: Option<String>,
 }
 
-impl OwnedRequest {
-    pub(crate) fn reply<M: protocol::Method>(&self, result: M::Result) -> Value {
-        self.reply_result::<M>(Ok(result))
+impl Request {
+    // https://www.jsonrpc.org/specification#error_object — a message that is not a command is answered with the error value itself
+    pub(crate) fn parse(text: &str) -> Result<(Self, Option<Value>), Value> {
+        let message: Value = serde_json::from_str(text)
+            .map_err(|error| error_reply(&Value::Null, None, -32700, error.to_string()))?;
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            return Err(error_reply(&id, None, -32600, "missing method".to_owned()));
+        };
+        let request = Self {
+            id,
+            method: method.to_owned(),
+            session: message
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        };
+        let params = message
+            .get("params")
+            .filter(|params| !params.is_null())
+            .cloned();
+        Ok((request, params))
     }
 
-    pub(crate) fn reply_result<M: protocol::Method>(
-        &self,
-        result: Result<M::Result, DispatchError>,
-    ) -> Value {
-        let outcome = result.map(|result| protocol::ToValue::to_value(&result));
-        reply_message(&self.id, self.session.as_deref(), M::NAME, outcome)
+    pub(crate) fn method(&self) -> &str {
+        &self.method
+    }
+
+    pub(crate) fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    pub(crate) fn reply(&self, outcome: Result<Value, DispatchError>) -> Value {
+        reply_message(&self.id, self.session.as_deref(), &self.method, outcome)
     }
 }
+
+pub(crate) type Outcome = Result<Value, DispatchError>;
 
 pub(crate) enum DispatchResult {
     Immediate(Value),
     Evaluation {
-        tab: TabId,
         frame: FrameId,
         result: Value,
     },
-    Deferred,
+    Deferred(BoxFuture<'static, Outcome>),
+    DeferredEvaluation {
+        frame: FrameId,
+        outcome: BoxFuture<'static, Outcome>,
+    },
 }
 
 #[expect(
     clippy::needless_pass_by_value,
     clippy::unnecessary_wraps,
-    reason = "domain handlers move the constructed result struct into reply() and return Result<DispatchResult, DispatchError> uniformly"
+    reason = "domain handlers move the constructed result struct into reply() and return Result<Value, DispatchError> uniformly"
 )]
-pub(crate) fn reply<M: protocol::Method>(
+pub(crate) fn reply<M: protocol::Method>(result: M::Result) -> Outcome {
+    Ok(protocol::ToValue::to_value(&result))
+}
+
+pub(crate) fn immediate<M: protocol::Method>(
     result: M::Result,
 ) -> Result<DispatchResult, DispatchError> {
-    Ok(DispatchResult::Immediate(protocol::ToValue::to_value(
-        &result,
-    )))
+    reply::<M>(result).map(DispatchResult::Immediate)
 }
 
 #[expect(
@@ -103,12 +122,10 @@ pub(crate) fn reply<M: protocol::Method>(
     reason = "domain handlers move the constructed result struct into evaluation_reply() and return Result<DispatchResult, DispatchError> uniformly"
 )]
 pub(crate) fn evaluation_reply<M: protocol::Method>(
-    tab: TabId,
     frame: FrameId,
     result: M::Result,
 ) -> Result<DispatchResult, DispatchError> {
     Ok(DispatchResult::Evaluation {
-        tab,
         frame,
         result: protocol::ToValue::to_value(&result),
     })
@@ -129,7 +146,7 @@ pub(crate) fn push_event<E: protocol::Event>(
 }
 
 // https://chromedevtools.github.io/devtools-protocol/ — a reply carries the request id, the session it came on, and either a result or an error
-pub(crate) fn reply_message(
+fn reply_message(
     id: &Value,
     session: Option<&str>,
     method: &str,
@@ -155,7 +172,7 @@ pub(crate) fn reply_message(
 }
 
 // https://www.jsonrpc.org/specification#error-object
-pub(crate) fn error_reply(id: &Value, session: Option<&str>, code: i64, message: String) -> Value {
+fn error_reply(id: &Value, session: Option<&str>, code: i64, message: String) -> Value {
     envelope(&protocol::Reply::<Value>::Error {
         id: id.clone(),
         error: protocol::Error {
@@ -179,6 +196,15 @@ where
     value
         .try_into()
         .map_err(|_| DispatchError::Failed(format!("{value} does not fit a protocol integer")))
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-loadingFinished — encodedDataLength is a JSON number
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a body length is far below 2^53 bytes, where f64 stops being exact"
+)]
+pub(crate) fn byte_count(length: usize) -> f64 {
+    length as f64
 }
 
 pub(crate) fn engine_id(value: i64, name: &str) -> Result<u64, DispatchError> {
@@ -477,6 +503,8 @@ pub(crate) enum DispatchError {
         error: protocol::ParseError,
     },
     Failed(String),
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/devtools_session.cc — kTargetClosedMessage
+    TargetClosed,
 }
 
 impl From<protocol::CommandError> for DispatchError {
@@ -497,7 +525,10 @@ impl DispatchError {
         match self {
             Self::MethodNotFound => -32601,
             Self::InvalidParams(_) => -32602,
-            Self::BadHelperReply(_) | Self::HelperShape { .. } | Self::Failed(_) => -32000,
+            Self::BadHelperReply(_)
+            | Self::HelperShape { .. }
+            | Self::Failed(_)
+            | Self::TargetClosed => -32000,
         }
     }
 
@@ -512,6 +543,7 @@ impl DispatchError {
                 format!("the {helper} helper returned a value outside the protocol: {error}")
             }
             Self::Failed(message) => message.clone(),
+            Self::TargetClosed => "Inspected target navigated or closed".to_owned(),
         }
     }
 }
