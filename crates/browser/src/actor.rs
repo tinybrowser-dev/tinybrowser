@@ -2053,7 +2053,6 @@ struct Tab {
     next_init_script: u64,
     history: SessionHistory,
     traversal: Option<crate::history::EntryId>,
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload — the entry a renderer's reload of the main document keeps.
     renderer_commit: RendererCommit,
     document: DocumentLoad,
     navigation: Navigation,
