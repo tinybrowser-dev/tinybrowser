@@ -5,7 +5,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::fixture::{
-    Fixture, TestServer, evaluate, load_page, ok, open_page, poll_until, start_daemon,
+    Fixture, TestServer, attach, create_target, evaluate, load_page, navigate, ok, open_page,
+    poll_until, start_daemon,
 };
 
 const CHILD: &[u8] = b"<!doctype html><p id=child title=kept>child</p>";
@@ -269,5 +270,66 @@ fn a_page_cannot_run_scripts_in_an_iframe_sandboxed_without_allow_scripts() {
     assert_eq!(
         ran_in("allow-same-origin allow-scripts"),
         json!(["element", "fragment", "timeout", "interval"])
+    );
+}
+
+const BLOB_READER: &[u8] = b"<!doctype html><script>
+onmessage = async event => {
+  const fetched = await fetch(event.data).then(() => true, () => false);
+  const child = document.createElement('iframe');
+  child.src = event.data;
+  await new Promise(resolve => { child.onload = resolve; document.body.append(child); });
+  const loaded = child.contentDocument !== null;
+  URL.revokeObjectURL(event.data);
+  event.source.postMessage([fetched, loaded], '*');
+};
+</script><body>";
+
+const READ_BLOB_IN_FRAME: &str = "(async (frame_url, blob_url) => {
+  const frame = document.createElement('iframe');
+  frame.src = frame_url;
+  await new Promise(resolve => { frame.onload = resolve; document.body.append(frame); });
+  const answer = new Promise(resolve => { onmessage = event => resolve(event.data); });
+  frame.contentWindow.postMessage(blob_url, '*');
+  return answer;
+})";
+
+// https://w3c.github.io/FileAPI/#check-for-same-partition-blob-url-usage
+#[test]
+fn a_blob_url_works_only_under_the_top_level_site_that_created_it() {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html><body>")),
+            ("/reader", ok("text/html", BLOB_READER)),
+        ],
+        None,
+    );
+    let port = server.address().port();
+    let owner_origin = format!("http://127.0.0.1:{port}");
+    let (_fixture, mut client, owner) =
+        open_page("tinybrowser-blob-partition", &format!("{owner_origin}/"));
+    let other_target = create_target(&mut client, "about:blank");
+    let other = attach(&mut client, &other_target);
+    navigate(
+        &mut client,
+        &other,
+        &format!("http://localhost:{port}/"),
+        Duration::from_secs(10),
+    );
+    let blob_url = evaluate(
+        &mut client,
+        &owner,
+        "URL.createObjectURL(new Blob(['<p>kept'], {type: 'text/html'}))",
+    );
+    let read = format!("{READ_BLOB_IN_FRAME}('{owner_origin}/reader', {blob_url})");
+    assert_eq!(evaluate(&mut client, &other, &read), json!([false, false]));
+    assert_eq!(evaluate(&mut client, &owner, &read), json!([true, true]));
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &owner,
+            &format!("fetch({blob_url}).then(() => 'kept', () => 'revoked')"),
+        ),
+        json!("revoked")
     );
 }

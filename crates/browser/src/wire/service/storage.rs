@@ -87,6 +87,14 @@ pub struct BlobCreate {
 pub struct BlobResolve {
     pub scope: u64,
     pub origin: SerializedOrigin,
+    pub requester: renderer::BlobRequester,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlobSameOrigin {
+    pub scope: u64,
+    pub origin: SerializedOrigin,
     pub url: String,
 }
 

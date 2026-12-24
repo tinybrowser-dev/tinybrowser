@@ -64,6 +64,7 @@ pub enum StorageCall {
     CookieStoreSet(storage::CookieStoreSet),
     BlobCreate(storage::BlobCreate),
     BlobResolve(storage::BlobResolve),
+    BlobSameOrigin(storage::BlobSameOrigin),
     BlobRevoke(storage::BlobRevoke),
     BlobUnload(storage::BlobUnload),
 }
@@ -163,6 +164,7 @@ service_requests!(storage in StorageCall as Storage {
     CookieStoreSet => (),
     BlobCreate => Option<String>,
     BlobResolve => Option<renderer::BlobRecord>,
+    BlobSameOrigin => bool,
     BlobRevoke => (),
     BlobUnload => (),
 });

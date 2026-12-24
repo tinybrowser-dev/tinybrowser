@@ -1263,20 +1263,10 @@ impl Document {
             .ok()
     }
 
-    // https://w3c.github.io/FileAPI/#blob-url-store
+    // https://w3c.github.io/FileAPI/#blob-url-obtain-object
     #[must_use]
-    pub(crate) fn object_url_bytes(&self, url: &str) -> Option<Vec<u8>> {
-        self.world.borrow().object_url_bytes(url)
-    }
-
-    #[must_use]
-    pub(crate) fn object_url_type(&self, url: &str) -> Option<Arc<str>> {
-        self.world.borrow().object_url_type(url)
-    }
-
-    #[must_use]
-    pub(crate) fn object_url_origin(&self, url: &str) -> Option<url::Origin> {
-        self.world.borrow().object_url_origin(url)
+    pub(crate) fn object_url(&self, url: &str) -> Option<crate::protocol::BlobRecord> {
+        self.world.borrow().object_url(url)
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
@@ -1709,7 +1699,7 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document — a failed or blocked navigation shows an inline document of an opaque origin, so the embedder's contentDocument is null.
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — only a null document leaves the session history alone, so the error document adds its entry.
-    fn load_error_document(&mut self, url: &Url) {
+    pub(crate) fn load_error_document(&mut self, url: &Url) {
         self.record_navigated(url);
         self.load_about_blank(
             Some(&about_blank()),
@@ -6127,6 +6117,16 @@ impl Document {
     ) -> Option<blitz_traits::net::Bytes> {
         // https://w3c.github.io/FileAPI/#blob-url-entry — a blob URL names bytes the document already holds, so it never reaches the network.
         if url.scheme() == "blob"
+            && let Some(bytes) = self.world.borrow().object_url_bytes(url.as_str())
+        {
+            return Some(blitz_traits::net::Bytes::from(bytes));
+        }
+        if destination.is_some_and(net::csp::Destination::is_image) {
+            return None;
+        }
+        self.subresource_bytes.get(&(url.clone(), crossorigin))
+    }
+
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data — the fetch starts in a microtask, so a request that the same script replaced is never sent.
     fn image_request_replaced(
         &self,
@@ -6155,16 +6155,6 @@ impl Document {
                             crossorigin: request.crossorigin,
                         })
                 })
-    }
-
-            && let Some(bytes) = self.world.borrow().object_url_bytes(url.as_str())
-        {
-            return Some(blitz_traits::net::Bytes::from(bytes));
-        }
-        if destination.is_some_and(net::csp::Destination::is_image) {
-            return None;
-        }
-        self.subresource_bytes.get(&(url.clone(), crossorigin))
     }
 
     fn drain_blitz_fetches(&mut self) {

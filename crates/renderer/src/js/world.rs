@@ -3936,36 +3936,48 @@ impl World {
         }
     }
 
+    fn blob_scope_and_origin(&self) -> (u64, crate::protocol::SerializedOrigin) {
+        let doc = self.doc.borrow();
+        (
+            doc.blob_scope,
+            crate::protocol::SerializedOrigin::from(&doc.origin),
+        )
+    }
+
     pub(crate) fn create_object_url(
         &mut self,
         contents: Vec<u8>,
         content_type: String,
     ) -> Option<String> {
-        let (scope, origin) = {
-            let doc = self.doc.borrow();
-            (
-                doc.blob_scope,
-                crate::protocol::SerializedOrigin::from(&doc.origin),
-            )
-        };
+        let (scope, origin) = self.blob_scope_and_origin();
         self.runtime
             .services
             .create_object_url(scope, &origin, contents, content_type)
     }
 
-    // https://w3c.github.io/FileAPI/#blob-url-resolve
-    pub(crate) fn object_url_bytes(&self, url: &str) -> Option<Vec<u8>> {
-        let (scope, origin) = {
-            let doc = self.doc.borrow();
-            (
-                doc.blob_scope,
-                crate::protocol::SerializedOrigin::from(&doc.origin),
-            )
+    // https://fetch.spec.whatwg.org/#scheme-fetch — isTopLevelSelfFetch; a fragment does not change which blob URL entry a URL names.
+    fn is_top_level_self_fetch(&self, url: &str) -> bool {
+        self.frame()
+            .is_some_and(|frame| self.runtime.shared.lock().tree.top_level(frame) == frame)
+            && webstorage::object_url_key(self.doc.borrow().creation_url.as_str())
+                == webstorage::object_url_key(url)
+    }
+
+    // https://w3c.github.io/FileAPI/#blob-url-obtain-object
+    pub(crate) fn object_url(&self, url: &str) -> Option<crate::protocol::BlobRecord> {
+        let (scope, origin) = self.blob_scope_and_origin();
+        let requester = if self.is_top_level_self_fetch(url) {
+            crate::protocol::BlobRequester::TopLevelSelfFetch
+        } else {
+            crate::protocol::BlobRequester::Environment
         };
         self.runtime
             .services
-            .resolve_object_url(scope, &origin, url)
-            .map(|record| record.contents)
+            .resolve_object_url(scope, &origin, requester, url)
+    }
+
+    pub(crate) fn object_url_bytes(&self, url: &str) -> Option<Vec<u8>> {
+        self.object_url(url).map(|record| record.contents)
     }
 
     pub(crate) fn object_url_text(&self, url: &str) -> Option<String> {
@@ -3973,32 +3985,17 @@ impl World {
     }
 
     pub(crate) fn object_url_type(&self, url: &str) -> Option<Arc<str>> {
-        let (scope, origin) = {
-            let doc = self.doc.borrow();
-            (
-                doc.blob_scope,
-                crate::protocol::SerializedOrigin::from(&doc.origin),
-            )
-        };
-        self.runtime
-            .services
-            .resolve_object_url(scope, &origin, url)
+        self.object_url(url)
             .map(|record| Arc::from(record.content_type))
     }
 
+    // https://url.spec.whatwg.org/#concept-url-origin
     pub(crate) fn object_url_origin(&self, url: &str) -> Option<url::Origin> {
-        let (scope, origin, serialized) = {
-            let doc = self.doc.borrow();
-            (
-                doc.blob_scope,
-                doc.origin.clone(),
-                crate::protocol::SerializedOrigin::from(&doc.origin),
-            )
-        };
+        let (scope, origin) = self.blob_scope_and_origin();
         self.runtime
             .services
-            .resolve_object_url(scope, &serialized, url)
-            .map(|_| origin)
+            .object_url_is_same_origin(scope, &origin, url)
+            .then(|| self.doc.borrow().origin.clone())
     }
 
     fn unload_object_urls_for_frame(&mut self) {
@@ -4008,13 +4005,7 @@ impl World {
 
     pub(crate) fn revoke_object_url(&mut self, url: &str) {
         // https://w3c.github.io/FileAPI/#dfn-revokeObjectURL
-        let (scope, origin) = {
-            let doc = self.doc.borrow();
-            (
-                doc.blob_scope,
-                crate::protocol::SerializedOrigin::from(&doc.origin),
-            )
-        };
+        let (scope, origin) = self.blob_scope_and_origin();
         self.runtime.services.revoke_object_url(scope, &origin, url);
     }
 
