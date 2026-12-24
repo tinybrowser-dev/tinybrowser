@@ -389,13 +389,6 @@ import {
   // https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-synthetic-pointer-event
   const syntheticClick = (node, modifiers) => fire(node, new __tbPointerEventConstructor('click',
     Object.assign(mouseInit(0, 0, 0, { modifiers }), { pointerId: -1, pointerType: '' })));
-  let spaceNode = null;
-  // https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps — Chromium drops a pending Space press with the focus
-  host.__tbFocusLost = node => {
-    if (spaceNode !== node) return;
-    spaceNode = null;
-    clearActive();
-  };
   const textControl = (doc = document) => {
     const element = activeDocument(doc).activeElement;
     if (!element) return null;
@@ -762,9 +755,10 @@ import {
         syntheticClick(node, item.modifiers);
         return;
       }
-      if (info.key === ' ' && (activation === 'button' || activation === 'toggle')) {
+      if (info.key === ' ' && (activation === 'button' || activation === 'toggle') && keyTarget() === node) {
         setActive(node);
-        spaceNode = node;
+        // https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps — Chromium drops a pending Space press with the focus
+        host.__tbArmKeyPress(node);
       } else if (value === '\uE004') {
         clearActive();
         host.__tbFocusNext(shiftDown);
@@ -832,11 +826,9 @@ import {
       else if (value === '\uE00A' || value === '\uE052') altDown = false;
       else if (value === '\uE03D' || value === '\uE053') metaDown = false;
       const accepted = fire(node, keyEvent('keyup'));
-      if (info.key === ' ' && spaceNode !== null) {
-        const pressed = spaceNode;
-        spaceNode = null;
+      if (info.key === ' ' && host.__tbTakeKeyPress(node)) {
         clearActive();
-        if (accepted && pressed === node && keyActivation(node) !== null) {
+        if (accepted && keyActivation(node) !== null) {
           syntheticClick(node, item.modifiers);
         }
       }
@@ -1069,7 +1061,6 @@ import {
     ctrlDown = false;
     altDown = false;
     metaDown = false;
-    spaceNode = null;
     clearActive();
   };
   const clearClickChain = () => {

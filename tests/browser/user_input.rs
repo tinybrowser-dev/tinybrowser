@@ -29,10 +29,14 @@ impl Page {
         evaluate(&mut self.client, &self.session, expression)
     }
 
-    fn input(&mut self, method: &str, params: &Value) {
+    fn call(&mut self, method: &str, params: &Value) -> Value {
         self.client
             .call(method, params, Some(&self.session))
-            .expect("input event");
+            .expect("protocol command")
+    }
+
+    fn input(&mut self, method: &str, params: &Value) {
+        self.call(method, params);
     }
 
     fn press(&mut self, id: &str, key: &str) -> Value {
@@ -119,6 +123,11 @@ fn enter_and_space_activate_the_focused_element() {
         ("box", "Enter", "click:submit:true:0 submit:submit"),
     ] {
         assert_eq!(page.press(id, key), json!(expected), "{key:?} on #{id}");
+        assert_eq!(
+            page.evaluate("document.querySelector(':active')"),
+            json!(null),
+            "{key:?} on #{id}"
+        );
     }
     let state = "[document.getElementById('box').checked, document.getElementById('details').open, location.hash]";
     assert_eq!(page.evaluate(state), json!([false, false, ""]));
@@ -445,6 +454,31 @@ fn keys_activate_in_editable_content_and_shadow_forms() {
         &json!({"type": "keyUp", "key": " "}),
     );
     assert_eq!(page.evaluate("log.join(' ')"), json!(""));
+
+    page.input(
+        "Input.dispatchKeyEvent",
+        &json!({"type": "keyDown", "key": " "}),
+    );
+    let frames = page.call("Page.getFrameTree", &json!({}));
+    let world = page.call(
+        "Page.createIsolatedWorld",
+        &json!({"frameId": frames["frameTree"]["frame"]["id"]}),
+    );
+    page.call(
+        "Runtime.evaluate",
+        &json!({
+            "contextId": world["executionContextId"],
+            "expression": "document.getElementById('other').focus(); document.getElementById('held').focus()",
+        }),
+    );
+    page.input(
+        "Input.dispatchKeyEvent",
+        &json!({"type": "keyUp", "key": " "}),
+    );
+    assert_eq!(
+        page.evaluate("[log.join(' '), held.matches(':active')]"),
+        json!(["", false])
+    );
 }
 
 const CANCEL: &str = "<!doctype html><style>\

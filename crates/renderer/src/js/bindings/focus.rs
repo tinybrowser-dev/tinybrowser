@@ -26,7 +26,7 @@ pub(crate) fn fixup_focus_after_removal(ctx: &Ctx<'_>, removed: NodeId) -> Resul
     while let Some(current) = cursor {
         if current == removed {
             world.borrow_mut().set_active_element(document, None);
-            return focus_lost(ctx, active);
+            return Ok(());
         }
         cursor = world.borrow().node_parent(current);
     }
@@ -266,7 +266,6 @@ pub(crate) fn focus_node(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     // https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps
     world.borrow_mut().set_active_element(document, None);
     if let Some(previous) = previous {
-        focus_lost(ctx, previous)?;
         events::fire_trusted_focus(
             ctx,
             EventTargetKey::Node(previous),
@@ -309,16 +308,9 @@ pub(crate) fn blur_node(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
         return Ok(());
     }
     world.borrow_mut().set_active_element(document, None);
-    focus_lost(ctx, node)?;
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "blur", false, None)?;
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "focusout", true, None)?;
     Ok(())
-}
-
-fn focus_lost(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
-    let host = crate::js::bridge::object(ctx)?;
-    let lost: Function = host.get("__tbFocusLost")?;
-    lost.call((This(host), wrap_node(ctx, node)?))
 }
 
 enum MouseFocus {
@@ -432,6 +424,30 @@ fn mouse_focus<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
             None => Ok(()),
         },
     }
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#activation
+fn arm_key_press<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return Ok(());
+    };
+    let world = world_for_node(&ctx, node)?;
+    if let Some(mut parsed) = world.borrow().document_mut(node) {
+        parsed.document.arm_key_press(node.node);
+    }
+    Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#activation
+fn take_key_press<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<bool> {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return Ok(false);
+    };
+    let world = world_for_node(&ctx, node)?;
+    let world = world.borrow();
+    Ok(world
+        .document_mut(node)
+        .is_some_and(|mut parsed| parsed.document.take_key_press() == Some(node.node)))
 }
 
 // https://drafts.csswg.org/css-scoping-1/#flat-tree
@@ -1148,6 +1164,8 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbSetHover", 3, wrap_set_hover),
             ("__tbFlatParent", 1, wrap_flat_parent),
             ("__tbMouseFocus", 1, wrap_mouse_focus),
+            ("__tbArmKeyPress", 1, wrap_arm_key_press),
+            ("__tbTakeKeyPress", 1, wrap_take_key_press),
             (
                 "__tbWebDriverSetActiveElement",
                 1,
@@ -1491,6 +1509,8 @@ crate::js::host_fn::host_fn!(wrap_clear_active = clear_active(ctx, element: Valu
 crate::js::host_fn::host_fn!(wrap_set_hover = set_hover(ctx, document: Value<'js>, x: f64, y: f64) -> try ());
 crate::js::host_fn::host_fn!(wrap_flat_parent = flat_parent(ctx, element: Value<'js>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_mouse_focus = mouse_focus(ctx, element: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_arm_key_press = arm_key_press(ctx, element: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_take_key_press = take_key_press(ctx, element: Value<'js>) -> try bool);
 crate::js::host_fn::host_fn!(wrap_webdriver_set_active_element = webdriver_set_active_element(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_focus_next = focus_next(ctx, backward: bool) -> try ());
 crate::js::host_fn::host_fn!(wrap_webdriver_element = webdriver_element(ctx, remote_id: f64) -> try Value<'js>);
