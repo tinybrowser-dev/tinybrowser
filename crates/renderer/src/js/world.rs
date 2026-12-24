@@ -759,8 +759,19 @@ pub(crate) struct PlannedNavigation {
     order: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NavigationKind {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    Navigate,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
+    Reload,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
+    Traverse,
+}
+
 #[derive(Clone)]
 pub(crate) struct FrameNavigation {
+    pub(crate) kind: NavigationKind,
     pub(crate) target: NavigationTarget,
     pub(crate) spec: String,
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
@@ -784,6 +795,7 @@ pub(crate) struct FrameNavigation {
 impl FrameNavigation {
     pub(crate) fn get(target: NavigationTarget, spec: String) -> Self {
         Self {
+            kind: NavigationKind::Navigate,
             target,
             spec,
             srcdoc: None,
@@ -804,6 +816,11 @@ impl FrameNavigation {
         let mut navigation = Self::get(target, String::new());
         navigation.srcdoc = Some(markup);
         navigation
+    }
+
+    pub(crate) fn with_kind(mut self, kind: NavigationKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     pub(crate) fn with_referrer_policy(mut self, policy: Option<ReferrerPolicy>) -> Self {

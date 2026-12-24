@@ -2042,6 +2042,8 @@ struct Tab {
     next_init_script: u64,
     history: SessionHistory,
     traversal: Option<crate::history::EntryId>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload — the entry a renderer's reload of the main document keeps.
+    renderer_reload: Option<crate::history::EntryId>,
     document: DocumentLoad,
     navigation: Navigation,
     committing_nav: Option<NavigationId>,
@@ -2123,6 +2125,7 @@ impl Tab {
             next_init_script: 1,
             history: SessionHistory::new(NavigableUrl::about_blank(), initial_name),
             traversal: None,
+            renderer_reload: None,
             document: DocumentLoad::Loading,
             navigation: Navigation::Idle,
             committing_nav: None,
@@ -2423,7 +2426,8 @@ impl Tab {
                 return Err(TabError::InvalidUrl { spec: request.url });
             }
         };
-        if self.navigates_to_fragment(&url) {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+        if request.navigation.method == net::Method::GET && self.navigates_to_fragment(&url) {
             self.requested_navigations.insert(FrameId::MAIN, request.id);
             if let Err(error) = self
                 .renderer_request(command::NavigateFragment {
@@ -3227,7 +3231,13 @@ impl Tab {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
         self.history.sync_current_name(outgoing_name);
         let name = self.tabs.name(self.id);
-        let commit = self.cross_document_commit(&url, name.clone());
+        let commit = match self.renderer_reload.take() {
+            Some(entry) => Commit::Traverse {
+                entry,
+                url: url.clone(),
+            },
+            None => self.cross_document_commit(&url, name.clone()),
+        };
         self.history.commit(commit);
         if let Err(error) = self.tabs.settle_document_name(self.id, outgoing_name, name) {
             logging::debug!(target: "browser::tab", "document name skipped: {error}");
@@ -3723,8 +3733,9 @@ impl Tab {
                 self.handle_frame_navigation_started(frame, url, *replace, *entry, *pending)
                     .await;
             }
-            BrowserEvent::MainNavigationStarted { url } => {
-                self.handle_main_navigation_started(frame, url).await;
+            BrowserEvent::MainNavigationStarted { url, reload } => {
+                self.handle_main_navigation_started(frame, url, *reload)
+                    .await;
             }
             BrowserEvent::FrameAdded { url, entry } => {
                 self.handle_frame_added(frame, url, *entry).await;
@@ -3801,9 +3812,10 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    async fn handle_main_navigation_started(&mut self, frame: FrameId, url: &str) {
+    async fn handle_main_navigation_started(&mut self, frame: FrameId, url: &str, reload: bool) {
         if let Some(url) = main_navigation_claim(self.binding.site(), frame, url) {
             self.end_replaced_navigation();
+            self.renderer_reload = reload.then(|| self.history.current_entry());
             self.record_navigation_began(NavigationId::mint(), FrameId::MAIN, url.to_string())
                 .await;
         }
