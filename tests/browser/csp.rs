@@ -281,3 +281,59 @@ document.write(`<script src="${parsed}" onload="__events.push('parser load')"
         });
     }
 }
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
+// https://w3c.github.io/webappsec-csp/#should-block-request
+#[test]
+fn import_scripts_is_checked_against_the_worker_script_src() {
+    const PAGE: &str = r"<!doctype html><body><script>
+window.__outcomes = {};
+for (const policy of ['none', 'self', 'blob']) {
+  new Worker(`/${policy}.js`).onmessage = event => { __outcomes[policy] = event.data; };
+}
+</script>
+";
+    const WORKER: &str = r"
+const blob = URL.createObjectURL(new Blob(['self.ran = 1'], { type: 'text/javascript' }));
+const outcome = ['/lib.js', '/moved.js', blob].map(source => {
+  try {
+    importScripts(source);
+    return 'ran';
+  } catch (error) {
+    return error.name;
+  }
+});
+postMessage(outcome);
+";
+    let (listener, origin) = server();
+    let (other_listener, other) = server();
+    let _other = TestServer::serve_on(
+        other_listener,
+        vec![("/lib.js", ok("text/javascript", b"self.ran = 1"))],
+    );
+    let worker = |policy: &str| {
+        ok("text/javascript", WORKER.as_bytes()).header("Content-Security-Policy", policy)
+    };
+    let location: &'static str = Box::leak(format!("http://{other}/lib.js").into_boxed_str());
+    let _server = TestServer::serve_on(
+        listener,
+        vec![
+            ("/", ok("text/html", PAGE.as_bytes())),
+            ("/none.js", worker("script-src 'none'")),
+            ("/self.js", worker("script-src 'self'")),
+            ("/blob.js", worker("script-src 'self' blob:")),
+            ("/lib.js", ok("text/javascript", b"self.ran = 1")),
+            ("/moved.js", redirect_status(302, "Found", location)),
+        ],
+    );
+    let (_fixture, mut client, session) =
+        open_page("tinybrowser-csp-import", &format!("http://{origin}/"));
+    let expected = json!({
+        "none": ["NetworkError", "NetworkError", "NetworkError"],
+        "self": ["ran", "NetworkError", "NetworkError"],
+        "blob": ["ran", "NetworkError", "ran"],
+    });
+    poll_until("every worker's imports", || {
+        (evaluate(&mut client, &session, "__outcomes") == expected).then_some(())
+    });
+}

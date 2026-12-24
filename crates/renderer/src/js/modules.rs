@@ -536,7 +536,7 @@ impl Loader for WebModuleLoader {
     }
 }
 
-fn module_request_blocked(
+pub(super) fn script_request_blocked(
     world_rc: &std::rc::Rc<std::cell::RefCell<super::World>>,
     ctx: &Ctx<'_>,
     name: &str,
@@ -1231,7 +1231,7 @@ fn load_module_dialing<'js>(ctx: &Ctx<'js>, key: &ModuleKey) -> Result<Module<'j
     // https://w3c.github.io/webappsec-csp/#effective-directive-for-a-request
     let destination = inputs.destination_for(key.module_type);
     // https://w3c.github.io/webappsec-csp/#should-block-request
-    module_request_blocked(
+    script_request_blocked(
         &world_rc,
         ctx,
         url.as_str(),
