@@ -556,6 +556,21 @@ fn insert_html_unsafe(
 }
 
 impl<'js> element_generated::Element<'js> for JsNode {
+    // https://w3c.github.io/pointerevents/#dom-element-setpointercapture
+    fn set_pointer_capture(&self, ctx: Ctx<'js>, arg_0: i32) -> Result<()> {
+        super::super::pointer::capture(&ctx, self.node_id(), arg_0)
+    }
+
+    // https://w3c.github.io/pointerevents/#dom-element-releasepointercapture
+    fn release_pointer_capture(&self, ctx: Ctx<'js>, arg_0: i32) -> Result<()> {
+        super::super::pointer::release(&ctx, self.node_id(), arg_0)
+    }
+
+    // https://w3c.github.io/pointerevents/#dom-element-haspointercapture
+    fn has_pointer_capture(&self, ctx: Ctx<'js>, arg_0: i32) -> Result<bool> {
+        super::super::pointer::has_capture(&ctx, self.node_id(), arg_0)
+    }
+
     // https://dom.spec.whatwg.org/#dom-element-getelementsbytagname
     fn get_elements_by_tag_name(
         &self,

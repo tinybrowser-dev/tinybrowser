@@ -672,3 +672,73 @@ fn the_mouse_selects_text_in_fields() {
     multi_click(&mut page, &area, 2);
     assert_eq!(page.evaluate("picked(area)"), json!("three"));
 }
+
+const CAPTURE: &[u8] = b"<!doctype html><style>\
+    body { margin: 0 } div { width: 100px; height: 100px } #box:hover { color: rgb(1, 2, 3) }\
+    </style><div id=box>box</div><div id=other>other</div>\
+    <script>\
+    globalThis.log = [];\
+    for (const type of ['gotpointercapture', 'lostpointercapture', 'pointermove', 'pointerup', 'mousemove', 'mouseup', 'click'])\
+      document.addEventListener(type, event => log.push(type + ':' + (event.target.id || event.target.nodeName)));\
+    box.addEventListener('pointerdown', event => box.setPointerCapture(event.pointerId));\
+    globalThis.thrown = run => { try { run(); return 'none'; } catch (error) { return error.name; } };\
+    </script>";
+
+// https://w3c.github.io/pointerevents/#setting-pointer-capture
+#[test]
+fn a_captured_pointer_sends_its_events_to_the_capture_target() {
+    let mut page = Page::open("tinybrowser-pointer-capture", CAPTURE);
+    assert_eq!(
+        page.evaluate(
+            "[thrown(() => box.setPointerCapture(99)), \
+             thrown(() => box.releasePointerCapture(99)), box.hasPointerCapture(99)]"
+        ),
+        json!(["NotFoundError", "NotFoundError", false])
+    );
+
+    let inside = json!([50, 50]);
+    let outside = json!([50, 150]);
+    page.mouse_at("mousePressed", &inside, 1);
+    page.mouse_at("mouseMoved", &outside, 1);
+    assert_eq!(
+        page.evaluate("[box.hasPointerCapture(1), getComputedStyle(box).color]"),
+        json!([true, "rgb(1, 2, 3)"])
+    );
+    page.mouse_at("mouseReleased", &outside, 1);
+    assert_eq!(
+        page.evaluate("log.splice(log.indexOf('gotpointercapture:box')).join(' ')"),
+        json!(
+            "gotpointercapture:box pointermove:box mousemove:box pointerup:box \
+             mouseup:box lostpointercapture:box click:box"
+        )
+    );
+    assert_eq!(
+        page.evaluate("[box.hasPointerCapture(1), getComputedStyle(box).color]"),
+        json!([false, "rgb(0, 0, 0)"])
+    );
+
+    page.mouse_at("mousePressed", &inside, 1);
+    page.mouse_at("mouseMoved", &inside, 1);
+    page.evaluate("log.length = 0; box.remove()");
+    page.mouse_at("mouseMoved", &inside, 1);
+    assert_eq!(
+        page.evaluate("log[0]"),
+        json!("lostpointercapture:#document")
+    );
+    page.mouse_at("mouseReleased", &inside, 1);
+
+    page.evaluate(
+        "const host = document.body.appendChild(document.createElement('p')); \
+         host.attachShadow({mode: 'open'}).innerHTML = '<div id=inner>x</div>'; \
+         globalThis.inner = host.shadowRoot.getElementById('inner'); \
+         inner.addEventListener('pointerdown', event => inner.setPointerCapture(event.pointerId)); \
+         inner.addEventListener('lostpointercapture', () => log.push('lost:inner')); \
+         log.length = 0; 0",
+    );
+    let shadowed = page.evaluate(
+        "(() => { const r = inner.getBoundingClientRect(); return [r.x + 10, r.y + 10]; })()",
+    );
+    page.mouse_at("mousePressed", &shadowed, 1);
+    page.mouse_at("mouseReleased", &shadowed, 1);
+    assert_eq!(page.evaluate("log.includes('lost:inner')"), json!(true));
+}

@@ -35,6 +35,7 @@ import {
       pointerStates.set(id, {
         x: 0, y: 0, buttons: 0, pressed: [], target, path, pointerType: type, pointerId,
         isPrimary, clicks: 0, lastDown: null, clickOrigin: null, selecting: null,
+        captured: null,
       });
     }
     return pointerStates.get(id);
@@ -277,6 +278,38 @@ import {
     if (backward) selection.setBaseAndExtent(endNode, endOffset, focusStart, focusStartOffset);
     else selection.setBaseAndExtent(startNode, startOffset, focusEnd, focusEndOffset);
   };
+  const activate = state => host.__tbPointerRegister(document, state.pointerId, state.buttons !== 0);
+  const overrideCapture = (state, target) => {
+    state.captured = target;
+    if (hovers(state)) host.__tbSetHoverOverride(document, target);
+  };
+  const captureEvent = (state, node, type, props) => fire(node, new __tbPointerEventConstructor(type,
+    Object.assign(pointerInit(state, state.x, state.y, props), { cancelable: false })));
+  // https://w3c.github.io/pointerevents/#process-pending-pointer-capture — Chromium fires the boundary events between the two
+  const processPendingCapture = (state, props) => {
+    let pending = host.__tbPendingCapture(document, state.pointerId);
+    const active = state.captured;
+    if (active === pending) return;
+    if (active !== null) {
+      overrideCapture(state, null);
+      captureEvent(state, isConnected(active) ? active : document, 'lostpointercapture', props);
+      pending = host.__tbPendingCapture(document, state.pointerId);
+    }
+    if (pending !== null) {
+      overrideCapture(state, pending);
+      pointAt(state, pending, props);
+      captureEvent(state, pending, 'gotpointercapture', props);
+      if (!isConnected(pending)) processPendingCapture(state, props);
+    }
+  };
+  // https://w3c.github.io/pointerevents/#implicit-release-of-pointer-capture
+  const releaseCapture = (state, props) => {
+    host.__tbSetPendingCapture(document, state.pointerId, null);
+    processPendingCapture(state, props);
+  };
+  const deactivate = state => {
+    if (!hovers(state) && !state.buttons) host.__tbPointerRemove(document, state.pointerId);
+  };
   const pointerItem = (state, item) => {
     if (item.type === 'pointerMove') {
       // https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin — the tick prelude resolves the origin into viewport coordinates
@@ -286,7 +319,10 @@ import {
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-do-not-support-hover
       if (!hovers(state) && !state.buttons) return;
       const moveExtra = Object.assign(pointerProps(state, item), { modifiers: item.modifiers || 0 });
-      const next = targetAt(state, x, y);
+      activate(state);
+      processPendingCapture(state, moveExtra);
+      const hit = targetAt(state, x, y);
+      const next = state.captured ?? hit;
       pointAt(state, next, moveExtra);
       fire(next, new __tbPointerEventConstructor('pointermove', pointerInit(state, x, y, moveExtra)));
       if (!preventMouseEvents.has(state.pointerType)) {
@@ -304,8 +340,13 @@ import {
       const extra = Object.assign(pointerProps(state, item), {
         button: button, detail: detail, modifiers: item.modifiers || 0,
       });
-      const node = targetAt(state, state.x, state.y);
+      activate(state);
+      processPendingCapture(state, extra);
+      const hit = targetAt(state, state.x, state.y);
+      const node = state.captured ?? hit;
       pointAt(state, node, extra);
+      // https://w3c.github.io/pointerevents/#implicit-pointer-capture
+      if (!hovers(state) && node) host.__tbSetPendingCapture(document, state.pointerId, node);
       if (button === 0) {
         state.clickOrigin = node;
         state.selecting = null;
@@ -342,17 +383,28 @@ import {
       if (pressed !== -1) state.pressed.splice(pressed, 1);
       extra.pressure = item.pressure === undefined ? 0 : item.pressure;
       clearActive();
-      const node = targetAt(state, state.x, state.y);
+      activate(state);
+      processPendingCapture(state, extra);
+      const hit = targetAt(state, state.x, state.y);
+      const captured = state.captured;
+      const node = captured ?? hit;
       pointAt(state, node, extra);
       fire(node, new __tbPointerEventConstructor('pointerup', pointerInit(state, state.x, state.y, extra)));
-      if (!hovers(state) && !state.buttons) pointAt(state, null, extra);
+      if (!hovers(state) && !state.buttons) {
+        releaseCapture(state, extra);
+        pointAt(state, null, extra);
+      }
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
       if (!preventMouseEvents.has(state.pointerType)) {
-        fire(node, new __tbMouseEventConstructor('mouseup', mouseInit(state.x, state.y, state.buttons, extra)));
+        fire(hovers(state) ? node : hit, new __tbMouseEventConstructor('mouseup', mouseInit(state.x, state.y, state.buttons, extra)));
       }
       preventMouseEvents.delete(state.pointerType);
+      // https://w3c.github.io/pointerevents/#implicit-release-of-pointer-capture — Chromium releases a mouse after its mouseup
+      if (!state.buttons) releaseCapture(state, extra);
       if (button === 0) {
-        const clicked = clickTarget(state.clickOrigin, node);
+        // https://w3c.github.io/pointerevents/#the-click-auxclick-and-contextmenu-events
+        const clicked = captured !== null && state.clickOrigin !== null
+          ? captured : clickTarget(state.clickOrigin, node);
         state.clickOrigin = null;
         // https://html.spec.whatwg.org/multipage/interaction.html#activation-behavior
         fire(clicked, new __tbPointerEventConstructor('click', pointerInit(state, state.x, state.y, extra)));
@@ -360,8 +412,12 @@ import {
           fire(clicked, new __tbMouseEventConstructor('dblclick', mouseInit(state.x, state.y, 0, extra)));
         }
       }
+      if (captured !== null && !state.buttons && hovers(state) && isConnected(hit)) pointAt(state, hit, extra);
+      deactivate(state);
     } else if (item.type === 'pointerCancel') {
-      fire(at(state.x, state.y), new __tbPointerEventConstructor('pointercancel', pointerInit(state, state.x, state.y)));
+      activate(state);
+      processPendingCapture(state, {});
+      fire(state.captured ?? at(state.x, state.y), new __tbPointerEventConstructor('pointercancel', pointerInit(state, state.x, state.y)));
       if (!preventMouseEvents.has(state.pointerType)) {
         host.__tbDispatchTrusted(new __tbMouseEventConstructor('mouseup', mouseInit(state.x, state.y, state.buttons)));
       }
@@ -371,8 +427,11 @@ import {
       state.clickOrigin = null;
       state.selecting = null;
       clearActive();
+      activate(state);
+      releaseCapture(state, {});
       // https://w3c.github.io/pointerevents/#the-pointercancel-event — Chromium sends a mouse no boundary events
       if (state.pointerType !== 'mouse') pointAt(state, null, {}, false);
+      deactivate(state);
     } else throw new TypeError('unknown pointer action type: ' + item.type);
   };
   // https://w3c.github.io/webdriver/#keyboard-actions
@@ -1149,6 +1208,8 @@ import {
     for (const id of pointerIds) {
       const state = pointerStates.get(id);
       if (hovers(state)) restingPointers.set(state.pointerType, { target: state.target, path: state.path });
+      if (state.captured !== null) overrideCapture(state, null);
+      host.__tbPointerRemove(document, state.pointerId);
     }
     pointerStates.clear();
     pointerIds.length = 0;

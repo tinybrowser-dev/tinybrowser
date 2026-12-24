@@ -66,6 +66,15 @@ pub struct SideTables {
     selectionchange_targets: Vec<blitz_traits::node_id::NodeId>,
     // https://dom.spec.whatwg.org/#shadow-tree-slots
     pub(crate) slots: crate::dom::slots::SlotTable,
+    // https://w3c.github.io/pointerevents/#dfn-active-pointer
+    pub pointers: HashMap<i32, ActivePointer>,
+}
+
+// https://w3c.github.io/pointerevents/#dfn-pending-pointer-capture-target-override
+#[derive(Clone, Copy, Debug)]
+pub struct ActivePointer {
+    pub buttons_down: bool,
+    pub pending_capture: Option<blitz_traits::node_id::NodeId>,
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm

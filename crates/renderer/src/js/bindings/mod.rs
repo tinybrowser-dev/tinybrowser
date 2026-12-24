@@ -29,6 +29,7 @@ mod mutation;
 mod node;
 mod origin;
 mod performance;
+mod pointer;
 pub(crate) use node::document::{prepare_classic_script, prepare_parked_classic_script};
 mod parsing;
 mod range;
@@ -1024,6 +1025,7 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
     cssom_host::install(ctx)?;
     origin::install(ctx)?;
     selection::install(ctx)?;
+    pointer::install(ctx)?;
     Ok(())
 }
 
