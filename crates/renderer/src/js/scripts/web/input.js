@@ -338,6 +338,8 @@ import {
       selection.setBaseAndExtent(anchorNode, anchorOffset, found[0], found[1]);
     } else {
       selection.setBaseAndExtent(found[0], found[1], found[2], found[3]);
+      // https://w3c.github.io/selection-api/#dfn-directionless — Chromium gives a clicked selection no direction
+      if (selection.anchorNode === found[0]) host.__tbSelectionSetRange(doc, ...found, 'none');
     }
     if (!isDraggable(node)) state.selecting = { doc, anchor, unit, within: editingRoot(anchor[0]) };
   };
@@ -353,7 +355,10 @@ import {
     }
     const [startNode, startOffset, endNode, endOffset] = dragged.anchor;
     if (!isConnected(startNode) || !isConnected(endNode)) return;
-    const found = host.__tbSelectionUnitAt(at(x, y), x, y, dragged.unit, dragged.within);
+    const hit = at(x, y);
+    // https://drafts.csswg.org/css-ui-4/#content-selection — Chromium holds a drag over unselectable content, but takes an editable one to the edge of its editing host
+    const target = dragged.within !== null && !host.__tbSelectable(hit) ? dragged.within : hit;
+    const found = host.__tbSelectionUnitAt(target, x, y, dragged.unit, dragged.within);
     const selection = dragged.doc.getSelection();
     if (found === null || !selection) return;
     const [focusStart, focusStartOffset, focusEnd, focusEndOffset] = found;
