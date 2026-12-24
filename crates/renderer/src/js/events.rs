@@ -1317,6 +1317,34 @@ pub(crate) fn fire_trusted_cancelable(
     dispatch(ctx, target, &event, None)
 }
 
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#enabling-and-disabling-form-controls:-the-disabled-attribute — as in Chromium and Firefox, a disabled control also keeps the user's other mouse button events from itself and its ancestors
+fn stop_at_disabled_control(
+    ctx: &Ctx<'_>,
+    event: &Class<'_, JsEvent>,
+    typ: &str,
+    path: &mut Vec<PathItem<'_>>,
+) -> Result<()> {
+    if !matches!(typ, "mousedown" | "mouseup" | "click" | "dblclick")
+        || !event.borrow().state().is_trusted
+    {
+        return Ok(());
+    }
+    for (index, item) in path.iter().enumerate() {
+        let EventTargetKey::Node(node) = item.reference.key else {
+            continue;
+        };
+        let world = bindings::world_for_node(ctx, node)?;
+        let disabled = world.borrow().document(node).is_some_and(|parsed| {
+            super::bindings::focus::is_disabled_form_control(&parsed.document.base, node.node)
+        });
+        if disabled {
+            path.truncate(index);
+            break;
+        }
+    }
+    Ok(())
+}
+
 // https://dom.spec.whatwg.org/#concept-event-dispatch
 fn skip_dispatch<'js>(
     ctx: &Ctx<'js>,
@@ -1401,7 +1429,8 @@ fn dispatch<'js>(
     let typ = event.borrow().state().typ.clone();
     let event_value = Class::into_value(event.clone());
     let related = related_target_value(ctx, &event_value)?;
-    let path = build_path(ctx, target, window, composed, &typ, related.as_ref())?;
+    let mut path = build_path(ctx, target, window, composed, &typ, related.as_ref())?;
+    stop_at_disabled_control(ctx, event, &typ, &mut path)?;
     if path.is_empty() {
         return skip_dispatch(ctx, event, &event_value, related.is_some());
     }

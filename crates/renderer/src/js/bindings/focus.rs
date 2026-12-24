@@ -88,6 +88,15 @@ pub(crate) fn retargeted_focus(
     (tree_root(base, candidate) == tree).then_some(candidate)
 }
 
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled — a disabled fieldset, optgroup or option is no form control
+pub(crate) fn is_disabled_form_control(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
+    base.actually_disabled(node)
+        && !matches!(
+            node_local_name(base, node).as_deref(),
+            Some("fieldset" | "optgroup" | "option")
+        )
+}
+
 // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
 pub(crate) fn is_focusable(ctx: &Ctx<'_>, node: NodeId) -> Result<bool> {
     let world = world_for_node(ctx, node)?;
@@ -699,7 +708,9 @@ pub(crate) fn element_click(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
         let Some(parsed) = world.document(node) else {
             return Ok(());
         };
-        if parsed.document.base.actually_disabled(node.node) || world.click_in_progress(node) {
+        if is_disabled_form_control(&parsed.document.base, node.node)
+            || world.click_in_progress(node)
+        {
             return Ok(());
         }
     }

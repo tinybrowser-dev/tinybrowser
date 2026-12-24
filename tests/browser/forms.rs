@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::fixture::{TestServer, evaluate, ok, open_page, server};
+use crate::fixture::{Page, TestServer, evaluate, ok, open_page, server};
 
 const PAGE: &[u8] = b"<!doctype html><meta charset=utf-8><body></body>";
 
@@ -183,4 +183,78 @@ fn a_task_queued_before_a_submit_runs_before_the_navigation() {
         json!("after")
     );
     assert_eq!(server.history("/submitted"), Vec::<String>::new());
+}
+
+const DISABLED: &[u8] = b"<!doctype html><style>\
+    button, input, fieldset, x-control, label, p { display: block; margin: 0; height: 30px; width: 200px }\
+    span { display: inline-block; width: 100px; height: 20px }\
+    </style>\
+    <div id=outer><form id=form>\
+    <button id=button disabled><span id=child>child</span></button>\
+    <fieldset disabled style='height: 90px'><legend><input type=checkbox id=legend></legend>\
+    <input type=checkbox id=fieldset><label for=fieldset id=label>label</label></fieldset>\
+    <x-control id=custom disabled>custom</x-control>\
+    <input type=submit id=submit disabled>\
+    </form><p id=text>text</p></div>\
+    <script>\
+    customElements.define('x-control', class extends HTMLElement { static formAssociated = true; });\
+    globalThis.log = [];\
+    const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick', 'change', 'submit'];\
+    const outer = document.getElementById('outer');\
+    for (const element of [outer, ...outer.querySelectorAll('[id]')])\
+      for (const type of types)\
+        element.addEventListener(type, event => {\
+          if (type === 'submit') event.preventDefault();\
+          log.push(`${type}@${element.id}`);\
+        });\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#enabling-and-disabling-form-controls:-the-disabled-attribute
+#[test]
+fn a_disabled_form_control_gets_no_mouse_events_and_passes_none_on() {
+    let mut page = Page::open("tinybrowser-disabled-controls", DISABLED);
+    let heard = |page: &mut Page, id: &str| {
+        let point = page.evaluate(&format!(
+            "(() => {{ log.length = 0; const r = document.getElementById('{id}').getBoundingClientRect(); \
+             return [r.x + 3, r.y + 3]; }})()"
+        ));
+        for kind in ["mousePressed", "mouseReleased"] {
+            page.mouse_at(kind, &point, 1);
+        }
+        page.evaluate("log.join(' ')")
+    };
+    for id in ["button", "fieldset", "custom", "submit"] {
+        let expected = ["pointerdown", "pointerup"]
+            .map(|kind| format!("{kind}@{id} {kind}@form {kind}@outer"))
+            .join(" ");
+        assert_eq!(heard(&mut page, id), json!(expected), "#{id}");
+    }
+    assert_eq!(
+        heard(&mut page, "child"),
+        json!(
+            "pointerdown@child pointerdown@button pointerdown@form pointerdown@outer \
+             mousedown@child pointerup@child pointerup@button pointerup@form pointerup@outer \
+             mouseup@child click@child"
+        )
+    );
+    for id in ["legend", "label", "text"] {
+        let events = heard(&mut page, id);
+        assert!(
+            events
+                .as_str()
+                .is_some_and(|events| events.contains(&format!("click@{id}"))),
+            "#{id}: {events}"
+        );
+    }
+    assert_eq!(
+        page.evaluate("['legend', 'fieldset'].map(id => document.getElementById(id).checked)"),
+        json!([true, false])
+    );
+    assert_eq!(
+        page.evaluate(
+            "log.length = 0; for (const e of document.querySelectorAll('#button, #fieldset, #custom, #submit')) e.click(); \
+             document.querySelector('fieldset').click(); log.join(' ')"
+        ),
+        json!("click@form click@outer")
+    );
 }

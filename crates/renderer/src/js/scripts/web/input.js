@@ -410,7 +410,7 @@ import {
     if (!element) return null;
     const editable = element.tagName === 'TEXTAREA'
       || (element.tagName === 'INPUT' && EDITABLE_TYPES.has(element.type));
-    if (!editable || element.disabled || element.readOnly) return null;
+    if (!editable || element.matches(':disabled') || element.readOnly) return null;
     return element;
   };
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#default-button
@@ -427,7 +427,7 @@ import {
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
   const implicitSubmission = (doc = document) => {
     const element = focusedElement(activeDocument(doc));
-    if (!element || element.tagName !== 'INPUT' || element.disabled
+    if (!element || element.tagName !== 'INPUT' || element.matches(':disabled')
         || !(EDITABLE_TYPES.has(element.type) || TOGGLE_TYPES.has(element.type))) return;
     const form = element.form;
     if (form === null) return;
@@ -718,7 +718,7 @@ import {
     if (!current || current.localName !== 'input' || current.type !== 'radio') return false;
     if (current.name === '') return true;
     const radios = Array.from(current.getRootNode().querySelectorAll('input[type=radio]')).filter(radio =>
-      radio.name === current.name && radio.form === current.form && !radio.disabled);
+      radio.name === current.name && radio.form === current.form && !radio.matches(':disabled'));
     const index = radios.indexOf(current);
     if (index < 0) return true;
     const next = radios[(index + direction + radios.length) % radios.length];
