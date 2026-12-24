@@ -1,7 +1,11 @@
 export class ConnectionClosed extends Error {}
 
+export function untilDeadline(deadline) {
+  return Math.max(0, deadline - Date.now());
+}
+
 export class ProtocolConnection {
-  static async connect(url, responseTimeoutMs) {
+  static async connect(url, deadline) {
     const socket = new WebSocket(url);
     await new Promise((resolve, reject) => {
       socket.addEventListener("open", resolve, { once: true });
@@ -9,12 +13,12 @@ export class ProtocolConnection {
         once: true,
       });
     });
-    return new ProtocolConnection(socket, responseTimeoutMs);
+    return new ProtocolConnection(socket, deadline);
   }
 
-  constructor(socket, responseTimeoutMs) {
+  constructor(socket, deadline) {
     this.socket = socket;
-    this.responseTimeoutMs = responseTimeoutMs;
+    this.deadline = deadline;
     this.nextId = 1;
     this.pending = new Map();
     this.inflight = new Set();
@@ -48,7 +52,7 @@ export class ProtocolConnection {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`${method} response timed out`));
-      }, this.responseTimeoutMs);
+      }, untilDeadline(this.deadline));
       this.pending.set(id, { id, reject, resolve, sessionId, timer });
       this.socket.send(JSON.stringify(message));
     });

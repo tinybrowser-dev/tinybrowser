@@ -3,7 +3,7 @@ import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 
-import { ProtocolConnection } from "./protocol.mjs";
+import { ProtocolConnection, untilDeadline } from "./protocol.mjs";
 
 export class HarnessUnsupported extends Error {}
 export class ProtocolUnsupported extends Error {}
@@ -106,7 +106,7 @@ class TestRunner {
     this.testFile = input.testFile;
     this.corpusRoot = input.corpusRoot;
     this.context = input.context;
-    this.protocolTimeout = input.protocolTimeout;
+    this.deadline = input.deadline;
     this.stopOnUnsupported = input.stopOnUnsupported;
     this.lines = [];
     this.stableValues = new Map();
@@ -626,7 +626,7 @@ class Session {
       const timer = setTimeout(() => {
         this.removeEventHandler(event, handler);
         rejectEvent(new Error(`waiting for ${event} timed out`));
-      }, this.testRunner.protocolTimeout);
+      }, untilDeadline(this.testRunner.deadline));
       const handler = (message) => {
         if (predicate && !predicate(message)) return;
         clearTimeout(timer);
@@ -763,7 +763,7 @@ function sandboxFor(testFile, testURL, fixtureOrigin) {
 }
 
 export async function runInspectorTest(input) {
-  const connection = await ProtocolConnection.connect(input.webSocketURL, input.protocolTimeout);
+  const connection = await ProtocolConnection.connect(input.webSocketURL, input.deadline);
   const sandbox = sandboxFor(input.testFile, input.testURL, input.fixtureOrigin);
   const { context } = sandbox;
   const testRunner = new TestRunner({ ...input, connection, context });
