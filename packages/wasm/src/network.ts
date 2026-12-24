@@ -117,7 +117,7 @@ function buildHttpRequest(
 
   const base = HttpClientRequest.modify(HttpClientRequest.empty, {
     method: request.method as HttpMethod,
-    url,
+    url: url.href,
     ...(request.body === undefined
       ? {}
       : { body: HttpBody.raw(request.body) }),
