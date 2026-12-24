@@ -104,6 +104,84 @@ fn a_fragment_step_keeps_the_main_history_mirror_in_sync() {
     );
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
+#[test]
+fn traversals_from_one_task_load_only_the_last_target() {
+    let page = b"<!doctype html><body><iframe id=f src=/a></iframe>";
+    let child = |name: &'static str| {
+        ok(
+            "text/html",
+            format!("<!doctype html><script>window.__marker = {name:?};</script>").as_bytes(),
+        )
+    };
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", page)),
+            ("/a", child("a")),
+            ("/b", child("b")),
+            ("/c", child("c")),
+        ],
+        None,
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-queued-traversals",
+        &format!("http://{}/", server.address()),
+    );
+    let frame = "document.getElementById('f')";
+    let marker = format!("{frame}.contentWindow.__marker");
+    wait_for_value(&mut client, &session, &marker, &serde_json::json!("a"));
+    for name in ["b", "c"] {
+        evaluate(
+            &mut client,
+            &session,
+            &format!("{frame}.contentWindow.location.href = '/{name}'"),
+        );
+        wait_for_value(&mut client, &session, &marker, &serde_json::json!(name));
+    }
+    evaluate(
+        &mut client,
+        &session,
+        &format!("window.__seen = []; {frame}.onload = () => window.__seen.push({marker})"),
+    );
+
+    evaluate(&mut client, &session, "history.back(); history.forward()");
+    evaluate(&mut client, &session, "history.back(); history.back()");
+    let seen = "window.__seen.join()";
+    wait_for_value(&mut client, &session, seen, &serde_json::json!("a"));
+
+    evaluate(
+        &mut client,
+        &session,
+        "history.forward(); history.forward()",
+    );
+    wait_for_value(&mut client, &session, seen, &serde_json::json!("a,c"));
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue
+#[test]
+fn traversals_from_one_task_run_each_same_document_step() {
+    let server = TestServer::start(
+        vec![("/", ok("text/html", b"<!doctype html><body>page</body>"))],
+        None,
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-queued-same-document-traversals",
+        &format!("http://{}/", server.address()),
+    );
+    evaluate(
+        &mut client,
+        &session,
+        "window.__states = []; onpopstate = event => __states.push(event.state); \
+         for (const state of [1, 2, 3]) history.pushState(state, '')",
+    );
+
+    let states = "window.__states.join()";
+    evaluate(&mut client, &session, "history.back(); history.back()");
+    wait_for_value(&mut client, &session, states, &serde_json::json!("2,1"));
+    evaluate(&mut client, &session, "history.forward(); history.back()");
+    wait_for_value(&mut client, &session, states, &serde_json::json!("2,1,2,1"));
+}
+
 #[test]
 fn a_child_reports_the_joint_step_count_and_the_parent_backs_into_it() {
     let (_server, mut client, session, _fixture) = joint_history_page();

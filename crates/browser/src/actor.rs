@@ -26,6 +26,7 @@ use crate::exchange::{self, Queue, RequestId, ServerInput};
 use crate::frames::{FrameInfo, MainSpace};
 use crate::history::{
     Commit, EntryId, HistorySnapshot, HistoryStep, ImportedHistoryEntry, SessionHistory,
+    TraversalMove, TraversalMoves,
 };
 use crate::manager::{BrowsingContextGroupId, RendererGroup, RendererProcessManager};
 use crate::navigable::NavigableUrl;
@@ -3739,10 +3740,12 @@ impl Tab {
                 self.handle_history_updated(frame, url, state.as_deref(), *handling, *kind)
                     .await;
             }
-            BrowserEvent::HistoryTraversal { delta } => {
-                self.record_event(TabEvent::HistoryTraversal { delta: *delta })
-                    .await;
-                let _result = self.traverse(HistoryStep::Delta(*delta), frame).await;
+            BrowserEvent::HistoryTraversal { deltas } => {
+                for delta in deltas {
+                    self.record_event(TabEvent::HistoryTraversal { delta: *delta })
+                        .await;
+                }
+                self.traverse_queued(deltas, frame).await;
             }
             BrowserEvent::DocumentOpened => self.handle_document_opened(frame).await,
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
@@ -4303,18 +4306,48 @@ impl Tab {
         self.history.sync_current_name(name.as_ref());
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — a step that keeps every document finishes before the next one, a step that loads one gives way to the steps queued after it.
+    async fn traverse_queued(&mut self, deltas: &[i32], caller: FrameId) {
+        let mut loading_step = None;
+        for delta in deltas {
+            if *delta == 0 {
+                self.traverse_loading(loading_step.take(), caller).await;
+                let _result = self.traverse(HistoryStep::Delta(0), caller).await;
+                continue;
+            }
+            let from = loading_step.unwrap_or(self.history.current_step());
+            let Some(target_step) = self.history.step_from(from, *delta) else {
+                continue;
+            };
+            if loading_step.is_some() || self.history.moves_to(target_step).loads_documents() {
+                loading_step = Some(target_step);
+            } else {
+                let _result = self.traverse_to_step(target_step, caller).await;
+            }
+        }
+        self.traverse_loading(loading_step, caller).await;
+    }
+
+    async fn traverse_loading(&mut self, target_step: Option<u64>, caller: FrameId) {
+        if let Some(target_step) = target_step
+            && target_step != self.history.current_step()
+        {
+            let _result = self.traverse_to_step(target_step, caller).await;
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
     async fn traverse(&mut self, step: HistoryStep, caller: FrameId) -> Result<(), TabError> {
-        if caller == FrameId::MAIN {
-            self.sync_outgoing_name();
-        }
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-go
         if step == HistoryStep::Delta(0) {
+            if caller == FrameId::MAIN {
+                self.sync_outgoing_name();
+            }
             return self
                 .reload_frame(NavigationId::mint(), caller, ReloadCache::Revalidate)
                 .await;
         }
-        let Some(target_step) = self.history.target_step(step, caller) else {
+        let Some(target_step) = self.history.target_step(step) else {
             return match step {
                 HistoryStep::Entry(entry) => {
                     Err(TabError::UnknownHistoryEntry { entry: entry.get() })
@@ -4322,26 +4355,21 @@ impl Tab {
                 HistoryStep::Delta(_) => Ok(()),
             };
         };
-        let previous_step = self.history.current_step();
-        let mut main_move = None;
-        let mut child_moves = Vec::new();
-        for frame in self.history.frames() {
-            let Some(target) = self.history.active_entry_at(frame, target_step) else {
-                continue;
-            };
-            let current = self.history.active_entry_at(frame, previous_step);
-            if current == Some(target) {
-                continue;
-            }
-            let same_document =
-                current.is_some_and(|current| self.history.same_document(current, target));
-            if frame == FrameId::MAIN {
-                main_move = Some((target, same_document));
-            } else {
-                child_moves.push((frame, target, same_document));
-            }
+        self.traverse_to_step(target_step, caller).await
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-traverse-history-step
+    async fn traverse_to_step(
+        &mut self,
+        target_step: u64,
+        caller: FrameId,
+    ) -> Result<(), TabError> {
+        if caller == FrameId::MAIN {
+            self.sync_outgoing_name();
         }
-        let permit = if Self::traversal_loads_documents(main_move, &child_moves) {
+        let moves = self.history.moves_to(target_step);
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — a traversal that keeps every document in place unloads nothing.
+        let permit = if moves.loads_documents() {
             self.prompt_to_unload(FrameId::MAIN).await?
         } else {
             Some(UnloadPermit::nothing_unloads())
@@ -4349,30 +4377,21 @@ impl Tab {
         let Some(permit) = permit else {
             return Ok(());
         };
-        self.perform_traversal(main_move, child_moves, target_step, permit)
-            .await
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — a traversal that keeps every document in place unloads nothing.
-    fn traversal_loads_documents(
-        main_move: Option<(EntryId, bool)>,
-        child_moves: &[(FrameId, EntryId, bool)],
-    ) -> bool {
-        main_move.is_some_and(|(_, same_document)| !same_document)
-            || child_moves
-                .iter()
-                .any(|(_, _, same_document)| !same_document)
+        self.perform_traversal(moves, target_step, permit).await
     }
 
     async fn perform_traversal(
         &mut self,
-        main_move: Option<(EntryId, bool)>,
-        child_moves: Vec<(FrameId, EntryId, bool)>,
+        moves: TraversalMoves,
         target_step: u64,
         permit: UnloadPermit,
     ) -> Result<(), TabError> {
         let mut main_reloads = false;
-        if let Some((entry, same_document)) = main_move {
+        if let Some(TraversalMove {
+            entry,
+            same_document,
+        }) = moves.main
+        {
             let url = self
                 .history
                 .entry_navigable(entry)
@@ -4412,7 +4431,14 @@ impl Tab {
                 self.traversal = Some(entry);
             }
         }
-        for (frame, entry, same_document) in child_moves {
+        for (
+            frame,
+            TraversalMove {
+                entry,
+                same_document,
+            },
+        ) in moves.children
+        {
             let Some(url) = self.history.entry_url(entry).cloned() else {
                 continue;
             };

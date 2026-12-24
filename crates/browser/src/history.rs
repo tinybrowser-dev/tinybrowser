@@ -36,6 +36,27 @@ pub(crate) enum HistoryStep {
     Entry(EntryId),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TraversalMove {
+    pub(crate) entry: EntryId,
+    pub(crate) same_document: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TraversalMoves {
+    pub(crate) main: Option<TraversalMove>,
+    pub(crate) children: Vec<(FrameId, TraversalMove)>,
+}
+
+impl TraversalMoves {
+    pub(crate) fn loads_documents(&self) -> bool {
+        self.main
+            .iter()
+            .chain(self.children.iter().map(|(_, change)| change))
+            .any(|change| !change.same_document)
+    }
+}
+
 pub(crate) enum Commit {
     Push {
         url: NavigableUrl,
@@ -253,7 +274,10 @@ impl SessionHistory {
     ) -> RendererHistorySnapshot {
         let (length, index) = joint.unwrap_or_else(|| {
             let steps = self.used_steps();
-            (steps.len(), self.current_step_index(&steps))
+            (
+                steps.len(),
+                Self::used_step_index(&steps, self.current_step),
+            )
         });
         let located = entry.and_then(|id| self.locate(id));
         RendererHistorySnapshot {
@@ -272,11 +296,8 @@ impl SessionHistory {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-the-used-step
-    fn current_step_index(&self, steps: &[u64]) -> usize {
-        steps
-            .iter()
-            .rposition(|step| *step <= self.current_step)
-            .unwrap_or(0)
+    fn used_step_index(steps: &[u64], at_step: u64) -> usize {
+        steps.iter().rposition(|step| *step <= at_step).unwrap_or(0)
     }
 
     pub(crate) fn frames(&self) -> Vec<FrameId> {
@@ -690,16 +711,41 @@ impl SessionHistory {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
-    pub(crate) fn target_step(&self, step: HistoryStep, _caller: FrameId) -> Option<u64> {
+    pub(crate) fn target_step(&self, step: HistoryStep) -> Option<u64> {
         match step {
             HistoryStep::Entry(entry) => self.locate(entry).map(|entry| entry.step),
-            HistoryStep::Delta(delta) => {
-                let steps = self.used_steps();
-                let current = self.current_step_index(&steps);
-                let target = current.checked_add_signed(delta as isize)?;
-                steps.get(target).copied()
+            HistoryStep::Delta(delta) => self.step_from(self.current_step, delta),
+        }
+    }
+
+    pub(crate) fn step_from(&self, from: u64, delta: i32) -> Option<u64> {
+        let steps = self.used_steps();
+        let target = Self::used_step_index(&steps, from).checked_add_signed(delta as isize)?;
+        steps.get(target).copied()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#get-all-navigables-whose-current-session-history-entry-will-change-or-reload
+    pub(crate) fn moves_to(&self, target_step: u64) -> TraversalMoves {
+        let mut moves = TraversalMoves::default();
+        for frame in self.frames() {
+            let Some(entry) = self.active_entry_at(frame, target_step) else {
+                continue;
+            };
+            let current = self.active_entry(frame);
+            if current == Some(entry) {
+                continue;
+            }
+            let change = TraversalMove {
+                entry,
+                same_document: current.is_some_and(|current| self.same_document(current, entry)),
+            };
+            if frame == FrameId::MAIN {
+                moves.main = Some(change);
+            } else {
+                moves.children.push((frame, change));
             }
         }
+        moves
     }
 
     pub(crate) fn active_entry_at(&self, frame: FrameId, at_step: u64) -> Option<EntryId> {

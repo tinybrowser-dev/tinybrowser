@@ -510,8 +510,9 @@ pub enum BrowserEvent {
         handling: HistoryHandling,
         kind: HistoryUpdateKind,
     },
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — the traversals one task asked for travel together, so the browser can tell which loads the later ones replace.
     HistoryTraversal {
-        delta: i32,
+        deltas: Vec<i32>,
     },
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
     DocumentOpened,

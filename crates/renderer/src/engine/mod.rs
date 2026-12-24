@@ -61,7 +61,7 @@ struct PendingWorkerScript {
 struct PendingWork {
     removed_containers: Vec<crate::dom::tree::NodeId>,
     navigations: Vec<(FrameId, FrameNavigation)>,
-    traversals: Vec<(FrameId, i32)>,
+    traversals: Vec<(FrameId, Vec<i32>)>,
     streams: Vec<(FrameId, bool)>,
 }
 
@@ -2662,7 +2662,7 @@ impl Engine {
             self.deferred_events.extend(
                 traversals
                     .into_iter()
-                    .map(|(frame, delta)| (frame, BrowserEvent::HistoryTraversal { delta })),
+                    .map(|(frame, deltas)| (frame, BrowserEvent::HistoryTraversal { deltas })),
             );
             self.publish_streams(streams);
             self.apply_deliveries(deliveries);
@@ -2689,12 +2689,10 @@ impl Engine {
                     .into_iter()
                     .map(|navigation| (frame, navigation)),
             );
-            work.traversals.extend(
-                document
-                    .take_frame_traversals()
-                    .into_iter()
-                    .map(|delta| (frame, delta)),
-            );
+            let deltas = document.take_frame_traversals();
+            if !deltas.is_empty() {
+                work.traversals.push((frame, deltas));
+            }
             if let Some(closed) = document.take_stream_publish() {
                 work.streams.push((frame, closed));
             }
@@ -5687,7 +5685,7 @@ mod messaging_tests {
         assert!(
             matches!(
                 history.get(1),
-                Some(crate::protocol::BrowserEvent::HistoryTraversal { delta: -1 })
+                Some(crate::protocol::BrowserEvent::HistoryTraversal { deltas }) if deltas[..] == [-1]
             ),
             "the back follows it: {history:?}"
         );
