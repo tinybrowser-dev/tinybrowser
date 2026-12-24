@@ -173,8 +173,6 @@ pub(crate) struct FrameRuntime {
     pub(crate) task_order: crate::task_queue::TaskOrder,
     pub(crate) turn_deadline: Rc<Cell<Option<Instant>>>,
     pub(crate) event_seq: Rc<Cell<u64>>,
-    // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
-    pub(crate) history: crate::tab_history::SharedTabHistory,
     pub(crate) worker_dir: Arc<WorkerDirectory>,
     pub(crate) font_ctx: parley::FontContext,
     // https://w3c.github.io/webdriver-bidi/#type-browsingContext-BrowsingContext — every frame of one engine is a frame of this tab.

@@ -1,15 +1,12 @@
 // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 
+use crate::messaging::SharedHandle;
 use crate::protocol::{
     ExecutionTarget, FrameId, HistoryHandling, JointHistory, JointHistorySnapshot,
 };
-
-pub(crate) type SharedTabHistory = Rc<RefCell<TabHistory>>;
 
 #[derive(Default)]
 pub(crate) struct TabHistory {
@@ -83,7 +80,7 @@ impl TabHistory {
 }
 
 pub(crate) struct DocumentHistory {
-    tab: SharedTabHistory,
+    shared: SharedHandle,
     frame: Option<FrameId>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#history-object-serialized-state
     pub(crate) state: Option<String>,
@@ -92,32 +89,31 @@ pub(crate) struct DocumentHistory {
 }
 
 impl DocumentHistory {
-    pub(crate) fn new(tab: SharedTabHistory, target: ExecutionTarget) -> Self {
+    pub(crate) fn new(shared: SharedHandle, target: ExecutionTarget) -> Self {
         let frame = match target {
             ExecutionTarget::Frame(frame) => Some(frame),
             ExecutionTarget::Worker(_) => None,
         };
-        let length = tab.borrow().length();
         Self {
-            tab,
+            shared,
             frame,
             state: None,
-            length,
+            length: 0,
         }
     }
 
     pub(crate) fn current_length(&self) -> usize {
-        self.tab.borrow().length()
+        self.shared.lock().history.length()
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
     pub(crate) fn apply(&mut self, state: Option<String>, handling: HistoryHandling) {
         self.state = state;
-        let mut tab = self.tab.borrow_mut();
+        let mut shared = self.shared.lock();
         if let Some(frame) = self.frame {
-            tab.add_frame(frame);
-            tab.navigate_same_document(frame, handling);
+            shared.history.add_frame(frame);
+            shared.history.navigate_same_document(frame, handling);
         }
-        self.length = tab.length();
+        self.length = shared.history.length();
     }
 }

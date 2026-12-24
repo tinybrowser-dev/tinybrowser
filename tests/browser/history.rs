@@ -350,8 +350,9 @@ fn history_length_is_right_in_every_document_when_a_frame_load_fires() {
                  const first = await load('/child1?' + round);\
                  const second = await load('/child2?' + round);\
                  frame.remove();\
+                 const removed = history.length;\
                  await new Promise(done => setTimeout(done, 0));\
-                 window.__seen.push([...first, ...second, history.length].join('/'));\
+                 window.__seen.push([...first, ...second, removed, history.length].join('/'));\
              }\
              window.__done = true;\
          })();",
@@ -364,6 +365,6 @@ fn history_length_is_right_in_every_document_when_a_frame_load_fires() {
     );
     assert_eq!(
         evaluate(&mut client, &session, "[...new Set(__seen)].join()"),
-        "1/1/2/2/1"
+        "1/1/2/2/1/1"
     );
 }

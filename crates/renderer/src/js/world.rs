@@ -1906,7 +1906,7 @@ impl World {
             },
             import_map: crate::js::modules::ImportMap::default(),
             sandbox: SandboxFlags::default(),
-            history: crate::tab_history::DocumentHistory::new(Rc::clone(&runtime.history), target),
+            history: crate::tab_history::DocumentHistory::new(runtime.shared.clone(), target),
             input_files: HashMap::new(),
             input_file_list: HashMap::new(),
             font_registrations: HashMap::new(),

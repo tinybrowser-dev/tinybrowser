@@ -2928,12 +2928,7 @@ impl Document {
             outgoing_name,
         }));
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
-        self.world
-            .borrow()
-            .runtime
-            .history
-            .borrow_mut()
-            .commit(self.frame);
+        self.shared.lock().history.commit(self.frame);
     }
 
     pub(crate) fn install_frame_response(

@@ -288,7 +288,6 @@ impl Engine {
             task_order: crate::task_queue::TaskOrder::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
-            history: Rc::default(),
             worker_dir,
             font_ctx: group.fonts.font_context(),
             tab: Rc::new(Cell::new(None)),
@@ -373,7 +372,6 @@ impl Engine {
             task_order: crate::task_queue::TaskOrder::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
-            history: Rc::default(),
             worker_dir,
             font_ctx,
             tab: Rc::new(Cell::new(None)),
@@ -1248,7 +1246,7 @@ impl Engine {
             } else {
                 crate::protocol::HistoryHandling::Push
             };
-            let mut history = self.runtime.history.borrow_mut();
+            let history = &mut self.runtime.shared.lock().history;
             match &url {
                 Some(_) if pending => history.expect_commit(frame, handling),
                 Some(_) => history.navigate(frame, handling),
@@ -1282,12 +1280,13 @@ impl Engine {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — a snapshot that misses a change this renderer made is stale, and the browser sends another after it sees the change.
     fn adopt_joint_history(&mut self, snapshot: &crate::protocol::JointHistorySnapshot) -> bool {
-        let unpublished = self
-            .pending_events
-            .iter()
-            .any(|(_, event)| event.changes_history())
+        let unpublished = self.runtime.shared.lock().has_removed_frames()
+            || self
+                .pending_events
+                .iter()
+                .any(|(_, event)| event.changes_history())
             || self.frames.values().any(Document::has_unpublished_history);
-        !unpublished && self.runtime.history.borrow_mut().adopt(snapshot)
+        !unpublished && self.runtime.shared.lock().history.adopt(snapshot)
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
@@ -1304,7 +1303,7 @@ impl Engine {
             return;
         }
         self.pending_entries.remove(&frame);
-        self.runtime.history.borrow_mut().cancel_commit(frame);
+        self.runtime.shared.lock().history.cancel_commit(frame);
         if let Some(document) = self.frames.get_mut(&frame) {
             document.cancel_frame_navigation();
         }
@@ -1395,8 +1394,9 @@ impl Engine {
         self.release_frame_workers(frame);
         if frame == FrameId::MAIN {
             self.runtime
+                .shared
+                .lock()
                 .history
-                .borrow_mut()
                 .mount(&mount.head.history.joint);
         }
         self.frame_mut(frame)?.mount(mount);
@@ -1429,7 +1429,11 @@ impl Engine {
         self.remove_descendants(frame);
         self.release_frame_workers(frame);
         if frame == FrameId::MAIN {
-            self.runtime.history.borrow_mut().mount(&head.history.joint);
+            self.runtime
+                .shared
+                .lock()
+                .history
+                .mount(&head.history.joint);
         }
         let document = self.frame_mut(frame)?;
         // https://w3c.github.io/hr-time/#dfn-time-origin
@@ -1974,7 +1978,7 @@ impl Engine {
         }
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — the revision goes before the traversals, so the browser builds their snapshots knowing these changes.
         if out.iter().any(|(_, event)| event.changes_history()) {
-            let revision = self.runtime.history.borrow_mut().publish();
+            let revision = self.runtime.shared.lock().history.publish();
             out.push((
                 FrameId::MAIN,
                 RendererEvent::Browser(BrowserEvent::HistoryRevision { revision }),
@@ -2687,7 +2691,6 @@ impl Engine {
                     .forget_frame_world(self.runtime.engine_id, *frame);
                 self.drop_frame_document(*frame);
                 self.pending_entries.remove(frame);
-                self.runtime.history.borrow_mut().remove_frame(*frame);
                 self.pending_events
                     .push((*frame, BrowserEvent::FrameRemoved));
                 self.runtime.services.frame_destroyed(*frame);
@@ -2795,11 +2798,11 @@ impl Engine {
         {
             let mut shared = self.runtime.shared.lock();
             shared.tree.remove(child);
+            shared.history.remove_frame(child);
             shared.forget_document(child);
         }
         self.drop_frame_document(child);
         self.pending_entries.remove(&child);
-        self.runtime.history.borrow_mut().remove_frame(child);
         self.pending_events
             .push((child, BrowserEvent::FrameRemoved));
         self.runtime.services.frame_destroyed(child);
@@ -2834,7 +2837,7 @@ impl Engine {
         let required_csp = self.determine_required_csp(child);
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
         if let Some(markup) = &navigation.srcdoc {
-            self.runtime.history.borrow_mut().cancel_commit(child);
+            self.runtime.shared.lock().history.cancel_commit(child);
             self.install_sandbox(child, navigation);
             self.load_frame_srcdoc(child, initiator, markup, required_csp.as_deref());
             if let (Some(embedder), Some(container)) = (embedder, container) {
@@ -2872,7 +2875,7 @@ impl Engine {
             document.navigate_fragment(&url);
             return NavOutcome::Fragment;
         }
-        self.runtime.history.borrow_mut().cancel_commit(child);
+        self.runtime.shared.lock().history.cancel_commit(child);
         if !self.load_frame_url(child, &url, initiator, navigation, required_csp) {
             return NavOutcome::KeptDocument;
         }
