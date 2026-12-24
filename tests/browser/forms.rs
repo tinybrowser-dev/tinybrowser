@@ -252,3 +252,55 @@ fn a_placeholder_paints_while_the_value_is_empty() {
     page.evaluate("document.getElementById('plain').placeholder = ''");
     assert!(!has(&page.screenshot(), 0, 40, RED), "an empty attribute");
 }
+
+const TEXT_FIELD_SIZES: &[u8] = b"<!doctype html>\
+    <input id=plain><input id=twenty size=20><input id=thirty size=30><input id=forty size=40>\
+    <input id=zero size=0><input id=junk size=x><input id=unknown type=nonsense size=30>\
+    <input id=number type=number size=40>\
+    <textarea id=area></textarea><textarea id=twentycols cols=20 rows=2></textarea>\
+    <textarea id=wide cols=40></textarea><textarea id=tall rows=6></textarea>\
+    <button id=button>b</button><select id=select><option>o</option></select>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-text-entry-widget
+// https://html.spec.whatwg.org/multipage/rendering.html#the-textarea-element-2
+#[test]
+fn text_fields_are_sized_by_character_width_and_control_font() {
+    let mut page = Page::open("tinybrowser-text-field-sizes", TEXT_FIELD_SIZES);
+    let mut size = |id: &str, side: &str| {
+        page.evaluate(&format!(
+            "document.getElementById('{id}').getBoundingClientRect().{side}"
+        ))
+        .as_f64()
+        .expect("a length")
+    };
+
+    let twenty = size("twenty", "width");
+    assert!(twenty < 250.0, "20 characters of 13px text, got {twenty}");
+    for id in ["plain", "junk", "number"] {
+        assert!((size(id, "width") - twenty).abs() < 1.0, "{id}");
+    }
+    assert!(size("zero", "width") < twenty / 2.0);
+    let ten = size("thirty", "width") - twenty;
+    assert!(ten > 40.0, "size widens the field, got {ten}");
+    assert!((size("forty", "width") - twenty - 2.0 * ten).abs() < 1.0);
+    assert!((size("unknown", "width") - size("thirty", "width")).abs() < 1.0);
+
+    let area = size("area", "width");
+    assert!((size("twentycols", "width") - area).abs() < 1.0);
+    assert!(size("wide", "width") - area > 100.0, "cols widens it");
+    let height = size("area", "height");
+    assert!((size("twentycols", "height") - height).abs() < 1.0);
+    assert!(size("tall", "height") - height > 50.0, "rows heightens it");
+
+    for id in ["plain", "area", "button", "select"] {
+        let font = page.evaluate(&format!(
+            "getComputedStyle(document.getElementById('{id}')).fontSize"
+        ));
+        assert_eq!(font, json!("13.3333px"), "{id}");
+    }
+
+    page.evaluate("document.getElementById('plain').size = 30");
+    let resized = page.evaluate("document.getElementById('plain').offsetWidth");
+    let thirty = page.evaluate("document.getElementById('thirty').offsetWidth");
+    assert_eq!(resized, thirty, "a new size relays out");
+}
