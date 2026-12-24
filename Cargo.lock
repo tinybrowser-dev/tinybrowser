@@ -941,6 +941,7 @@ dependencies = [
  "encoding_rs",
  "extensions",
  "html5ever",
+ "icu_segmenter",
  "jiff",
  "markup5ever",
  "net",

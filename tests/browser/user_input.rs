@@ -785,3 +785,108 @@ fn typed_and_inserted_text_stops_at_maxlength() {
         json!("xy")
     );
 }
+
+// https://unicode.org/reports/tr29/#Grapheme_Cluster_Boundaries
+const GRAPHEMES: &[u8] = b"<!doctype html>\
+    <input id=input><textarea id=area></textarea><div id=editable contenteditable></div>\
+    <script>\
+    globalThis.family = '\\u{1F468}\\u200D\\u{1F469}\\u200D\\u{1F467}';\
+    globalThis.fill = (id, value, caret) => {\
+      const field = document.getElementById(id);\
+      field.value = value;\
+      field.focus();\
+      field.setSelectionRange(caret ?? value.length, caret ?? value.length);\
+    };\
+    </script>";
+
+#[test]
+fn deletion_and_arrows_move_by_whole_characters() {
+    const SHIFT: u32 = 8;
+    let mut page = Page::open("tinybrowser-graphemes", GRAPHEMES);
+    let press = |page: &mut Page, key: &str, modifiers: u32| {
+        for kind in ["keyDown", "keyUp"] {
+            page.input(
+                "Input.dispatchKeyEvent",
+                &json!({"type": kind, "key": key, "modifiers": modifiers}),
+            );
+        }
+    };
+    for (value, remaining) in [
+        ("a\\u{1F600}", "a"),
+        ("a' + family + '", "a"),
+        ("ae\\u0301", "ae"),
+        ("a\\u{1F1E7}\\u{1F1F7}", "a"),
+        ("a\\u{1F44D}\\u{1F3FD}", "a"),
+        ("a\\u2764\\uFE0F", "a"),
+        ("a1\\uFE0F\\u20E3", "a"),
+        ("a\\u{1F3F4}\\u{E0067}\\u{E0062}\\u{E007F}", "a"),
+        ("a\\u0915\\u094D", "a\\u0915"),
+        ("a\\n", "a"),
+    ] {
+        page.evaluate(&format!("fill('area', '{value}'); 0"));
+        press(&mut page, "Backspace", 0);
+        assert_eq!(
+            page.evaluate(&format!(
+                "area.value === '{remaining}' || JSON.stringify(area.value)"
+            )),
+            json!(true),
+            "Backspace after {value}"
+        );
+    }
+
+    page.evaluate("fill('input', 'e\\u0301' + family + 'z', 0); 0");
+    press(&mut page, "Delete", 0);
+    assert_eq!(page.evaluate("input.value === family + 'z'"), json!(true));
+    press(&mut page, "Delete", 0);
+    assert_eq!(page.evaluate("input.value"), json!("z"));
+
+    let selection = "[input.selectionStart, input.selectionEnd, input.selectionDirection]";
+    page.evaluate("fill('input', 'a' + family + 'e\\u0301b', 0); 0");
+    for (key, modifiers, start, end) in [
+        ("ArrowRight", 0, 1, 1),
+        ("ArrowRight", 0, 9, 9),
+        ("ArrowRight", 0, 11, 11),
+        ("ArrowLeft", 0, 9, 9),
+        ("ArrowLeft", SHIFT, 1, 9),
+        ("ArrowLeft", SHIFT, 0, 9),
+        ("ArrowRight", SHIFT, 1, 9),
+        ("ArrowRight", SHIFT, 9, 9),
+        ("ArrowRight", SHIFT, 9, 11),
+        ("ArrowLeft", 0, 9, 9),
+    ] {
+        press(&mut page, key, modifiers);
+        let state = page.evaluate(selection);
+        assert_eq!(
+            json!([state[0], state[1]]),
+            json!([start, end]),
+            "{key} {modifiers}"
+        );
+    }
+
+    page.evaluate(
+        "editable.innerHTML = 'a' + family + 'e<b>\\u0301</b>\\u{1F600}'; editable.focus(); \
+         getSelection().collapse(editable.firstChild, 0); 0",
+    );
+    let text = "editable.textContent";
+    let selected = "getSelection().toString()";
+    press(&mut page, "ArrowRight", 0);
+    press(&mut page, "ArrowRight", SHIFT);
+    assert_eq!(
+        page.evaluate(&format!("{selected} === family")),
+        json!(true)
+    );
+    press(&mut page, "ArrowRight", 0);
+    press(&mut page, "ArrowRight", SHIFT);
+    assert_eq!(page.evaluate(selected), json!("e\u{301}"));
+    press(&mut page, "ArrowRight", 0);
+    press(&mut page, "ArrowRight", 0);
+    press(&mut page, "ArrowLeft", SHIFT);
+    assert_eq!(page.evaluate(selected), json!("\u{1F600}"));
+
+    page.evaluate("getSelection().collapse(editable.firstChild, 9); 0");
+    press(&mut page, "Backspace", 0);
+    assert_eq!(page.evaluate(text), json!("ae\u{301}\u{1F600}"));
+    page.evaluate("getSelection().collapse(editable.lastChild, 0); 0");
+    press(&mut page, "Delete", 0);
+    assert_eq!(page.evaluate(text), json!("ae\u{301}"));
+}

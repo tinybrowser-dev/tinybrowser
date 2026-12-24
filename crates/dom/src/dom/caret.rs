@@ -7,6 +7,7 @@ use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeData};
 use parley::{Affinity, BreakReason, Cluster, Cursor};
 use style::computed_values::direction::T as Direction;
 
+use crate::dom::grapheme::cluster_at;
 use crate::dom::range::BoundaryPoint;
 use crate::dom::tree::{BlitzId, NodeId, attr, root_of};
 
@@ -693,7 +694,7 @@ impl<'a> Scope<'a> {
                         });
                     }
                     let cluster = Cluster::from_byte_index(&layout.layout, index)?;
-                    let range = cluster.text_range();
+                    let range = cluster_at(&layout.text, index);
                     if cluster.is_hard_line_break() {
                         is_past_break = true;
                     } else if !is_hidden(layout, range.start) {
@@ -751,8 +752,8 @@ impl<'a> Scope<'a> {
             if leaf.kind == LeafKind::Text {
                 let layout = self.text_layout(leaf.root?)?;
                 while index > leaf.range.start {
-                    let cluster = Cluster::from_byte_index(&layout.layout, index - 1)?;
-                    let range = cluster.text_range();
+                    let range = cluster_at(&layout.text, index - 1);
+                    let cluster = Cluster::from_byte_index(&layout.layout, range.start)?;
                     if cluster.is_hard_line_break() {
                         return Some(Step {
                             caret: self.settle_backward(leaf, index),
@@ -812,7 +813,7 @@ impl<'a> Scope<'a> {
         let cursor = Cursor::from_byte_index(&layout.layout, caret.index, caret.affinity);
         let [left, right] = cursor.visual_clusters(&layout.layout);
         let cluster = if rightwards { right } else { left }?;
-        let range = cluster.text_range();
+        let range = cluster_at(&layout.text, cluster.text_range().start);
         if !line.text_range().contains(&range.start)
             || cluster.is_hard_line_break()
             || is_hidden(layout, range.start)
