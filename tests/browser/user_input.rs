@@ -674,3 +674,63 @@ fn a_focused_select_changes_its_selection_from_the_keyboard() {
     assert_eq!(key(" ", CONTROL), both("c,d"));
     assert_eq!(key("Home", 0), both("a"));
 }
+
+// https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range)
+const STEPPING: &[u8] = b"<!doctype html><style>\
+    input[type=range] { display: block; width: 200px; height: 20px; padding: 0; border: 0; margin: 0 }\
+    </style>\
+    <input id=number type=number min=1 max=9 step=3>\
+    <input id=range type=range>\
+    <input id=rtl type=range dir=rtl>\
+    <input id=vertical type=range style='writing-mode: vertical-lr; width: 20px; height: 200px'>\
+    <input id=fraction type=range min=0 max=1 step=0.1 value=0.2>\
+    <script>\
+    globalThis.log = [];\
+    for (const input of document.querySelectorAll('input')) {\
+      for (const type of ['input', 'change']) {\
+        input.addEventListener(type, () => log.push(`${type}:${input.value}`));\
+      }\
+    }\
+    </script>";
+
+#[test]
+fn number_and_range_inputs_step_by_keyboard_and_drag() {
+    let mut page = Page::open("tinybrowser-stepping", STEPPING);
+    let both = |value: &str| json!(format!("input:{value} change:{value}"));
+    for (id, key, expected) in [
+        ("number", "ArrowUp", both("1")),
+        ("number", "ArrowUp", both("4")),
+        ("number", "ArrowDown", both("1")),
+        ("number", "ArrowDown", json!("")),
+        ("range", "ArrowUp", both("51")),
+        ("range", "ArrowDown", both("50")),
+        ("range", "ArrowRight", both("51")),
+        ("range", "ArrowLeft", both("50")),
+        ("range", "PageUp", both("60")),
+        ("range", "PageDown", both("50")),
+        ("range", "End", both("100")),
+        ("range", "End", json!("")),
+        ("range", "Home", both("0")),
+        ("rtl", "ArrowLeft", both("51")),
+        ("rtl", "ArrowRight", both("50")),
+        ("vertical", "ArrowDown", both("51")),
+        ("vertical", "ArrowUp", both("50")),
+        ("fraction", "ArrowUp", both("0.3")),
+    ] {
+        assert_eq!(page.press(id, key), expected, "{key} on #{id}");
+    }
+
+    for (id, start, end) in [("range", "25", "75"), ("rtl", "75", "25")] {
+        page.evaluate("log = []; 0");
+        let element = format!("document.getElementById('{id}')");
+        let center = page.center(&element);
+        let at = |offset: f64| json!([center[0].as_f64().expect("x") + offset, center[1]]);
+        page.mouse_at("mousePressed", &at(-50.0), 1);
+        assert_eq!(page.evaluate("log.splice(0).join(' ')"), json!(format!("input:{start}")));
+        page.mouse_at("mouseMoved", &at(50.0), 1);
+        page.mouse_at("mouseMoved", &at(50.0), 1);
+        assert_eq!(page.evaluate("log.splice(0).join(' ')"), json!(format!("input:{end}")));
+        page.mouse_at("mouseReleased", &at(50.0), 1);
+        assert_eq!(page.evaluate("log.splice(0).join(' ')"), json!(format!("change:{end}")));
+    }
+}

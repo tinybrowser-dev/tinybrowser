@@ -1035,7 +1035,7 @@ import { __tbMultipartFormData } from './multipart.js';
   };
 
   // https://html.spec.whatwg.org/multipage/input.html#dom-input-stepup
-  const stepBy = (element, count, direction) => {
+  const steppedValue = (element, count, direction) => {
     const type = inputType(element);
     // https://html.spec.whatwg.org/multipage/input.html#the-step-attribute
     const fallback = host.__tbDefaultStep(type);
@@ -1079,7 +1079,12 @@ import { __tbMultipartFormData } from './multipart.js';
       const scale = host.__tbDecimalScale(text);
       if (scale === null || scale <= 20) value = Number(value.toFixed(scale ?? 0));
     }
-    element.value = host.__tbFormatValueInUnits(type, value);
+    return host.__tbFormatValueInUnits(type, value);
+  };
+  host.__tbSteppedValue = steppedValue;
+  const stepBy = (element, count, direction) => {
+    const value = steppedValue(element, count, direction);
+    if (value !== undefined) element.value = value;
   };
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#autofill-field

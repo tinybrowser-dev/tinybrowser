@@ -1,5 +1,6 @@
 import {
-  Array, Object, Set, String, TypeError, Uint8Array, __tbMath, __tbPrivateMap,
+  Array, Object, Set, String, TypeError, Uint8Array, __tbAsciiLower, __tbMath, __tbNumberCtor,
+  __tbNumberIsFinite, __tbNumberParseFloat, __tbPrivateMap,
   __tbPrivateSet,
 } from '../primordials.js';
 import { __tbEventConstructor } from './constructors.js';
@@ -192,6 +193,96 @@ import {
     state.lastDown = { button, time, x: state.x, y: state.y };
     return state.clicks;
   };
+  // https://html.spec.whatwg.org/multipage/input.html#common-input-element-events
+  const setValueByUser = (element, value) => {
+    const before = element.value;
+    host.__tbMarkUserEdited(element);
+    host.__tbSetNativeValue(element, value);
+    if (element.type === 'number') {
+      host.__tbSetNumberBuffer(element, value);
+      host.__tbSetBadInput(element, false);
+      host.__tbSetCaret(element, value.length);
+    }
+    if (element.value !== before) {
+      fire(element, new __tbEventConstructor('input', { bubbles: true, composed: true }));
+    }
+  };
+  // https://html.spec.whatwg.org/multipage/input.html#number-state-(type=number
+  const numberKeyDown = (element, key) => {
+    const direction = key === 'ArrowUp' ? 1 : -1;
+    const step = element.getAttribute('step');
+    if (step !== null && __tbAsciiLower(step) === 'any') return;
+    const value = host.__tbSteppedValue(element, 1, direction);
+    if (value === undefined) return;
+    setValueByUser(element, value);
+    host.__tbCommitChange(element);
+  };
+  // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range)
+  const rangeBounds = element => {
+    const read = (name, fallback) => {
+      const parsed = __tbNumberParseFloat(element.getAttribute(name));
+      return __tbNumberIsFinite(parsed) ? parsed : fallback;
+    };
+    return { min: read('min', 0), max: read('max', 100) };
+  };
+  const inlineAxis = element => {
+    const style = getComputedStyle(element);
+    return {
+      vertical: /^(vertical|sideways)/.test(style.writingMode || ''),
+      reversed: style.direction === 'rtl',
+      style: style,
+    };
+  };
+  const rangeKeyDown = (element, key) => {
+    const { vertical, reversed } = inlineAxis(element);
+    const forward = vertical ? 'ArrowDown' : 'ArrowRight';
+    const backward = vertical ? 'ArrowUp' : 'ArrowLeft';
+    const inlineEnd = reversed ? backward : forward;
+    const inlineStart = reversed ? forward : backward;
+    const lineOver = vertical ? 'ArrowRight' : 'ArrowUp';
+    const lineUnder = vertical ? 'ArrowLeft' : 'ArrowDown';
+    const { min, max } = rangeBounds(element);
+    const attribute = element.getAttribute('step');
+    const parsed = __tbNumberParseFloat(attribute);
+    let step = __tbNumberIsFinite(parsed) && parsed > 0 ? parsed : 1;
+    if (attribute !== null && __tbAsciiLower(attribute) === 'any') step = (max - min) / 100;
+    const bigStep = Math.max((max - min) / 10, step);
+    const current = __tbNumberCtor(element.value);
+    let next;
+    if (key === inlineEnd || key === lineOver) next = current + step;
+    else if (key === inlineStart || key === lineUnder) next = current - step;
+    else if (key === 'PageUp') next = current + bigStep;
+    else if (key === 'PageDown') next = current - bigStep;
+    else if (key === 'Home') next = min;
+    else if (key === 'End') next = max;
+    else return false;
+    if (max >= min) {
+      setValueByUser(element, String(Math.min(max, Math.max(min, next))));
+      host.__tbCommitChange(element);
+    }
+    return true;
+  };
+  const dragRange = (element, x, y) => {
+    const { vertical, reversed, style } = inlineAxis(element);
+    const rect = element.getBoundingClientRect();
+    const [startSide, endSide] = vertical ? ['Top', 'Bottom'] : ['Left', 'Right'];
+    const inset = side => __tbNumberParseFloat(style['border' + side + 'Width'])
+      + __tbNumberParseFloat(style['padding' + side]);
+    const length = (vertical ? rect.height : rect.width) - inset(startSide) - inset(endSide);
+    const offset = (vertical ? y - rect.top : x - rect.left) - inset(startSide);
+    const { min, max } = rangeBounds(element);
+    if (!(length > 0) || max < min) return;
+    const ratio = Math.min(1, Math.max(0, offset / length));
+    setValueByUser(element, String(min + (reversed ? 1 - ratio : ratio) * (max - min)));
+  };
+  const endRangeDrag = state => {
+    const element = state.rangeDrag;
+    if (!element) return;
+    state.rangeDrag = null;
+    if (isConnected(element)) host.__tbCommitChange(element);
+  };
+  const isRange = node => !!node && node.tagName === 'INPUT' && node.type === 'range'
+    && !node.matches(':disabled');
   const pointerItem = (state, item) => {
     if (item.type === 'pointerMove') {
       // https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin — the tick prelude resolves the origin into viewport coordinates
@@ -207,6 +298,7 @@ import {
       if (!preventMouseEvents.has(state.pointerType)) {
         fire(next, new __tbMouseEventConstructor('mousemove', mouseInit(x, y, state.buttons, moveExtra)));
       }
+      if (state.rangeDrag && isConnected(state.rangeDrag)) dragRange(state.rangeDrag, x, y);
     } else if (item.type === 'pointerDown') {
       if (item.x !== undefined) state.x = item.x;
       if (item.y !== undefined) state.y = item.y;
@@ -231,6 +323,10 @@ import {
         // https://w3c.github.io/uievents/#event-type-mousedown
         if (accepted) {
           host.__tbMouseFocus(state.path.find(isConnected) ?? document.documentElement);
+        }
+        if (accepted && button === 0 && isRange(node)) {
+          state.rangeDrag = node;
+          dragRange(node, state.x, state.y);
         }
         // https://w3c.github.io/selection-api/#selectstart-event — UA-defined: a triple click selects the target's contents
         if (accepted && button === 0 && detail === 3 && node && node.nodeType === 1
@@ -265,6 +361,7 @@ import {
       if (!preventMouseEvents.has(state.pointerType)) {
         fire(node, new __tbMouseEventConstructor('mouseup', mouseInit(state.x, state.y, state.buttons, extra)));
       }
+      if (button === 0) endRangeDrag(state);
       preventMouseEvents.delete(state.pointerType);
       if (button === 0) {
         const clicked = clickTarget(state.clickOrigin, node);
@@ -284,6 +381,7 @@ import {
       state.buttons = 0;
       state.pressed.length = 0;
       state.clickOrigin = null;
+      endRangeDrag(state);
       clearActive();
       // https://w3c.github.io/pointerevents/#the-pointercancel-event — Chromium sends a mouse no boundary events
       if (state.pointerType !== 'mouse') pointAt(state, null, {}, false);
@@ -948,6 +1046,14 @@ import {
         host.__tbFocusNext(shiftDown);
         return;
       } else if (node && node.tagName === 'SELECT' && selectKeyDown(node, info.key, mods)) {
+        return;
+      } else if (isRange(node) && !mods.ctrlKey && !mods.altKey && !mods.metaKey
+          && rangeKeyDown(node, info.key)) {
+        return;
+      } else if ((info.key === 'ArrowUp' || info.key === 'ArrowDown')
+          && !mods.ctrlKey && !mods.altKey && !mods.metaKey
+          && node && node.tagName === 'INPUT' && node.type === 'number' && textControl(doc) === node) {
+        numberKeyDown(node, info.key);
         return;
       } else if (value === '\uE015') {
         radioArrow(1);
