@@ -673,7 +673,11 @@ pub(crate) struct Page {
 
 impl Page {
     pub(crate) fn open(prefix: &str, html: &'static [u8]) -> Self {
-        let server = TestServer::start(vec![("/", ok("text/html", html))], None);
+        Self::serve(prefix, vec![("/", ok("text/html", html))])
+    }
+
+    pub(crate) fn serve(prefix: &str, routes: Vec<(&'static str, Response)>) -> Self {
+        let server = TestServer::start(routes, None);
         let (fixture, client, session) =
             open_page(prefix, &format!("http://{}/", server.address()));
         Self {

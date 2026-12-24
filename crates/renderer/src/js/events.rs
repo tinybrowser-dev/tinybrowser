@@ -1294,6 +1294,18 @@ pub(crate) fn fire_trusted_focus(
     Ok(())
 }
 
+// https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
+pub(crate) fn fire_trusted_window_focus(
+    ctx: &Ctx<'_>,
+    window: &Rc<RefCell<World>>,
+    typ: &str,
+) -> Result<()> {
+    let event = realm_event(ctx, JsEvent::trusted_composed(typ, false, false))?;
+    set_exposed_event_prototype(ctx, &event, "FocusEvent")?;
+    dispatch(ctx, EventTargetKey::Window, &event, Some(window))?;
+    Ok(())
+}
+
 pub(crate) fn fire_trusted_cancelable(
     ctx: &Ctx<'_>,
     target: EventTargetKey,

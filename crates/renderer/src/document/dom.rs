@@ -12,6 +12,7 @@ use crate::dom::serialization::{
 };
 use crate::dom::tree::{NodeId, qualified_name};
 use crate::dom_string::DomString;
+use crate::engine::input::FrameInput;
 use crate::js::World;
 use crate::{
     AxTreeOptions, DomBoxModel, DomNode, DomNodeState, DomRect, DomReply, DomRequest,
@@ -214,16 +215,16 @@ impl Document {
     // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
     pub(crate) fn dispatch_input(
         &mut self,
-        events: &[crate::InputEvent],
+        input: &FrameInput,
         timeout: Option<std::time::Duration>,
-    ) -> Result<(), TabError> {
+    ) -> Result<bool, TabError> {
         self.ensure_js()?;
         let deadline = timeout.map(super::remote_script_deadline);
         let result = self
             .js
             .get()
             .ok_or(TabError::Script(crate::ScriptFailure::HostMissing))?
-            .dispatch_input(events, deadline)
+            .dispatch_input(input, deadline)
             .map_err(TabError::from);
         self.adopt_js_work();
         result
