@@ -6,10 +6,10 @@ import {
   __tbNumberIsFinite, __tbNumberIsNaN, __tbPrivateMap, __tbPrivateSet, __tbRegExpTest,
   __tbStringSlice, __tbStringSplit, __tbStringStartsWith, __tbUint8Array,
 } from '../primordials.js';
-import { __tbBase64Encode, __tbIsArrayBuffer } from './encoding.js';
+import { __tbBase64Decode, __tbBase64Encode, __tbIsArrayBuffer } from './encoding.js';
 import { __tbEventConstructor, __tbEventTargetConstructor } from './constructors.js';
 import {
-  __tbBase64Bytes, __tbDecode, __tbEncode, __tbEventHandler, __tbIsDataView, __tbIsDate,
+  __tbDecode, __tbEncode, __tbEventHandler, __tbIsDataView, __tbIsDate,
   __tbIsTypedArray,
 } from './messaging.js';
 
@@ -233,8 +233,8 @@ const __tbIdbCompare = (first, second) => {
       if (first.v === second.v) return 0;
       return first.v < second.v ? -1 : 1;
     case 'binary': {
-      const left = __tbBase64Bytes(first.v);
-      const right = __tbBase64Bytes(second.v);
+      const left = __tbBase64Decode(first.v);
+      const right = __tbBase64Decode(second.v);
       const length = left.length < right.length ? left.length : right.length;
       for (let index = 0; index < length; index++) {
         if (left[index] !== right[index]) return left[index] < right[index] ? -1 : 1;
@@ -282,7 +282,7 @@ const __tbIdbKeyValue = key => {
     case 'string':
       return key.v;
     case 'binary':
-      return __tbBase64Bytes(key.v).buffer;
+      return __tbBase64Decode(key.v).buffer;
     case 'array': {
       const items = [];
       for (let index = 0; index < key.v.length; index++) {

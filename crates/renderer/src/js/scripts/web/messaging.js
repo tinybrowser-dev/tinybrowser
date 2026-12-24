@@ -6,7 +6,7 @@ import {
   __tbIsArrayBufferView, __tbJsonParse, __tbJsonStringify, __tbPrivateArray, __tbPrivateMap,
   __tbPrivateSet, __tbSetPrototypeOf, __tbUint8Array,
 } from '../primordials.js';
-import { __tbBase64Encode, __tbIsArrayBuffer } from './encoding.js';
+import { __tbBase64Decode, __tbBase64Encode, __tbIsArrayBuffer } from './encoding.js';
 import { __tbEventConstructor, __tbEventTargetConstructor } from './constructors.js';
 import { __tbBlobData, __tbFileData, __tbFileListData } from './file_data.js';
 import { __tbIsReadableStream } from './stream_data.js';
@@ -67,12 +67,6 @@ host.__tbWindowProxyAccess = value => {
 
 
 const __tbCloneFailure = () => new globalThis.DOMException('The object could not be cloned.', 'DataCloneError');
-export const __tbBase64Bytes = text => {
-  const binary = globalThis.atob(text);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-  return bytes;
-};
 const __tbProbe = (read, value) => {
   try { read(value); return true; } catch (error) { return false; }
 };
@@ -586,7 +580,7 @@ export const __tbDecode = (payload, ports, local) => {
   for (let index = 0; index < nodes.length; index++) {
     switch (nodes[index][0]) {
       case 'buffer': {
-        const bytes = __tbBase64Bytes(nodes[index][1]);
+        const bytes = __tbBase64Decode(nodes[index][1]);
         const resizable = nodes[index][3] === true;
         const max = typeof nodes[index][2] === 'number' ? nodes[index][2] : bytes.length;
         // https://tc39.es/ecma262/#sec-arraybuffer-constructor
@@ -666,10 +660,10 @@ export const __tbDecode = (payload, ports, local) => {
       }
       case 'boxedbigint': values[index] = Object(BigInt(descriptor[1])); break;
       case 'blob':
-        values[index] = new __tbBlobCtor([__tbBase64Bytes(descriptor[2])], { type: descriptor[1] });
+        values[index] = new __tbBlobCtor([__tbBase64Decode(descriptor[2])], { type: descriptor[1] });
         break;
       case 'file':
-        values[index] = new __tbFileCtor([__tbBase64Bytes(descriptor[4])], descriptor[1], {
+        values[index] = new __tbFileCtor([__tbBase64Decode(descriptor[4])], descriptor[1], {
           type: descriptor[2], lastModified: descriptor[3],
         });
         break;
@@ -685,18 +679,15 @@ export const __tbDecode = (payload, ports, local) => {
         break;
       }
       case 'imagedata': {
-        const bytes = __tbBase64Bytes(descriptor[3]);
-        const data = new __tbUint8ClampedCtor(bytes.length);
-        for (let byte = 0; byte < bytes.length; byte++) data[byte] = bytes[byte];
+        const bytes = __tbBase64Decode(descriptor[3]);
+        const data = new __tbUint8ClampedCtor(bytes.buffer);
         values[index] = new __tbImageDataCtor(data, descriptor[1], descriptor[2]);
         break;
       }
       case 'bitmap': {
-        const bytes = __tbBase64Bytes(descriptor[4]);
-        const data = new __tbUint8Array(bytes.length);
-        for (let byte = 0; byte < bytes.length; byte++) data[byte] = bytes[byte];
+        const bytes = __tbBase64Decode(descriptor[4]);
         values[index] = host.__tbImageBitmapFrom(
-          descriptor[1], descriptor[2], descriptor[3], data);
+          descriptor[1], descriptor[2], descriptor[3], bytes);
         break;
       }
       case 'port': {

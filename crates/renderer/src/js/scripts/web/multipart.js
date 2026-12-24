@@ -1,18 +1,6 @@
-import { String, __tbArray, __tbBytesCopy, __tbUint8Array } from '../primordials.js';
+import { String, __tbArray, __tbBytesConcat, __tbBytesCopy, __tbUint8Array } from '../primordials.js';
 import { __tbBlobData } from './file_data.js';
 
-const __tbConcatBytes = chunks => {
-  let length = 0;
-  for (let index = 0; index < chunks.length; index++) length += chunks[index].length;
-  const bytes = new __tbUint8Array(length);
-  let offset = 0;
-  for (let index = 0; index < chunks.length; index++) {
-    const chunk = chunks[index];
-    for (let byte = 0; byte < chunk.length; byte++) bytes[offset + byte] = chunk[byte];
-    offset += chunk.length;
-  }
-  return bytes;
-};
 const __tbNormalizeLineEndings = value => String(value).replace(/\r\n|\r|\n/g, '\r\n');
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
 const __tbMultipartEscape = value =>
@@ -52,5 +40,5 @@ export const __tbMultipartFormData = (entries, encode) => {
     push('\r\n');
   }
   push('--' + boundary + '--\r\n');
-  return { bytes: __tbConcatBytes(chunks), type };
+  return { bytes: __tbBytesConcat(chunks), type };
 };
