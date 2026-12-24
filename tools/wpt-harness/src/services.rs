@@ -50,6 +50,8 @@ pub fn base_for(relative: &str) -> &'static str {
 
 const REPORT: &str = r#"
 (function () {
+  var report = window.__tinybrowser_report;
+  delete window.__tinybrowser_report;
   var reported = new WeakMap();
   var completed = new WeakSet();
   function isReportedTest(test) {
@@ -83,7 +85,10 @@ const REPORT: &str = r#"
     }
   }, true);
   add_completion_callback(function (tests, harness_status) {
-    window.__tinybrowser_result = JSON.stringify({
+    if (report === undefined) {
+      return;
+    }
+    report(JSON.stringify({
       status: harness_status.status,
       message: harness_status.message,
       stack: harness_status.stack,
@@ -95,7 +100,7 @@ const REPORT: &str = r#"
           stack: test.stack
         };
       })
-    });
+    }));
   });
   setup({output: 0, timeout_multiplier: 1, explicit_timeout: false, debug: false,
          message_events: ["completion"]});

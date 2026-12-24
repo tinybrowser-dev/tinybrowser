@@ -9,7 +9,7 @@ use browser::{
     ProfilePersistence, RendererCallPolicy, TabError, TabEvent, TabHandle, TransportFactory,
     UserContextId,
 };
-use renderer::{FrameId, RemoteValue};
+use renderer::{FrameId, RemoteValue, ScriptInstallTiming};
 use serde_json::Value;
 use url::Url;
 
@@ -36,8 +36,8 @@ impl Budgets {
     }
 }
 
-const POLL: &str =
-    "String(globalThis.__tinybrowser_result === undefined ? '' : globalThis.__tinybrowser_result)";
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
+const REPORT_BINDING: &str = "__tinybrowser_report";
 
 // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
 const SCREENSHOT_FRAMES: u32 = 3;
@@ -502,51 +502,66 @@ async fn idle(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
     Ok(())
 }
 
+enum PageEvent {
+    Loaded,
+    Reported(String),
+    Other,
+}
+
+fn page_event(event: TabEvent) -> Result<PageEvent, Failure> {
+    match event {
+        TabEvent::Load => Ok(PageEvent::Loaded),
+        TabEvent::Binding {
+            frame: FrameId::MAIN,
+            name,
+            payload,
+        } if name == REPORT_BINDING => Ok(PageEvent::Reported(payload)),
+        TabEvent::NavigationFailed(failure) => {
+            Err(Failure::Infra(format!("navigation failed: {failure:?}")))
+        }
+        TabEvent::Crashed => Err(Failure::Error("the tab crashed during navigation".into())),
+        TabEvent::Navigated
+        | TabEvent::SameDocumentNavigation { .. }
+        | TabEvent::NavigationStarted { .. }
+        | TabEvent::HistoryUpdated { .. }
+        | TabEvent::HistoryTraversal { .. }
+        | TabEvent::LoadStopped
+        | TabEvent::DomContentLoaded
+        | TabEvent::NavigationBegan { .. }
+        | TabEvent::NavigationRequested { .. }
+        | TabEvent::NavigationResponded { .. }
+        | TabEvent::DocumentCommitted { .. }
+        | TabEvent::DocumentOpened
+        | TabEvent::Binding { .. }
+        | TabEvent::Console { .. }
+        | TabEvent::FrameAttached { .. }
+        | TabEvent::FrameNavigated { .. }
+        | TabEvent::FrameDetached { .. }
+        | TabEvent::FrameDomContentLoaded { .. }
+        | TabEvent::FrameLoad { .. }
+        | TabEvent::ExceptionThrown { .. }
+        | TabEvent::Timer(..)
+        | TabEvent::Fetch { .. }
+        | TabEvent::FetchFailed
+        | TabEvent::ScriptFailed
+        | TabEvent::FileDialogOpened { .. }
+        | TabEvent::NavigationBecameDownload { .. }
+        | TabEvent::WorkerStarted { .. }
+        | TabEvent::WorkerOwnerAdded { .. }
+        | TabEvent::WorkerStopped { .. }
+        | TabEvent::ContentScriptWorld { .. }
+        | TabEvent::ScreencastFrame(..)
+        | TabEvent::WindowOpened(..) => Ok(PageEvent::Other),
+    }
+}
+
 async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
     let mut events = tab.subscribe().map_err(Failure::Tab)?;
     run.within(tab.goto(run.target.as_str())).await?;
     loop {
         while let Ok(event) = events.try_recv() {
-            match event {
-                TabEvent::Load => return Ok(()),
-                TabEvent::NavigationFailed(failure) => {
-                    return Err(Failure::Infra(format!("navigation failed: {failure:?}")));
-                }
-                TabEvent::Crashed => {
-                    return Err(Failure::Error("the tab crashed during navigation".into()));
-                }
-                TabEvent::Navigated
-                | TabEvent::SameDocumentNavigation { .. }
-                | TabEvent::NavigationStarted { .. }
-                | TabEvent::HistoryUpdated { .. }
-                | TabEvent::HistoryTraversal { .. }
-                | TabEvent::LoadStopped
-                | TabEvent::DomContentLoaded
-                | TabEvent::NavigationBegan { .. }
-                | TabEvent::NavigationRequested { .. }
-                | TabEvent::NavigationResponded { .. }
-                | TabEvent::DocumentCommitted { .. }
-                | TabEvent::DocumentOpened
-                | TabEvent::Binding { .. }
-                | TabEvent::Console { .. }
-                | TabEvent::FrameAttached { .. }
-                | TabEvent::FrameNavigated { .. }
-                | TabEvent::FrameDetached { .. }
-                | TabEvent::FrameDomContentLoaded { .. }
-                | TabEvent::FrameLoad { .. }
-                | TabEvent::ExceptionThrown { .. }
-                | TabEvent::Timer(..)
-                | TabEvent::Fetch { .. }
-                | TabEvent::FetchFailed
-                | TabEvent::ScriptFailed
-                | TabEvent::FileDialogOpened { .. }
-                | TabEvent::NavigationBecameDownload { .. }
-                | TabEvent::WorkerStarted { .. }
-                | TabEvent::WorkerOwnerAdded { .. }
-                | TabEvent::WorkerStopped { .. }
-                | TabEvent::ContentScriptWorld { .. }
-                | TabEvent::ScreencastFrame(..)
-                | TabEvent::WindowOpened(..) => {}
+            if matches!(page_event(event)?, PageEvent::Loaded) {
+                return Ok(());
             }
         }
         run.room()?;
@@ -555,11 +570,19 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
 }
 
 async fn run_testharness(tab: &TabHandle, run: &Run) -> Result<Completed, Failure> {
-    open(tab, run).await?;
+    run.within(tab.add_binding(REPORT_BINDING, ScriptInstallTiming::OnlyNextDocument))
+        .await?;
+    let mut events = tab.subscribe().map_err(Failure::Tab)?;
+    run.within(tab.goto(run.target.as_str())).await?;
+    let mut loaded = false;
     loop {
-        let result = run.within(tab.evaluate_text(FrameId::MAIN, POLL)).await?;
-        if !result.is_empty() {
-            return parse_result(&result);
+        while let Ok(event) = events.try_recv() {
+            match page_event(event) {
+                Ok(PageEvent::Reported(result)) => return parse_result(&result),
+                Ok(PageEvent::Loaded) => loaded = true,
+                Err(failure) if !loaded => return Err(failure),
+                Ok(PageEvent::Other) | Err(_) => {}
+            }
         }
         run.room()?;
         idle(tab, run).await?;
