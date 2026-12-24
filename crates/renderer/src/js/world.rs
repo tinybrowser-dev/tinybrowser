@@ -3133,8 +3133,13 @@ impl World {
             doc.domain = domain;
             doc.history.apply(None, handling);
         }
-        self.apply_fragment_target(url);
         (old_url, handling)
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-the-fragment-identifier
+    pub(crate) fn scroll_to_document_fragment(&self) {
+        let url = self.doc.borrow().document_url.clone();
+        self.apply_fragment_target(&url);
     }
 
     // https://drafts.csswg.org/selectors-4/#the-target-pseudo

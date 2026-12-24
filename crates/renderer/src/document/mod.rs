@@ -1867,6 +1867,7 @@ impl Document {
             let state = js.restore_history(None, length)?;
             js.fire_popstate(&state)
         });
+        self.world.borrow().scroll_to_document_fragment();
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps

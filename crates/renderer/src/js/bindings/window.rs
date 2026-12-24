@@ -369,6 +369,7 @@ fn navigate_to_fragment(
         },
     );
     sync_fragment_state(ctx, caller, owner);
+    owner.borrow().scroll_to_document_fragment();
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment

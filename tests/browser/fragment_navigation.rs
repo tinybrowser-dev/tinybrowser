@@ -32,6 +32,59 @@ fn a_fragment_link_fires_popstate_before_hashchange() {
     assert_eq!(page.evaluate("history.length"), json!(3));
 }
 
+const SCROLL: &[u8] = b"<!doctype html><style>div { height: 3000px }</style>\
+    <a id=link href='#a' style='position: fixed; top: 0'>x</a>\
+    <div></div><p id=a>a</p><div></div><p id=b>b</p><div></div>\
+    <script>\
+    globalThis.log = [];\
+    const state = name => log.push([name, location.hash, scrollY > 0 ? 'scrolled' : 'top',\
+      document.querySelector(':target')?.id ?? '-'].join(':'));\
+    addEventListener('popstate', () => {\
+      state('popstate');\
+      if (globalThis.redirect && location.hash === '#a') {\
+        location.hash = redirect;\
+        state('returned');\
+      }\
+    });\
+    </script>";
+
+const RESET: &str = "globalThis.redirect = undefined; history.replaceState(null, '', '/'); \
+    location.hash = 'none'; history.replaceState(null, '', '/'); scrollTo(0, 0); \
+    log.splice(0); document.querySelector(':target')?.id ?? '-'";
+
+const AT_B: &str = "[Math.round(document.getElementById('b').getBoundingClientRect().top) < 50, \
+    document.querySelector(':target').id]";
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-the-fragment-identifier
+#[test]
+fn a_fragment_navigation_scrolls_and_targets_after_popstate() {
+    let mut page = Page::open("tinybrowser-fragment-scroll", SCROLL);
+    page.click("#link");
+    assert_eq!(page.evaluate(SETTLED_LOG), json!("popstate:#a:top:-"));
+    assert_eq!(page.evaluate("scrollY > 0"), json!(true));
+
+    assert_eq!(page.evaluate(RESET), json!("-"));
+    assert_eq!(
+        page.evaluate("location.hash = 'a'; log.splice(0).join(' ')"),
+        json!("popstate:#a:top:-")
+    );
+    assert_eq!(page.evaluate("scrollY > 0"), json!(true));
+
+    for navigate in [
+        "location.hash = 'a'",
+        "document.getElementById('link').click()",
+    ] {
+        assert_eq!(page.evaluate(RESET), json!("-"));
+        page.evaluate(&format!("globalThis.redirect = 'b'; {navigate}"));
+        assert_eq!(
+            page.evaluate(SETTLED_LOG),
+            json!("popstate:#a:top:- popstate:#b:top:- returned:#b:scrolled:b"),
+            "{navigate}"
+        );
+        assert_eq!(page.evaluate(AT_B), json!([true, "b"]), "{navigate}");
+    }
+}
+
 const DOCUMENT: &[u8] = b"<!doctype html><title>document</title>";
 
 fn documents() -> TestServer {
