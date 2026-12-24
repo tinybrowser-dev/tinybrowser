@@ -7,9 +7,10 @@ mod request;
 
 use browser::{
     ActionElementRef, ActionOriginError, BrowserHandle, Cookie, CookieDomain, DirectCookie,
-    FrameId, GotoOutcome, NewTabOptions, PromptBehavior, PromptEvent, PromptKind, RemoteValue,
-    RenderRequest, SameSite, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
-    TabError, TabEvent, TabHandle, TabId, TabPlacement, WindowBounds, WindowStateRequest,
+    FrameId, GotoOutcome, InputEvent, NewTabOptions, PointerActionProps, PromptBehavior,
+    PromptEvent, PromptKind, RemoteValue, RenderRequest, SameSite, ScreenshotClip,
+    ScreenshotFormat, ScreenshotRequest, ScriptFailure, TabError, TabEvent, TabHandle, TabId,
+    TabPlacement, WindowBounds, WindowStateRequest,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -1611,10 +1612,14 @@ async fn element_script_until_prompt(
     snapshot: &WindowSnapshot,
     script: &str,
 ) -> Option<Result<RemoteValue, Reply>> {
+    until_prompt(snapshot, run_in_frame(snapshot, script)).await
+}
+
+async fn until_prompt<T>(snapshot: &WindowSnapshot, work: impl Future<Output = T>) -> Option<T> {
     let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
     let tab_id = snapshot.tab.id();
     tokio::select! {
-        res = run_in_frame(snapshot, script) => Some(res),
+        res = work => Some(res),
         () = wait_for_prompt_opened(&mut prompt_rx, snapshot.browser.prompt_broker(), tab_id) => None,
     }
 }
@@ -1748,6 +1753,12 @@ async fn element_click(sessions: &Mutex<Sessions>, session: &str, element: &str)
     };
     match result? {
         RemoteValue::String(s) if s == "ok" => Ok(Value::Null),
+        RemoteValue::List(point) => match point.as_slice() {
+            [RemoteValue::Number(x), RemoteValue::Number(y)] => {
+                click_point(&snapshot, *x, *y).await
+            }
+            _ => Err(error(500, "unknown error", "element click gave no point")),
+        },
         RemoteValue::String(s) if s == "file" => {
             Err(error(400, "invalid argument", "cannot click file input"))
         }
@@ -1762,6 +1773,48 @@ async fn element_click(sessions: &Mutex<Sessions>, session: &str, element: &str)
             "another element would receive the click",
         )),
         _ => Err(stale_element("unknown element id")),
+    }
+}
+
+// https://w3c.github.io/webdriver/#element-click
+async fn click_point(snapshot: &WindowSnapshot, x: f64, y: f64) -> CommandResult {
+    let id = "mouse";
+    let pointer_type = Some("mouse".to_owned());
+    let events = vec![
+        InputEvent::PointerMove {
+            id: id.to_owned(),
+            pointer_type: pointer_type.clone(),
+            x,
+            y,
+            props: PointerActionProps::default(),
+        },
+        InputEvent::PointerDown {
+            id: id.to_owned(),
+            pointer_type: pointer_type.clone(),
+            button: 0,
+            at: None,
+            click_count: Some(1),
+            props: PointerActionProps::default(),
+        },
+        InputEvent::PointerUp {
+            id: id.to_owned(),
+            pointer_type,
+            button: 0,
+            at: None,
+            click_count: Some(1),
+            props: PointerActionProps::default(),
+        },
+    ];
+    let dispatch = async {
+        snapshot
+            .tab
+            .dispatch_input(snapshot.frame, events, snapshot.script_timeout)
+            .await
+            .map_err(|err| script_error(&err))
+    };
+    match until_prompt(snapshot, dispatch).await {
+        Some(result) => result.map(|()| Value::Null),
+        None => Ok(Value::Null),
     }
 }
 

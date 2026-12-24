@@ -1226,11 +1226,7 @@ import {
       if (shadowIncludingContains(hit, element)) return 'not_interactable';
       return 'intercepted';
     }
-    const state = pointerState('mouse', 'mouse');
-    pointerItem(state, { type: 'pointerMove', x: x, y: y });
-    pointerItem(state, { type: 'pointerDown', button: 0, clickCount: 1 });
-    pointerItem(state, { type: 'pointerUp', button: 0, clickCount: 1 });
-    return 'ok';
+    return [x, y];
   };
   const activeDocument = (doc = document) => {
     const element = focusedElement(doc);

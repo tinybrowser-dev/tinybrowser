@@ -6332,7 +6332,7 @@ mod messaging_tests {
 
     // https://w3c.github.io/webappsec-csp/#can-compile-strings
     #[test]
-    fn a_driver_input_helper_does_not_lend_its_csp_bypass_to_page_handlers() {
+    fn driver_input_does_not_lend_its_csp_bypass_to_page_handlers() {
         let mut engine = engine();
         engine
             .mount_frame(
@@ -6366,16 +6366,25 @@ mod messaging_tests {
                 },
             )
             .expect("render");
-        let clicked = engine
-            .execute_remote_in(
-                FrameId::MAIN,
-                crate::ScriptSource::BrowserStrict(
-                    "host.__tbWebDriverElementClick(document.getElementById('b'))",
-                ),
-                None,
-            )
+        let press = crate::InputEvent::PointerDown {
+            id: "mouse".into(),
+            pointer_type: Some("mouse".into()),
+            button: 0,
+            at: Some([60.0, 20.0]),
+            click_count: Some(1),
+            props: crate::PointerActionProps::default(),
+        };
+        let release = crate::InputEvent::PointerUp {
+            id: "mouse".into(),
+            pointer_type: Some("mouse".into()),
+            button: 0,
+            at: Some([60.0, 20.0]),
+            click_count: Some(1),
+            props: crate::PointerActionProps::default(),
+        };
+        engine
+            .dispatch_input(FrameId::MAIN, &[press, release], None)
             .expect("click");
-        assert_eq!(clicked, crate::RemoteValue::String("ok".into()));
         for _ in 0..20 {
             let _ready = engine.drain_ready();
             let state = engine
