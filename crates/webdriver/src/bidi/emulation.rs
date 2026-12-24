@@ -263,56 +263,43 @@ pub(crate) async fn store_configuration(
 
 // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global — each connection owns its session, so a global value is cleared by the session that stored it
 async fn record_global_configuration(state: &Arc<BidiState>, configuration: &Configuration) {
-    let Some(sid) = state.session_id().await else {
-        return;
-    };
-    let mut guard = state.sessions.lock().await;
-    let Some(session) = guard.open.get_mut(&sid) else {
-        return;
-    };
-    match configuration {
-        Configuration::Locale(_) => session.global_overrides.locale = true,
-        Configuration::DownloadBehavior(_) => session.global_overrides.download_behavior = true,
-        Configuration::Emulation(update) => {
-            session
-                .global_emulation
-                .retain(|stored| std::mem::discriminant(stored) != std::mem::discriminant(update));
-            session.global_emulation.push(update.clone());
-        }
-    }
+    state
+        .with_session(|session| match configuration {
+            Configuration::Locale(_) => session.global_overrides.locale = true,
+            Configuration::DownloadBehavior(_) => session.global_overrides.download_behavior = true,
+            Configuration::Emulation(update) => {
+                session.global_emulation.retain(|stored| {
+                    std::mem::discriminant(stored) != std::mem::discriminant(update)
+                });
+                session.global_emulation.push(update.clone());
+            }
+        })
+        .await;
 }
 
 async fn record_emulated_user_contexts(state: &Arc<BidiState>, user_contexts: &[UserContextId]) {
-    let Some(sid) = state.session_id().await else {
-        return;
-    };
-    let mut guard = state.sessions.lock().await;
-    if let Some(session) = guard.open.get_mut(&sid) {
-        session
-            .emulated_user_contexts
-            .extend(user_contexts.iter().cloned());
-    }
+    state
+        .with_session(|session| {
+            session
+                .emulated_user_contexts
+                .extend(user_contexts.iter().cloned());
+        })
+        .await;
 }
 
 async fn record_emulated_tabs(state: &Arc<BidiState>, tabs: &[TabHandle]) {
-    let Some(sid) = state.session_id().await else {
-        return;
-    };
-    let mut guard = state.sessions.lock().await;
-    if let Some(session) = guard.open.get_mut(&sid) {
-        session.emulated_tabs.extend(tabs.iter().map(TabHandle::id));
-    }
+    state
+        .with_session(|session| {
+            session.emulated_tabs.extend(tabs.iter().map(TabHandle::id));
+        })
+        .await;
 }
 
 // https://w3c.github.io/webdriver-bidi/#webdriver-configuration-global — each connection owns its session, so a global value is cleared by the session that stored it
 async fn record_global_user_agent(state: &Arc<BidiState>) {
-    let Some(sid) = state.session_id().await else {
-        return;
-    };
-    let mut guard = state.sessions.lock().await;
-    if let Some(session) = guard.open.get_mut(&sid) {
-        session.global_overrides.user_agent = true;
-    }
+    state
+        .with_session(|session| session.global_overrides.user_agent = true)
+        .await;
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride
@@ -647,15 +634,13 @@ pub(crate) async fn set_permission(
             return Err(BidiError::no_such_user_context(raw.clone()));
         }
     }
-    let sid = state.session_id().await;
-    if let Some(sid) = sid {
-        let mut guard = state.sessions.lock().await;
-        if let Some(session) = guard.open.get_mut(&sid) {
+    state
+        .with_session(|session| {
             session
                 .permissions
                 .insert(params.descriptor.name, params.state.as_str().to_owned());
-        }
-    }
+        })
+        .await;
     Ok(EmptyResult::default())
 }
 

@@ -23,6 +23,7 @@ use crate::session::{
 
 pub(crate) const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
 pub(crate) const SHADOW_KEY: &str = "shadow-6066-11e4-a52e-4f735466cecf";
+const STALE_ELEMENT: &str = "__tb_stale";
 const WINDOW_KEY: &str = "window-fcc6-11e5-b4f8-330a88ab9d7f";
 const FRAME_KEY: &str = "frame-075b-4da1-b6ba-e579c2d3230a";
 const REPLY_OK: &str = "ok";
@@ -61,6 +62,9 @@ const ELEMENT_VALUE_SUBPATHS: &[&str] = &["attribute", "property", "css"];
 const MISC_SUBPATHS: &[&str] = &["cookie", "actions", "screenshot", "permissions"];
 const ALERT_SUBPATHS: &[&str] = &["dismiss", "accept", "text"];
 
+type Reply = (u16, Value);
+type CommandResult = Result<Value, Reply>;
+
 fn known_session_segments(segments: &[&str]) -> bool {
     matches!(
         segments,
@@ -95,19 +99,23 @@ pub(crate) async fn dispatch(
     path: &str,
     body: &str,
     sessions: &Mutex<Sessions>,
-) -> (u16, Value) {
+) -> Reply {
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if let Some(reply) = dispatch_session_and_nav(method, segments.as_slice(), body, sessions).await
-    {
-        return reply;
+    let segments = segments.as_slice();
+    let result =
+        if let Some(result) = dispatch_session_and_nav(method, segments, body, sessions).await {
+            result
+        } else if let Some(result) = dispatch_elements(method, segments, body, sessions).await {
+            result
+        } else if let Some(result) = dispatch_misc(method, segments, body, sessions).await {
+            result
+        } else {
+            Err(error(404, "unknown command", path))
+        };
+    match result {
+        Ok(value) => (200, json!({ "value": value })),
+        Err(reply) => reply,
     }
-    if let Some(reply) = dispatch_elements(method, segments.as_slice(), body, sessions).await {
-        return reply;
-    }
-    if let Some(reply) = dispatch_misc(method, segments.as_slice(), body, sessions).await {
-        return reply;
-    }
-    error(404, "unknown command", path)
 }
 
 async fn dispatch_session_and_nav(
@@ -115,8 +123,8 @@ async fn dispatch_session_and_nav(
     segments: &[&str],
     body: &str,
     sessions: &Mutex<Sessions>,
-) -> Option<(u16, Value)> {
-    let reply = match (method, segments) {
+) -> Option<CommandResult> {
+    let result = match (method, segments) {
         // https://w3c.github.io/webdriver/#status
         ("GET", ["status"]) => status(sessions).await,
         // https://w3c.github.io/webdriver/#new-session
@@ -172,10 +180,10 @@ async fn dispatch_session_and_nav(
         ("POST", ["session", session, "frame", "parent"]) => {
             switch_to_parent_frame(sessions, session).await
         }
-        (_, _) if known_session_segments(segments) => method_not_allowed(),
+        (_, _) if known_session_segments(segments) => Err(method_not_allowed()),
         _ => return None,
     };
-    Some(reply)
+    Some(result)
 }
 
 async fn dispatch_elements(
@@ -183,8 +191,8 @@ async fn dispatch_elements(
     segments: &[&str],
     body: &str,
     sessions: &Mutex<Sessions>,
-) -> Option<(u16, Value)> {
-    let reply = match (method, segments) {
+) -> Option<CommandResult> {
+    let result = match (method, segments) {
         // https://w3c.github.io/webdriver/#elements
         ("GET", ["session", session, "element", "active"]) => {
             get_active_element(sessions, session).await
@@ -252,10 +260,10 @@ async fn dispatch_elements(
         ("GET", ["session", session, "element", element, "screenshot"]) => {
             take_element_screenshot(sessions, session, element).await
         }
-        (_, _) if known_element_segments(segments) => method_not_allowed(),
+        (_, _) if known_element_segments(segments) => Err(method_not_allowed()),
         _ => return None,
     };
-    Some(reply)
+    Some(result)
 }
 
 async fn dispatch_misc(
@@ -263,8 +271,8 @@ async fn dispatch_misc(
     segments: &[&str],
     body: &str,
     sessions: &Mutex<Sessions>,
-) -> Option<(u16, Value)> {
-    let reply = match (method, segments) {
+) -> Option<CommandResult> {
+    let result = match (method, segments) {
         // https://w3c.github.io/webdriver/#executing-script
         ("POST", ["session", session, "execute", "sync"]) => {
             execute(sessions, session, body, false).await
@@ -303,31 +311,26 @@ async fn dispatch_misc(
             })
             .await
         }
-        (_, _) if known_misc_segments(segments) => method_not_allowed(),
+        (_, _) if known_misc_segments(segments) => Err(method_not_allowed()),
         _ => return None,
     };
-    Some(reply)
+    Some(result)
 }
 
-async fn status(sessions: &Mutex<Sessions>) -> (u16, Value) {
+async fn status(sessions: &Mutex<Sessions>) -> CommandResult {
     let readiness = crate::session::status(sessions).await;
-    ok(json!({"ready": readiness.ready(), "message": readiness.to_string()}))
+    Ok(json!({"ready": readiness.ready(), "message": readiness.to_string()}))
 }
 
-async fn create_session(sessions: &Mutex<Sessions>, body: &str) -> (u16, Value) {
-    let parsed: Value = if body.trim().is_empty() {
-        json!({})
-    } else {
-        match serde_json::from_str(body) {
-            Ok(value) => value,
-            Err(err) => return error(400, "invalid argument", &err.to_string()),
-        }
-    };
+async fn create_session(sessions: &Mutex<Sessions>, body: &str) -> CommandResult {
+    let parsed = parse_optional_body(body)?;
     let matched = match process_capabilities(&parsed) {
         Ok(caps) => caps,
-        Err(CapabilityError::InvalidArgument(msg)) => return error(400, "invalid argument", &msg),
+        Err(CapabilityError::InvalidArgument(msg)) => {
+            return Err(error(400, "invalid argument", &msg));
+        }
         Err(CapabilityError::SessionNotCreated(msg)) => {
-            return error(500, "session not created", &msg);
+            return Err(error(500, "session not created", &msg));
         }
     };
     match crate::session::create_session(
@@ -338,15 +341,15 @@ async fn create_session(sessions: &Mutex<Sessions>, body: &str) -> (u16, Value) 
     )
     .await
     {
-        Ok((id, capabilities)) => ok(json!({"sessionId": id, "capabilities": capabilities})),
-        Err(err) => error(500, "session not created", &err),
+        Ok((id, capabilities)) => Ok(json!({"sessionId": id, "capabilities": capabilities})),
+        Err(err) => Err(error(500, "session not created", &err)),
     }
 }
 
 async fn snapshot_session(
     sessions: &Mutex<Sessions>,
     session: &str,
-) -> Result<WindowSnapshot, (u16, Value)> {
+) -> Result<WindowSnapshot, Reply> {
     let snapshot = {
         let mut guard = sessions.lock().await;
         if !guard.open.contains_key(session) {
@@ -377,7 +380,7 @@ async fn snapshot_session(
 async fn snapshot_top_level_checking_alert(
     sessions: &Mutex<Sessions>,
     session: &str,
-) -> Result<WindowSnapshot, (u16, Value)> {
+) -> Result<WindowSnapshot, Reply> {
     let snapshot = {
         let mut guard = sessions.lock().await;
         if !guard.open.contains_key(session) {
@@ -395,14 +398,14 @@ async fn snapshot_top_level_checking_alert(
 async fn snapshot_checking_alert(
     sessions: &Mutex<Sessions>,
     session: &str,
-) -> Result<WindowSnapshot, (u16, Value)> {
+) -> Result<WindowSnapshot, Reply> {
     let snapshot = snapshot_session(sessions, session).await?;
     check_unhandled_prompt(&snapshot)?;
     Ok(snapshot)
 }
 
 // https://w3c.github.io/webdriver/#dfn-handle-any-user-prompts
-fn check_unhandled_prompt(snapshot: &WindowSnapshot) -> Result<(), (u16, Value)> {
+fn check_unhandled_prompt(snapshot: &WindowSnapshot) -> Result<(), Reply> {
     let broker = snapshot.browser.prompt_broker();
     let Some(info) = broker.active_prompt(snapshot.tab.id()) else {
         return Ok(());
@@ -429,7 +432,7 @@ fn check_unhandled_prompt(snapshot: &WindowSnapshot) -> Result<(), (u16, Value)>
     }
 }
 
-fn unexpected_alert(text: &str) -> (u16, Value) {
+fn unexpected_alert(text: &str) -> Reply {
     (
         500,
         json!({
@@ -446,52 +449,71 @@ fn unexpected_alert(text: &str) -> (u16, Value) {
 async fn with_session_sync(
     sessions: &Mutex<Sessions>,
     session: &str,
-    action: impl FnOnce(&mut Sessions) -> (u16, Value),
-) -> (u16, Value) {
+    action: impl FnOnce(&mut Sessions) -> CommandResult,
+) -> CommandResult {
     let mut guard = sessions.lock().await;
     guard.sync_windows(session);
     action(&mut guard)
 }
 
-async fn reset_current_frame(sessions: &Mutex<Sessions>, session: &str) {
+fn parse_body(body: &str) -> Result<Value, Reply> {
+    serde_json::from_str(body).map_err(|err| error(400, "invalid argument", &err.to_string()))
+}
+
+fn parse_optional_body(body: &str) -> Result<Value, Reply> {
+    if body.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    parse_body(body)
+}
+
+async fn set_current_frame(sessions: &Mutex<Sessions>, session: &str, frame: FrameId) {
     let mut guard = sessions.lock().await;
     if let Some(found) = guard.open.get_mut(session) {
-        found.current_frame = FrameId::MAIN;
+        found.current_frame = frame;
     }
 }
 
 // https://w3c.github.io/webdriver/#navigate-to
-async fn navigate(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u16, Value) {
-    let parsed: Value = match serde_json::from_str(body) {
-        Ok(value) => value,
-        Err(err) => return error(400, "invalid argument", &err.to_string()),
-    };
+async fn navigate(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
+    let parsed = parse_body(body)?;
     let Some(url) = parsed.get("url").and_then(Value::as_str) else {
-        return error(400, "invalid argument", "missing url");
+        return Err(error(400, "invalid argument", "missing url"));
     };
-    reset_current_frame(sessions, session).await;
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    let events = snapshot.tab.subscribe().ok();
-    let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
-    let tab_id = snapshot.tab.id();
+    set_current_frame(sessions, session, FrameId::MAIN).await;
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
+    let watch = NavigationWatch::subscribe(&snapshot);
     match snapshot.tab.goto(url).await {
-        Ok(GotoOutcome::Fragment) => ok(Value::Null),
-        Ok(GotoOutcome::CrossDocument) => {
-            tokio::select! {
-                res = wait_for_navigation_strategy(
-                    &snapshot.tab,
-                    snapshot.page_load_strategy,
-                    snapshot.page_load_timeout,
-                    events,
-                ) => res,
-                () = wait_for_prompt_opened(&mut prompt_rx, snapshot.browser.prompt_broker(), tab_id) => ok(Value::Null),
-            }
+        Ok(GotoOutcome::Fragment) => Ok(Value::Null),
+        Ok(GotoOutcome::CrossDocument) => watch.wait(&snapshot).await,
+        Err(TabError::InvalidUrl { spec }) => Err(error(400, "invalid argument", &spec)),
+        Err(err) => Err(error(500, "unknown error", &err.to_string())),
+    }
+}
+
+struct NavigationWatch {
+    events: Option<tokio::sync::mpsc::Receiver<TabEvent>>,
+    prompts: tokio::sync::broadcast::Receiver<PromptEvent>,
+}
+
+impl NavigationWatch {
+    fn subscribe(snapshot: &WindowSnapshot) -> Self {
+        Self {
+            events: snapshot.tab.subscribe().ok(),
+            prompts: snapshot.browser.prompt_broker().subscribe(),
         }
-        Err(TabError::InvalidUrl { spec }) => error(400, "invalid argument", &spec),
-        Err(err) => error(500, "unknown error", &err.to_string()),
+    }
+
+    async fn wait(mut self, snapshot: &WindowSnapshot) -> CommandResult {
+        tokio::select! {
+            res = wait_for_navigation_strategy(
+                &snapshot.tab,
+                snapshot.page_load_strategy,
+                snapshot.page_load_timeout,
+                self.events,
+            ) => res,
+            () = wait_for_prompt_opened(&mut self.prompts, snapshot.browser.prompt_broker(), snapshot.tab.id()) => Ok(Value::Null),
+        }
     }
 }
 
@@ -500,16 +522,20 @@ async fn wait_for_navigation_strategy(
     strategy: PageLoadStrategy,
     timeout: Option<Duration>,
     mut events: Option<tokio::sync::mpsc::Receiver<TabEvent>>,
-) -> (u16, Value) {
+) -> CommandResult {
     let budget = timeout.unwrap_or(Duration::from_secs(3600));
     match strategy {
-        PageLoadStrategy::None => ok(Value::Null),
+        PageLoadStrategy::None => Ok(Value::Null),
         PageLoadStrategy::Eager => {
             if let Some(rx) = events.as_mut() {
                 match navigation::wait_interactive(FrameId::MAIN, rx, budget).await {
-                    Ok(()) => ok(Value::Null),
-                    Err(ReadinessError::TimedOut) => error(500, "timeout", "navigation timed out"),
-                    Err(ReadinessError::Failed) => error(500, "unknown error", "navigation failed"),
+                    Ok(()) => Ok(Value::Null),
+                    Err(ReadinessError::TimedOut) => {
+                        Err(error(500, "timeout", "navigation timed out"))
+                    }
+                    Err(ReadinessError::Failed) => {
+                        Err(error(500, "unknown error", "navigation failed"))
+                    }
                 }
             } else {
                 wait_for_normal_load(tab, budget).await
@@ -519,28 +545,25 @@ async fn wait_for_navigation_strategy(
     }
 }
 
-async fn wait_for_normal_load(tab: &TabHandle, timeout: Duration) -> (u16, Value) {
+async fn wait_for_normal_load(tab: &TabHandle, timeout: Duration) -> CommandResult {
     match navigation::wait_complete(tab, timeout).await {
-        Err(err) => error(500, "unknown error", &err.to_string()),
-        Ok(wait) if wait.timed_out => error(500, "timeout", "navigation timed out"),
+        Err(err) => Err(error(500, "unknown error", &err.to_string())),
+        Ok(wait) if wait.timed_out => Err(error(500, "timeout", "navigation timed out")),
         Ok(wait) => match wait.navigation_failed {
-            Ok(true) => error(500, "unknown error", "navigation failed"),
-            Ok(false) => ok(Value::Null),
-            Err(err) => error(500, "unknown error", &err.to_string()),
+            Ok(true) => Err(error(500, "unknown error", "navigation failed")),
+            Ok(false) => Ok(Value::Null),
+            Err(err) => Err(error(500, "unknown error", &err.to_string())),
         },
     }
 }
 
 // https://w3c.github.io/webdriver/#back
 // https://w3c.github.io/webdriver/#forward
-async fn traverse_history(sessions: &Mutex<Sessions>, session: &str, delta: i32) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    reset_current_frame(sessions, session).await;
+async fn traverse_history(sessions: &Mutex<Sessions>, session: &str, delta: i32) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
+    set_current_frame(sessions, session, FrameId::MAIN).await;
     let Ok(history) = snapshot.tab.history().await else {
-        return ok(Value::Null);
+        return Ok(Value::Null);
     };
     let current_index = history.current_index();
     let target_index = if delta < 0 {
@@ -553,95 +576,61 @@ async fn traverse_history(sessions: &Mutex<Sessions>, session: &str, delta: i32)
             .filter(|idx| *idx < history.entries().len())
     };
     if target_index.is_none() {
-        return ok(Value::Null);
+        return Ok(Value::Null);
     }
-    let events = snapshot.tab.subscribe().ok();
-    let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
-    let tab_id = snapshot.tab.id();
-    if let Err(err) = snapshot.tab.traverse_history(delta).await {
-        return error(500, "unknown error", &err.to_string());
-    }
-    tokio::select! {
-        res = wait_for_navigation_strategy(
-            &snapshot.tab,
-            snapshot.page_load_strategy,
-            snapshot.page_load_timeout,
-            events,
-        ) => res,
-        () = wait_for_prompt_opened(&mut prompt_rx, snapshot.browser.prompt_broker(), tab_id) => ok(Value::Null),
-    }
+    let watch = NavigationWatch::subscribe(&snapshot);
+    snapshot
+        .tab
+        .traverse_history(delta)
+        .await
+        .map_err(|err| error(500, "unknown error", &err.to_string()))?;
+    watch.wait(&snapshot).await
 }
 
 // https://w3c.github.io/webdriver/#refresh
-async fn refresh(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    reset_current_frame(sessions, session).await;
-    let events = snapshot.tab.subscribe().ok();
-    let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
-    let tab_id = snapshot.tab.id();
-    match snapshot.tab.reload(browser::ReloadCache::Revalidate).await {
-        Ok(()) => {
-            tokio::select! {
-                res = wait_for_navigation_strategy(
-                    &snapshot.tab,
-                    snapshot.page_load_strategy,
-                    snapshot.page_load_timeout,
-                    events,
-                ) => res,
-                () = wait_for_prompt_opened(&mut prompt_rx, snapshot.browser.prompt_broker(), tab_id) => ok(Value::Null),
-            }
-        }
-        Err(err) => error(500, "unknown error", &err.to_string()),
-    }
+async fn refresh(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
+    set_current_frame(sessions, session, FrameId::MAIN).await;
+    let watch = NavigationWatch::subscribe(&snapshot);
+    snapshot
+        .tab
+        .reload(browser::ReloadCache::Revalidate)
+        .await
+        .map_err(|err| error(500, "unknown error", &err.to_string()))?;
+    watch.wait(&snapshot).await
 }
 
 // https://w3c.github.io/webdriver/#get-current-url
-async fn current_url(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
+async fn current_url(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
     match snapshot.tab.document_url(FrameId::MAIN).await {
-        Ok(url) => ok(json!(url)),
-        Err(err) => error(500, "unknown error", &err.to_string()),
+        Ok(url) => Ok(json!(url)),
+        Err(err) => Err(error(500, "unknown error", &err.to_string())),
     }
 }
 
 // https://w3c.github.io/webdriver/#get-title
-async fn get_title(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
+async fn get_title(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
     match snapshot.tab.document_title(FrameId::MAIN).await {
-        Ok(title) => ok(json!(title)),
-        Err(err) => error(500, "unknown error", &err.to_string()),
+        Ok(title) => Ok(json!(title)),
+        Err(err) => Err(error(500, "unknown error", &err.to_string())),
     }
 }
 
 // https://w3c.github.io/webdriver/#get-page-source
-async fn get_page_source(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
+async fn get_page_source(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
     let script = "document.documentElement ? document.documentElement.outerHTML : ''";
-    match exec_in_frame(&snapshot, script).await {
-        Ok(RemoteValue::String(html)) => ok(json!(html)),
-        Ok(_) => ok(json!("")),
-        Err(err) => script_error(&err),
+    match run_in_frame(&snapshot, script).await? {
+        RemoteValue::String(html) => Ok(json!(html)),
+        _ => Ok(json!("")),
     }
 }
 
 // https://w3c.github.io/webdriver/#take-screenshot
-async fn take_screenshot(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
+async fn take_screenshot(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
     let viewport = snapshot
         .tab
         .viewport()
@@ -657,8 +646,8 @@ async fn take_screenshot(sessions: &Mutex<Sessions>, session: &str) -> (u16, Val
         format: ScreenshotFormat::Png,
     };
     match snapshot.tab.screenshot(FrameId::MAIN, request).await {
-        Ok(png) => ok(json!(crate::session::encode_base64(&png))),
-        Err(err) => error(500, "unable to capture screen", &err.to_string()),
+        Ok(png) => Ok(json!(crate::session::encode_base64(&png))),
+        Err(err) => Err(error(500, "unable to capture screen", &err.to_string())),
     }
 }
 
@@ -667,32 +656,16 @@ async fn take_element_screenshot(
     sessions: &Mutex<Sessions>,
     session: &str,
     element: &str,
-) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
-    let script = element_script(
-        remote,
-        "if(el===null)return null;const r=el.getBoundingClientRect();return JSON.stringify({x:r.x,y:r.y,width:r.width,height:r.height});",
-    );
-    let rect_val = match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::String(text)) => match serde_json::from_str::<Value>(&text) {
-            Ok(v) => v,
-            Err(err) => return error(500, "unknown error", &err.to_string()),
-        },
-        Ok(_) => return error(404, "stale element reference", "element not found"),
-        Err(err) => return script_error(&err),
-    };
-    let x = rect_val.get("x").and_then(Value::as_f64).unwrap_or(0.0);
-    let y = rect_val.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-    let w = rect_val.get("width").and_then(Value::as_f64).unwrap_or(0.0);
-    let h = rect_val
-        .get("height")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+) -> CommandResult {
+    let (snapshot, rect) = read_element_client_rect(sessions, session, element).await?;
+    let member = |name: &str| rect.get(name).and_then(Value::as_f64).unwrap_or(0.0);
+    let (x, y, w, h) = (member("x"), member("y"), member("width"), member("height"));
     if w <= 0.0 || h <= 0.0 {
-        return error(500, "unable to capture screen", "element has zero size");
+        return Err(error(
+            500,
+            "unable to capture screen",
+            "element has zero size",
+        ));
     }
     let viewport = snapshot
         .tab
@@ -719,34 +692,28 @@ async fn take_element_screenshot(
         format: ScreenshotFormat::Png,
     };
     match snapshot.tab.screenshot(snapshot.frame, request).await {
-        Ok(png) => ok(json!(crate::session::encode_base64(&png))),
-        Err(err) => error(500, "unable to capture screen", &err.to_string()),
+        Ok(png) => Ok(json!(crate::session::encode_base64(&png))),
+        Err(err) => Err(error(500, "unable to capture screen", &err.to_string())),
     }
 }
 
 // https://w3c.github.io/webdriver/#switch-to-frame
-async fn switch_to_frame(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u16, Value) {
-    let parsed: Value = match serde_json::from_str(body) {
-        Ok(value) => value,
-        Err(err) => return error(400, "invalid argument", &err.to_string()),
-    };
+async fn switch_to_frame(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
+    let parsed = parse_body(body)?;
     let Some(id_val) = parsed.get("id") else {
-        return error(400, "invalid argument", "id is required");
+        return Err(error(400, "invalid argument", "id is required"));
     };
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
     if id_val.is_null() {
-        reset_current_frame(sessions, session).await;
-        return ok(Value::Null);
+        set_current_frame(sessions, session, FrameId::MAIN).await;
+        return Ok(Value::Null);
     }
     let target_frame = if let Some(index) = crate::session::parse_integer_in::<u64>(id_val) {
         if index > 65_535 {
-            return error(400, "invalid argument", "frame index out of range");
+            return Err(error(400, "invalid argument", "frame index out of range"));
         }
         let Ok(frames) = snapshot.tab.frames().await else {
-            return error(500, "unknown error", "failed to inspect frames");
+            return Err(error(500, "unknown error", "failed to inspect frames"));
         };
         let children: Vec<FrameId> = frames
             .into_iter()
@@ -756,13 +723,10 @@ async fn switch_to_frame(sessions: &Mutex<Sessions>, session: &str, body: &str) 
         let idx = usize::try_from(index).unwrap_or(usize::MAX);
         match children.get(idx) {
             Some(frame) => *frame,
-            None => return error(400, "no such frame", "frame index not found"),
+            None => return Err(error(400, "no such frame", "frame index not found")),
         }
     } else if let Some(element_ref) = id_val.get(ELEMENT_KEY).and_then(Value::as_str) {
-        let remote = match resolve_element_remote(&snapshot, element_ref) {
-            Ok(remote) => remote,
-            Err(reply) => return reply,
-        };
+        let remote = resolve_element_remote(&snapshot, element_ref)?;
         let script = element_script(
             remote,
             "if(el===null)return -1;const tag=el.tagName?el.tagName.toUpperCase():'';if(tag!=='IFRAME'&&tag!=='FRAME')return -2;return host.__tbFrameOwner(el);",
@@ -775,43 +739,47 @@ async fn switch_to_frame(sessions: &Mutex<Sessions>, session: &str, body: &str) 
                 )]
                 let i = n as i64;
                 match i {
-                    -1 => return error(404, "no such element", "element not found"),
-                    -2 => return error(400, "no such frame", "element is not a frame"),
+                    -1 => return Err(error(404, "no such element", "element not found")),
+                    -2 => return Err(error(400, "no such frame", "element is not a frame")),
                     -3 => {
-                        return error(
+                        return Err(error(
                             400,
                             "no such frame",
                             "frame element has no browsing context",
-                        );
+                        ));
                     }
                     i if i < 0 => {
-                        return error(400, "no such frame", "failed to locate frame element");
+                        return Err(error(
+                            400,
+                            "no such frame",
+                            "failed to locate frame element",
+                        ));
                     }
                     i => FrameId::new(u64::try_from(i).unwrap_or(u64::MAX)),
                 }
             }
-            _ => return error(400, "no such frame", "failed to locate frame element"),
+            _ => {
+                return Err(error(
+                    400,
+                    "no such frame",
+                    "failed to locate frame element",
+                ));
+            }
         }
     } else {
-        return error(
+        return Err(error(
             400,
             "invalid argument",
             "id must be null, integer, or element",
-        );
+        ));
     };
-    let mut guard = sessions.lock().await;
-    if let Some(found) = guard.open.get_mut(session) {
-        found.current_frame = target_frame;
-    }
-    ok(Value::Null)
+    set_current_frame(sessions, session, target_frame).await;
+    Ok(Value::Null)
 }
 
 // https://w3c.github.io/webdriver/#switch-to-parent-frame
-async fn switch_to_parent_frame(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
+async fn switch_to_parent_frame(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
     let parent = if snapshot.frame == FrameId::MAIN {
         FrameId::MAIN
     } else {
@@ -828,11 +796,8 @@ async fn switch_to_parent_frame(sessions: &Mutex<Sessions>, session: &str) -> (u
             })
             .unwrap_or(FrameId::MAIN)
     };
-    let mut guard = sessions.lock().await;
-    if let Some(found) = guard.open.get_mut(session) {
-        found.current_frame = parent;
-    }
-    ok(Value::Null)
+    set_current_frame(sessions, session, parent).await;
+    Ok(Value::Null)
 }
 
 // https://w3c.github.io/webdriver/#executing-script
@@ -841,21 +806,15 @@ async fn execute(
     session: &str,
     body: &str,
     asynchronous: bool,
-) -> (u16, Value) {
-    let parsed: Value = match serde_json::from_str(body) {
-        Ok(value) => value,
-        Err(err) => return error(400, "invalid argument", &err.to_string()),
-    };
+) -> CommandResult {
+    let parsed = parse_body(body)?;
     let Some(script) = parsed.get("script").and_then(Value::as_str) else {
-        return error(400, "invalid argument", "script must be a string");
+        return Err(error(400, "invalid argument", "script must be a string"));
     };
     let Some(args_val) = parsed.get("args").filter(|v| v.is_array()) else {
-        return error(400, "invalid argument", "args must be an array");
+        return Err(error(400, "invalid argument", "args must be an array"));
     };
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
     let (slot_id, known_handles) = {
         let mut guard = sessions.lock().await;
         let slot_id = guard.next_call_slot();
@@ -863,15 +822,8 @@ async fn execute(
         (slot_id, handles)
     };
     let started = Instant::now();
-    let wrapped = if asynchronous {
-        wrap_async(script, args_val, slot_id, &snapshot, &known_handles)
-    } else {
-        wrap_sync(script, args_val, slot_id, &snapshot, &known_handles)
-    };
-    let wrapped = match wrapped {
-        Ok(code) => code,
-        Err(reply) => return reply,
-    };
+    let wrap = if asynchronous { wrap_async } else { wrap_sync };
+    let wrapped = wrap(script, args_val, slot_id, &snapshot, &known_handles)?;
     let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
     let exec_result = {
         let exec_fut = snapshot.tab.execute_script(browser::ExecuteScriptOptions {
@@ -885,22 +837,24 @@ async fn execute(
         }
     };
     let Some(exec_result) = exec_result else {
-        return ok(Value::Null);
+        return Ok(Value::Null);
     };
     match exec_result {
-        Err(err) => script_error(&err),
+        Err(err) => Err(script_error(&err)),
         Ok(_) if asynchronous => wait_for_script(&snapshot, slot_id, started, &mut prompt_rx).await,
         Ok(reply) => match sync_reply(reply) {
             Some(SyncReply::Value(value)) => {
-                ok(encode_scoped(&value, &snapshot.handle, snapshot.frame))
+                Ok(encode_scoped(&value, &snapshot.handle, snapshot.frame))
             }
-            Some(SyncReply::Stale) => {
-                error(404, "stale element reference", "stale element argument")
-            }
+            Some(SyncReply::Stale) => Err(stale_element("stale element argument")),
             Some(SyncReply::Wait) => {
                 wait_for_script(&snapshot, slot_id, started, &mut prompt_rx).await
             }
-            None => error(500, "unknown error", "the script reply was not recognised"),
+            None => Err(error(
+                500,
+                "unknown error",
+                "the script reply was not recognised",
+            )),
         },
     }
 }
@@ -910,10 +864,10 @@ async fn wait_for_script(
     slot_id: u64,
     started: Instant,
     prompt_rx: &mut tokio::sync::broadcast::Receiver<PromptEvent>,
-) -> (u16, Value) {
+) -> CommandResult {
     tokio::select! {
         res = wait_for_async(snapshot, slot_id, remaining_opt(started, snapshot.script_timeout)) => res,
-        () = wait_for_prompt_opened(prompt_rx, snapshot.browser.prompt_broker(), snapshot.tab.id()) => ok(Value::Null),
+        () = wait_for_prompt_opened(prompt_rx, snapshot.browser.prompt_broker(), snapshot.tab.id()) => Ok(Value::Null),
     }
 }
 
@@ -958,7 +912,7 @@ async fn wait_for_async(
     snapshot: &WindowSnapshot,
     slot_id: u64,
     script_timeout: Duration,
-) -> (u16, Value) {
+) -> CommandResult {
     let done_expr = format!(
         "Boolean(host.__tbWdSlots && host.__tbWdSlots[{slot_id}] && host.__tbWdSlots[{slot_id}].done === true)"
     );
@@ -975,9 +929,9 @@ async fn wait_for_async(
         Ok(false) => {
             let cleanup = format!("host.__tbWdSlots && delete host.__tbWdSlots[{slot_id}]");
             let _ = exec_in_frame(snapshot, &cleanup).await;
-            return error(500, "script timeout", "script timeout");
+            return Err(error(500, "script timeout", "script timeout"));
         }
-        Err(err) => return error(500, "unknown error", &err.to_string()),
+        Err(err) => return Err(error(500, "unknown error", &err.to_string())),
     }
     let ok_tag = json!(REPLY_OK);
     let stale_tag = json!(REPLY_STALE);
@@ -999,22 +953,26 @@ async fn wait_for_async(
          }})()"
     );
     match exec_in_frame(snapshot, &reply_expr).await {
-        Err(err) => script_error(&err),
+        Err(err) => Err(script_error(&err)),
         Ok(reply) => match async_reply(reply) {
             Some(AsyncReply::Value(value)) => {
-                ok(encode_scoped(&value, &snapshot.handle, snapshot.frame))
+                Ok(encode_scoped(&value, &snapshot.handle, snapshot.frame))
             }
-            Some(AsyncReply::Stale) => {
-                error(404, "stale element reference", "stale element argument")
+            Some(AsyncReply::Stale) => Err(stale_element("stale element argument")),
+            Some(AsyncReply::Failed(message)) => Err(error(500, "javascript error", &message)),
+            Some(AsyncReply::Lost) => {
+                Err(error(500, "javascript error", "the script state was lost"))
             }
-            Some(AsyncReply::Failed(message)) => error(500, "javascript error", &message),
-            Some(AsyncReply::Lost) => error(500, "javascript error", "the script state was lost"),
-            None => error(500, "unknown error", "the script reply was not recognised"),
+            None => Err(error(
+                500,
+                "unknown error",
+                "the script reply was not recognised",
+            )),
         },
     }
 }
 
-fn script_error(err: &TabError) -> (u16, Value) {
+fn script_error(err: &TabError) -> Reply {
     match err {
         TabError::Script(ScriptFailure::Interrupted) => {
             error(500, "script timeout", "script timeout")
@@ -1044,7 +1002,7 @@ fn prepare_script_args(
     value: &Value,
     snapshot: &WindowSnapshot,
     known_handles: &[String],
-) -> Result<Value, (u16, Value)> {
+) -> Result<Value, Reply> {
     match value {
         Value::Object(map) => {
             if let Some(el_val) = map.get(ELEMENT_KEY) {
@@ -1221,7 +1179,7 @@ fn wrap_sync(
     slot_id: u64,
     snapshot: &WindowSnapshot,
     known_handles: &[String],
-) -> Result<String, (u16, Value)> {
+) -> Result<String, Reply> {
     let prepared = prepare_script_args(args, snapshot, known_handles)?;
     let args_json = prepared.to_string();
     let handle_json = json!(snapshot.handle);
@@ -1266,7 +1224,7 @@ fn wrap_async(
     slot_id: u64,
     snapshot: &WindowSnapshot,
     known_handles: &[String],
-) -> Result<String, (u16, Value)> {
+) -> Result<String, Reply> {
     let prepared = prepare_script_args(args, snapshot, known_handles)?;
     let args_json = prepared.to_string();
     let handle_json = json!(snapshot.handle);
@@ -1315,6 +1273,10 @@ fn format_element_id(handle: &str, frame: FrameId, remote: u64) -> String {
     }
 }
 
+fn element_reference(snapshot: &WindowSnapshot, remote: u64) -> Value {
+    json!({ ELEMENT_KEY: format_element_id(&snapshot.handle, snapshot.frame, remote) })
+}
+
 fn format_shadow_id(handle: &str, frame: FrameId, remote: u64) -> String {
     if frame == FrameId::MAIN {
         format!("{handle}:s{remote}")
@@ -1323,7 +1285,7 @@ fn format_shadow_id(handle: &str, frame: FrameId, remote: u64) -> String {
     }
 }
 
-fn resolve_shadow_remote(snapshot: &WindowSnapshot, shadow: &str) -> Result<u64, (u16, Value)> {
+fn resolve_shadow_remote(snapshot: &WindowSnapshot, shadow: &str) -> Result<u64, Reply> {
     let parts: Vec<&str> = shadow.split(':').collect();
     let (handle, frame, id) = match parts.as_slice() {
         [handle, id] => (*handle, FrameId::MAIN, *id),
@@ -1396,7 +1358,7 @@ fn encode(value: &RemoteValue) -> Value {
 }
 
 // https://w3c.github.io/webdriver/#elements
-fn resolve_element_remote(snapshot: &WindowSnapshot, element: &str) -> Result<u64, (u16, Value)> {
+fn resolve_element_remote(snapshot: &WindowSnapshot, element: &str) -> Result<u64, Reply> {
     let parts: Vec<&str> = element.split(':').collect();
     match parts.as_slice() {
         [handle, id] => {
@@ -1443,6 +1405,12 @@ async fn exec_in_frame(snapshot: &WindowSnapshot, script: &str) -> Result<Remote
         .await
 }
 
+async fn run_in_frame(snapshot: &WindowSnapshot, script: &str) -> Result<RemoteValue, Reply> {
+    exec_in_frame(snapshot, script)
+        .await
+        .map_err(|err| script_error(&err))
+}
+
 // https://w3c.github.io/webdriver/#find-elements
 async fn find_matches_once(
     snapshot: &WindowSnapshot,
@@ -1450,7 +1418,7 @@ async fn find_matches_once(
     selector: &str,
     root_remote: Option<u64>,
     is_shadow: bool,
-) -> Result<Vec<u64>, (u16, Value)> {
+) -> Result<Vec<u64>, Reply> {
     let root_expr = match (root_remote, is_shadow) {
         (None, _) => "document".to_owned(),
         (Some(remote), false) => format!(
@@ -1533,9 +1501,8 @@ async fn find_matches_with_implicit(
     root_element: Option<&str>,
     is_shadow: bool,
     body: &str,
-) -> Result<Vec<u64>, (u16, Value)> {
-    let parsed: Value = serde_json::from_str(body)
-        .map_err(|err| error(400, "invalid argument", &err.to_string()))?;
+) -> Result<Vec<u64>, Reply> {
+    let parsed = parse_body(body)?;
     let Some(using) = parsed.get("using").and_then(Value::as_str) else {
         return Err(error(400, "invalid argument", "using is required"));
     };
@@ -1574,20 +1541,13 @@ async fn find_element(
     root: Option<&str>,
     is_shadow: bool,
     body: &str,
-) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    match find_matches_with_implicit(&snapshot, root, is_shadow, body).await {
-        Ok(matches) => match matches.first() {
-            Some(id) => ok(json!({
-                ELEMENT_KEY: format_element_id(&snapshot.handle, snapshot.frame, *id)
-            })),
-            None => error(404, "no such element", "no element matches the selector"),
-        },
-        Err(reply) => reply,
-    }
+) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
+    let matches = find_matches_with_implicit(&snapshot, root, is_shadow, body).await?;
+    let first = matches
+        .first()
+        .ok_or_else(|| error(404, "no such element", "no element matches the selector"))?;
+    Ok(element_reference(&snapshot, *first))
 }
 
 // https://w3c.github.io/webdriver/#find-elements
@@ -1597,38 +1557,21 @@ async fn find_elements(
     root: Option<&str>,
     is_shadow: bool,
     body: &str,
-) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    match find_matches_with_implicit(&snapshot, root, is_shadow, body).await {
-        Ok(matches) => ok(Value::Array(
-            matches
-                .iter()
-                .map(|id| {
-                    json!({
-                        ELEMENT_KEY: format_element_id(&snapshot.handle, snapshot.frame, *id)
-                    })
-                })
-                .collect(),
-        )),
-        Err(reply) => reply,
-    }
+) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
+    let matches = find_matches_with_implicit(&snapshot, root, is_shadow, body).await?;
+    Ok(matches
+        .iter()
+        .map(|remote| element_reference(&snapshot, *remote))
+        .collect())
 }
 
 // https://w3c.github.io/webdriver/#get-active-element
-async fn get_active_element(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    match exec_in_frame(&snapshot, "document.activeElement || document.body").await {
-        Ok(RemoteValue::Node(id)) => ok(json!({
-            ELEMENT_KEY: format_element_id(&snapshot.handle, snapshot.frame, id)
-        })),
-        Ok(_) => error(404, "no such element", "no active element"),
-        Err(err) => script_error(&err),
+async fn get_active_element(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
+    match run_in_frame(&snapshot, "document.activeElement || document.body").await? {
+        RemoteValue::Node(remote) => Ok(element_reference(&snapshot, remote)),
+        _ => Err(error(404, "no such element", "no active element")),
     }
 }
 
@@ -1636,7 +1579,7 @@ async fn locate_element(
     sessions: &Mutex<Sessions>,
     session: &str,
     element: &str,
-) -> Result<(WindowSnapshot, u64), (u16, Value)> {
+) -> Result<(WindowSnapshot, u64), Reply> {
     let snapshot = snapshot_checking_alert(sessions, session).await?;
     let remote = resolve_element_remote(&snapshot, element)?;
     Ok((snapshot, remote))
@@ -1646,14 +1589,77 @@ fn element_script(remote: u64, body: &str) -> String {
     format!("(function(){{const el=host.__tb_webdriver_element({remote});{body}}})()")
 }
 
+fn stale_element(message: &str) -> Reply {
+    error(404, "stale element reference", message)
+}
+
+async fn read_element(
+    sessions: &Mutex<Sessions>,
+    session: &str,
+    element: &str,
+    body: &str,
+) -> Result<(WindowSnapshot, RemoteValue), Reply> {
+    let (snapshot, remote) = locate_element(sessions, session, element).await?;
+    let script = element_script(
+        remote,
+        &format!("if(el===null)return '{STALE_ELEMENT}';{body}"),
+    );
+    match run_in_frame(&snapshot, &script).await? {
+        RemoteValue::String(text) if text == STALE_ELEMENT => {
+            Err(stale_element("element not found"))
+        }
+        value => Ok((snapshot, value)),
+    }
+}
+
+async fn read_element_string(
+    sessions: &Mutex<Sessions>,
+    session: &str,
+    element: &str,
+    body: &str,
+) -> CommandResult {
+    match read_element(sessions, session, element, body).await? {
+        (_, RemoteValue::String(text)) => Ok(json!(text)),
+        _ => Ok(json!("")),
+    }
+}
+
+async fn read_element_bool(
+    sessions: &Mutex<Sessions>,
+    session: &str,
+    element: &str,
+    body: &str,
+) -> CommandResult {
+    match read_element(sessions, session, element, body).await? {
+        (_, RemoteValue::Bool(value)) => Ok(json!(value)),
+        _ => Err(stale_element("element not found")),
+    }
+}
+
+async fn read_element_client_rect(
+    sessions: &Mutex<Sessions>,
+    session: &str,
+    element: &str,
+) -> Result<(WindowSnapshot, Value), Reply> {
+    let body = "return JSON.stringify(el.getBoundingClientRect());";
+    match read_element(sessions, session, element, body).await? {
+        (snapshot, RemoteValue::String(text)) => {
+            let rect = serde_json::from_str(&text)
+                .map_err(|err| error(500, "unknown error", &err.to_string()))?;
+            Ok((snapshot, rect))
+        }
+        _ => Err(stale_element("element not found")),
+    }
+}
+
 async fn element_script_until_prompt(
     snapshot: &WindowSnapshot,
     script: &str,
-) -> Option<Result<RemoteValue, TabError>> {
+) -> Option<Result<RemoteValue, Reply>> {
     let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
     let tab_id = snapshot.tab.id();
     tokio::select! {
-        res = exec_in_frame(snapshot, script) => Some(res),
+        res = run_in_frame(snapshot, script) => Some(res),
         () = wait_for_prompt_opened(&mut prompt_rx, snapshot.browser.prompt_broker(), tab_id) => None,
     }
 }
@@ -1663,24 +1669,18 @@ async fn get_element_shadow_root(
     sessions: &Mutex<Sessions>,
     session: &str,
     element: &str,
-) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
-    let script = element_script(
-        remote,
-        "if(el===null)return '__tb_stale';if(!el.shadowRoot)return '__tb_no_shadow';return el.shadowRoot;",
-    );
-    match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::Node(id)) => ok(json!({
+) -> CommandResult {
+    let body = "if(!el.shadowRoot)return '__tb_no_shadow';return el.shadowRoot;";
+    match read_element(sessions, session, element, body).await? {
+        (snapshot, RemoteValue::Node(id)) => Ok(json!({
             SHADOW_KEY: format_shadow_id(&snapshot.handle, snapshot.frame, id)
         })),
-        Ok(RemoteValue::String(s)) if s == "__tb_no_shadow" => {
-            error(404, "no such shadow root", "element has no shadow root")
-        }
-        Ok(_) => error(404, "stale element reference", "element not found"),
-        Err(err) => script_error(&err),
+        (_, RemoteValue::String(s)) if s == "__tb_no_shadow" => Err(error(
+            404,
+            "no such shadow root",
+            "element has no shadow root",
+        )),
+        _ => Err(stale_element("element not found")),
     }
 }
 
@@ -1689,20 +1689,9 @@ async fn element_selected(
     sessions: &Mutex<Sessions>,
     session: &str,
     element: &str,
-) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
-    let script = element_script(
-        remote,
-        "if(el===null)return null;const tag=el.tagName?el.tagName.toUpperCase():'';if(tag==='INPUT'&&(el.type==='checkbox'||el.type==='radio'))return Boolean(el.checked);if(tag==='OPTION')return Boolean(el.selected);return false;",
-    );
-    match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::Bool(val)) => ok(json!(val)),
-        Ok(_) => error(404, "stale element reference", "element not found"),
-        Err(err) => script_error(&err),
-    }
+) -> CommandResult {
+    let body = "const tag=el.tagName?el.tagName.toUpperCase():'';if(tag==='INPUT'&&(el.type==='checkbox'||el.type==='radio'))return Boolean(el.checked);if(tag==='OPTION')return Boolean(el.selected);return false;";
+    read_element_bool(sessions, session, element, body).await
 }
 
 // https://w3c.github.io/webdriver/#get-element-attribute
@@ -1711,23 +1700,13 @@ async fn element_attribute(
     session: &str,
     element: &str,
     name: &str,
-) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
+) -> CommandResult {
     let name_json = json!(name);
     let body = format!(
-        "if(el===null)return '__tb_stale';const n={name_json};const lower=n.toLowerCase();const boolAttrs=new Set(['async','autofocus','autoplay','checked','compact','complete','controls','declare','default','defaultchecked','defaultselected','defer','disabled','ended','formnovalidate','hidden','indeterminate','iscontenteditable','ismap','itemscope','loop','multiple','muted','nohref','noresize','noshade','novalidate','nowrap','open','paused','pubdate','readonly','required','reversed','scoped','seamless','seeking','selected','truespeed','willvalidate']);if(boolAttrs.has(lower)){{return el.hasAttribute(n)?'true':null;}}if(lower==='value'&&'value' in el)return String(el.value);return el.getAttribute(n);"
+        "const n={name_json};const lower=n.toLowerCase();const boolAttrs=new Set(['async','autofocus','autoplay','checked','compact','complete','controls','declare','default','defaultchecked','defaultselected','defer','disabled','ended','formnovalidate','hidden','indeterminate','iscontenteditable','ismap','itemscope','loop','multiple','muted','nohref','noresize','noshade','novalidate','nowrap','open','paused','pubdate','readonly','required','reversed','scoped','seamless','seeking','selected','truespeed','willvalidate']);if(boolAttrs.has(lower)){{return el.hasAttribute(n)?'true':null;}}if(lower==='value'&&'value' in el)return String(el.value);return el.getAttribute(n);"
     );
-    let script = element_script(remote, &body);
-    match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
-            error(404, "stale element reference", "element not found")
-        }
-        Ok(val) => ok(encode(&val)),
-        Err(err) => script_error(&err),
-    }
+    let (_, value) = read_element(sessions, session, element, &body).await?;
+    Ok(encode(&value))
 }
 
 // https://w3c.github.io/webdriver/#get-element-property
@@ -1736,23 +1715,11 @@ async fn element_property(
     session: &str,
     element: &str,
     name: &str,
-) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
+) -> CommandResult {
     let name_json = json!(name);
-    let body = format!(
-        "if(el===null)return '__tb_stale';const v=el[{name_json}];return v===undefined?null:v;"
-    );
-    let script = element_script(remote, &body);
-    match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
-            error(404, "stale element reference", "element not found")
-        }
-        Ok(val) => ok(encode_scoped(&val, &snapshot.handle, snapshot.frame)),
-        Err(err) => script_error(&err),
-    }
+    let body = format!("const v=el[{name_json}];return v===undefined?null:v;");
+    let (snapshot, value) = read_element(sessions, session, element, &body).await?;
+    Ok(encode_scoped(&value, &snapshot.handle, snapshot.frame))
 }
 
 // https://w3c.github.io/webdriver/#get-element-css-value
@@ -1761,44 +1728,17 @@ async fn element_css_value(
     session: &str,
     element: &str,
     property: &str,
-) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
+) -> CommandResult {
     let prop_json = json!(property);
-    let body = format!(
-        "if(el===null)return '__tb_stale';const cs=getComputedStyle(el);return cs?cs.getPropertyValue({prop_json}):'';"
-    );
-    let script = element_script(remote, &body);
-    match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
-            error(404, "stale element reference", "element not found")
-        }
-        Ok(RemoteValue::String(text)) => ok(json!(text)),
-        Ok(_) => ok(json!("")),
-        Err(err) => script_error(&err),
-    }
+    let body =
+        format!("const cs=getComputedStyle(el);return cs?cs.getPropertyValue({prop_json}):'';");
+    read_element_string(sessions, session, element, &body).await
 }
 
 // https://w3c.github.io/webdriver/#get-element-text
-async fn element_text(sessions: &Mutex<Sessions>, session: &str, element: &str) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
-    let script = element_script(
-        remote,
-        "if(el===null)return '__tb_stale';return (el.innerText!==undefined?el.innerText:(el.textContent||'')).trim();",
-    );
-    match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
-            error(404, "stale element reference", "element not found")
-        }
-        Ok(RemoteValue::String(text)) => ok(json!(text)),
-        Ok(_) => ok(json!("")),
-        Err(err) => script_error(&err),
-    }
+async fn element_text(sessions: &Mutex<Sessions>, session: &str, element: &str) -> CommandResult {
+    let body = "return (el.innerText!==undefined?el.innerText:(el.textContent||'')).trim();";
+    read_element_string(sessions, session, element, body).await
 }
 
 // https://w3c.github.io/webdriver/#get-element-tag-name
@@ -1806,40 +1746,19 @@ async fn element_tag_name(
     sessions: &Mutex<Sessions>,
     session: &str,
     element: &str,
-) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
-    let script = element_script(
-        remote,
-        "if(el===null)return '__tb_stale';return String(el.tagName||'').toLowerCase();",
-    );
-    match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
-            error(404, "stale element reference", "element not found")
-        }
-        Ok(RemoteValue::String(text)) => ok(json!(text)),
-        Ok(_) => ok(json!("")),
-        Err(err) => script_error(&err),
-    }
+) -> CommandResult {
+    let body = "return String(el.tagName||'').toLowerCase();";
+    read_element_string(sessions, session, element, body).await
 }
 
 // https://w3c.github.io/webdriver/#is-element-enabled
-async fn element_enabled(sessions: &Mutex<Sessions>, session: &str, element: &str) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
-    let script = element_script(
-        remote,
-        "if(el===null)return null;const tag=el.tagName?el.tagName.toUpperCase():'';if(['BUTTON','INPUT','SELECT','TEXTAREA','OPTGROUP','OPTION','FIELDSET'].includes(tag))return !el.disabled;return true;",
-    );
-    match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::Bool(val)) => ok(json!(val)),
-        Ok(_) => error(404, "stale element reference", "element not found"),
-        Err(err) => script_error(&err),
-    }
+async fn element_enabled(
+    sessions: &Mutex<Sessions>,
+    session: &str,
+    element: &str,
+) -> CommandResult {
+    let body = "const tag=el.tagName?el.tagName.toUpperCase():'';if(['BUTTON','INPUT','SELECT','TEXTAREA','OPTGROUP','OPTION','FIELDSET'].includes(tag))return !el.disabled;return true;";
+    read_element_bool(sessions, session, element, body).await
 }
 
 // https://w3c.github.io/webdriver/#get-computed-role
@@ -1847,23 +1766,9 @@ async fn element_computed_role(
     sessions: &Mutex<Sessions>,
     session: &str,
     element: &str,
-) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
-    let script = element_script(
-        remote,
-        "if(el===null)return '__tb_stale';const explicit=el.getAttribute('role');if(explicit)return explicit.trim().split(/\\s+/)[0];const tag=(el.tagName||'').toLowerCase();const map={a:el.hasAttribute('href')?'link':'generic',button:'button',input:el.type==='checkbox'?'checkbox':el.type==='radio'?'radio':'textbox',textarea:'textbox',select:'combobox',img:'img',nav:'navigation',main:'main',header:'banner',footer:'contentinfo',aside:'complementary',h1:'heading',h2:'heading',h3:'heading',h4:'heading',h5:'heading',h6:'heading',ul:'list',ol:'list',li:'listitem',table:'table',tr:'row',td:'cell',th:'columnheader',form:'form',dialog:'dialog'};return map[tag]||'generic';",
-    );
-    match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
-            error(404, "stale element reference", "element not found")
-        }
-        Ok(RemoteValue::String(role)) => ok(json!(role)),
-        Ok(_) => ok(json!("")),
-        Err(err) => script_error(&err),
-    }
+) -> CommandResult {
+    let body = "const explicit=el.getAttribute('role');if(explicit)return explicit.trim().split(/\\s+/)[0];const tag=(el.tagName||'').toLowerCase();const map={a:el.hasAttribute('href')?'link':'generic',button:'button',input:el.type==='checkbox'?'checkbox':el.type==='radio'?'radio':'textbox',textarea:'textbox',select:'combobox',img:'img',nav:'navigation',main:'main',header:'banner',footer:'contentinfo',aside:'complementary',h1:'heading',h2:'heading',h3:'heading',h4:'heading',h5:'heading',h6:'heading',ul:'list',ol:'list',li:'listitem',table:'table',tr:'row',td:'cell',th:'columnheader',form:'form',dialog:'dialog'};return map[tag]||'generic';";
+    read_element_string(sessions, session, element, body).await
 }
 
 // https://w3c.github.io/webdriver/#get-computed-label
@@ -1871,80 +1776,60 @@ async fn element_computed_label(
     sessions: &Mutex<Sessions>,
     session: &str,
     element: &str,
-) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
-    let script = element_script(
-        remote,
-        "if(el===null)return '__tb_stale';const aria=el.getAttribute('aria-label');if(aria)return aria;const labelledby=el.getAttribute('aria-labelledby');if(labelledby){return labelledby.split(/\\s+/).map(id=>{const t=document.getElementById(id);return t?(t.textContent||'').trim():'';}).filter(Boolean).join(' ');}if(el.id){const lbl=document.querySelector('label[for=\"'+CSS.escape(el.id)+'\"]');if(lbl)return (lbl.textContent||'').trim();}const alt=el.getAttribute('alt');if(alt)return alt;const title=el.getAttribute('title');if(title)return title;return (el.textContent||'').trim();",
-    );
-    match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::String(text)) if text == "__tb_stale" => {
-            error(404, "stale element reference", "element not found")
-        }
-        Ok(RemoteValue::String(label)) => ok(json!(label)),
-        Ok(_) => ok(json!("")),
-        Err(err) => script_error(&err),
-    }
+) -> CommandResult {
+    let body = "const aria=el.getAttribute('aria-label');if(aria)return aria;const labelledby=el.getAttribute('aria-labelledby');if(labelledby){return labelledby.split(/\\s+/).map(id=>{const t=document.getElementById(id);return t?(t.textContent||'').trim():'';}).filter(Boolean).join(' ');}if(el.id){const lbl=document.querySelector('label[for=\"'+CSS.escape(el.id)+'\"]');if(lbl)return (lbl.textContent||'').trim();}const alt=el.getAttribute('alt');if(alt)return alt;const title=el.getAttribute('title');if(title)return title;return (el.textContent||'').trim();";
+    read_element_string(sessions, session, element, body).await
 }
 
 // https://w3c.github.io/webdriver/#element-click
-async fn element_click(sessions: &Mutex<Sessions>, session: &str, element: &str) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
+async fn element_click(sessions: &Mutex<Sessions>, session: &str, element: &str) -> CommandResult {
+    let (snapshot, remote) = locate_element(sessions, session, element).await?;
     let script = element_script(
         remote,
         "if(el===null)return 'stale';const tag=(el.tagName||'').toUpperCase();if(tag==='INPUT'&&el.type==='file')return 'file';if(tag==='OPTION'){const sel=el.closest('select');if(sel&&!sel.disabled&&!el.disabled){const prev=el.selected;el.selected=sel.multiple?!prev:true;if(el.selected!==prev){sel.dispatchEvent(new Event('input',{bubbles:true}));sel.dispatchEvent(new Event('change',{bubbles:true}));}}return 'ok';}return host.__tbWebDriverElementClick(el);",
     );
     let Some(result) = element_script_until_prompt(&snapshot, &script).await else {
-        return ok(Value::Null);
+        return Ok(Value::Null);
     };
-    match result {
-        Ok(RemoteValue::String(s)) if s == "ok" => ok(Value::Null),
-        Ok(RemoteValue::String(s)) if s == "file" => {
-            error(400, "invalid argument", "cannot click file input")
+    match result? {
+        RemoteValue::String(s) if s == "ok" => Ok(Value::Null),
+        RemoteValue::String(s) if s == "file" => {
+            Err(error(400, "invalid argument", "cannot click file input"))
         }
-        Ok(RemoteValue::String(s)) if s == "not_interactable" => error(
+        RemoteValue::String(s) if s == "not_interactable" => Err(error(
             400,
             "element not interactable",
             "element is not pointer-interactable",
-        ),
-        Ok(RemoteValue::String(s)) if s == "intercepted" => error(
+        )),
+        RemoteValue::String(s) if s == "intercepted" => Err(error(
             400,
             "element click intercepted",
             "another element would receive the click",
-        ),
-        Ok(_) => error(404, "stale element reference", "unknown element id"),
-        Err(err) => script_error(&err),
+        )),
+        _ => Err(stale_element("unknown element id")),
     }
 }
 
 // https://w3c.github.io/webdriver/#element-clear
-async fn element_clear(sessions: &Mutex<Sessions>, session: &str, element: &str) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
+async fn element_clear(sessions: &Mutex<Sessions>, session: &str, element: &str) -> CommandResult {
+    let (snapshot, remote) = locate_element(sessions, session, element).await?;
     let script = element_script(
         remote,
         "if(el===null)return 'stale';const tag=(el.tagName||'').toUpperCase();const cs=typeof getComputedStyle==='function'?getComputedStyle(el):null;const rect=el.getBoundingClientRect?el.getBoundingClientRect():{width:0,height:0};const hidden=(cs&&(cs.display==='none'||cs.visibility==='hidden'))||(rect.width===0&&rect.height===0);if(hidden)return 'not_interactable';if(tag==='INPUT'&&el.type==='file'){el.files=host.__tbCreateFileList([]);return 'ok';}if((tag==='INPUT'||tag==='TEXTAREA')&&(el.disabled||el.readOnly))return 'invalid';if(tag==='INPUT'||tag==='TEXTAREA'){const nonClearable=new Set(['button','checkbox','hidden','image','radio','reset','submit']);if(tag==='INPUT'&&nonClearable.has((el.type||'text').toLowerCase()))return 'invalid';const had=el.value!=='';try{el.focus();}catch(_){}el.value='';if(had){el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));}try{el.blur();}catch(_){}return 'ok';}if(el.isContentEditable){try{el.focus();}catch(_){}el.textContent='';try{el.blur();}catch(_){}return 'ok';}return 'invalid';",
     );
-    match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::String(s)) if s == "ok" => ok(Value::Null),
-        Ok(RemoteValue::String(s)) if s == "not_interactable" => error(
+    match run_in_frame(&snapshot, &script).await? {
+        RemoteValue::String(s) if s == "ok" => Ok(Value::Null),
+        RemoteValue::String(s) if s == "not_interactable" => Err(error(
             400,
             "element not interactable",
             "element is not interactable",
-        ),
-        Ok(RemoteValue::String(s)) if s == "invalid" => {
-            error(400, "invalid element state", "element cannot be cleared")
-        }
-        Ok(_) => error(404, "stale element reference", "element not found"),
-        Err(err) => script_error(&err),
+        )),
+        RemoteValue::String(s) if s == "invalid" => Err(error(
+            400,
+            "invalid element state",
+            "element cannot be cleared",
+        )),
+        _ => Err(stale_element("element not found")),
     }
 }
 
@@ -1954,33 +1839,26 @@ async fn element_send_keys(
     session: &str,
     element: &str,
     body: &str,
-) -> (u16, Value) {
-    let parsed: Value = match serde_json::from_str(body) {
-        Ok(value) => value,
-        Err(err) => return error(400, "invalid argument", &err.to_string()),
-    };
+) -> CommandResult {
+    let parsed = parse_body(body)?;
     let text = match parsed.get("text") {
         Some(Value::String(text)) => text.clone(),
-        _ => return error(400, "invalid argument", "text must be a string"),
+        _ => return Err(error(400, "invalid argument", "text must be a string")),
     };
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
+    let (snapshot, remote) = locate_element(sessions, session, element).await?;
     let probe = element_script(
         remote,
         "if(el===null)return 'stale';if(el.tagName==='INPUT'&&el.type==='file')return el.multiple?'file-multiple':'file-single';return 'text';",
     );
-    match exec_in_frame(&snapshot, &probe).await {
-        Ok(RemoteValue::String(mode)) if mode == "file-single" => {
+    match run_in_frame(&snapshot, &probe).await? {
+        RemoteValue::String(mode) if mode == "file-single" => {
             return send_file_keys(&snapshot, remote, &text, false).await;
         }
-        Ok(RemoteValue::String(mode)) if mode == "file-multiple" => {
+        RemoteValue::String(mode) if mode == "file-multiple" => {
             return send_file_keys(&snapshot, remote, &text, true).await;
         }
-        Ok(RemoteValue::String(mode)) if mode == "text" => {}
-        Ok(_) => return error(404, "stale element reference", "unknown element id"),
-        Err(err) => return script_error(&err),
+        RemoteValue::String(mode) if mode == "text" => {}
+        _ => return Err(stale_element("unknown element id")),
     }
     let keys_body = format!(
         "if(el===null)return 'stale';return host.__tbWebDriverSendKeys(el, {});",
@@ -1988,17 +1866,16 @@ async fn element_send_keys(
     );
     let script = element_script(remote, &keys_body);
     let Some(result) = element_script_until_prompt(&snapshot, &script).await else {
-        return ok(Value::Null);
+        return Ok(Value::Null);
     };
-    match result {
-        Ok(RemoteValue::String(s)) if s == "ok" => ok(Value::Null),
-        Ok(RemoteValue::String(s)) if s == "not_interactable" => error(
+    match result? {
+        RemoteValue::String(s) if s == "ok" => Ok(Value::Null),
+        RemoteValue::String(s) if s == "not_interactable" => Err(error(
             400,
             "element not interactable",
             "element is not keyboard-interactable",
-        ),
-        Ok(_) => error(404, "stale element reference", "unknown element id"),
-        Err(err) => script_error(&err),
+        )),
+        _ => Err(stale_element("unknown element id")),
     }
 }
 
@@ -2008,21 +1885,21 @@ async fn send_file_keys(
     remote: u64,
     text: &str,
     multiple: bool,
-) -> (u16, Value) {
+) -> CommandResult {
     if text.is_empty() {
-        return error(400, "invalid argument", "file paths are empty");
+        return Err(error(400, "invalid argument", "file paths are empty"));
     }
     let paths: Vec<String> = text.split('\n').map(str::to_owned).collect();
     if !multiple && paths.len() > 1 {
-        return error(
+        return Err(error(
             400,
             "invalid argument",
             "multiple files for a single-file input",
-        );
+        ));
     }
     let files = match snapshot.uploads.read(paths).await {
         Ok(files) => files,
-        Err(message) => return error(400, "invalid argument", &message),
+        Err(message) => return Err(error(400, "invalid argument", &message)),
     };
     let body = format!(
         "if(el===null)return 'stale';return host.__tbWebDriverUpload(el, {}, {}, {});",
@@ -2031,43 +1908,43 @@ async fn send_file_keys(
         snapshot.strict_file_interactability,
     );
     let script = element_script(remote, &body);
-    match exec_in_frame(snapshot, &script).await {
-        Ok(RemoteValue::String(s)) if s == "ok" => ok(Value::Null),
-        Ok(RemoteValue::String(s)) if s == "not_interactable" => error(
+    match run_in_frame(snapshot, &script).await? {
+        RemoteValue::String(s) if s == "ok" => Ok(Value::Null),
+        RemoteValue::String(s) if s == "not_interactable" => Err(error(
             400,
             "element not interactable",
             "element is not keyboard-interactable",
-        ),
-        Ok(_) => error(404, "stale element reference", "unknown element id"),
-        Err(err) => script_error(&err),
+        )),
+        _ => Err(stale_element("unknown element id")),
     }
 }
 
 // https://w3c.github.io/permissions/#webdriver-command-set-permission
-fn set_permission(sessions: &mut Sessions, session: &str, body: &str) -> (u16, Value) {
-    let parsed: Value = match serde_json::from_str(body) {
-        Ok(value) => value,
-        Err(err) => return error(400, "invalid argument", &err.to_string()),
-    };
+fn set_permission(sessions: &mut Sessions, session: &str, body: &str) -> CommandResult {
+    let parsed = parse_body(body)?;
     let Some(name) = parsed
         .get("descriptor")
         .and_then(|descriptor| descriptor.get("name"))
         .and_then(Value::as_str)
         .filter(|name| !name.is_empty())
     else {
-        return error(400, "invalid argument", "descriptor.name is required");
+        return Err(error(
+            400,
+            "invalid argument",
+            "descriptor.name is required",
+        ));
     };
     let Some(state) = parsed.get("state").and_then(Value::as_str) else {
-        return error(400, "invalid argument", "state is required");
+        return Err(error(400, "invalid argument", "state is required"));
     };
     if !matches!(state, "granted" | "denied" | "prompt") {
-        return error(400, "invalid argument", "unknown permission state");
+        return Err(error(400, "invalid argument", "unknown permission state"));
     }
     let Some(entry) = sessions.open.get_mut(session) else {
-        return error(404, "invalid session id", session);
+        return Err(error(404, "invalid session id", session));
     };
     entry.permissions.insert(name.to_owned(), state.to_owned());
-    ok(Value::Null)
+    Ok(Value::Null)
 }
 
 // https://w3c.github.io/webdriver/#process-an-input-source-action-sequence
@@ -2280,21 +2157,15 @@ fn action_origin(item: &Map<String, Value>, pointer: bool) -> Result<(), String>
 }
 
 // https://w3c.github.io/webdriver/#perform-actions
-async fn perform_actions(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u16, Value) {
-    let parsed: Value = match serde_json::from_str(body) {
-        Ok(value) => value,
-        Err(err) => return error(400, "invalid argument", &err.to_string()),
-    };
+async fn perform_actions(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
+    let parsed = parse_body(body)?;
     let Some(sources) = parsed.get("actions").and_then(Value::as_array) else {
-        return error(400, "invalid argument", "actions is required");
+        return Err(error(400, "invalid argument", "actions is required"));
     };
     if let Err(message) = validate_actions(&Value::Array(sources.clone())) {
-        return error(400, "invalid argument", &message);
+        return Err(error(400, "invalid argument", &message));
     }
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
     let mut resolved = Vec::with_capacity(sources.len());
     for source in sources {
         let mut source = source.clone();
@@ -2306,10 +2177,7 @@ async fn perform_actions(sessions: &Mutex<Sessions>, session: &str, body: &str) 
                 let Some(element) = origin.get(ELEMENT_KEY).and_then(Value::as_str) else {
                     continue;
                 };
-                let remote = match resolve_element_remote(&snapshot, element) {
-                    Ok(remote) => remote,
-                    Err(reply) => return reply,
-                };
+                let remote = resolve_element_remote(&snapshot, element)?;
                 if let Ok(value) = serde_json::to_value(ActionElementRef::Classic(remote)) {
                     *origin = value;
                 }
@@ -2324,12 +2192,12 @@ async fn perform_actions(sessions: &Mutex<Sessions>, session: &str, body: &str) 
         timeout: snapshot.script_timeout,
     };
     match actions::perform(&target, &resolved, &queues).await {
-        Ok(()) => ok(Value::Null),
-        Err(err) => action_error(err),
+        Ok(()) => Ok(Value::Null),
+        Err(err) => Err(action_error(err)),
     }
 }
 
-fn action_error(err: ActionError) -> (u16, Value) {
+fn action_error(err: ActionError) -> Reply {
     match err {
         ActionError::Origin(
             ActionOriginError::NoSuchNode
@@ -2355,11 +2223,8 @@ fn action_error(err: ActionError) -> (u16, Value) {
 }
 
 // https://w3c.github.io/webdriver/#release-actions
-async fn release_actions(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
+async fn release_actions(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
     let queues = Arc::clone(&sessions.lock().await.action_queues);
     let target = actions::Target {
         tab: &snapshot.tab,
@@ -2367,107 +2232,91 @@ async fn release_actions(sessions: &Mutex<Sessions>, session: &str) -> (u16, Val
         timeout: snapshot.script_timeout,
     };
     match actions::release(&target, &queues).await {
-        Ok(()) => ok(Value::Null),
-        Err(ActionError::Script(err)) => script_error(&err),
-        Err(err) => action_error(err),
+        Ok(()) => Ok(Value::Null),
+        Err(ActionError::Script(err)) => Err(script_error(&err)),
+        Err(err) => Err(action_error(err)),
     }
+}
+
+async fn finish_alert(sessions: &Mutex<Sessions>, session: &str, handled: bool) -> CommandResult {
+    if !handled {
+        return Err(no_such_alert());
+    }
+    let mut guard = sessions.lock().await;
+    if let Some(found) = guard.open.get_mut(session) {
+        found.prompt_text = None;
+    }
+    Ok(Value::Null)
+}
+
+fn no_such_alert() -> Reply {
+    error(404, "no such alert", "no user prompt is open")
 }
 
 // https://w3c.github.io/webdriver/#dismiss-alert
-async fn dismiss_alert(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_session(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    if snapshot
+async fn dismiss_alert(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_session(sessions, session).await?;
+    let handled = snapshot
         .browser
         .prompt_broker()
-        .handle_prompt(snapshot.tab.id(), false, None)
-    {
-        let mut guard = sessions.lock().await;
-        if let Some(found) = guard.open.get_mut(session) {
-            found.prompt_text = None;
-        }
-        ok(Value::Null)
-    } else {
-        error(404, "no such alert", "no user prompt is open")
-    }
+        .handle_prompt(snapshot.tab.id(), false, None);
+    finish_alert(sessions, session, handled).await
 }
 
 // https://w3c.github.io/webdriver/#accept-alert
-async fn accept_alert(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_session(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    let text = snapshot.prompt_text.clone();
-    if snapshot
-        .browser
-        .prompt_broker()
-        .handle_prompt(snapshot.tab.id(), true, text)
-    {
-        let mut guard = sessions.lock().await;
-        if let Some(found) = guard.open.get_mut(session) {
-            found.prompt_text = None;
-        }
-        ok(Value::Null)
-    } else {
-        error(404, "no such alert", "no user prompt is open")
-    }
+async fn accept_alert(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_session(sessions, session).await?;
+    let handled = snapshot.browser.prompt_broker().handle_prompt(
+        snapshot.tab.id(),
+        true,
+        snapshot.prompt_text,
+    );
+    finish_alert(sessions, session, handled).await
 }
 
 // https://w3c.github.io/webdriver/#get-alert-text
-async fn get_alert_text(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_session(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
+async fn get_alert_text(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_session(sessions, session).await?;
     match snapshot
         .browser
         .prompt_broker()
         .active_prompt(snapshot.tab.id())
     {
-        Some(info) => ok(json!(info.message)),
-        None => error(404, "no such alert", "no user prompt is open"),
+        Some(info) => Ok(json!(info.message)),
+        None => Err(no_such_alert()),
     }
 }
 
 // https://w3c.github.io/webdriver/#send-alert-text
-async fn send_alert_text(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u16, Value) {
-    let parsed: Value = match serde_json::from_str(body) {
-        Ok(value) => value,
-        Err(err) => return error(400, "invalid argument", &err.to_string()),
-    };
+async fn send_alert_text(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
+    let parsed = parse_body(body)?;
     let Some(text) = parsed.get("text").and_then(Value::as_str) else {
-        return error(400, "invalid argument", "text must be a string");
+        return Err(error(400, "invalid argument", "text must be a string"));
     };
-    let snapshot = match snapshot_session(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
+    let snapshot = snapshot_session(sessions, session).await?;
     let Some(info) = snapshot
         .browser
         .prompt_broker()
         .active_prompt(snapshot.tab.id())
     else {
-        return error(404, "no such alert", "no user prompt is open");
+        return Err(no_such_alert());
     };
     if info.kind != PromptKind::Prompt {
-        return error(
+        return Err(error(
             400,
             "element not interactable",
             "user prompt does not accept text input",
-        );
+        ));
     }
     let mut guard = sessions.lock().await;
     if let Some(found) = guard.open.get_mut(session) {
         found.prompt_text = Some(text.to_owned());
     }
-    ok(Value::Null)
+    Ok(Value::Null)
 }
 
 // https://w3c.github.io/webdriver/#dfn-associated-cookies
-async fn context_url(snapshot: &WindowSnapshot) -> Result<url::Url, (u16, Value)> {
+async fn context_url(snapshot: &WindowSnapshot) -> Result<url::Url, Reply> {
     let spec = snapshot
         .tab
         .document_url(snapshot.frame)
@@ -2501,49 +2350,37 @@ fn cookie_json(record: &Cookie) -> Value {
 }
 
 // https://w3c.github.io/webdriver/#get-all-cookies
-async fn get_cookies(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    let url = match context_url(&snapshot).await {
-        Ok(url) => url,
-        Err(reply) => return reply,
-    };
+async fn get_cookies(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
+    let url = context_url(&snapshot).await?;
     match snapshot
         .browser
         .cookie_records(snapshot.tab.user_context(), &url)
     {
-        Ok(records) => ok(json!(records.iter().map(cookie_json).collect::<Vec<_>>())),
-        Err(err) => error(500, "unknown error", &err.to_string()),
+        Ok(records) => Ok(json!(records.iter().map(cookie_json).collect::<Vec<_>>())),
+        Err(err) => Err(error(500, "unknown error", &err.to_string())),
     }
 }
 
 // https://w3c.github.io/webdriver/#get-named-cookie
-async fn get_named_cookie(sessions: &Mutex<Sessions>, session: &str, name: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    let url = match context_url(&snapshot).await {
-        Ok(url) => url,
-        Err(reply) => return reply,
-    };
+async fn get_named_cookie(sessions: &Mutex<Sessions>, session: &str, name: &str) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
+    let url = context_url(&snapshot).await?;
     match snapshot
         .browser
         .cookie_records(snapshot.tab.user_context(), &url)
     {
         Ok(records) => match records.iter().find(|record| record.name == name) {
-            Some(record) => ok(cookie_json(record)),
-            None => error(404, "no such cookie", "no cookie with that name"),
+            Some(record) => Ok(cookie_json(record)),
+            None => Err(error(404, "no such cookie", "no cookie with that name")),
         },
-        Err(err) => error(500, "unknown error", &err.to_string()),
+        Err(err) => Err(error(500, "unknown error", &err.to_string())),
     }
 }
 
 // https://w3c.github.io/webdriver/#dfn-adding-a-cookie
 // https://w3c.github.io/webdriver/#dfn-table-for-cookie-conversion
-fn direct_cookie(cookie: &Value, url: &url::Url) -> Result<DirectCookie, (u16, Value)> {
+fn direct_cookie(cookie: &Value, url: &url::Url) -> Result<DirectCookie, Reply> {
     let invalid = |message| error(400, "invalid argument", message);
     let Some(name) = cookie.get("name").and_then(Value::as_str) else {
         return Err(invalid("cookie name must be a string"));
@@ -2572,7 +2409,7 @@ fn direct_cookie(cookie: &Value, url: &url::Url) -> Result<DirectCookie, (u16, V
             .ok_or_else(|| invalid("cookie path must be a string"))?,
         None => "/",
     };
-    let flag = |key: &str| -> Result<bool, (u16, Value)> {
+    let flag = |key: &str| -> Result<bool, Reply> {
         match cookie.get(key) {
             Some(flag) => flag
                 .as_bool()
@@ -2624,28 +2461,19 @@ fn direct_cookie(cookie: &Value, url: &url::Url) -> Result<DirectCookie, (u16, V
 }
 
 // https://w3c.github.io/webdriver/#add-cookie
-async fn add_cookie(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    let parsed: Value = match serde_json::from_str(body) {
-        Ok(value) => value,
-        Err(err) => return error(400, "invalid argument", &err.to_string()),
-    };
+async fn add_cookie(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
+    let parsed = parse_body(body)?;
     let Some(cookie) = parsed.get("cookie") else {
-        return error(400, "invalid argument", "cookie is required");
+        return Err(error(400, "invalid argument", "cookie is required"));
     };
-    let url = match context_url(&snapshot).await {
-        Ok(url) => url,
-        Err(reply) => return reply,
-    };
+    let url = context_url(&snapshot).await?;
     if !matches!(url.scheme(), "http" | "https") {
-        return error(
+        return Err(error(
             400,
             "invalid cookie domain",
             "document is not cookie-averse",
-        );
+        ));
     }
     if let Some(domain) = cookie.get("domain").and_then(Value::as_str) {
         let domain = domain.strip_prefix('.').unwrap_or(domain);
@@ -2655,24 +2483,25 @@ async fn add_cookie(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u
                 .to_ascii_lowercase()
                 .ends_with(&format!(".{}", domain.to_ascii_lowercase()))
         {
-            return error(
+            return Err(error(
                 400,
                 "invalid cookie domain",
                 "cookie domain does not match the current document",
-            );
+            ));
         }
     }
-    let direct = match direct_cookie(cookie, &url) {
-        Ok(direct) => direct,
-        Err(reply) => return reply,
-    };
+    let direct = direct_cookie(cookie, &url)?;
     match snapshot
         .browser
         .set_direct_cookie(snapshot.tab.user_context(), &direct)
     {
-        Ok(true) => ok(Value::Null),
-        Ok(false) => error(500, "unable to set cookie", "the cookie was rejected"),
-        Err(err) => error(500, "unknown error", &err.to_string()),
+        Ok(true) => Ok(Value::Null),
+        Ok(false) => Err(error(
+            500,
+            "unable to set cookie",
+            "the cookie was rejected",
+        )),
+        Err(err) => Err(error(500, "unknown error", &err.to_string())),
     }
 }
 
@@ -2681,40 +2510,28 @@ async fn delete_named_cookie(
     sessions: &Mutex<Sessions>,
     session: &str,
     name: &str,
-) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    let url = match context_url(&snapshot).await {
-        Ok(url) => url,
-        Err(reply) => return reply,
-    };
+) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
+    let url = context_url(&snapshot).await?;
     match snapshot
         .browser
         .delete_cookies_for_url(snapshot.tab.user_context(), &url, Some(name))
     {
-        Ok(_) => ok(Value::Null),
-        Err(err) => error(500, "unknown error", &err.to_string()),
+        Ok(_) => Ok(Value::Null),
+        Err(err) => Err(error(500, "unknown error", &err.to_string())),
     }
 }
 
 // https://w3c.github.io/webdriver/#delete-all-cookies
-async fn delete_cookies(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
-    let url = match context_url(&snapshot).await {
-        Ok(url) => url,
-        Err(reply) => return reply,
-    };
+async fn delete_cookies(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
+    let url = context_url(&snapshot).await?;
     match snapshot
         .browser
         .delete_cookies_for_url(snapshot.tab.user_context(), &url, None)
     {
-        Ok(_) => ok(Value::Null),
-        Err(err) => error(500, "unknown error", &err.to_string()),
+        Ok(_) => Ok(Value::Null),
+        Err(err) => Err(error(500, "unknown error", &err.to_string())),
     }
 }
 
@@ -2730,63 +2547,56 @@ fn window_rect_value(window: browser::Window) -> Value {
 fn current_browser_window(
     browser: &BrowserHandle,
     snapshot: &WindowSnapshot,
-) -> Result<browser::WindowId, (u16, Value)> {
+) -> Result<browser::WindowId, Reply> {
     browser
         .window_of(snapshot.tab.id())
         .ok_or_else(|| error(404, "no such window", "the window closed"))
 }
 
-fn window_reply(result: Result<browser::Window, browser::WindowError>) -> (u16, Value) {
+fn window_reply(result: Result<browser::Window, browser::WindowError>) -> CommandResult {
     match result {
-        Ok(window) => ok(window_rect_value(window)),
+        Ok(window) => Ok(window_rect_value(window)),
         Err(err @ browser::WindowError::UnknownWindow(_)) => {
-            error(404, "no such window", &err.to_string())
+            Err(error(404, "no such window", &err.to_string()))
         }
-        Err(err @ browser::WindowError::Tab(_)) => error(500, "unknown error", &err.to_string()),
+        Err(err @ browser::WindowError::Tab(_)) => {
+            Err(error(500, "unknown error", &err.to_string()))
+        }
     }
 }
 
 // https://w3c.github.io/webdriver/#get-window-rect
-async fn window_rect(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    let snapshot = match snapshot_top_level_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
+async fn window_rect(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    let snapshot = snapshot_top_level_checking_alert(sessions, session).await?;
     let browser = sessions.lock().await.browser.clone();
-    match current_browser_window(&browser, &snapshot) {
-        Ok(window) => window_reply(browser.window(window).await),
-        Err(reply) => reply,
-    }
+    let window = current_browser_window(&browser, &snapshot)?;
+    window_reply(browser.window(window).await)
 }
 
 async fn set_window_state(
     sessions: &Mutex<Sessions>,
     session: &str,
     request: WindowStateRequest,
-) -> (u16, Value) {
-    let snapshot = match snapshot_checking_alert(sessions, session).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return reply,
-    };
+) -> CommandResult {
+    let snapshot = snapshot_checking_alert(sessions, session).await?;
     let browser = sessions.lock().await.browser.clone();
-    match current_browser_window(&browser, &snapshot) {
-        Ok(window) => window_reply(browser.set_window_state(window, request).await),
-        Err(reply) => reply,
-    }
+    let window = current_browser_window(&browser, &snapshot)?;
+    window_reply(browser.set_window_state(window, request).await)
 }
 
 // https://w3c.github.io/webdriver/#set-window-rect
-async fn set_window_rect(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u16, Value) {
-    let parsed: Value = match serde_json::from_str(body) {
-        Ok(value) => value,
-        Err(err) => return error(400, "invalid argument", &err.to_string()),
-    };
+async fn set_window_rect(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
+    let parsed = parse_body(body)?;
     if !parsed.is_object() {
-        return error(400, "invalid argument", "parameters must be an object");
+        return Err(error(
+            400,
+            "invalid argument",
+            "parameters must be an object",
+        ));
     }
     match window_bounds(&parsed) {
         Ok(bounds) => set_window_state(sessions, session, WindowStateRequest::Normal(bounds)).await,
-        Err(message) => error(400, "invalid argument", message),
+        Err(message) => Err(error(400, "invalid argument", message)),
     }
 }
 
@@ -2819,80 +2629,64 @@ fn window_bounds(parsed: &Value) -> Result<WindowBounds, &'static str> {
 }
 
 // https://w3c.github.io/webdriver/#get-element-rect
-async fn element_rect(sessions: &Mutex<Sessions>, session: &str, element: &str) -> (u16, Value) {
-    let (snapshot, remote) = match locate_element(sessions, session, element).await {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
-    let script = element_script(
-        remote,
-        "if(el===null)return null;return JSON.stringify(el.getBoundingClientRect());",
-    );
-    match exec_in_frame(&snapshot, &script).await {
-        Ok(RemoteValue::String(text)) => match serde_json::from_str::<Value>(&text) {
-            Ok(rect) => ok(json!({
-                "x": rect.get("x").cloned().unwrap_or(json!(0)),
-                "y": rect.get("y").cloned().unwrap_or(json!(0)),
-                "width": rect.get("width").cloned().unwrap_or(json!(0)),
-                "height": rect.get("height").cloned().unwrap_or(json!(0)),
-            })),
-            Err(err) => error(500, "unknown error", &err.to_string()),
-        },
-        Ok(_) => error(404, "stale element reference", "unknown element id"),
-        Err(err) => script_error(&err),
-    }
+async fn element_rect(sessions: &Mutex<Sessions>, session: &str, element: &str) -> CommandResult {
+    let (_, rect) = read_element_client_rect(sessions, session, element).await?;
+    let member = |name: &str| rect.get(name).cloned().unwrap_or(json!(0));
+    Ok(json!({
+        "x": member("x"),
+        "y": member("y"),
+        "width": member("width"),
+        "height": member("height"),
+    }))
 }
 
-fn get_timeouts(sessions: &Sessions, session: &str) -> (u16, Value) {
+fn get_timeouts(sessions: &Sessions, session: &str) -> CommandResult {
     match sessions.open.get(session) {
-        Some(found) => ok(json!({
+        Some(found) => Ok(json!({
             "implicit": found.implicit_timeout.map(duration_millis),
             "pageLoad": found.page_load_timeout.map(duration_millis),
             "script": found.script_timeout.map(duration_millis),
         })),
-        None => error(404, "invalid session id", session),
+        None => Err(error(404, "invalid session id", session)),
     }
 }
 
-fn set_timeouts(sessions: &mut Sessions, session: &str, body: &str) -> (u16, Value) {
-    let parsed: Value = match serde_json::from_str(body) {
-        Ok(value) => value,
-        Err(err) => return error(400, "invalid argument", &err.to_string()),
-    };
+fn set_timeouts(sessions: &mut Sessions, session: &str, body: &str) -> CommandResult {
+    let parsed = parse_body(body)?;
     let timeouts = match parse_timeouts_object(&parsed) {
         Ok(t) => t,
         Err(CapabilityError::InvalidArgument(msg) | CapabilityError::SessionNotCreated(msg)) => {
-            return error(400, "invalid argument", &msg);
+            return Err(error(400, "invalid argument", &msg));
         }
     };
     let Some(found) = sessions.open.get_mut(session) else {
-        return error(404, "invalid session id", session);
+        return Err(error(404, "invalid session id", session));
     };
     timeouts.implicit.apply(&mut found.implicit_timeout);
     timeouts.script.apply(&mut found.script_timeout);
     timeouts.page_load.apply(&mut found.page_load_timeout);
-    ok(Value::Null)
+    Ok(Value::Null)
 }
 
-fn current_window(sessions: &Sessions, session: &str) -> (u16, Value) {
+fn current_window(sessions: &Sessions, session: &str) -> CommandResult {
     let Some(found) = sessions.open.get(session) else {
-        return error(404, "invalid session id", session);
+        return Err(error(404, "invalid session id", session));
     };
     if !found.windows.contains_key(&found.current) {
-        return error(404, "no such window", &found.current);
+        return Err(error(404, "no such window", &found.current));
     }
-    ok(json!(found.current))
+    Ok(json!(found.current))
 }
 
-fn window_handles(sessions: &Sessions, session: &str) -> (u16, Value) {
+fn window_handles(sessions: &Sessions, session: &str) -> CommandResult {
     match sessions.ordered_handles(session) {
-        Some(handles) => ok(json!(handles)),
-        None => error(404, "invalid session id", session),
+        Some(handles) => Ok(json!(handles)),
+        None => Err(error(404, "invalid session id", session)),
     }
 }
 
 // https://w3c.github.io/webdriver/#switch-to-window — Firefox also selects the tab, so its page is visible.
-async fn switch_window(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u16, Value) {
+async fn switch_window(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
     let handle = serde_json::from_str::<Value>(body).ok().and_then(|value| {
         value
             .get("handle")
@@ -2900,17 +2694,17 @@ async fn switch_window(sessions: &Mutex<Sessions>, session: &str, body: &str) ->
             .map(str::to_owned)
     });
     let Some(handle) = handle else {
-        return error(400, "invalid argument", "missing handle");
+        return Err(error(400, "invalid argument", "missing handle"));
     };
     let (browser, tab) = {
         let mut guard = sessions.lock().await;
         guard.sync_windows(session);
         let browser = guard.browser.clone();
         let Some(found) = guard.open.get_mut(session) else {
-            return error(404, "invalid session id", session);
+            return Err(error(404, "invalid session id", session));
         };
         let Some(window) = found.windows.get(&handle) else {
-            return error(404, "no such window", &handle);
+            return Err(error(404, "no such window", &handle));
         };
         let tab = window.tab.id();
         found.current.clone_from(&handle);
@@ -2918,34 +2712,25 @@ async fn switch_window(sessions: &Mutex<Sessions>, session: &str, body: &str) ->
         (browser, tab)
     };
     match browser.activate_tab(tab).await {
-        Ok(()) => ok(Value::Null),
-        Err(_) => error(404, "no such window", &handle),
+        Ok(()) => Ok(Value::Null),
+        Err(_) => Err(error(404, "no such window", &handle)),
     }
 }
 
 // https://w3c.github.io/webdriver/#new-window
-async fn new_window(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u16, Value) {
-    let parsed: Value = if body.trim().is_empty() {
-        json!({})
-    } else {
-        match serde_json::from_str(body) {
-            Ok(value) => value,
-            Err(err) => return error(400, "invalid argument", &err.to_string()),
-        }
-    };
+async fn new_window(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
+    let parsed = parse_optional_body(body)?;
     let kind = match parsed.get("type") {
         Some(Value::String(s)) if s == "window" => "window",
         None | Some(Value::Null | Value::String(_)) => "tab",
-        Some(_) => return error(400, "invalid argument", "type must be a string"),
+        Some(_) => return Err(error(400, "invalid argument", "type must be a string")),
     };
-    if let Err(reply) = snapshot_top_level_checking_alert(sessions, session).await {
-        return reply;
-    }
+    snapshot_top_level_checking_alert(sessions, session).await?;
     let (browser, user_context, current) = {
         let mut guard = sessions.lock().await;
         guard.sync_windows(session);
         let Some(found) = guard.open.get(session) else {
-            return error(404, "invalid session id", session);
+            return Err(error(404, "invalid session id", session));
         };
         let current = found.windows.get(&found.current);
         (
@@ -2970,7 +2755,7 @@ async fn new_window(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u
     };
     let tab = match crate::session::blank_window(&browser, options).await {
         Ok(tab) => tab,
-        Err(err) => return error(500, "unknown error", &err),
+        Err(err) => return Err(error(500, "unknown error", &err)),
     };
     let handle = tab_handle_id(tab.id());
     let mut guard = sessions.lock().await;
@@ -2980,39 +2765,37 @@ async fn new_window(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u
         let tab_id = tab.id();
         drop(guard);
         let _ = browser.close_tab(tab_id).await;
-        return error(404, "invalid session id", session);
+        return Err(error(404, "invalid session id", session));
     };
     found.windows.insert(handle.clone(), Window { tab, order });
-    ok(json!({"handle": handle, "type": kind}))
+    Ok(json!({"handle": handle, "type": kind}))
 }
 
 // https://w3c.github.io/webdriver/#delete-session
-async fn delete_session(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
+async fn delete_session(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
     let (browser, removed) = {
         let mut guard = sessions.lock().await;
         guard.sync_windows(session);
         let Some(found) = guard.open.remove(session) else {
-            return ok(Value::Null);
+            return Ok(Value::Null);
         };
         (guard.browser.clone(), found)
     };
     crate::session::teardown_session(&browser, removed).await;
-    ok(Value::Null)
+    Ok(Value::Null)
 }
 
 // https://w3c.github.io/webdriver/#close-window
-async fn close_window(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
-    if let Err(reply) = snapshot_top_level_checking_alert(sessions, session).await {
-        return reply;
-    }
+async fn close_window(sessions: &Mutex<Sessions>, session: &str) -> CommandResult {
+    snapshot_top_level_checking_alert(sessions, session).await?;
     let (browser, tab_id, remaining, removed_session) = {
         let mut guard = sessions.lock().await;
         guard.sync_windows(session);
         let Some(found) = guard.open.get_mut(session) else {
-            return error(404, "invalid session id", session);
+            return Err(error(404, "invalid session id", session));
         };
         let Some(window) = found.windows.remove(&found.current) else {
-            return error(404, "no such window", &found.current);
+            return Err(error(404, "no such window", &found.current));
         };
         let tab_id = window.tab.id();
         guard.action_queues.clear(tab_id);
@@ -3028,21 +2811,14 @@ async fn close_window(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value)
         crate::session::teardown_session(&browser, removed).await;
     }
     let _result = browser.close_tab(tab_id).await;
-    ok(json!(remaining))
+    Ok(json!(remaining))
 }
 
-fn method_not_allowed() -> (u16, Value) {
+fn method_not_allowed() -> Reply {
     error(405, "unknown method", "method not allowed")
 }
 
-pub(crate) fn ok(value: Value) -> (u16, Value) {
-    (
-        200,
-        Value::Object(Map::from_iter([("value".into(), value)])),
-    )
-}
-
-pub(crate) fn error(status: u16, err: &str, message: &str) -> (u16, Value) {
+pub(crate) fn error(status: u16, err: &str, message: &str) -> Reply {
     (
         status,
         json!({"value": {"error": err, "message": message, "stacktrace": ""}}),
