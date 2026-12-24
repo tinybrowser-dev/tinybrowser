@@ -1248,6 +1248,7 @@ fn follow_link(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
             payload: &payload,
             referrer_policy,
             form: None,
+            replaces: None,
         },
     );
     Ok(())

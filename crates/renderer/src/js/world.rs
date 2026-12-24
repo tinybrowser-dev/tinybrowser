@@ -790,6 +790,8 @@ pub(crate) struct FrameNavigation {
     pub(crate) planned: Option<PlannedNavigation>,
     // https://fetch.spec.whatwg.org/#concept-request-cache-mode
     pub(crate) cache: net::RequestCache,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the source chose historyHandling "replace".
+    pub(crate) replace: bool,
 }
 
 impl FrameNavigation {
@@ -808,6 +810,7 @@ impl FrameNavigation {
             user_activated: false,
             planned: None,
             cache: net::RequestCache::Default,
+            replace: false,
         }
     }
 
@@ -1122,6 +1125,16 @@ impl RealmCaches {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded-time
+// https://html.spec.whatwg.org/multipage/browsers.html#creating-a-new-browsing-context — the initial about:blank is completely loaded when it is created.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocumentLifecycle {
+    InitialAboutBlank,
+    Loading,
+    CompletelyLoaded,
+}
+
 // https://html.spec.whatwg.org/multipage/dom.html#document
 pub(crate) struct DocumentData {
     pub(crate) document: Option<u32>,
@@ -1155,6 +1168,7 @@ pub(crate) struct DocumentData {
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxing-flag-set
     pub(crate) sandbox: SandboxFlags,
     pub(crate) history: crate::tab_history::DocumentHistory,
+    pub(crate) lifecycle: DocumentLifecycle,
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-files
     pub(crate) input_files: HashMap<NodeId, Vec<Persistent<Value<'static>>>>,
     pub(crate) input_file_list: HashMap<NodeId, Persistent<Value<'static>>>,
@@ -1171,6 +1185,25 @@ pub(crate) struct DocumentData {
 }
 
 impl DocumentData {
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading
+    pub(crate) fn finish_loading(&mut self) {
+        if self.lifecycle == DocumentLifecycle::Loading {
+            self.lifecycle = DocumentLifecycle::CompletelyLoaded;
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    pub(crate) fn history_handling(
+        &self,
+        requested: crate::protocol::HistoryHandling,
+    ) -> crate::protocol::HistoryHandling {
+        if self.lifecycle == DocumentLifecycle::InitialAboutBlank {
+            crate::protocol::HistoryHandling::Replace
+        } else {
+            requested
+        }
+    }
+
     // https://privacycg.github.io/storage-access/#first-party-site-context
     fn refresh_first_party(&mut self) {
         self.first_party = self.parent_context.as_ref().is_none_or(|parent| {
@@ -1823,6 +1856,8 @@ pub(crate) struct NavigationIntent<'a> {
     pub(crate) referrer_policy: Option<net::ReferrerPolicy>,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation
     pub(crate) form: Option<NodeId>,
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm — the navigable whose history entry is replaced if it is the chosen one.
+    pub(crate) replaces: Option<FrameId>,
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
@@ -1925,6 +1960,7 @@ impl World {
             import_map: crate::js::modules::ImportMap::default(),
             sandbox: SandboxFlags::default(),
             history: crate::tab_history::DocumentHistory::new(runtime.shared.clone(), target),
+            lifecycle: DocumentLifecycle::InitialAboutBlank,
             input_files: HashMap::new(),
             input_file_list: HashMap::new(),
             font_registrations: HashMap::new(),
@@ -2227,6 +2263,7 @@ impl World {
         {
             let mut doc = self.doc.borrow_mut();
             doc.document = Some(id);
+            doc.lifecycle = DocumentLifecycle::Loading;
             doc.owned.insert(id);
             doc.state.reset();
         }
@@ -2959,7 +2996,7 @@ impl World {
             opener,
             payload,
             referrer_policy,
-            form,
+            ..
         } = intent;
         let (selected, source) = {
             let world = world_rc.borrow();
@@ -2976,7 +3013,7 @@ impl World {
             (selected, source)
         };
         if let Some(frame) = selected {
-            World::navigate_selected(world_rc, frame, url, opener, payload, referrer_policy, form);
+            World::navigate_selected(world_rc, frame, intent);
             return Some(OpenedNavigable::Frame(frame));
         }
         let services = world_rc.borrow().runtime.services.clone();
@@ -3006,12 +3043,17 @@ impl World {
     pub(crate) fn navigate_selected(
         world_rc: &Rc<RefCell<World>>,
         frame: FrameId,
-        url: Option<&Url>,
-        opener: crate::protocol::OpenerPolicy,
-        payload: &crate::protocol::NavigationPayload,
-        referrer_policy: Option<net::ReferrerPolicy>,
-        form: Option<NodeId>,
+        intent: NavigationIntent<'_>,
     ) {
+        let NavigationIntent {
+            url,
+            target: _,
+            opener,
+            payload,
+            referrer_policy,
+            form,
+            replaces,
+        } = intent;
         let Some(url) = url else {
             return;
         };
@@ -3019,6 +3061,7 @@ impl World {
         let mut navigation = FrameNavigation::get(NavigationTarget::Frame(frame), url.to_string())
             .with_user_activation(user_activated)
             .with_referrer_policy(referrer_policy);
+        navigation.replace = replaces == Some(frame);
         navigation.method.clone_from(&payload.method);
         navigation.body.clone_from(&payload.body);
         navigation.content_type.clone_from(&payload.content_type);
@@ -3123,11 +3166,12 @@ impl World {
         };
         self.set_url_with_origin(url.clone(), origin);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-        let handling = if replace {
+        let requested = if replace {
             crate::protocol::HistoryHandling::Replace
         } else {
             crate::protocol::HistoryHandling::Push
         };
+        let handling = self.doc.borrow().history_handling(requested);
         {
             let mut doc = self.doc.borrow_mut();
             // https://html.spec.whatwg.org/multipage/browsers.html#relaxing-the-same-origin-restriction

@@ -3511,12 +3511,14 @@ fn install_history_host_functions(
                     "Document URL cannot be rewritten to the history URL",
                 ));
             }
-            {
+            let handling = {
                 let mut doc = world.doc_mut();
                 doc.document_url = next;
                 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+                let handling = doc.history_handling(handling);
                 doc.history.apply(Some(state.clone()), handling);
-            }
+                handling
+            };
             world
                 .outbox
                 .borrow_mut()
@@ -3832,6 +3834,7 @@ fn open_window(
             payload: &payload,
             referrer_policy: None,
             form: None,
+            replaces: None,
         },
     )?;
     Some(WindowOpenAnswer {

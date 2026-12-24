@@ -28,6 +28,7 @@ use self::load::{FrameLoads, LoadDelay, LoadDelayGuard};
 use self::modules::{ModuleContinuation, ModuleFetches, ModuleJobId, ModuleRoot};
 use self::state::{CspState, InitialBlank, RefreshState, ResponseStage};
 use crate::body_streams::{BodyEvent, DocumentBodies};
+use crate::js::world::DocumentLifecycle;
 use crate::render::TinyNetProvider;
 
 mod csp;
@@ -1767,8 +1768,8 @@ impl Document {
         self.load_html("", ContentScriptSource::Keep);
         self.defer_js = false;
         self.initial_blank.active = true;
-        self.initial_blank.document_shown = true;
         let world = self.world.borrow();
+        world.doc_mut().lifecycle = DocumentLifecycle::InitialAboutBlank;
         let doc = world.doc();
         self.initial_blank.origin = Some(InheritedOrigin {
             origin: doc.origin.clone(),
@@ -1783,11 +1784,11 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the initial about:blank stays the active document until a response commits, so every navigation before that replaces its entry.
     pub(crate) fn shows_initial_blank(&self) -> bool {
-        self.initial_blank.document_shown
+        self.world.borrow().doc().lifecycle == DocumentLifecycle::InitialAboutBlank
     }
 
     pub(crate) fn leave_initial_blank(&mut self) {
-        self.initial_blank.document_shown = false;
+        self.world.borrow().doc_mut().lifecycle = DocumentLifecycle::CompletelyLoaded;
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
@@ -1871,8 +1872,8 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
-    pub(crate) fn navigate_fragment(&mut self, url: &Url) {
-        let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(url, false);
+    pub(crate) fn navigate_fragment(&mut self, url: &Url, replace: bool) {
+        let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(url, replace);
         self.finish_fragment_navigation(&old_url, url, handling);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
         self.fire_js(|js| {
@@ -2794,7 +2795,6 @@ impl Document {
             parsed.content_type = crate::xml::document_content_type(header);
         }
         let window = std::mem::replace(&mut self.initial_blank.window, WindowObject::New);
-        self.initial_blank.document_shown = false;
         let document = self.world.borrow_mut().replace_document(parsed, window);
         self.register_document(document);
         self.apply_viewport();
@@ -3116,6 +3116,8 @@ impl Document {
         self.parser_end_waiting = false;
         self.stream_guard = None;
         self.loading_stopped = true;
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — Chromium counts a stopped document as loaded.
+        self.world.borrow().doc_mut().finish_loading();
         // https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness — Chromium completes the document and skips the load event when loading is stopped.
         self.set_ready_state(ReadyState::Complete);
         self.record_event(RendererEvent::Browser(BrowserEvent::LoadStopped));
@@ -3402,7 +3404,8 @@ impl Document {
         {
             let mut shared = self.shared.lock();
             shared.close_target_ports(self.frame.into());
-            shared.detach_child_frames(self.frame);
+            let history = shared.history.nested_history_on_unload(self.frame);
+            shared.detach_child_frames(self.frame, history);
         }
         // https://drafts.csswg.org/cssom-view/#run-the-resize-steps — a resize of the previous document is not a change of the new one
         self.viewport_changes.resize_pending = false;
@@ -3621,7 +3624,6 @@ impl Document {
             let has_init_scripts = !self.world.borrow().win().init_scripts.borrow().is_empty();
             let skip_js =
                 (self.defer_js && !has_init_scripts) || self.skip_nested_html_realm(&parsed);
-            self.initial_blank.document_shown = false;
             let document = self.world.borrow_mut().replace_document(parsed, window);
             self.register_document(document);
             self.apply_viewport();
@@ -6120,6 +6122,8 @@ impl Document {
             url: self.url.to_string(),
         }));
         self.fire_js(crate::js::JsRealm::fire_load);
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading
+        self.world.borrow().doc_mut().finish_loading();
         // https://w3c.github.io/navigation-timing/#marking-navigation-timing
         if self.js.get().is_some() {
             self.fire_js(crate::js::JsRealm::fire_navigation_timing_entry);
