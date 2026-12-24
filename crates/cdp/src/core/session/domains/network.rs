@@ -10,199 +10,178 @@ use browser::{
 use cdp_protocol::network as cdp;
 
 use super::emulation::{UserAgentOverride, user_agent_override};
-use crate::core::dispatch::{
-    DispatchError, DispatchResult, Request, Target, protocol_integer, reply,
-};
-use crate::core::session::Session;
+use crate::core::dispatch::{DispatchError, Outcome, Target, protocol_integer, reply};
+use crate::core::session::PageSession;
 
-impl Session {
-    pub(super) async fn network(
-        &mut self,
-        command: cdp::Command,
-        target: &Target,
-        request: Request<'_>,
-    ) -> Result<DispatchResult, DispatchError> {
+impl PageSession {
+    pub(super) async fn network(&self, command: cdp::Command) -> Outcome {
         match command {
-            // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-clearBrowserCookies
-            cdp::Command::ClearBrowserCookies(_) => {
-                self.browser
-                    .clear_cookies(&target.user_context())
-                    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-                reply::<cdp::ClearBrowserCookiesParams>(cdp::ClearBrowserCookiesResult {})
-            }
-            // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-clearBrowserCache
-            cdp::Command::ClearBrowserCache(_) => {
-                self.browser
-                    .clear_cache(&target.user_context())
-                    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-                reply::<cdp::ClearBrowserCacheParams>(cdp::ClearBrowserCacheResult {})
-            }
-            // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setCacheDisabled
-            cdp::Command::SetCacheDisabled(params) => {
-                self.browser
-                    .set_cache_disabled(&target.user_context(), params.cache_disabled)
-                    .map_err(|error| DispatchError::Failed(error.to_string()))?;
-                reply::<cdp::SetCacheDisabledParams>(cdp::SetCacheDisabledResult {})
-            }
+            // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-enable
             cdp::Command::Enable(_) => {
-                // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-enable — the browser target loads nothing of its own
-                if let Target::Page(tab) = target {
-                    self.network_enable(tab, request.session)?;
+                {
+                    let mut state = self.state();
+                    state.subscribe()?;
+                    state.network_enabled = true;
                 }
+                self.update_network_subscription();
                 reply::<cdp::EnableParams>(cdp::EnableResult {})
             }
+            // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-disable
             cdp::Command::Disable(_) => {
-                if let Target::Page(tab) = target {
-                    self.network_disable(tab, request.session);
+                {
+                    let mut state = self.state();
+                    state.network_enabled = false;
+                    if !state.page_enabled() {
+                        state.unsubscribe();
+                    }
                 }
+                self.update_network_subscription();
                 reply::<cdp::DisableParams>(cdp::DisableResult {})
             }
             cdp::Command::GetResponseBody(params) => {
-                let tab = target.page()?;
-                reply::<cdp::GetResponseBodyParams>(self.response_body(tab, &params)?)
+                reply::<cdp::GetResponseBodyParams>(self.response_body(&params)?)
             }
-            cdp::Command::SetExtraHttpHeaders(params) => {
-                let tab = target.page()?;
-                set_extra_http_headers(tab, params).await?;
-                reply::<cdp::SetExtraHttpHeadersParams>(cdp::SetExtraHttpHeadersResult {})
-            }
-            cdp::Command::GetCookies(params) => {
-                let tab = target.page()?;
-                reply::<cdp::GetCookiesParams>(page_cookies(&self.browser, tab, params).await?)
-            }
-            // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getAllCookies
-            cdp::Command::GetAllCookies(_) => {
-                let tab = target.page()?;
-                reply::<cdp::GetAllCookiesParams>(all_cookies(&self.browser, tab)?)
-            }
-            // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setCookie
-            cdp::Command::SetCookie(params) => {
-                let tab = target.page()?;
-                reply::<cdp::SetCookieParams>(set_cookie(&self.browser, tab, params).await?)
-            }
-            // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setCookies
-            cdp::Command::SetCookies(params) => {
-                let tab = target.page()?;
-                let current_url = tab.document_url(FrameId::MAIN).await.ok();
-                set_cookies(
-                    &self.browser,
-                    tab.user_context(),
-                    &params.cookies,
-                    current_url.as_deref(),
-                )?;
-                reply::<cdp::SetCookiesParams>(cdp::SetCookiesResult {})
-            }
-            cdp::Command::DeleteCookies(params) => {
-                let tab = target.page()?;
-                delete_cookies(&self.browser, tab.user_context(), &params)?;
-                reply::<cdp::DeleteCookiesParams>(cdp::DeleteCookiesResult {})
-            }
-            // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setBlockedURLs
             cdp::Command::SetBlockedUrLs(params) => {
-                let tab = target.page()?;
-                self.set_blocked_urls(tab, params)?;
+                self.set_blocked_urls(params)?;
                 reply::<cdp::SetBlockedUrLsParams>(cdp::SetBlockedUrLsResult {})
             }
-            // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setBypassServiceWorker — both settings follow normal fetch until service workers can intercept requests (#301).
-            cdp::Command::SetBypassServiceWorker(_) => {
-                target.page()?;
-                reply::<cdp::SetBypassServiceWorkerParams>(cdp::SetBypassServiceWorkerResult {})
-            }
-            // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setUserAgentOverride
-            cdp::Command::SetUserAgentOverride(params) => {
-                let tab = target.page()?;
-                user_agent_override(
-                    tab,
-                    UserAgentOverride {
-                        user_agent: params.user_agent,
-                        accept_language: params.accept_language,
-                        platform: params.platform,
-                        metadata: params.user_agent_metadata,
-                    },
-                )
-                .await?;
-                reply::<cdp::SetUserAgentOverrideParams>(cdp::SetUserAgentOverrideResult {})
+            command => {
+                let target = Target::Page(self.tab.clone());
+                execute(command, &self.connection.browser, &target).await
             }
         }
     }
 
-    // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-enable
-    fn network_enable(
-        &mut self,
-        tab: &TabHandle,
-        session: Option<&str>,
-    ) -> Result<(), DispatchError> {
-        self.subscribe_tab(tab, session)?;
-        self.network_enabled.insert(tab.id());
-        self.ensure_network_rx();
-        Ok(())
-    }
-
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setBlockedURLs
-    fn set_blocked_urls(
-        &mut self,
-        tab: &TabHandle,
-        params: cdp::SetBlockedUrLsParams,
-    ) -> Result<(), DispatchError> {
+    fn set_blocked_urls(&self, params: cdp::SetBlockedUrLsParams) -> Result<(), DispatchError> {
         if params.url_patterns.is_some() {
             return Err(DispatchError::Failed(
                 "Network.setBlockedURLs urlPatterns is not supported by the CDP surface".to_owned(),
             ));
         }
         self.automation
-            .set_blocked_urls(tab.id(), params.urls.unwrap_or_default());
+            .set_blocked_urls(self.tab.id(), params.urls.unwrap_or_default());
         Ok(())
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-disable
-    fn network_disable(&mut self, tab: &TabHandle, session: Option<&str>) {
-        self.network_enabled.remove(&tab.id());
-        if !self.prompt_tabs.contains(&tab.id()) {
-            self.unsubscribe_tab(tab.id(), session);
-        }
-        self.maybe_drop_network_rx();
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getResponseBody
     fn response_body(
         &self,
-        tab: &TabHandle,
         params: &cdp::GetResponseBodyParams,
     ) -> Result<cdp::GetResponseBodyResult, DispatchError> {
         let not_found = || DispatchError::Failed("No resource with given identifier found".into());
-        let body = if let Some(number) = params.request_id.0.strip_prefix("net-") {
-            let number = number.parse::<u64>().map_err(|_| not_found())?;
-            match self
-                .browser
-                .network_broker()
-                .response_body_with_tab(NetworkRequestId::new(number))
-            {
-                Some((owner, bytes)) if owner == Some(tab.id()) => BASE64_STANDARD.encode(&bytes),
-                _ => return Err(not_found()),
-            }
-        } else {
-            let Some(&(owner, net_request_id)) = self.response_body_ids.get(&params.request_id.0)
-            else {
-                return Err(not_found());
-            };
-            if owner != tab.id() {
-                return Err(not_found());
-            }
-            match self
-                .browser
-                .network_broker()
-                .response_body_with_tab(net_request_id)
-            {
-                Some((Some(body_owner), bytes)) if body_owner == tab.id() => {
-                    BASE64_STANDARD.encode(&bytes)
-                }
-                _ => return Err(not_found()),
-            }
+        let request = match params.request_id.0.strip_prefix("net-") {
+            Some(number) => number.parse::<u64>().ok().map(NetworkRequestId::new),
+            None => self.state().document_bodies.request(&params.request_id.0),
         };
+        let (owner, bytes) = request
+            .and_then(|request| {
+                self.connection
+                    .browser
+                    .network_broker()
+                    .response_body_with_tab(request)
+            })
+            .ok_or_else(not_found)?;
+        if owner != Some(self.tab.id()) {
+            return Err(not_found());
+        }
         Ok(cdp::GetResponseBodyResult {
-            body,
+            body: BASE64_STANDARD.encode(&bytes),
             base_64_encoded: true,
         })
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/ — the commands that need no session state
+pub(in crate::core::session) async fn execute(
+    command: cdp::Command,
+    browser: &BrowserHandle,
+    target: &Target,
+) -> Outcome {
+    match command {
+        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-clearBrowserCookies
+        cdp::Command::ClearBrowserCookies(_) => {
+            browser
+                .clear_cookies(&target.user_context())
+                .map_err(|error| DispatchError::Failed(error.to_string()))?;
+            reply::<cdp::ClearBrowserCookiesParams>(cdp::ClearBrowserCookiesResult {})
+        }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-clearBrowserCache
+        cdp::Command::ClearBrowserCache(_) => {
+            browser
+                .clear_cache(&target.user_context())
+                .map_err(|error| DispatchError::Failed(error.to_string()))?;
+            reply::<cdp::ClearBrowserCacheParams>(cdp::ClearBrowserCacheResult {})
+        }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setCacheDisabled
+        cdp::Command::SetCacheDisabled(params) => {
+            browser
+                .set_cache_disabled(&target.user_context(), params.cache_disabled)
+                .map_err(|error| DispatchError::Failed(error.to_string()))?;
+            reply::<cdp::SetCacheDisabledParams>(cdp::SetCacheDisabledResult {})
+        }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-enable — the browser target loads nothing of its own
+        cdp::Command::Enable(_) => reply::<cdp::EnableParams>(cdp::EnableResult {}),
+        cdp::Command::Disable(_) => reply::<cdp::DisableParams>(cdp::DisableResult {}),
+        cdp::Command::GetResponseBody(_) | cdp::Command::SetBlockedUrLs(_) => {
+            Err(DispatchError::MethodNotFound)
+        }
+        cdp::Command::SetExtraHttpHeaders(params) => {
+            let tab = target.page()?;
+            set_extra_http_headers(tab, params).await?;
+            reply::<cdp::SetExtraHttpHeadersParams>(cdp::SetExtraHttpHeadersResult {})
+        }
+        cdp::Command::GetCookies(params) => {
+            let tab = target.page()?;
+            reply::<cdp::GetCookiesParams>(page_cookies(browser, tab, params).await?)
+        }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getAllCookies
+        cdp::Command::GetAllCookies(_) => {
+            let tab = target.page()?;
+            reply::<cdp::GetAllCookiesParams>(all_cookies(browser, tab)?)
+        }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setCookie
+        cdp::Command::SetCookie(params) => {
+            let tab = target.page()?;
+            reply::<cdp::SetCookieParams>(set_cookie(browser, tab, params).await?)
+        }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setCookies
+        cdp::Command::SetCookies(params) => {
+            let tab = target.page()?;
+            let current_url = tab.document_url(FrameId::MAIN).await.ok();
+            set_cookies(
+                browser,
+                tab.user_context(),
+                &params.cookies,
+                current_url.as_deref(),
+            )?;
+            reply::<cdp::SetCookiesParams>(cdp::SetCookiesResult {})
+        }
+        cdp::Command::DeleteCookies(params) => {
+            let tab = target.page()?;
+            delete_cookies(browser, tab.user_context(), &params)?;
+            reply::<cdp::DeleteCookiesParams>(cdp::DeleteCookiesResult {})
+        }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setBypassServiceWorker — both settings follow normal fetch until service workers can intercept requests (#301).
+        cdp::Command::SetBypassServiceWorker(_) => {
+            target.page()?;
+            reply::<cdp::SetBypassServiceWorkerParams>(cdp::SetBypassServiceWorkerResult {})
+        }
+        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setUserAgentOverride
+        cdp::Command::SetUserAgentOverride(params) => {
+            let tab = target.page()?;
+            user_agent_override(
+                tab,
+                UserAgentOverride {
+                    user_agent: params.user_agent,
+                    accept_language: params.accept_language,
+                    platform: params.platform,
+                    metadata: params.user_agent_metadata,
+                },
+            )
+            .await?;
+            reply::<cdp::SetUserAgentOverrideParams>(cdp::SetUserAgentOverrideResult {})
+        }
     }
 }
 

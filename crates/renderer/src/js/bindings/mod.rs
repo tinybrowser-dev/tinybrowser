@@ -2585,6 +2585,7 @@ mod realm_tests {
             pending_windows: std::rc::Weak::new(),
             pending_storage: Rc::new(RefCell::new(Vec::new())),
             scheduler_tasks: Rc::default(),
+            task_order: crate::task_queue::TaskOrder::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,

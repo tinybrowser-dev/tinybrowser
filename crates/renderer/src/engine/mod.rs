@@ -285,6 +285,7 @@ impl Engine {
             pending_windows: Rc::downgrade(&group.pending_windows),
             pending_storage: Rc::new(RefCell::new(Vec::new())),
             scheduler_tasks: Rc::default(),
+            task_order: crate::task_queue::TaskOrder::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,
@@ -368,6 +369,7 @@ impl Engine {
             pending_windows,
             pending_storage: Rc::new(RefCell::new(Vec::new())),
             scheduler_tasks: Rc::default(),
+            task_order: crate::task_queue::TaskOrder::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,
@@ -2677,12 +2679,13 @@ impl Engine {
 
     fn take_pending_work(&mut self) -> PendingWork {
         let mut work = PendingWork::default();
+        let oldest_task = self.frames.values().filter_map(Document::oldest_task).min();
         for (&frame, document) in &mut self.frames {
             work.removed_containers
                 .extend(document.take_removed_containers());
             work.navigations.extend(
                 document
-                    .take_frame_navigations()
+                    .take_frame_navigations(oldest_task)
                     .into_iter()
                     .map(|navigation| (frame, navigation)),
             );
@@ -3499,36 +3502,27 @@ impl Engine {
         navigation: &FrameNavigation,
         required_csp: Option<String>,
     ) {
-        let mut key = url.clone();
-        key.set_fragment(None);
-        let loaded = self.frames.get(&parent).and_then(|document| {
-            let key = key.as_str();
-            Some((
-                document.object_url_bytes(key)?,
-                document.object_url_type(key),
-                document.object_url_origin(key)?,
-            ))
-        });
-        let Some((contents, content_type, origin)) = loaded else {
+        // https://fetch.spec.whatwg.org/#scheme-fetch
+        let Some(blob) = self
+            .frames
+            .get(&parent)
+            .and_then(|document| document.object_url(url.as_str()))
+        else {
+            if let Some(document) = self.frames.get_mut(&child) {
+                document.load_error_document(url);
+            }
             return;
         };
-        let policy_origin = origin.clone();
-        let policy = Self::policy_with_required_csp(
-            self.inherited_policy(parent),
-            required_csp,
-            &policy_origin,
-        );
+        let origin = self.frame_origin(parent);
+        let policy =
+            Self::policy_with_required_csp(self.inherited_policy(parent), required_csp, &origin);
         let referrer = self.local_frame_referrer(parent, navigation, url);
         if let Some(document) = self.frames.get_mut(&child) {
             // https://html.spec.whatwg.org/multipage/browsers.html#determining-navigation-params-policy-container
-            let head = ResponseHead::local(
-                url.clone(),
-                content_type.as_deref().map(String::from),
-                Some(policy),
-            );
+            let head = ResponseHead::local(url.clone(), Some(blob.content_type), Some(policy));
             document.record_navigated(url);
             document.set_document_referrer(referrer);
-            document.install_frame_response(&head, &contents, Some(origin));
+            document.install_frame_response(&head, &blob.contents, Some(origin));
         }
     }
 

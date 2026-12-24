@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { superviseWorker } from "../lib/test-runner.mjs";
+import { ProtocolConnection } from "./protocol.mjs";
 
 const RUNNER = join(import.meta.dirname, "runner.mjs");
 const WORKER = join(import.meta.dirname, "test/fixture-worker.mjs");
@@ -161,4 +162,15 @@ test("a worker that exits without a result is a crash", async () => {
   worker.emit("exit", 1, null);
   worker.emit("disconnect");
   assert.equal((await supervised).status, "CRASH");
+});
+
+test("a wait that starts late ends at the deadline of the test", async () => {
+  const socket = Object.assign(new EventTarget(), { send() {}, close() {} });
+  const started = Date.now();
+  const connection = new ProtocolConnection(socket, started + 200);
+  const early = assert.rejects(connection.send("Page.enable"), /timed out/);
+  await new Promise((resolveWait) => setTimeout(resolveWait, 150));
+  await assert.rejects(connection.send("Network.enable"), /timed out/);
+  await early;
+  assert.ok(Date.now() - started < 300);
 });

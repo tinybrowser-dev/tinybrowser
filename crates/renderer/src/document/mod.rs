@@ -1060,7 +1060,7 @@ fn new_world(
         .registry
         .borrow_mut()
         .insert_frame(runtime.engine_id, frame, &world);
-    let tasks = crate::task_queue::TaskQueue::default();
+    let tasks = crate::task_queue::TaskQueue::new(runtime.task_order.clone());
     let toggles = crate::task_queue::ToggleCoalescer::default();
     world
         .borrow_mut()
@@ -1263,20 +1263,10 @@ impl Document {
             .ok()
     }
 
-    // https://w3c.github.io/FileAPI/#blob-url-store
+    // https://w3c.github.io/FileAPI/#blob-url-obtain-object
     #[must_use]
-    pub(crate) fn object_url_bytes(&self, url: &str) -> Option<Vec<u8>> {
-        self.world.borrow().object_url_bytes(url)
-    }
-
-    #[must_use]
-    pub(crate) fn object_url_type(&self, url: &str) -> Option<Arc<str>> {
-        self.world.borrow().object_url_type(url)
-    }
-
-    #[must_use]
-    pub(crate) fn object_url_origin(&self, url: &str) -> Option<url::Origin> {
-        self.world.borrow().object_url_origin(url)
+    pub(crate) fn object_url(&self, url: &str) -> Option<crate::protocol::BlobRecord> {
+        self.world.borrow().object_url(url)
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
@@ -1519,8 +1509,15 @@ impl Document {
             .collect()
     }
 
-    pub(crate) fn take_frame_navigations(&mut self) -> Vec<FrameNavigation> {
-        self.world.borrow_mut().take_frame_navigations()
+    pub(crate) fn oldest_task(&self) -> Option<u64> {
+        self.tasks.oldest()
+    }
+
+    pub(crate) fn take_frame_navigations(
+        &mut self,
+        oldest_task: Option<u64>,
+    ) -> Vec<FrameNavigation> {
+        self.world.borrow_mut().take_frame_navigations(oldest_task)
     }
 
     pub(crate) fn take_frame_traversals(&mut self) -> Vec<i32> {
@@ -1702,7 +1699,7 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document — a failed or blocked navigation shows an inline document of an opaque origin, so the embedder's contentDocument is null.
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — only a null document leaves the session history alone, so the error document adds its entry.
-    fn load_error_document(&mut self, url: &Url) {
+    pub(crate) fn load_error_document(&mut self, url: &Url) {
         self.record_navigated(url);
         self.load_about_blank(
             Some(&about_blank()),
@@ -6130,8 +6127,43 @@ impl Document {
         self.subresource_bytes.get(&(url.clone(), crossorigin))
     }
 
+    // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data — the fetch starts in a microtask, so a request that the same script replaced is never sent.
+    fn image_request_replaced(
+        &self,
+        request: &blitz_traits::net::Request,
+        newer: &VecDeque<(crate::render::BlitzFetch, crate::render::BlitzHandler)>,
+    ) -> bool {
+        if request.kind != blitz_traits::net::RequestKind::Image {
+            return false;
+        }
+        let restarted = newer.iter().any(|(fetch, _)| {
+            fetch.request.kind == request.kind
+                && fetch.request.url == request.url
+                && fetch.request.crossorigin == request.crossorigin
+        });
+        restarted
+            || self
+                .world
+                .borrow()
+                .main_document_mut()
+                .is_some_and(|mut parsed| {
+                    parsed
+                        .document
+                        .base
+                        .forget_unawaited_image_request(&blitz_dom::ImageKey {
+                            url: request.url.clone(),
+                            crossorigin: request.crossorigin,
+                        })
+                })
+    }
+
     fn drain_blitz_fetches(&mut self) {
-        while let Ok((fetch, handler)) = self.blitz_fetch_rx.try_recv() {
+        let mut queued: VecDeque<_> =
+            std::iter::from_fn(|| self.blitz_fetch_rx.try_recv().ok()).collect();
+        while let Some((fetch, handler)) = queued.pop_front() {
+            if self.image_request_replaced(&fetch.request, &queued) {
+                continue;
+            }
             let incoming = fetch.request;
             let element = self.subresource_element(incoming.node);
             let (policy, destination) = subresource_request(

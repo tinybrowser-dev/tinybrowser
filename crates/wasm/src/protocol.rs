@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use browser::{BrowserHandle, TabHandle, TabId};
-use cdp::{Flow, Session, page_targets};
+use cdp::{Session, SessionOutput, page_targets};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use webdriver::{Connection, Core, Endpoint};
@@ -77,37 +77,24 @@ impl CdpSession {
         outbound: Arc<SyncMutex<Vec<String>>>,
     ) {
         enum CdpStep {
-            Messages(Vec<String>),
-            Command(String),
-            Closed,
+            Output(Option<SessionOutput>),
+            Command(Option<String>),
         }
         loop {
-            if session.is_done() {
-                break;
-            }
             let step = tokio::select! {
                 biased;
-                messages = session.wait() => CdpStep::Messages(messages),
-                message = commands.recv() => match message {
-                    Some(text) => CdpStep::Command(text),
-                    None => CdpStep::Closed,
-                },
+                output = session.next() => CdpStep::Output(output),
+                command = commands.recv() => CdpStep::Command(command),
             };
             match step {
-                CdpStep::Messages(messages) => {
-                    outbound.lock().extend(messages);
+                CdpStep::Output(Some(SessionOutput::Message(message))) => {
+                    outbound.lock().push(message);
                 }
-                CdpStep::Command(text) => {
-                    let reply = session.handle(&text).await;
-                    outbound.lock().extend(reply.messages);
-                    if reply.flow == Flow::CloseBrowser {
-                        break;
-                    }
-                }
-                CdpStep::Closed => break,
+                CdpStep::Command(Some(text)) => session.send(&text),
+                CdpStep::Output(None | Some(SessionOutput::CloseBrowser))
+                | CdpStep::Command(None) => break,
             }
         }
-        session.shutdown().await;
     }
 }
 

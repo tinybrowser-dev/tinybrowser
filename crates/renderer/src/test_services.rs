@@ -139,10 +139,25 @@ impl HeldScripts {
     }
 }
 
+fn blob_environment(
+    scope: u64,
+    origin: &crate::protocol::SerializedOrigin,
+) -> webstorage::BlobEnvironment<(), ()> {
+    webstorage::BlobEnvironment {
+        owner: (),
+        scope,
+        origin: match origin {
+            crate::protocol::SerializedOrigin::Tuple(origin) => Some(origin.clone()),
+            crate::protocol::SerializedOrigin::Opaque => None,
+        },
+        top_level_site: (),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct NullServices {
     storage: SyncMutex<HashMap<(StorageKind, crate::protocol::StorageKey, String), String>>,
-    object_urls: webstorage::ObjectUrlStore<()>,
+    object_urls: webstorage::ObjectUrlStore<(), ()>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     local_window: SyncMutex<Option<crate::protocol::LocalWindowInit>>,
     hanging_dial: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
@@ -417,12 +432,8 @@ impl StorageHost for NullServices {
         contents: Vec<u8>,
         content_type: String,
     ) -> Option<String> {
-        let origin = match origin {
-            crate::protocol::SerializedOrigin::Tuple(origin) => Some(origin.clone()),
-            crate::protocol::SerializedOrigin::Opaque => None,
-        };
         self.object_urls
-            .create((), scope, origin, contents, content_type)
+            .create(blob_environment(scope, origin), contents, content_type)
             .ok()
     }
 
@@ -430,21 +441,26 @@ impl StorageHost for NullServices {
         &self,
         scope: u64,
         origin: &crate::protocol::SerializedOrigin,
+        requester: crate::protocol::BlobRequester,
         url: &str,
     ) -> Option<crate::protocol::BlobRecord> {
-        let origin = match origin {
-            crate::protocol::SerializedOrigin::Tuple(origin) => Some(origin),
-            crate::protocol::SerializedOrigin::Opaque => None,
-        };
-        self.object_urls.resolve((), scope, origin, url)
+        self.object_urls
+            .resolve(&blob_environment(scope, origin), requester, url)
+    }
+
+    fn object_url_is_same_origin(
+        &self,
+        scope: u64,
+        origin: &crate::protocol::SerializedOrigin,
+        url: &str,
+    ) -> bool {
+        self.object_urls
+            .is_same_origin(&blob_environment(scope, origin), url)
     }
 
     fn revoke_object_url(&self, scope: u64, origin: &crate::protocol::SerializedOrigin, url: &str) {
-        let origin = match origin {
-            crate::protocol::SerializedOrigin::Tuple(origin) => Some(origin),
-            crate::protocol::SerializedOrigin::Opaque => None,
-        };
-        self.object_urls.revoke((), scope, origin, url);
+        self.object_urls
+            .revoke(&blob_environment(scope, origin), url);
     }
 
     fn unload_object_urls(&self, scope: u64) {

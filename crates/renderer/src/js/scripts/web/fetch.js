@@ -3,7 +3,7 @@ import {
 } from '../bindings.js';
 import {
   ArrayBuffer, Boolean, JSON, Number, Object, Promise, RangeError, Reflect, RegExp, String, Symbol,
-  TypeError, Uint8Array, __tbApply, __tbArray, __tbArrayFrom, __tbBytesCopy,
+  TypeError, Uint8Array, __tbApply, __tbArray, __tbArrayFrom, __tbBytesConcat, __tbBytesCopy,
   __tbGetOwnPropertyDescriptor, __tbObjectCreate, __tbPrivateMap, __tbToDOMString, __tbUint8Array,
 } from '../primordials.js';
 import { __tbDecodeBytes, __tbIsArrayBuffer, __tbUtf8Encode } from './encoding.js';
@@ -677,38 +677,16 @@ const __tbUint8ArrayChunk = chunk => {
 const __tbReadAllBytes = async stream => {
   const drained = streams.__tbDrainClosedStream(stream);
   if (drained !== null) {
-    const chunks = [];
-    let length = 0;
-    for (let index = 0; index < drained.length; index++) {
-      const chunk = __tbChunkBytes(drained[index]);
-      __tbArray.push(chunks, chunk);
-      length += chunk.length;
-    }
-    const bytes = new Uint8Array(length);
-    let offset = 0;
-    for (let index = 0; index < chunks.length; index++) {
-      bytes.set(chunks[index], offset);
-      offset += chunks[index].length;
-    }
-    return __tbReadResult(bytes);
+    return __tbReadResult(__tbBytesConcat(__tbArray.map(drained, __tbChunkBytes)));
   }
   const chunks = [];
-  let length = 0;
   const reader = stream.getReader();
   while (true) {
     const step = await reader.read();
     if (step.done) break;
-    const chunk = __tbChunkBytes(step.value);
-    __tbArray.push(chunks, chunk);
-    length += chunk.length;
+    __tbArray.push(chunks, __tbChunkBytes(step.value));
   }
-  const bytes = new Uint8Array(length);
-  let offset = 0;
-  for (let index = 0; index < chunks.length; index++) {
-    bytes.set(chunks[index], offset);
-    offset += chunks[index].length;
-  }
-  return __tbReadResult(bytes);
+  return __tbReadResult(__tbBytesConcat(chunks));
 };
 Object.defineProperty(globalThis.Response.prototype, Symbol.toStringTag, { value: 'Response', writable: false, enumerable: false, configurable: true });
 export const __tbLookupObjectUrl = url => {

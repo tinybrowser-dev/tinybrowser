@@ -447,15 +447,33 @@ impl StorageHost for HostServices {
         &self,
         scope: u64,
         origin: &renderer::SerializedOrigin,
+        requester: renderer::BlobRequester,
         url: &str,
     ) -> Option<renderer::BlobRecord> {
         or_unavailable(
             self.request(storage::BlobResolve {
                 scope,
                 origin: origin.clone(),
+                requester,
                 url: url.to_owned(),
             }),
             || None,
+        )
+    }
+
+    fn object_url_is_same_origin(
+        &self,
+        scope: u64,
+        origin: &renderer::SerializedOrigin,
+        url: &str,
+    ) -> bool {
+        or_unavailable(
+            self.request(storage::BlobSameOrigin {
+                scope,
+                origin: origin.clone(),
+                url: url.to_owned(),
+            }),
+            || false,
         )
     }
 

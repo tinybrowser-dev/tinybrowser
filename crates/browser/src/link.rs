@@ -1993,8 +1993,14 @@ impl StorageRouter<'_> {
                 contents,
                 content_type,
             }) => self.blob_create(scope, &origin, contents, content_type),
-            StorageCall::BlobResolve(storage::BlobResolve { scope, origin, url }) => {
-                self.blob_resolve(scope, &origin, &url)
+            StorageCall::BlobResolve(storage::BlobResolve {
+                scope,
+                origin,
+                requester,
+                url,
+            }) => self.blob_resolve(scope, &origin, requester, &url),
+            StorageCall::BlobSameOrigin(storage::BlobSameOrigin { scope, origin, url }) => {
+                self.blob_same_origin(scope, &origin, &url)
             }
             StorageCall::BlobRevoke(storage::BlobRevoke { scope, origin, url }) => {
                 self.blob_revoke(scope, &origin, &url)
@@ -2010,12 +2016,12 @@ impl StorageRouter<'_> {
         contents: Vec<u8>,
         content_type: String,
     ) -> Result<ServicePayload, RendererViolation> {
-        let origin = self.authorize_blob_origin(origin)?;
+        let environment = self.blob_environment(scope, origin)?;
         let url = self
             .authority
             .partition
             .object_urls
-            .create(self.assignment, scope, origin, contents, content_type)
+            .create(environment, contents, content_type)
             .ok();
         Ok(ServicePayload::reply::<storage::BlobCreate>(&url))
     }
@@ -2024,16 +2030,33 @@ impl StorageRouter<'_> {
         &self,
         scope: u64,
         origin: &renderer::SerializedOrigin,
+        requester: renderer::BlobRequester,
         url: &str,
     ) -> Result<ServicePayload, RendererViolation> {
-        let origin = self.authorize_blob_origin(origin)?;
-        let record = self.authority.partition.object_urls.resolve(
-            self.assignment,
-            scope,
-            origin.as_ref(),
-            url,
-        );
+        let environment = self.blob_environment(scope, origin)?;
+        let record = self
+            .authority
+            .partition
+            .object_urls
+            .resolve(&environment, requester, url);
         Ok(ServicePayload::reply::<storage::BlobResolve>(&record))
+    }
+
+    fn blob_same_origin(
+        &self,
+        scope: u64,
+        origin: &renderer::SerializedOrigin,
+        url: &str,
+    ) -> Result<ServicePayload, RendererViolation> {
+        let environment = self.blob_environment(scope, origin)?;
+        let same_origin = self
+            .authority
+            .partition
+            .object_urls
+            .is_same_origin(&environment, url);
+        Ok(ServicePayload::reply::<storage::BlobSameOrigin>(
+            &same_origin,
+        ))
     }
 
     fn blob_revoke(
@@ -2042,11 +2065,11 @@ impl StorageRouter<'_> {
         origin: &renderer::SerializedOrigin,
         url: &str,
     ) -> Result<ServicePayload, RendererViolation> {
-        let origin = self.authorize_blob_origin(origin)?;
+        let environment = self.blob_environment(scope, origin)?;
         self.authority
             .partition
             .object_urls
-            .revoke(self.assignment, scope, origin.as_ref(), url);
+            .revoke(&environment, url);
         Ok(ServicePayload::reply::<storage::BlobRevoke>(&()))
     }
 
@@ -2058,15 +2081,26 @@ impl StorageRouter<'_> {
         ServicePayload::reply::<storage::BlobUnload>(&())
     }
 
-    fn authorize_blob_origin(
+    // https://w3c.github.io/FileAPI/#blob-url-entry-environment
+    fn blob_environment(
         &self,
+        scope: u64,
         claim: &renderer::SerializedOrigin,
-    ) -> Result<Option<url::Origin>, RendererViolation> {
-        match self.authority.authorize_origin(&self.context.tabs, claim) {
-            Some(origin) => Ok(Some(origin)),
-            None if claim.is_opaque() => Ok(None),
-            None => Err(RendererViolation),
-        }
+    ) -> Result<
+        webstorage::BlobEnvironment<crate::wire::RendererAssignmentId, Site>,
+        RendererViolation,
+    > {
+        let origin = match self.authority.authorize_origin(&self.context.tabs, claim) {
+            Some(origin) => Some(origin),
+            None if claim.is_opaque() => None,
+            None => return Err(RendererViolation),
+        };
+        Ok(webstorage::BlobEnvironment {
+            owner: self.assignment,
+            scope,
+            origin,
+            top_level_site: self.authority.site.clone(),
+        })
     }
 
     fn remote_session_get(

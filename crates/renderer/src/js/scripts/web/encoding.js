@@ -4,20 +4,14 @@ import {
   __tbIDLTypedArrayByteOffset, __tbIDLTypedArrayLength, __tbIDLTypedArrayTag, __tbInstallInterface,
 } from '../bindings.js';
 import {
-  ArrayBuffer, Boolean, Number, Object, RangeError, String, Symbol, TypeError, __tbApply, __tbArray,
-  __tbBytesCopy, __tbGetOwnPropertyDescriptor, __tbIsArrayBufferView, __tbPrivateArray,
+  ArrayBuffer, Boolean, Number, Object, RangeError, String, Symbol, TypeError, __tbApply,
+  __tbGetOwnPropertyDescriptor, __tbIsArrayBufferView,
   __tbStringToLowerCase, __tbUint8Array,
 } from '../primordials.js';
 
 const __tbDecoderData = host.slots('tinybrowser.textdecoder.data');
-export const __tbToLatin1 = bytes => {
-  // https://tc39.es/ecma262/#sec-apply
-  const parts = __tbPrivateArray();
-  for (let start = 0; start < bytes.length; start += 4096) {
-    __tbArray.push(parts, __tbApply(__tbIDLFromCharCode, null, __tbBytesCopy(bytes, start, start + 4096)));
-  }
-  return __tbArray.join(parts, '');
-};
+// https://infra.spec.whatwg.org/#isomorphic-decode
+export const __tbIsomorphicDecode = bytes => host.__tbIsomorphicDecode(bytes);
 const __tbBufferDetached = __tbGetOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get;
 const __tbDataViewByteOffset = __tbGetOwnPropertyDescriptor(DataView.prototype, 'byteOffset').get;
 const __tbDataViewByteLength = __tbGetOwnPropertyDescriptor(DataView.prototype, 'byteLength').get;
@@ -260,7 +254,8 @@ globalThis.TextEncoderStream = class TextEncoderStream {
 Object.defineProperty(globalThis.TextEncoderStream.prototype, Symbol.toStringTag, { value: 'TextEncoderStream', writable: false, enumerable: false, configurable: true });
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#atob
-export const __tbBase64Encode = bytes => host.__tbBase64Encode(__tbToLatin1(bytes));
+export const __tbBase64Encode = bytes => host.__tbBase64Encode(bytes);
+export const __tbBase64Decode = text => host.__tbBase64Decode(text);
 globalThis.btoa = function(input) {
   const encoded = host.__tbBtoa(__tbIDLString(input));
   if (encoded === null || encoded === undefined) {

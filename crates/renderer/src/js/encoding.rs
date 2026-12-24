@@ -21,7 +21,9 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbDecoderFree", 1, wrap_decoder_free),
             ("__tbAtob", 1, wrap_atob),
             ("__tbBtoa", 1, wrap_btoa),
+            ("__tbIsomorphicDecode", 1, wrap_isomorphic_decode),
             ("__tbBase64Encode", 1, wrap_base64_encode),
+            ("__tbBase64Decode", 1, wrap_base64_decode),
             ("__tbEncodingName", 1, wrap_encoding_name),
         ],
     );
@@ -193,13 +195,20 @@ fn btoa<'js>(ctx: Ctx<'js>, input: Value<'js>) -> Result<Option<String>> {
     ))
 }
 
-fn base64_encode<'js>(ctx: Ctx<'js>, source: Value<'js>) -> Result<Option<String>> {
-    let Some(bytes) = latin1_bytes(&ctx, source)? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        base64::engine::general_purpose::STANDARD.encode(bytes),
-    ))
+// https://infra.spec.whatwg.org/#isomorphic-decode
+fn isomorphic_decode(source: TypedArray<'_, u8>) -> String {
+    net::isomorphic_decode(&super::bindings::buffer_source_copy(&source))
+}
+
+fn base64_encode(source: TypedArray<'_, u8>) -> String {
+    base64::engine::general_purpose::STANDARD.encode(super::bindings::buffer_source_copy(&source))
+}
+
+fn base64_decode(ctx: Ctx<'_>, text: String) -> Result<TypedArray<'_, u8>> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map_err(|_| Exception::throw_type(&ctx, "The stored bytes are not valid base64."))?;
+    TypedArray::new(ctx, bytes)
 }
 
 fn latin1_bytes<'js>(ctx: &Ctx<'js>, input: Value<'js>) -> Result<Option<Vec<u8>>> {
@@ -277,5 +286,7 @@ crate::js::host_fn::host_fn!(wrap_decoder_decode = decoder_decode(ctx, id: u64, 
 crate::js::host_fn::host_fn!(wrap_decoder_free = decoder_free(ctx, id: u64) -> ());
 crate::js::host_fn::host_fn!(wrap_atob = atob(ctx, input: Value<'js>) -> try Option<String>);
 crate::js::host_fn::host_fn!(wrap_btoa = btoa(ctx, input: Value<'js>) -> try Option<String>);
-crate::js::host_fn::host_fn!(wrap_base64_encode = base64_encode(ctx, source: Value<'js>) -> try Option<String>);
+crate::js::host_fn::host_fn!(wrap_isomorphic_decode = isomorphic_decode(source: TypedArray<'js, u8>) -> String);
+crate::js::host_fn::host_fn!(wrap_base64_encode = base64_encode(source: TypedArray<'js, u8>) -> String);
+crate::js::host_fn::host_fn!(wrap_base64_decode = base64_decode(ctx, text: String) -> try TypedArray<'js, u8>);
 crate::js::host_fn::host_fn!(wrap_encoding_name = encoding_name(label: String) -> Option<String>);

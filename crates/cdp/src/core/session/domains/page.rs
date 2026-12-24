@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -10,158 +11,155 @@ use browser::{
 use cdp_protocol::dom::Rect;
 use cdp_protocol::network::LoaderId;
 use cdp_protocol::page as cdp;
-use cdp_protocol::runtime::{ExecutionContextCreatedEvent, ExecutionContextDescription};
 
 use crate::core::dispatch::{
-    DispatchError, DispatchResult, MAX_SCREENSHOT_DIM, Request, Target, cdp_frame_id, frame_object,
+    DispatchError, DispatchResult, MAX_SCREENSHOT_DIM, cdp_frame_id, frame_object, immediate,
     insecure_ancestor, json_string, open_url_with_referrer, protocol_integer, reply,
-    requested_frame, secure_context_type,
+    requested_frame, secure_context_type, wait_for_navigation_with_id,
 };
-use crate::core::session::{ScreencastState, Session, context_aux_data, context_unique_id};
+use crate::core::session::{PageSession, Screencast};
 
-impl Session {
+impl PageSession {
     pub(super) async fn page(
-        &mut self,
+        &self,
         command: cdp::Command,
-        target: &Target,
-        request: Request<'_>,
     ) -> Result<DispatchResult, DispatchError> {
-        let tab = target.page()?;
+        let tab = &self.tab;
         match command {
             cdp::Command::Enable(_) => {
-                self.page_enable(tab, request.session)?;
-                reply::<cdp::EnableParams>(cdp::EnableResult {})
+                self.page_enable()?;
+                immediate::<cdp::EnableParams>(cdp::EnableResult {})
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-disable — Chromium's PageHandler::Disable stops an active screencast.
             cdp::Command::Disable(_) => {
-                self.page_disable(tab, request.session).await;
-                reply::<cdp::DisableParams>(cdp::DisableResult {})
+                self.page_disable().await;
+                immediate::<cdp::DisableParams>(cdp::DisableResult {})
             }
-            cdp::Command::Navigate(params) => self.navigate(tab, params, request).await,
+            cdp::Command::Navigate(params) => self.navigate(params).await,
             cdp::Command::NavigateToHistoryEntry(params) => {
                 navigate_to_history_entry(tab, &params).await?;
-                reply::<cdp::NavigateToHistoryEntryParams>(cdp::NavigateToHistoryEntryResult {})
+                immediate::<cdp::NavigateToHistoryEntryParams>(cdp::NavigateToHistoryEntryResult {})
             }
             cdp::Command::SetDocumentContent(params) => {
                 set_document_content(tab, &params).await?;
-                reply::<cdp::SetDocumentContentParams>(cdp::SetDocumentContentResult {})
+                immediate::<cdp::SetDocumentContentParams>(cdp::SetDocumentContentResult {})
             }
             cdp::Command::HandleJavaScriptDialog(params) => {
-                self.handle_javascript_dialog(tab, params)?;
-                reply::<cdp::HandleJavaScriptDialogParams>(cdp::HandleJavaScriptDialogResult {})
+                self.handle_javascript_dialog(params)?;
+                immediate::<cdp::HandleJavaScriptDialogParams>(cdp::HandleJavaScriptDialogResult {})
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-bringToFront — focus is page state the engine already reports as focused
             cdp::Command::BringToFront(_) => {
-                reply::<cdp::BringToFrontParams>(cdp::BringToFrontResult {})
+                immediate::<cdp::BringToFrontParams>(cdp::BringToFrontResult {})
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopLoading
             cdp::Command::StopLoading(_) => {
                 tab.stop_loading()
                     .await
                     .map_err(|error| DispatchError::Failed(error.to_string()))?;
-                reply::<cdp::StopLoadingParams>(cdp::StopLoadingResult {})
+                immediate::<cdp::StopLoadingParams>(cdp::StopLoadingResult {})
             }
             cdp::Command::CaptureScreenshot(params) => {
-                let omit_background = self.omit_background.get(&tab.id()) == Some(&true);
-                reply::<cdp::CaptureScreenshotParams>(
+                let omit_background = self.state().omit_background;
+                immediate::<cdp::CaptureScreenshotParams>(
                     capture_screenshot(tab, &params, omit_background).await?,
                 )
             }
             cdp::Command::StartScreencast(params) => {
-                self.start_screencast(tab, &params, request.session).await?;
-                reply::<cdp::StartScreencastParams>(cdp::StartScreencastResult {})
+                self.start_screencast(&params).await?;
+                immediate::<cdp::StartScreencastParams>(cdp::StartScreencastResult {})
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
             cdp::Command::StopScreencast(_) => {
-                self.stop_owned_screencast(tab, request.session).await;
-                reply::<cdp::StopScreencastParams>(cdp::StopScreencastResult {})
+                self.stop_screencast().await;
+                immediate::<cdp::StopScreencastParams>(cdp::StopScreencastResult {})
             }
             cdp::Command::ScreencastFrameAck(params) => {
-                self.screencast_frame_ack(tab, &params, request.session)
-                    .await?;
-                reply::<cdp::ScreencastFrameAckParams>(cdp::ScreencastFrameAckResult {})
+                self.screencast_frame_ack(&params).await?;
+                immediate::<cdp::ScreencastFrameAckParams>(cdp::ScreencastFrameAckResult {})
             }
-            cdp::Command::CreateIsolatedWorld(params) => reply::<cdp::CreateIsolatedWorldParams>(
-                self.create_isolated_world(tab, params, request.session)?,
-            ),
+            cdp::Command::CreateIsolatedWorld(params) => {
+                immediate::<cdp::CreateIsolatedWorldParams>(self.create_isolated_world(params)?)
+            }
             cdp::Command::SetLifecycleEventsEnabled(params) => {
-                self.set_lifecycle_events_enabled(params.enabled);
-                reply::<cdp::SetLifecycleEventsEnabledParams>(
+                // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setLifecycleEventsEnabled — networkAlmostIdle and networkIdle need the network stream even when the Network domain is off
+                self.state().set_lifecycle_events(params.enabled);
+                self.update_network_subscription();
+                immediate::<cdp::SetLifecycleEventsEnabledParams>(
                     cdp::SetLifecycleEventsEnabledResult {},
                 )
             }
             cdp::Command::GetFrameTree(_) => {
-                reply::<cdp::GetFrameTreeParams>(cdp::GetFrameTreeResult {
+                immediate::<cdp::GetFrameTreeParams>(cdp::GetFrameTreeResult {
                     frame_tree: frame_tree(tab).await?,
                 })
             }
             cdp::Command::GetResourceTree(_) => {
-                reply::<cdp::GetResourceTreeParams>(cdp::GetResourceTreeResult {
+                immediate::<cdp::GetResourceTreeParams>(cdp::GetResourceTreeResult {
                     frame_tree: resource_tree(tab).await?,
                 })
             }
             cdp::Command::GetLayoutMetrics(_) => {
-                reply::<cdp::GetLayoutMetricsParams>(layout_metrics(tab).await?)
+                immediate::<cdp::GetLayoutMetricsParams>(layout_metrics(tab).await?)
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-reload
             cdp::Command::Reload(params) => {
                 reload(tab, &params).await?;
-                reply::<cdp::ReloadParams>(cdp::ReloadResult {})
+                immediate::<cdp::ReloadParams>(cdp::ReloadResult {})
             }
             cdp::Command::AddScriptToEvaluateOnNewDocument(params) => {
-                reply::<cdp::AddScriptToEvaluateOnNewDocumentParams>(
+                immediate::<cdp::AddScriptToEvaluateOnNewDocumentParams>(
                     add_init_script(tab, params).await?,
                 )
             }
             cdp::Command::RemoveScriptToEvaluateOnNewDocument(params) => {
                 remove_init_script(tab, &params).await?;
-                reply::<cdp::RemoveScriptToEvaluateOnNewDocumentParams>(
+                immediate::<cdp::RemoveScriptToEvaluateOnNewDocumentParams>(
                     cdp::RemoveScriptToEvaluateOnNewDocumentResult {},
                 )
             }
             cdp::Command::GetNavigationHistory(_) => {
-                reply::<cdp::GetNavigationHistoryParams>(navigation_history(tab).await?)
+                immediate::<cdp::GetNavigationHistoryParams>(navigation_history(tab).await?)
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setFontFamilies — the renderer resolves generic families from its own font set
             cdp::Command::SetFontFamilies(_) => {
-                reply::<cdp::SetFontFamiliesParams>(cdp::SetFontFamiliesResult {})
+                immediate::<cdp::SetFontFamiliesParams>(cdp::SetFontFamiliesResult {})
             }
         }
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-enable
-    fn page_enable(&mut self, tab: &TabHandle, session: Option<&str>) -> Result<(), DispatchError> {
-        self.subscribe_tab(tab, session)?;
-        self.prompt_tabs.insert(tab.id());
-        if self.prompt_rx.is_none() {
-            self.prompt_rx = Some(self.automation.subscribe_prompts());
+    fn page_enable(&self) -> Result<(), DispatchError> {
+        {
+            let mut state = self.state();
+            state.subscribe()?;
+            if !state.page_enabled() {
+                state.set_prompts(Some(self.automation.subscribe_tab_prompts(self.tab.id())));
+            }
         }
         self.automation.set_tab_prompt_behavior(
-            tab.id(),
+            self.tab.id(),
             Some(PromptBehaviorMap::uniform(PromptBehavior::Ignore)),
         );
         Ok(())
     }
 
-    async fn page_disable(&mut self, tab: &TabHandle, session: Option<&str>) {
-        self.stop_owned_screencast(tab, session).await;
-        self.prompt_tabs.remove(&tab.id());
-        if !self.network_enabled.contains(&tab.id()) {
-            self.unsubscribe_tab(tab.id(), session);
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-disable
+    async fn page_disable(&self) {
+        self.stop_screencast().await;
+        {
+            let mut state = self.state();
+            state.set_prompts(None);
+            if !state.network_enabled {
+                state.unsubscribe();
+            }
         }
-        self.automation.clear_tab_prompt(tab.id());
-        if self.prompt_tabs.is_empty() {
-            self.prompt_rx = None;
-        }
+        self.automation.clear_tab_prompt(self.tab.id());
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigate
-    async fn navigate(
-        &mut self,
-        tab: &TabHandle,
-        params: cdp::NavigateParams,
-        request: Request<'_>,
-    ) -> Result<DispatchResult, DispatchError> {
+    async fn navigate(&self, params: cdp::NavigateParams) -> Result<DispatchResult, DispatchError> {
+        let tab = &self.tab;
         if let Some(frame) = &params.frame_id
             && requested_frame(tab, Some(&frame.0))? != FrameId::MAIN
         {
@@ -181,43 +179,34 @@ impl Session {
             .map_err(|error| DispatchError::Failed(error.to_string()))?;
         let outcome = open_url_with_referrer(tab, url, params.referrer.as_deref()).await?;
         if outcome == GotoOutcome::Fragment {
-            return reply::<cdp::NavigateParams>(cdp::NavigateResult {
+            return immediate::<cdp::NavigateParams>(cdp::NavigateResult {
                 frame_id,
                 loader_id: None,
                 error_text: None,
                 is_download: None,
             });
         }
-        let request = request.to_owned();
-        let tab_id = tab.id();
-        let fallback_loader = self
-            .current_loaders
-            .get(&tab_id)
-            .map_or_default(ToString::to_string);
-        self.defer(async move {
-            let ended =
-                crate::core::dispatch::wait_for_navigation_with_id(events, Duration::from_secs(30))
-                    .await;
+        let fallback_loader = self.state().current_loader_id();
+        Ok(DispatchResult::Deferred(Box::pin(async move {
+            let ended = wait_for_navigation_with_id(events, Duration::from_secs(30)).await;
             let loader_id = ended
                 .navigation
                 .map_or(fallback_loader, |id| id.to_string());
-            request.reply::<cdp::NavigateParams>(cdp::NavigateResult {
+            reply::<cdp::NavigateParams>(cdp::NavigateResult {
                 frame_id,
                 loader_id: Some(LoaderId(loader_id)),
                 error_text: ended.error_text.map(str::to_owned),
                 is_download: ended.is_download.then_some(true),
             })
-        });
-        Ok(DispatchResult::Deferred)
+        })))
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
     async fn start_screencast(
-        &mut self,
-        tab: &TabHandle,
+        &self,
         params: &cdp::StartScreencastParams,
-        session: Option<&str>,
     ) -> Result<(), DispatchError> {
+        static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
         if params.send_last_frame == Some(true) {
             return Err(DispatchError::Failed(
                 "Page.startScreencast: final sendLastFrame option is not supported".to_owned(),
@@ -228,86 +217,63 @@ impl Session {
                 "Page.startScreencast: maxFramesInFlight other than 1 is not supported".to_owned(),
             ));
         }
-        if self.screencast.contains_key(&tab.id()) {
-            return Err(DispatchError::Failed(
-                "Page.startScreencast: a screencast is already running".to_owned(),
-            ));
-        }
-        self.next_screencast = self.next_screencast.saturating_add(1);
-        let session_id = self.next_screencast;
+        let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let options = screencast_options(params, session_id)?;
-        let subscribed = !self.has_subscription(tab.id(), session);
-        if subscribed {
-            self.subscribe_tab(tab, session)?;
-        }
-        if let Err(error) = tab.start_screencast(options).await {
-            if subscribed {
-                self.unsubscribe_tab(tab.id(), session);
+        {
+            let mut state = self.state();
+            if state.screencast.is_some() {
+                return Err(DispatchError::Failed(
+                    "Page.startScreencast: a screencast is already running".to_owned(),
+                ));
             }
-            return Err(DispatchError::Failed(error.to_string()));
-        }
-        self.screencast.insert(
-            tab.id(),
-            ScreencastState {
-                tab: tab.clone(),
-                session: session.map(str::to_owned),
+            let subscribed = !state.is_subscribed();
+            state.subscribe()?;
+            state.screencast = Some(Screencast {
                 session_id,
                 subscribed,
-            },
-        );
+            });
+        }
+        if let Err(error) = self.tab.start_screencast(options).await {
+            self.state().end_screencast();
+            return Err(DispatchError::Failed(error.to_string()));
+        }
         Ok(())
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck
     async fn screencast_frame_ack(
-        &mut self,
-        tab: &TabHandle,
+        &self,
         params: &cdp::ScreencastFrameAckParams,
-        session: Option<&str>,
     ) -> Result<(), DispatchError> {
-        let Some(state) = self.screencast.get(&tab.id()) else {
-            return Ok(());
-        };
-        if state.session.as_deref() != session {
+        if self.state().screencast.is_none() {
             return Ok(());
         }
         let session_id = u64::try_from(params.session_id)
             .map_err(|_| DispatchError::InvalidParams("sessionId".to_owned()))?;
-        tab.screencast_frame_ack(session_id)
+        self.tab
+            .screencast_frame_ack(session_id)
             .await
             .map_err(|error| DispatchError::Failed(error.to_string()))
     }
 
-    pub(super) async fn stop_owned_screencast(&mut self, tab: &TabHandle, session: Option<&str>) {
-        let owned = self
-            .screencast
-            .get(&tab.id())
-            .is_some_and(|state| state.session.as_deref() == session);
-        if !owned {
-            return;
-        }
-        let Some(state) = self.screencast.remove(&tab.id()) else {
-            return;
-        };
-        if state.subscribed {
-            self.unsubscribe_tab(tab.id(), session);
-        }
-        if let Err(error) = state.tab.stop_screencast().await {
-            logging::warn!(target: "cdp", "stopping screencast failed: {error}");
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
+    async fn stop_screencast(&self) {
+        let running = self.state().end_screencast();
+        if running {
+            stop_screencast(self.tab.clone()).await;
         }
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-handleJavaScriptDialog
     fn handle_javascript_dialog(
         &self,
-        tab: &TabHandle,
         params: cdp::HandleJavaScriptDialogParams,
     ) -> Result<(), DispatchError> {
-        if self
-            .browser
-            .prompt_broker()
-            .handle_prompt(tab.id(), params.accept, params.prompt_text)
-        {
+        if self.connection.browser.prompt_broker().handle_prompt(
+            self.tab.id(),
+            params.accept,
+            params.prompt_text,
+        ) {
             Ok(())
         } else {
             Err(DispatchError::Failed("No dialog is showing".to_owned()))
@@ -316,48 +282,20 @@ impl Session {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     fn create_isolated_world(
-        &mut self,
-        tab: &TabHandle,
+        &self,
         params: cdp::CreateIsolatedWorldParams,
-        session: Option<&str>,
     ) -> Result<cdp::CreateIsolatedWorldResult, DispatchError> {
-        let frame = requested_frame(tab, Some(&params.frame_id.0))?;
-        let id = self.next_context_id();
+        let frame = requested_frame(&self.tab, Some(&params.frame_id.0))?;
         let name = params.world_name.unwrap_or_default();
-        if !name.is_empty() {
-            let worlds = self.isolated_worlds.entry((tab.id(), frame)).or_default();
-            if !worlds.contains(&name) {
-                worlds.push(name.clone());
-            }
-            self.isolated_contexts
-                .insert(id, (tab.id(), frame, name.clone()));
-        }
-        self.push_event(
-            session,
-            &ExecutionContextCreatedEvent {
-                context: ExecutionContextDescription {
-                    id,
-                    origin: "://".to_owned(),
-                    name,
-                    unique_id: context_unique_id(id),
-                    aux_data: Some(context_aux_data(false, &cdp_frame_id(tab.id(), frame))),
-                },
-            },
-        );
         Ok(cdp::CreateIsolatedWorldResult {
-            execution_context_id: id,
+            execution_context_id: self.state().create_isolated_world(frame, name),
         })
     }
+}
 
-    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setLifecycleEventsEnabled — networkAlmostIdle and networkIdle need the network stream even when the Network domain is off
-    fn set_lifecycle_events_enabled(&mut self, enabled: bool) {
-        self.lifecycle_events = enabled;
-        if enabled {
-            self.ensure_network_rx();
-        } else {
-            self.idle_states.clear();
-            self.maybe_drop_network_rx();
-        }
+pub(in crate::core::session) async fn stop_screencast(tab: TabHandle) {
+    if let Err(error) = tab.stop_screencast().await {
+        logging::warn!(target: "cdp", "stopping screencast failed: {error}");
     }
 }
 

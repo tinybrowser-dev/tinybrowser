@@ -13,7 +13,8 @@ pub use net::fetch::{
     StreamId, UploadId, UploadPart, WorkerId, cross_origin_credentials,
 };
 pub use webstorage::{
-    BlobRecord, STORAGE_QUOTA_BYTES, StorageChange, StorageError, StorageKey, StorageKind,
+    BlobRecord, BlobRequester, STORAGE_QUOTA_BYTES, StorageChange, StorageError, StorageKey,
+    StorageKind,
 };
 
 use net::cors::CrossOrigin;
@@ -1806,13 +1807,17 @@ pub trait StorageHost: Send + Sync + 'static {
         content_type: String,
     ) -> Option<String>;
 
-    // https://w3c.github.io/FileAPI/#blob-url-resolve
+    // https://w3c.github.io/FileAPI/#blob-url-obtain-object
     fn resolve_object_url(
         &self,
         scope: u64,
         origin: &SerializedOrigin,
+        requester: BlobRequester,
         url: &str,
     ) -> Option<BlobRecord>;
+
+    // https://url.spec.whatwg.org/#concept-url-origin
+    fn object_url_is_same_origin(&self, scope: u64, origin: &SerializedOrigin, url: &str) -> bool;
 
     // https://w3c.github.io/FileAPI/#dfn-revokeObjectURL
     fn revoke_object_url(&self, scope: u64, origin: &SerializedOrigin, url: &str);

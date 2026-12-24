@@ -1,7 +1,7 @@
 import { __tbIDLUSVString } from '../bindings.js';
 import {
   Array, Boolean, Date, Number, Object, Proxy, Reflect, RegExp, Set, String, Symbol, TypeError,
-  WeakMap, __tbArray, __tbAsciiLower, __tbPrivateArray, __tbToDOMString, __tbUint8Array,
+  WeakMap, __tbArray, __tbAsciiLower, __tbBytesConcat, __tbPrivateArray, __tbToDOMString, __tbUint8Array,
 } from '../primordials.js';
 import { __tbMultipartFormData } from './multipart.js';
 
@@ -706,18 +706,6 @@ import { __tbMultipartFormData } from './multipart.js';
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
   let __tbFormEncoder;
   const encodeUtf8 = text => (__tbFormEncoder || (__tbFormEncoder = new TextEncoder())).encode(text);
-  const concatBytes = chunks => {
-    let total = 0;
-    for (let index = 0; index < chunks.length; index++) total += chunks[index].length;
-    const out = new __tbUint8Array(total);
-    let offset = 0;
-    for (let index = 0; index < chunks.length; index++) {
-      const chunk = chunks[index];
-      for (let byte = 0; byte < chunk.length; byte++) out[offset + byte] = chunk[byte];
-      offset += chunk.length;
-    }
-    return out;
-  };
 
   const encodeTextPlain = (formData, label) => {
     const chunks = __tbPrivateArray();
@@ -732,7 +720,7 @@ import { __tbMultipartFormData } from './multipart.js';
       __tbArray.push(chunks, value);
       __tbArray.push(chunks, encodeUtf8('\r\n'));
     }
-    return concatBytes(chunks);
+    return __tbBytesConcat(chunks);
   };
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fs-method

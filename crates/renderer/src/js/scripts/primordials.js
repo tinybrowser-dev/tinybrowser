@@ -166,12 +166,31 @@ export const __tbPrivateSet = function() {
   };
   return __tbFreeze(facade);
 };
+const __tbTypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const __tbTypedArraySet = __tbTypedArrayPrototype.set;
+const __tbTypedArrayBuffer = Object.getOwnPropertyDescriptor(__tbTypedArrayPrototype, 'buffer').get;
+const __tbTypedArrayByteOffset = Object.getOwnPropertyDescriptor(__tbTypedArrayPrototype, 'byteOffset').get;
 export const __tbBytesCopy = (bytes, start = 0, end = bytes.length) => {
   if (end > bytes.length) end = bytes.length;
   if (start > end) start = end;
   const result = new __tbUint8Array(end - start);
-  for (let index = start; index < end; index++) result[index - start] = bytes[index];
+  __tbApply(__tbTypedArraySet, result, [new __tbUint8Array(
+    __tbApply(__tbTypedArrayBuffer, bytes, []),
+    __tbApply(__tbTypedArrayByteOffset, bytes, []) + start,
+    end - start,
+  )]);
   return result;
+};
+export const __tbBytesConcat = chunks => {
+  let length = 0;
+  for (let index = 0; index < chunks.length; index++) length += chunks[index].length;
+  const bytes = new __tbUint8Array(length);
+  let offset = 0;
+  for (let index = 0; index < chunks.length; index++) {
+    __tbApply(__tbTypedArraySet, bytes, [chunks[index], offset]);
+    offset += chunks[index].length;
+  }
+  return bytes;
 };
 __tbArray.map = (array, callback) => {
   const result = [];

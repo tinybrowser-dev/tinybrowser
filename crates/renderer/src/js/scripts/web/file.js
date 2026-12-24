@@ -1,12 +1,12 @@
 import { __tbBrand, __tbIDLString } from '../bindings.js';
 import {
   ArrayBuffer, Boolean, Date, Number, Object, Promise, String, Symbol, TypeError, __tbApply,
-  __tbArray, __tbAsciiLower, __tbBytesCopy, __tbDefineProperty, __tbFreeze, __tbObjectCreate,
+  __tbArray, __tbAsciiLower, __tbBytesConcat, __tbBytesCopy, __tbDefineProperty, __tbFreeze, __tbObjectCreate,
   __tbPrivateMap, __tbStringCtor, __tbToDOMString, __tbUint8Array,
 } from '../primordials.js';
 import {
   __tbBase64Encode, __tbClampRound, __tbDecodeBytes, __tbEncoding, __tbIsArrayBuffer,
-  __tbNativeEndings, __tbToLatin1, __tbUtf8Encode,
+  __tbIsomorphicDecode, __tbNativeEndings, __tbUtf8Encode,
 } from './encoding.js';
 import {
   __tbBlobData, __tbFileData, __tbFileListData, __tbProgressData, __tbReaderData,
@@ -86,21 +86,10 @@ const __tbBlobType = value => {
   }
   return value.toLowerCase();
 };
-const __tbBlobBytes = (converted, endings) => {
-  const chunks = __tbArray.map(converted, part => typeof part === 'string'
+const __tbBlobBytes = (converted, endings) => __tbBytesConcat(
+  __tbArray.map(converted, part => typeof part === 'string'
     ? __tbUtf8Encode(endings === 'native' ? __tbNativeEndings(part) : part)
-    : part);
-  let length = 0;
-  for (let index = 0; index < chunks.length; index++) length += chunks[index].length;
-  const bytes = host.slots.bytes(length);
-  let offset = 0;
-  for (let index = 0; index < chunks.length; index++) {
-    const chunk = chunks[index];
-    for (let byte = 0; byte < chunk.length; byte++) bytes[offset + byte] = chunk[byte];
-    offset += chunk.length;
-  }
-  return bytes;
-};
+    : part));
 globalThis.Blob = class Blob {
   constructor(blobParts, options) {
     const converted = __tbConvertBlobParts(blobParts);
@@ -342,7 +331,7 @@ const __tbFileReaderRead = (reader, blob, kind, argument) => {
           } else if (kind === 'arraybuffer') {
             result = __tbBytesCopy(source.bytes).buffer;
           } else {
-            result = __tbToLatin1(source.bytes);
+            result = __tbIsomorphicDecode(source.bytes);
           }
         } catch (exception) {
           error = exception;

@@ -28,6 +28,7 @@ mod sandbox;
 mod service_worker;
 mod site;
 mod storage;
+mod tab_subscribers;
 mod unload;
 mod websocket;
 mod window;
