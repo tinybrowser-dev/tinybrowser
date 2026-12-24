@@ -101,6 +101,8 @@ pub(crate) struct DocumentHistory {
     frame: Option<FrameId>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#history-object-serialized-state
     pub(crate) state: Option<String>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-restoration-mode — of the current entry.
+    pub(crate) restoration: crate::protocol::ScrollRestoration,
 }
 
 impl DocumentHistory {
@@ -113,6 +115,7 @@ impl DocumentHistory {
             shared,
             frame,
             state: None,
+            restoration: crate::protocol::ScrollRestoration::Auto,
         }
     }
 

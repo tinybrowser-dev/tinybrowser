@@ -36,18 +36,28 @@ import { __tbDecode, __tbEncode } from './messaging.js';
   globalThis.history = {
     get length() { return host.__tbHistoryLength(); },
     get state() { return currentState; },
-    scrollRestoration: 'auto',
+    get scrollRestoration() {
+      requireFullyActive();
+      return host.__tbHistoryScrollRestoration();
+    },
+    set scrollRestoration(value) {
+      requireFullyActive();
+      host.__tbHistorySetScrollRestoration(String(value));
+    },
     pushState(data, unused, url) { update(data, url, false); },
     replaceState(data, unused, url) { update(data, url, true); },
     go(delta = 0) { host.__tbHistoryTraverse(Number(delta) | 0); },
     back() { this.go(-1); },
     forward() { this.go(1); },
   };
-  function update(data, url, replace) {
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps
+  function requireFullyActive() {
     if (!host.__tbFullyActive()) {
       throw new DOMException('May not use a History object associated with a Document that is not fully active', 'SecurityError');
     }
+  }
+  function update(data, url, replace) {
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps
+    requireFullyActive();
     const serialized = __tbEncode(data, undefined, null).payload;
     let next = String(globalThis.location.href);
     if (url !== undefined && url !== null && String(url) !== '') {

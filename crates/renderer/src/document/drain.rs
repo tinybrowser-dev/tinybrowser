@@ -604,6 +604,7 @@ impl Document {
                 url,
                 handling,
             } => self.apply_fragment_navigation(&old_url, &url, handling),
+            RealmRequest::Record(event) => self.record_event(RendererEvent::Browser(*event)),
             RealmRequest::HistoryTraverse { delta } => {
                 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
                 self.frame_traversals.push(delta);

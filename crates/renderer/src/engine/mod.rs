@@ -1327,7 +1327,7 @@ impl Engine {
             let Some(document) = self.frames.get_mut(&frame) else {
                 return;
             };
-            let _ = document.traverse_history(url, history.state.as_deref());
+            let _ = document.traverse_history(url, history);
             return;
         }
         // https://fetch.spec.whatwg.org/#concept-request-reload-navigation-flag
@@ -1355,11 +1355,12 @@ impl Engine {
                     FrameNavigation::get(NavigationTarget::Frame(frame), url.into());
                 navigation.cache = cache;
                 navigation.kind = kind;
+                navigation.persisted.clone_from(&history.persisted);
                 self.navigate_frame(frame, embedder.unwrap_or(frame), &navigation);
                 return;
             }
             if let Some(document) = self.frames.get_mut(&frame) {
-                let _ = document.traverse_history(url, history.state.as_deref());
+                let _ = document.traverse_history(url, history);
             }
             return;
         };
@@ -1372,6 +1373,7 @@ impl Engine {
                 .and_then(|navigation| navigation.srcdoc.as_deref());
             document.restore_local_document(&state, srcdoc);
             document.set_history_state(history.state.clone());
+            document.restore_persisted(&history.persisted);
             if let (Some(embedder), Some(container)) = (embedder, container) {
                 self.mark_frame_load_pending(container, embedder);
             }
@@ -1385,9 +1387,17 @@ impl Engine {
             }
             navigation.cache = cache;
             navigation.kind = kind;
+            navigation.persisted.clone_from(&history.persisted);
             self.navigate_frame(frame, embedder.unwrap_or(frame), &navigation);
         } else if let Some(document) = self.frames.get_mut(&frame) {
             document.set_history_state(history.state.clone());
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-persisted-state — a document loaded without a response takes the state from the navigation.
+    fn restore_local_entry(&mut self, frame: FrameId, navigation: &FrameNavigation) {
+        if let Some(document) = self.frames.get_mut(&frame) {
+            document.restore_persisted(&navigation.persisted);
         }
     }
 
@@ -2270,7 +2280,7 @@ impl Engine {
     ) -> Result<(), TabError> {
         self.adopt_joint_history(&history.joint);
         self.frame_mut(FrameId::MAIN)?
-            .traverse_history(url, history.state.as_deref())
+            .traverse_history(url, history)
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
@@ -2873,6 +2883,7 @@ impl Engine {
             self.runtime.shared.lock().history.cancel_commit(child);
             self.install_sandbox(child, navigation);
             self.load_frame_srcdoc(child, initiator, markup, required_csp.as_deref());
+            self.restore_local_entry(child, navigation);
             if let (Some(embedder), Some(container)) = (embedder, container) {
                 self.mark_frame_load_pending(container, embedder);
             }
@@ -2914,6 +2925,9 @@ impl Engine {
         self.runtime.shared.lock().history.cancel_commit(child);
         if !self.load_frame_url(child, &url, initiator, navigation, required_csp) {
             return NavOutcome::KeptDocument;
+        }
+        if matches!(url.scheme(), "about" | "data" | "blob") {
+            self.restore_local_entry(child, navigation);
         }
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps — a local document can finish parsing here, and its load is the load of this navigation.
         if let Some(document) = self.frames.get_mut(&child) {
@@ -3689,6 +3703,12 @@ impl Engine {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a newer navigation replaces one still waiting on its unload check.
         self.pending_unloads
             .retain(|pending| pending.frame != frame);
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload — the entry stays, so its new document restores what the old one showed.
+        if navigation.kind == NavigationKind::Reload
+            && let Some(document) = self.frames.get(&frame)
+        {
+            navigation.persisted = document.persisted_state();
+        }
         Some(ChosenNavigation {
             initiator,
             frame,
@@ -3707,7 +3727,16 @@ impl Engine {
             navigation,
             replace,
         } = chosen;
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state
+        let leaving = self
+            .frames
+            .get(frame)
+            .and_then(|document| document.world().borrow().leaving_scroll_position());
         if self.navigate_frame(*frame, *initiator, navigation) == NavOutcome::Loaded {
+            if let Some(scroll) = leaving {
+                self.pending_events
+                    .push((*frame, BrowserEvent::ScrollPositionChanged { scroll }));
+            }
             self.record_navigation(*frame, *initiator, navigation, *replace);
             self.leave_initial_blank(*frame, *initiator, navigation);
         }
@@ -5094,6 +5123,7 @@ mod messaging_tests {
         let blank = crate::protocol::HistorySnapshot {
             joint: joint(1),
             state: None,
+            persisted: crate::protocol::PersistedState::default(),
         };
         engine
             .traverse_frame_history(child, child_entries[2], "about:blank", &blank, false, None)

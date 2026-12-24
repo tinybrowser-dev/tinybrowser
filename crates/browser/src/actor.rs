@@ -3438,7 +3438,7 @@ impl Tab {
             .set_subresources_bypass_cache(request.cache == net::RequestCache::Reload);
         match result {
             Ok(outcome) => {
-                self.handle_navigation_ok(request.id, outcome).await;
+                Box::pin(self.handle_navigation_ok(request.id, outcome)).await;
             }
             Err(failure) => {
                 self.handle_navigation_err(request.url.as_url(), &failure)
@@ -3755,6 +3755,8 @@ impl Tab {
                 self.handle_frame_added(frame, url, *entry).await;
             }
             BrowserEvent::FrameRemoved { history } => self.on_frame_removed(frame, *history).await,
+            BrowserEvent::ScrollPositionChanged { .. }
+            | BrowserEvent::ScrollRestorationChanged { .. } => self.history.persist(frame, event),
             BrowserEvent::HistoryRevision { revision } => {
                 self.history.acknowledge(*revision);
                 self.sync_histories().await;

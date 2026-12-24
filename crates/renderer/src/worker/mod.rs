@@ -2007,6 +2007,7 @@ impl Worker {
             RealmRequest::Script { .. }
             | RealmRequest::DynamicImport(_)
             | RealmRequest::HistoryPush { .. }
+            | RealmRequest::Record(_)
             | RealmRequest::HistoryTraverse { .. }
             | RealmRequest::FragmentNavigation { .. }
             | RealmRequest::CookieChanges
