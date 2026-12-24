@@ -785,3 +785,60 @@ fn typed_and_inserted_text_stops_at_maxlength() {
         json!("xy")
     );
 }
+
+const SHADOW_KEYS: &[u8] = b"<!doctype html>\
+    <input id=first><div id=host></div><div id=delegating></div><div id=skipped tabindex=-1></div><input id=last>\
+    <script>\
+    const host = document.getElementById('host');\
+    host.innerHTML = '<input id=slotted slot=in><input id=unslotted slot=none>';\
+    const root = host.attachShadow({mode: 'open'});\
+    root.innerHTML = '<input id=a><slot name=in tabindex=0></slot><div id=nested></div><input id=b><input id=early tabindex=1>';\
+    root.getElementById('nested').attachShadow({mode: 'closed'}).innerHTML = '<input id=inner>';\
+    document.getElementById('delegating').attachShadow({mode: 'open', delegatesFocus: true}).innerHTML = '<input id=delegate>';\
+    document.getElementById('skipped').attachShadow({mode: 'open'}).innerHTML = '<input id=negative>';\
+    globalThis.log = [];\
+    for (const type of ['keydown', 'keypress', 'beforeinput', 'input', 'keyup'])\
+      document.addEventListener(type, event => log.push(`${type}:${event.target.id}:${event.composed}`));\
+    const deepest = () => {\
+      let element = document.activeElement;\
+      while (element.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;\
+      return element.id || element.localName;\
+    };\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-order
+// https://w3c.github.io/uievents/#events-keyboard-event-order
+#[test]
+fn keys_cross_shadow_boundaries_and_tab_walks_the_flat_tree() {
+    let mut page = Page::open("tinybrowser-shadow-keys", SHADOW_KEYS);
+    let tab = |page: &mut Page, modifiers: u32| {
+        for kind in ["keyDown", "keyUp"] {
+            page.input(
+                "Input.dispatchKeyEvent",
+                &json!({"type": kind, "key": "Tab", "modifiers": modifiers}),
+            );
+        }
+        page.evaluate("deepest()")
+    };
+    let order = [
+        "first", "early", "a", "slotted", "nested", "b", "delegate", "last",
+    ];
+    for expected in order {
+        assert_eq!(tab(&mut page, 0), json!(expected));
+    }
+    for expected in order.iter().rev().skip(1) {
+        assert_eq!(tab(&mut page, 8), json!(expected));
+    }
+    page.evaluate("skipped.shadowRoot.getElementById('negative').focus(); 0");
+    assert_eq!(tab(&mut page, 0), json!("last"));
+    page.evaluate("host.shadowRoot.getElementById('a').focus(); log.length = 0; 0");
+    for kind in ["keyDown", "keyUp"] {
+        page.input("Input.dispatchKeyEvent", &json!({"type": kind, "key": "x"}));
+    }
+    assert_eq!(
+        page.evaluate("log.join(' ')"),
+        json!(
+            "keydown:host:true keypress:host:true beforeinput:host:true input:host:true keyup:host:true"
+        )
+    );
+}

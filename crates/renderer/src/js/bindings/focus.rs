@@ -121,7 +121,7 @@ pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> 
         return false;
     }
     // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-    if !is_rendered(base, node) {
+    if !is_rendered(base, node) || !has_box(base, node) {
         return false;
     }
     // https://html.spec.whatwg.org/multipage/interaction.html#attr-tabindex
@@ -150,6 +150,13 @@ pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> 
             .is_some_and(|parent| is_first_summary_child(base, parent, node)),
         _ => false,
     }
+}
+
+// https://html.spec.whatwg.org/multipage/rendering.html#being-rendered — as in Chromium, an element with no box of its own takes no focus
+fn has_box(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
+    !base
+        .resolved_style_value(node, "display")
+        .eq_ignore_ascii_case("contents")
 }
 
 // https://drafts.csswg.org/css-display-3/#valdef-display-none
@@ -1511,9 +1518,7 @@ fn webdriver_set_active_element<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Resu
 
 // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute
 fn sequential_tabindex(base: &blitz_dom::BaseDocument, node: BlitzId) -> Option<i64> {
-    // https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-order — a delegating host with a tabindex stands for its shadow tree
-    let scope = attr(base, node, "tabindex").is_some() && focus_delegate(base, node).is_some();
-    if !is_focusable_in(base, node) && !scope {
+    if !is_focusable_in(base, node) {
         return None;
     }
     let Some(raw) = attr(base, node, "tabindex") else {
@@ -1523,170 +1528,197 @@ fn sequential_tabindex(base: &blitz_dom::BaseDocument, node: BlitzId) -> Option<
     (value >= 0).then_some(value)
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
-fn tab_stop_of(base: &blitz_dom::BaseDocument, active: NodeId, stops: &[NodeId]) -> NodeId {
-    let mut stop = active.node;
-    while !stops.iter().any(|node| node.node == stop) {
-        let Some(host) = shadow_root_host(base, tree_root(base, stop)) else {
-            return active;
-        };
-        stop = host;
-    }
-    NodeId {
-        document: active.document,
-        node: stop,
-    }
+// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-order
+struct Position {
+    node: NodeId,
+    tabbable: bool,
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-order — a child navigable's order stands where its container does
-fn sequential_order(world: &World, representative_of: &mut HashMap<NodeId, NodeId>) -> Vec<NodeId> {
+struct NavigationOrder<'a> {
+    world: &'a World,
+    base: &'a blitz_dom::BaseDocument,
+    document: u32,
+    tree_positions: HashMap<BlitzId, usize>,
+    representative_of: &'a mut HashMap<NodeId, NodeId>,
+}
+
+fn sequential_order(
+    world: &World,
+    representative_of: &mut HashMap<NodeId, NodeId>,
+) -> Vec<Position> {
     let Some(parsed) = world.main_document() else {
         return Vec::new();
     };
     let base = &parsed.document.base;
-    let document = parsed.id;
-    let mut order = Vec::new();
+    let mut tree_positions = HashMap::new();
     let mut stack = vec![base.root_node().id];
     while let Some(id) = stack.pop() {
-        order.push(NodeId { document, node: id });
+        tree_positions.insert(id, tree_positions.len());
         if let Some(node) = base.get_node(id) {
             stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.element_data().and_then(|element| element.shadow_root));
         }
     }
-    let mut positions = std::collections::HashMap::new();
-    for (index, node) in order.iter().enumerate() {
-        positions.insert(*node, index);
-    }
-    let mut tab_stops = Vec::new();
-    for (order_index, node) in order.into_iter().enumerate() {
-        let child = world.frame_for_container(node);
-        let tabindex = match child {
-            Some(_) => container_tabindex(base, node.node),
-            None => sequential_tabindex(base, node.node),
-        };
-        let Some(tabindex) = tabindex else {
-            continue;
-        };
-        if crate::dom::input::input_type(base, node.node) == Some(InputType::Radio) {
-            let name = attr(base, node.node, "name").unwrap_or_default();
-            let mut group = crate::dom::forms::radio_group_members(base, document, name, node.node);
-            group.push(node);
-            group.sort_by_key(|member| positions.get(member).copied().unwrap_or(usize::MAX));
-            let checked = group
-                .iter()
-                .find(|member| checkedness(base, member.node))
-                .copied();
-            let representative = checked
-                .filter(|member| sequential_tabindex(base, member.node).is_some())
-                .or_else(|| {
-                    group
-                        .iter()
-                        .copied()
-                        .find(|member| sequential_tabindex(base, member.node).is_some())
-                });
-            if let Some(representative) = representative {
-                for member in &group {
-                    representative_of.insert(*member, representative);
-                }
-                // https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation
-                if representative == node {
-                    tab_stops.push((tabindex, order_index, node));
-                }
-            }
-            continue;
-        }
-        tab_stops.push((tabindex, order_index, node));
-    }
-    tab_stops.sort_by_key(|(tabindex, order_index, _)| {
-        // https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
-        let positive = *tabindex > 0;
-        (
-            i32::from(!positive),
-            if positive { *tabindex } else { 0 },
-            *order_index,
-        )
-    });
-    let mut order = Vec::new();
-    for (_, _, node) in tab_stops {
-        match world.frame_for_container(node) {
-            Some(child) => {
-                if let Some(child) = world.frame_world(child) {
-                    order.extend(sequential_order(&child.borrow(), representative_of));
-                }
-            }
-            None => order.push(node),
-        }
-    }
-    order
+    let mut order = NavigationOrder {
+        world,
+        base,
+        document: parsed.id,
+        tree_positions,
+        representative_of,
+    };
+    order.scope(&[base.root_node().id])
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute
-fn container_tabindex(base: &blitz_dom::BaseDocument, node: BlitzId) -> Option<i64> {
-    let tabindex = attr(base, node, "tabindex")
-        .and_then(crate::dom::parse::parse_integer)
-        .map_or(0, i64::from);
-    (is_rendered(base, node) && tabindex >= 0).then_some(tabindex)
+impl NavigationOrder<'_> {
+    // https://html.spec.whatwg.org/multipage/interaction.html#tabindex-ordered-focus-navigation-scope — a shadow tree, a slot and a child navigable each order their own contents, and stand where their owner does
+    fn scope(&mut self, roots: &[BlitzId]) -> Vec<Position> {
+        let base = self.base;
+        let mut entries: Vec<((bool, i64), Vec<Position>)> = Vec::new();
+        let mut stack: Vec<BlitzId> = roots.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let Some(tree) = base.get_node(id) else {
+                continue;
+            };
+            let Some(element) = tree.element_data() else {
+                stack.extend(tree.children.iter().rev().copied());
+                continue;
+            };
+            let node = NodeId {
+                document: self.document,
+                node: id,
+            };
+            let child = self.world.frame_for_container(node);
+            let slot = element.name.ns == html_namespace()
+                && element.name.local.as_str() == "slot"
+                && shadow_root_host(base, tree_root(base, id)).is_some();
+            let tabindex = attr(base, id, "tabindex")
+                .and_then(crate::dom::parse::parse_integer)
+                .map(i64::from);
+            let tabbable = sequential_tabindex(base, id).is_some() && self.represents_group(node);
+            let position = Position { node, tabbable };
+            if element.shadow_root.is_none() && child.is_none() && !slot {
+                let key = tab_order_key(tabindex.filter(|_| tabbable).unwrap_or(0));
+                entries.push((key, vec![position]));
+                stack.extend(tree.children.iter().rev().copied());
+                continue;
+            }
+            let mut contents = vec![position];
+            if let Some(child) = child {
+                if let Some(world) = self.world.frame_world(child) {
+                    contents.extend(sequential_order(&world.borrow(), self.representative_of));
+                }
+            } else if let Some(shadow) = element.shadow_root {
+                contents.extend(self.scope(&[shadow]));
+            } else {
+                let assigned = tree.assigned_slottables();
+                let roots = if assigned.is_empty() {
+                    tree.children.iter().copied().collect()
+                } else {
+                    assigned
+                };
+                contents.extend(self.scope(&roots));
+            }
+            // https://html.spec.whatwg.org/multipage/interaction.html#attr-tabindex — a negative scope is skipped, but navigation still continues from a focused element inside it
+            let tabindex = tabindex.unwrap_or(0);
+            if tabindex < 0 {
+                for position in &mut contents {
+                    position.tabbable = false;
+                }
+            }
+            entries.push((tab_order_key(tabindex.max(0)), contents));
+        }
+        entries.sort_by_key(|(key, _)| *key);
+        entries
+            .into_iter()
+            .flat_map(|(_, positions)| positions)
+            .collect()
+    }
+
+    // https://html.spec.whatwg.org/multipage/input.html#radio-button-group — the group has one stop, the checked button or its first focusable one
+    fn represents_group(&mut self, node: NodeId) -> bool {
+        let base = self.base;
+        if crate::dom::input::input_type(base, node.node) != Some(InputType::Radio) {
+            return true;
+        }
+        let name = attr(base, node.node, "name").unwrap_or_default();
+        let mut group =
+            crate::dom::forms::radio_group_members(base, self.document, name, node.node);
+        group.push(node);
+        group.sort_by_key(|member| self.tree_positions.get(&member.node).copied());
+        let focusable = |member: &NodeId| sequential_tabindex(base, member.node).is_some();
+        let representative = group
+            .iter()
+            .find(|member| checkedness(base, member.node))
+            .copied()
+            .filter(focusable)
+            .or_else(|| group.iter().copied().find(focusable));
+        let Some(representative) = representative else {
+            return false;
+        };
+        for member in group {
+            self.representative_of.insert(member, representative);
+        }
+        representative == node
+    }
+}
+
+fn tab_order_key(tabindex: i64) -> (bool, i64) {
+    (tabindex <= 0, tabindex.max(0))
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation
 fn focus_next(ctx: Ctx<'_>, backward: bool) -> Result<()> {
     let world_rc = super::world(&ctx)?;
     let mut representative_of = HashMap::new();
-    let (focusables, current, frame_start) = {
+    let (positions, current) = {
         let world = world_rc.borrow();
         let Some(main) = world.frame_world(FrameId::MAIN) else {
             return Ok(());
         };
-        let focusables = sequential_order(&main.borrow(), &mut representative_of);
-        let Some(focused) = world.frame_world(world.focused_frame_from(FrameId::MAIN)) else {
-            return Ok(());
-        };
-        let focused = focused.borrow();
-        let current = focused.focused_area().and_then(|active| {
-            let parsed = focused.document(active)?;
-            Some(tab_stop_of(&parsed.document.base, active, &focusables))
-        });
-        // https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
-        let frame_start = (focused.frame() != Some(FrameId::MAIN) && current.is_none())
-            .then(|| {
-                focusables
-                    .iter()
-                    .position(|node| Some(node.document) == focused.main_document_id())
-            })
-            .flatten();
-        (focusables, current, frame_start)
+        let positions = sequential_order(&main.borrow(), &mut representative_of);
+        let frame = world.focused_frame_from(FrameId::MAIN);
+        // https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point — a frame with nothing focused starts where its container stands
+        let current = world
+            .frame_world(frame)
+            .and_then(|focused| focused.borrow().focused_area())
+            .or_else(|| world.frame_container(frame));
+        (positions, current)
     };
-    if focusables.is_empty() {
-        return Ok(());
-    }
-    if let Some(start) = frame_start {
-        let start = if backward {
-            (start + focusables.len() - 1) % focusables.len()
-        } else {
-            start
-        };
-        return focus_node(&ctx, focusables[start]);
-    }
-    let index = current.and_then(|active| focusables.iter().position(|node| *node == active));
-    if index.is_none()
-        && !backward
-        && let Some(representative) = current.and_then(|active| representative_of.get(&active))
-        && focusables.contains(representative)
+    let tabbable = |position: &&Position| position.tabbable;
+    let at = current.and_then(|current| {
+        positions
+            .iter()
+            .position(|position| position.node == current)
+    });
+    if !backward
+        && let Some(representative) = current.and_then(|node| representative_of.get(&node))
+        && Some(*representative) != current
     {
         return focus_node(&ctx, *representative);
     }
-    let next = if backward {
-        index.map_or(focusables.len() - 1, |at| {
-            if at == 0 {
-                focusables.len() - 1
-            } else {
-                at - 1
-            }
-        })
-    } else {
-        index.map_or(0, |at| (at + 1) % focusables.len())
+    let next = match at {
+        Some(at) if backward => {
+            let (before, after) = positions.split_at(at);
+            before
+                .iter()
+                .rev()
+                .find(tabbable)
+                .or_else(|| after.iter().rev().find(tabbable))
+        }
+        Some(at) => {
+            let (before, after) = positions.split_at(at + 1);
+            after
+                .iter()
+                .find(tabbable)
+                .or_else(|| before.iter().find(tabbable))
+        }
+        None if backward => positions.iter().rev().find(tabbable),
+        None => positions.iter().find(tabbable),
     };
-    focus_node(&ctx, focusables[next])
+    match next {
+        Some(next) => focus_node(&ctx, next.node),
+        None => Ok(()),
+    }
 }
 
 // https://drafts.csswg.org/selectors/#the-active-pseudo

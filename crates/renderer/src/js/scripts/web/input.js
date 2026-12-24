@@ -1042,6 +1042,7 @@ import {
       return new __tbKeyboardEventConstructor(type, Object.assign({
         bubbles: true,
         cancelable: true,
+        composed: true,
         key: resolvedKey,
         code: info.code,
         location: info.location,
@@ -1276,7 +1277,7 @@ import {
     if (sameSelection) {
       fire(element, new __tbEventConstructor('cancel', { bubbles: true }));
     } else {
-      fire(element, new __tbEventConstructor('input', { bubbles: true }));
+      fire(element, new __tbEventConstructor('input', { bubbles: true, composed: true }));
       fire(element, new __tbEventConstructor('change', { bubbles: true }));
     }
     return 'ok';
