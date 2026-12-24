@@ -26,7 +26,7 @@ pub(crate) fn fixup_focus_after_removal(ctx: &Ctx<'_>, removed: NodeId) -> Resul
     while let Some(current) = cursor {
         if current == removed {
             world.borrow_mut().set_active_element(document, None);
-            return Ok(());
+            return focus_lost(ctx, active);
         }
         cursor = world.borrow().node_parent(current);
     }
@@ -266,6 +266,7 @@ pub(crate) fn focus_node(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     // https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps
     world.borrow_mut().set_active_element(document, None);
     if let Some(previous) = previous {
+        focus_lost(ctx, previous)?;
         events::fire_trusted_focus(
             ctx,
             EventTargetKey::Node(previous),
@@ -308,9 +309,16 @@ pub(crate) fn blur_node(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
         return Ok(());
     }
     world.borrow_mut().set_active_element(document, None);
+    focus_lost(ctx, node)?;
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "blur", false, None)?;
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "focusout", true, None)?;
     Ok(())
+}
+
+fn focus_lost(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
+    let host = crate::js::bridge::object(ctx)?;
+    let lost: Function = host.get("__tbFocusLost")?;
+    lost.call((This(host), wrap_node(ctx, node)?))
 }
 
 enum MouseFocus {

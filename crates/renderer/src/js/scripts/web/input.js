@@ -390,6 +390,12 @@ import {
   const syntheticClick = (node, modifiers) => fire(node, new __tbPointerEventConstructor('click',
     Object.assign(mouseInit(0, 0, 0, { modifiers }), { pointerId: -1, pointerType: '' })));
   let spaceNode = null;
+  // https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps — Chromium drops a pending Space press with the focus
+  host.__tbFocusLost = node => {
+    if (spaceNode !== node) return;
+    spaceNode = null;
+    clearActive();
+  };
   const textControl = (doc = document) => {
     const element = activeDocument(doc).activeElement;
     if (!element) return null;
@@ -403,7 +409,7 @@ import {
     ? element.type === 'submit'
     : element.tagName === 'INPUT' && (element.type === 'submit' || element.type === 'image');
   const defaultButton = form => {
-    const controls = form.ownerDocument.querySelectorAll('button, input');
+    const controls = form.getRootNode().querySelectorAll('button, input');
     for (const element of controls) {
       if (element.form === form && isSubmitButton(element)) return element;
     }
@@ -801,11 +807,16 @@ import {
       const pressTarget = keyTarget();
       if (!fire(pressTarget, keyEvent('keypress'))) return;
       if (mods.ctrlKey || mods.altKey || mods.metaKey) return;
-      if (text === '\n') {
+      const pressed = keyActivation(pressTarget);
+      // https://html.spec.whatwg.org/multipage/interaction.html#activation — a button or checkbox is pressed even where it is editable
+      if (pressed === 'button' || pressed === 'toggle') {
+        if (text !== '\n') return;
+        if (pressed === 'button') syntheticClick(pressTarget, item.modifiers);
+        else implicitSubmission(doc);
+      } else if (text === '\n') {
         const element = textControl(doc);
         if (element && element.tagName === 'TEXTAREA') insertText('\n', doc);
         else if (!element && contentEditableHost(doc)) insertText('\n', doc);
-        else if (keyActivation(pressTarget) === 'button') syntheticClick(pressTarget, item.modifiers);
         else implicitSubmission(doc);
       } else {
         insertText(text, doc);

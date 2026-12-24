@@ -385,6 +385,68 @@ fn mousedown_focuses_the_nearest_focusable_area() {
     assert_eq!(page.evaluate("name()"), json!("frame"));
 }
 
+const EDITABLE: &[u8] = b"<!doctype html>\
+    <div contenteditable=true id=editor><button type=button id=button>x</button>\
+    <input type=checkbox id=box><details><summary id=summary>s</summary></details></div>\
+    <button type=button id=held>x</button><button type=button id=other>x</button>\
+    <div id=host></div>\
+    <script>\
+    globalThis.log = [];\
+    addEventListener('click', event => log.push(`click:${event.composedPath()[0].id}`));\
+    addEventListener('input', () => log.push('input'));\
+    const root = host.attachShadow({mode: 'open'});\
+    root.innerHTML = '<form id=form><input id=text></form><button form=form id=outside>go</button>';\
+    root.getElementById('form').addEventListener('submit', event => {\
+      event.preventDefault();\
+      log.push(`submit:${event.submitter.id}`);\
+    });\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#default-button
+// https://html.spec.whatwg.org/multipage/interaction.html#activation
+#[test]
+fn keys_activate_in_editable_content_and_shadow_forms() {
+    let mut page = Page::open("tinybrowser-editable-keys", EDITABLE);
+    for (id, key, expected) in [
+        ("button", "Enter", "click:button"),
+        ("button", " ", "click:button"),
+        ("summary", "Enter", "click:summary"),
+        ("summary", " ", "click:summary"),
+        ("box", " ", "click:box input"),
+        ("box", "Enter", ""),
+    ] {
+        assert_eq!(page.press(id, key), json!(expected), "{key:?} on #{id}");
+    }
+    assert_eq!(page.evaluate("editor.textContent.trim()"), json!("xs"));
+
+    page.evaluate("root.getElementById('text').focus(); log.length = 0");
+    for kind in ["keyDown", "keyUp"] {
+        page.input(
+            "Input.dispatchKeyEvent",
+            &json!({"type": kind, "key": "Enter"}),
+        );
+    }
+    assert_eq!(
+        page.evaluate("log.join(' ')"),
+        json!("click:outside submit:outside")
+    );
+
+    page.evaluate("held.focus(); log.length = 0");
+    page.input(
+        "Input.dispatchKeyEvent",
+        &json!({"type": "keyDown", "key": " "}),
+    );
+    assert_eq!(page.evaluate("held.matches(':active')"), json!(true));
+    page.evaluate("other.focus()");
+    assert_eq!(page.evaluate("held.matches(':active')"), json!(false));
+    page.evaluate("held.focus()");
+    page.input(
+        "Input.dispatchKeyEvent",
+        &json!({"type": "keyUp", "key": " "}),
+    );
+    assert_eq!(page.evaluate("log.join(' ')"), json!(""));
+}
+
 const CANCEL: &str = "<!doctype html><style>\
     button { display: block; margin: 0; height: 30px; width: 100px }\
     </style>\
