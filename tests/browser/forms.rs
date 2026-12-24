@@ -304,3 +304,31 @@ fn text_fields_are_sized_by_character_width_and_control_font() {
     let thirty = page.evaluate("document.getElementById('thirty').offsetWidth");
     assert_eq!(resized, thirty, "a new size relays out");
 }
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
+#[test]
+fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
+    let mut page = Page::open("tinybrowser-early-value", EARLY_VALUES);
+    let shot = page.screenshot();
+    for (top, what) in [(0, "an input"), (100, "a textarea"), (200, "a kept value")] {
+        let text = shot.region(0, top, 200, 40);
+        assert!(text.contains(&[0, 0, 255, 255]), "{what} shows its value");
+        assert!(!text.contains(&[255, 0, 0, 255]), "{what} hides its placeholder");
+    }
+}
+
+const EARLY_VALUES: &[u8] = b"<!doctype html><style>\
+    body { margin: 0 }\
+    input, textarea { position: absolute; left: 0; width: 200px; height: 40px; border: 0;\
+        padding: 0; font: 30px/40px sans-serif; color: rgb(0, 0, 255); background: #fff }\
+    ::placeholder { color: rgb(255, 0, 0) }\
+    </style><body><script>\
+    for (const [tag, top] of [['input', 0], ['textarea', 100], ['input', 200]]) {\
+      const field = document.createElement(tag);\
+      field.style.top = top + 'px';\
+      field.placeholder = 'HHHH';\
+      field.value = 'HHHH';\
+      document.body.append(field);\
+      if (top === 200) { field.setAttribute('value', 'x'); field.removeAttribute('value'); }\
+    }\
+    </script>";
