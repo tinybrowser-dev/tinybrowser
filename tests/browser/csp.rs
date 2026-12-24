@@ -216,3 +216,68 @@ addEventListener('securitypolicyviolation', event =>
         "{after}"
     );
 }
+
+// https://w3c.github.io/webappsec-csp/#script-src
+#[test]
+fn a_blob_script_is_checked_against_script_src() {
+    const PAGE: &str = r#"<!doctype html><body>
+<script>
+window.__violations = [];
+window.__events = [];
+window.__ran = [];
+addEventListener('securitypolicyviolation', event =>
+  __violations.push([event.effectiveDirective, event.blockedURI]));
+for (const type of ['text/javascript', 'module']) {
+  const script = document.createElement('script');
+  script.type = type;
+  script.src = URL.createObjectURL(new Blob([`__ran.push('${type}')`], { type: 'text/javascript' }));
+  script.onload = script.onerror = event => __events.push(`${type} ${event.type}`);
+  document.body.append(script);
+}
+const parsed = URL.createObjectURL(new Blob(["__ran.push('parser')"], { type: 'text/javascript' }));
+document.write(`<script src="${parsed}" onload="__events.push('parser load')"
+  onerror="__events.push('parser error')"><\/script>`);
+</script>
+"#;
+    let (listener, origin) = server();
+    let page_with =
+        |policy: &str| ok("text/html", PAGE.as_bytes()).header("Content-Security-Policy", policy);
+    let _server = TestServer::serve_on(
+        listener,
+        vec![
+            ("/self", page_with("script-src 'self' 'unsafe-inline'")),
+            (
+                "/blob",
+                page_with("script-src 'self' 'unsafe-inline' blob:"),
+            ),
+        ],
+    );
+    let state = "[__violations, __events.sort(), __ran.sort()]";
+    let blocked = json!(["script-src-elem", "blob"]);
+    for (path, expected) in [
+        (
+            "self",
+            json!([
+                [blocked, blocked, blocked],
+                ["module error", "parser error", "text/javascript error"],
+                []
+            ]),
+        ),
+        (
+            "blob",
+            json!([
+                [],
+                ["module load", "parser load", "text/javascript load"],
+                ["module", "parser", "text/javascript"]
+            ]),
+        ),
+    ] {
+        let (_fixture, mut client, session) = open_page(
+            &format!("tinybrowser-csp-blob-script-{path}"),
+            &format!("http://{origin}/{path}"),
+        );
+        poll_until(path, || {
+            (evaluate(&mut client, &session, state) == expected).then_some(())
+        });
+    }
+}

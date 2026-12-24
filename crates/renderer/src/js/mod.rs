@@ -289,7 +289,18 @@ pub(crate) enum Script {
 #[derive(Clone)]
 pub(crate) enum ScriptElementSource {
     Inline { source: String, line: u32 },
-    Src(String),
+    // https://url.spec.whatwg.org/#concept-url-blob-entry — parsing the URL takes the entry, so a later revocation does not reach it.
+    Src(String, Option<crate::protocol::BlobRecord>),
+}
+
+impl Script {
+    pub(crate) fn has_url(&self) -> bool {
+        match self {
+            Self::Classic(source) | Self::Module(source) | Self::ImportMap(source) => {
+                matches!(source, ScriptElementSource::Src(..))
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -4147,7 +4158,14 @@ pub(crate) fn script_at(world: &World, id: crate::dom::tree::NodeId) -> Option<S
         return None;
     }
     let source = match crate::dom::tree::attr(base, id.node, "src") {
-        Some(src) if !src.trim().is_empty() => ScriptElementSource::Src(src.to_owned()),
+        Some(src) if !src.trim().is_empty() => {
+            // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+            let blob = url::Url::parse(src)
+                .ok()
+                .filter(|url| url.scheme() == "blob")
+                .and_then(|url| world.object_url(url.as_str()));
+            ScriptElementSource::Src(src.to_owned(), blob)
+        }
         _ => ScriptElementSource::Inline {
             source: crate::dom::text::child_text_content(base, id.node),
             line: parsed.script_lines.get(&id.node).copied().unwrap_or(0),
@@ -4485,6 +4503,14 @@ fn resolve_imported_script(
             return Ok(None);
         }
         body
+    } else if parsed.scheme() == "blob" {
+        let record = import_world.borrow().object_url(parsed.as_str());
+        let Some(record) =
+            record.filter(|record| javascript_module_mime(Some(&record.content_type)))
+        else {
+            return Ok(None);
+        };
+        record.contents
     } else {
         if !matches!(
             parsed.scheme(),
