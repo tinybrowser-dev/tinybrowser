@@ -539,3 +539,136 @@ fn input_reaches_a_document_that_was_reopened_under_the_pointer() {
         json!("pointerover mousedown click")
     );
 }
+
+const SELECTION: &[u8] = b"<!doctype html><style>\
+    body { margin: 0; font: 20px/30px monospace }\
+    p, div, input, textarea { margin: 0; border: 0; padding: 0; width: 400px; height: 30px }\
+    textarea { display: block; height: 90px; font: inherit } input { display: block; font: inherit }\
+    .none { user-select: none }\
+    </style>\
+    <p id=first><span id=hello>hello</span> <b><span id=big>big</span></b> <span id=world>world</span></p>\
+    <p id=second><span id=next>next</span> <span class=none>skip</span> <span id=line>line</span></p>\
+    <p id=kept class=none>unselectable</p>\
+    <p><span id=refused>refused</span></p>\
+    <div contenteditable><span id=edit>editable</span> <span id=text>text</span></div>\
+    <input id=field value='alpha beta gamma'>\
+    <textarea id=area>one two\nthree four</textarea>\
+    <div id=blank></div>\
+    <script>\
+    globalThis.log = [];\
+    for (const type of ['selectstart', 'selectionchange']) document.addEventListener(type, () => log.push(type));\
+    refused.addEventListener('selectstart', event => event.preventDefault());\
+    globalThis.selected = () => String(getSelection());\
+    globalThis.picked = element => element.value.slice(element.selectionStart, element.selectionEnd);\
+    </script>";
+
+fn point(page: &mut Page, id: &str, fraction: f64) -> Value {
+    page.evaluate(&format!(
+        "(() => {{ const r = document.getElementById('{id}').getBoundingClientRect(); \
+         return [r.x + r.width * {fraction}, r.y + Math.min(r.height, 30) / 2]; }})()"
+    ))
+}
+
+fn drag(page: &mut Page, from: &Value, to: &Value) {
+    page.mouse_at("mousePressed", from, 1);
+    page.mouse_at("mouseMoved", to, 1);
+    page.mouse_at("mouseReleased", to, 1);
+}
+
+fn multi_click(page: &mut Page, at: &Value, count: u32) {
+    for click in 1..=count {
+        page.mouse_at("mousePressed", at, click);
+        page.mouse_at("mouseReleased", at, click);
+    }
+}
+
+// https://w3c.github.io/selection-api/#user-interactions
+#[test]
+fn the_mouse_selects_page_text() {
+    let mut page = Page::open("tinybrowser-mouse-selection", SELECTION);
+    let start = point(&mut page, "hello", 0.02);
+    let end = point(&mut page, "world", 0.98);
+    let next = point(&mut page, "next", 0.98);
+    drag(&mut page, &start, &end);
+    assert_eq!(page.evaluate("selected()"), json!("hello big world"));
+    assert_eq!(
+        page.evaluate("[log.includes('selectstart'), log.includes('selectionchange')]"),
+        json!([true, true])
+    );
+    drag(&mut page, &end, &start);
+    assert_eq!(
+        page.evaluate("[selected(), getSelection().direction]"),
+        json!(["hello big world", "backward"])
+    );
+    drag(&mut page, &start, &next);
+    assert_eq!(page.evaluate("selected()"), json!("hello big worldnext"));
+    let line = point(&mut page, "line", 0.98);
+    let second = point(&mut page, "next", 0.02);
+    drag(&mut page, &second, &line);
+    assert_eq!(page.evaluate("selected()"), json!("next  line"));
+
+    let big = point(&mut page, "big", 0.7);
+    multi_click(&mut page, &big, 2);
+    assert_eq!(page.evaluate("selected()"), json!("big"));
+    multi_click(&mut page, &big, 3);
+    assert_eq!(page.evaluate("selected()"), json!("hello big world"));
+    page.mouse_at("mousePressed", &big, 2);
+    page.mouse_at("mouseMoved", &end, 2);
+    page.mouse_at("mouseReleased", &end, 2);
+    assert_eq!(page.evaluate("selected()"), json!("big world"));
+
+    multi_click(&mut page, &start, 1);
+    assert_eq!(
+        page.evaluate("[selected(), getSelection().type]"),
+        json!(["", "Caret"])
+    );
+    page.input(
+        "Input.dispatchMouseEvent",
+        &json!({"type": "mousePressed", "x": end[0], "y": end[1], "button": "left", "clickCount": 1, "modifiers": 8}),
+    );
+    page.mouse_at("mouseReleased", &end, 1);
+    assert_eq!(page.evaluate("selected()"), json!("hello big world"));
+
+    page.click("#kept");
+    assert_eq!(page.evaluate("selected()"), json!("hello big world"));
+    page.click("#blank");
+    assert_eq!(page.evaluate("selected()"), json!(""));
+    let refused = point(&mut page, "refused", 0.5);
+    multi_click(&mut page, &refused, 2);
+    assert_eq!(page.evaluate("selected()"), json!(""));
+
+    let edit = point(&mut page, "edit", 0.5);
+    multi_click(&mut page, &edit, 2);
+    assert_eq!(page.evaluate("selected()"), json!("editable"));
+    let text = point(&mut page, "text", 0.98);
+    drag(&mut page, &edit, &text);
+    assert_eq!(
+        page.evaluate("selected().endsWith('able text')"),
+        json!(true)
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
+#[test]
+fn the_mouse_selects_text_in_fields() {
+    let mut page = Page::open("tinybrowser-field-selection", SELECTION);
+    let left = json!([1, page.center("field")[1]]);
+    let right = json!([399, left[1]]);
+    drag(&mut page, &left, &right);
+    assert_eq!(page.evaluate("picked(field)"), json!("alpha beta gamma"));
+    let beta = json!([page.evaluate("(() => { const c = document.createElement('canvas').getContext('2d'); c.font = '20px monospace'; return c.measureText('alpha be').width; })()"), left[1]]);
+    multi_click(&mut page, &beta, 1);
+    assert_eq!(
+        page.evaluate("[field.selectionStart, field.selectionEnd]"),
+        json!([8, 8])
+    );
+    multi_click(&mut page, &beta, 2);
+    assert_eq!(page.evaluate("picked(field)"), json!("beta"));
+    multi_click(&mut page, &beta, 3);
+    assert_eq!(page.evaluate("picked(field)"), json!("alpha beta gamma"));
+    let area = page.evaluate("[2, area.getBoundingClientRect().y + 45]");
+    multi_click(&mut page, &area, 3);
+    assert_eq!(page.evaluate("picked(area)"), json!("three four"));
+    multi_click(&mut page, &area, 2);
+    assert_eq!(page.evaluate("picked(area)"), json!("three"));
+}

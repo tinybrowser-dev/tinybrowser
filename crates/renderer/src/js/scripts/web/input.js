@@ -34,7 +34,7 @@ import {
       restingPointers.delete(type);
       pointerStates.set(id, {
         x: 0, y: 0, buttons: 0, pressed: [], target, path, pointerType: type, pointerId,
-        isPrimary, clicks: 0, lastDown: null, clickOrigin: null,
+        isPrimary, clicks: 0, lastDown: null, clickOrigin: null, selecting: null,
       });
     }
     return pointerStates.get(id);
@@ -193,6 +193,90 @@ import {
     state.lastDown = { button, time, x: state.x, y: state.y };
     return state.clicks;
   };
+  const isTextField = node => !!node && node.nodeType === 1
+    && (node.localName === 'textarea' || (node.localName === 'input' && EDITABLE_TYPES.has(node.type)));
+  const editingRoot = node => {
+    let element = node.nodeType === 1 ? node : node.parentElement;
+    if (!element || !element.isContentEditable) return null;
+    while (element.parentElement && element.parentElement.isContentEditable) element = element.parentElement;
+    return element;
+  };
+  // https://html.spec.whatwg.org/multipage/dnd.html#draggable-attribute — a drag of these moves them, so it selects nothing
+  const isDraggable = node => {
+    const element = node.nodeType === 1 ? node : node.parentElement;
+    return !!element && !!element.closest('[draggable=true], a[href]:not([draggable=false]), img:not([draggable=false])')
+      && !element.isContentEditable;
+  };
+  const selectionUnit = clicks => clicks === 1 ? 'caret' : clicks === 2 ? 'word' : 'block';
+  const selectField = (element, anchor, focus) => {
+    const backward = focus[0] < anchor[0];
+    const start = backward ? focus[0] : anchor[0];
+    const end = backward ? anchor[1] : focus[1];
+    if (supportsSelection(element)) element.setSelectionRange(start, end, backward ? 'backward' : 'forward');
+    else host.__tbSetCaret(element, backward ? start : end);
+  };
+  const selectstart = node => fire(node, new __tbEventConstructor('selectstart', {
+    bubbles: true, cancelable: true, composed: true,
+  }));
+  // https://w3c.github.io/selection-api/#user-interactions — Chromium: a click places the caret, a double click takes the word, a triple click the block, and shift extends
+  const startSelection = (state, node, clicks, shift) => {
+    state.selecting = null;
+    const doc = node.ownerDocument || document;
+    const selection = doc.getSelection();
+    const { x, y } = state;
+    if (isTextField(node)) {
+      if (node.disabled) return;
+      const count = clicks > 3 ? 3 : clicks;
+      const found = host.__tbFieldSelectionAt(node, x, y, count);
+      if (found === null || !selectstart(node)) return;
+      if (selection) selection.removeAllRanges();
+      let anchor = found;
+      if (shift && supportsSelection(node)) {
+        const kept = node.selectionDirection === 'backward' ? node.selectionEnd : node.selectionStart;
+        anchor = [kept, kept];
+      }
+      selectField(node, anchor, found);
+      state.selecting = { field: node, anchor, count };
+      return;
+    }
+    const unit = selectionUnit(clicks);
+    const found = host.__tbSelectionUnitAt(node, x, y, unit, null);
+    if (found === null || !selection || !selectstart(found[0])) return;
+    let anchor = found;
+    if (shift && selection.rangeCount > 0 && selection.anchorNode !== null) {
+      const { anchorNode, anchorOffset } = selection;
+      anchor = [anchorNode, anchorOffset, anchorNode, anchorOffset];
+      selection.setBaseAndExtent(anchorNode, anchorOffset, found[0], found[1]);
+    } else {
+      selection.setBaseAndExtent(found[0], found[1], found[2], found[3]);
+    }
+    if (!isDraggable(node)) state.selecting = { doc, anchor, unit, within: editingRoot(anchor[0]) };
+  };
+  const dragSelection = state => {
+    const dragged = state.selecting;
+    if (!dragged) return;
+    const { x, y } = state;
+    if (dragged.field) {
+      if (!isConnected(dragged.field)) return;
+      const found = host.__tbFieldSelectionAt(dragged.field, x, y, dragged.count);
+      if (found !== null) selectField(dragged.field, dragged.anchor, found);
+      return;
+    }
+    const [startNode, startOffset, endNode, endOffset] = dragged.anchor;
+    if (!isConnected(startNode) || !isConnected(endNode)) return;
+    const found = host.__tbSelectionUnitAt(at(x, y), x, y, dragged.unit, dragged.within);
+    const selection = dragged.doc.getSelection();
+    if (found === null || !selection) return;
+    const [focusStart, focusStartOffset, focusEnd, focusEndOffset] = found;
+    let backward;
+    if (focusStart === startNode) {
+      backward = focusStartOffset < startOffset;
+    } else {
+      backward = !!(startNode.compareDocumentPosition(focusStart) & Node.DOCUMENT_POSITION_PRECEDING);
+    }
+    if (backward) selection.setBaseAndExtent(endNode, endOffset, focusStart, focusStartOffset);
+    else selection.setBaseAndExtent(startNode, startOffset, focusEnd, focusEndOffset);
+  };
   const pointerItem = (state, item) => {
     if (item.type === 'pointerMove') {
       // https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin — the tick prelude resolves the origin into viewport coordinates
@@ -206,7 +290,8 @@ import {
       pointAt(state, next, moveExtra);
       fire(next, new __tbPointerEventConstructor('pointermove', pointerInit(state, x, y, moveExtra)));
       if (!preventMouseEvents.has(state.pointerType)) {
-        fire(next, new __tbMouseEventConstructor('mousemove', mouseInit(x, y, state.buttons, moveExtra)));
+        const accepted = fire(next, new __tbMouseEventConstructor('mousemove', mouseInit(x, y, state.buttons, moveExtra)));
+        if (accepted && state.buttons & 1) dragSelection(state);
       }
     } else if (item.type === 'pointerDown') {
       if (item.x !== undefined) state.x = item.x;
@@ -221,7 +306,10 @@ import {
       });
       const node = targetAt(state, state.x, state.y);
       pointAt(state, node, extra);
-      if (button === 0) state.clickOrigin = node;
+      if (button === 0) {
+        state.clickOrigin = node;
+        state.selecting = null;
+      }
       setActive(node);
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
       if (!fire(node, new __tbPointerEventConstructor('pointerdown', pointerInit(state, state.x, state.y, extra)))) {
@@ -232,12 +320,7 @@ import {
         // https://w3c.github.io/uievents/#event-type-mousedown
         if (accepted) {
           host.__tbMouseFocus(state.path.find(isConnected) ?? document.documentElement);
-        }
-        // https://w3c.github.io/selection-api/#selectstart-event — UA-defined: a triple click selects the target's contents
-        if (accepted && button === 0 && detail === 3 && node && node.nodeType === 1
-            && !textControl(node.ownerDocument || document)) {
-          const selection = (node.ownerDocument || document).getSelection();
-          if (selection) selection.selectAllChildren(node);
+          if (button === 0 && node && isConnected(node)) startSelection(state, node, detail, modifierInit(item.modifiers || 0).shiftKey);
         }
       }
       if (button === 2) {
@@ -254,6 +337,7 @@ import {
         button: button, detail: detail, modifiers: item.modifiers || 0,
       });
       state.buttons &= ~buttonBit(button);
+      if (button === 0) state.selecting = null;
       const pressed = state.pressed.indexOf(button);
       if (pressed !== -1) state.pressed.splice(pressed, 1);
       extra.pressure = item.pressure === undefined ? 0 : item.pressure;
@@ -285,6 +369,7 @@ import {
       state.buttons = 0;
       state.pressed.length = 0;
       state.clickOrigin = null;
+      state.selecting = null;
       clearActive();
       // https://w3c.github.io/pointerevents/#the-pointercancel-event — Chromium sends a mouse no boundary events
       if (state.pointerType !== 'mouse') pointAt(state, null, {}, false);
