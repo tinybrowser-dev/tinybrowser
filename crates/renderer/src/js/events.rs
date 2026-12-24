@@ -1098,9 +1098,39 @@ pub(crate) fn fire_trusted(
     bubbles: bool,
     cancelable: bool,
 ) -> Result<()> {
-    let event = realm_event(ctx, JsEvent::trusted(typ, bubbles, cancelable))?;
-    dispatch(ctx, target, &event, None)?;
-    Ok(())
+    fire_trusted_cancelable(ctx, target, typ, bubbles, cancelable).map(drop)
+}
+
+// https://dom.spec.whatwg.org/#concept-event-fire — the event is created in the target's relevant realm, not in the caller's
+fn in_relevant_realm(
+    ctx: &Ctx<'_>,
+    world: &Rc<RefCell<World>>,
+    fire: impl for<'js> FnOnce(&Ctx<'js>) -> Result<bool>,
+) -> Result<bool> {
+    if Rc::ptr_eq(&bindings::world(ctx)?, world) {
+        return fire(ctx);
+    }
+    let realm =
+        World::realm(world).map_err(|error| Exception::throw_internal(ctx, &error.to_string()))?;
+    match realm {
+        Some(realm) => realm.with(|relevant| fire(&relevant)),
+        None => fire(ctx),
+    }
+}
+
+fn in_target_realm(
+    ctx: &Ctx<'_>,
+    target: EventTargetKey,
+    fire: impl for<'js> FnOnce(&Ctx<'js>) -> Result<bool>,
+) -> Result<bool> {
+    let owner = match target {
+        EventTargetKey::Node(node) => bindings::owning_world(ctx, node),
+        _ => None,
+    };
+    match owner {
+        Some(owner) => in_relevant_realm(ctx, &owner, fire),
+        None => fire(ctx),
+    }
 }
 
 // https://drafts.csswg.org/css-animations-1/#events
@@ -1213,9 +1243,11 @@ pub(crate) fn fire_trusted_composed(
     bubbles: bool,
     cancelable: bool,
 ) -> Result<()> {
-    let event = realm_event(ctx, JsEvent::trusted_composed(typ, bubbles, cancelable))?;
-    dispatch(ctx, target, &event, None)?;
-    Ok(())
+    in_target_realm(ctx, target, |ctx| {
+        let event = realm_event(ctx, JsEvent::trusted_composed(typ, bubbles, cancelable))?;
+        dispatch(ctx, target, &event, None)
+    })
+    .map(drop)
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-popstateevent-interface
@@ -1282,16 +1314,30 @@ pub(crate) fn fire_trusted_focus(
     bubbles: bool,
     related: Option<NodeId>,
 ) -> Result<()> {
+    in_target_realm(ctx, target, |ctx| {
+        let related = related
+            .map(|related| bindings::wrap_node(ctx, related))
+            .transpose()?;
+        let event = focus_event(ctx, typ, bubbles, related)?;
+        dispatch(ctx, target, &event, None)
+    })
+    .map(drop)
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
+fn focus_event<'js>(
+    ctx: &Ctx<'js>,
+    typ: &str,
+    bubbles: bool,
+    related: Option<Value<'js>>,
+) -> Result<Class<'js, JsEvent>> {
     // https://w3c.github.io/uievents/#events-focusevent
     let event = realm_event(ctx, JsEvent::trusted_composed(typ, bubbles, false))?;
     set_exposed_event_prototype(ctx, &event, "FocusEvent")?;
-    if let Some(related) = related {
-        let value = bindings::wrap_node(ctx, related)?;
-        let init: Function = crate::js::bridge::object(ctx)?.get("__tbInitRelatedTarget")?;
-        init.call::<_, ()>((Class::into_value(event.clone()), value))?;
-    }
-    dispatch(ctx, target, &event, None)?;
-    Ok(())
+    let related = related.unwrap_or_else(|| Value::new_null(ctx.clone()));
+    let init: Function = crate::js::bridge::object(ctx)?.get("__tbInitFocusEvent")?;
+    init.call::<_, ()>((Class::into_value(event.clone()), ctx.globals(), related))?;
+    Ok(event)
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
@@ -1300,10 +1346,11 @@ pub(crate) fn fire_trusted_window_focus(
     window: &Rc<RefCell<World>>,
     typ: &str,
 ) -> Result<()> {
-    let event = realm_event(ctx, JsEvent::trusted_composed(typ, false, false))?;
-    set_exposed_event_prototype(ctx, &event, "FocusEvent")?;
-    dispatch(ctx, EventTargetKey::Window, &event, Some(window))?;
-    Ok(())
+    in_relevant_realm(ctx, window, |ctx| {
+        let event = focus_event(ctx, typ, false, None)?;
+        dispatch(ctx, EventTargetKey::Window, &event, Some(window))
+    })
+    .map(drop)
 }
 
 pub(crate) fn fire_trusted_cancelable(
@@ -1313,8 +1360,10 @@ pub(crate) fn fire_trusted_cancelable(
     bubbles: bool,
     cancelable: bool,
 ) -> Result<bool> {
-    let event = realm_event(ctx, JsEvent::trusted(typ, bubbles, cancelable))?;
-    dispatch(ctx, target, &event, None)
+    in_target_realm(ctx, target, |ctx| {
+        let event = realm_event(ctx, JsEvent::trusted(typ, bubbles, cancelable))?;
+        dispatch(ctx, target, &event, None)
+    })
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#enabling-and-disabling-form-controls:-the-disabled-attribute — as in Chromium and Firefox, a disabled control also keeps the user's other mouse button events from itself and its ancestors

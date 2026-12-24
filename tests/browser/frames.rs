@@ -552,3 +552,54 @@ fn a_field_losing_focus_to_another_frame_gets_change_and_blur() {
         assert_eq!(log, json!(["own:change", "own:blur", "own:focusout"]));
     }
 }
+
+const REALMS: &[u8] = b"<!doctype html><input id=own><iframe id=child></iframe><script>\
+    globalThis.log = [];\
+    function watch(global, name) {\
+      const field = global.document.getElementById(name);\
+      for (const [target, label] of [[global, 'window'], [field, name]])\
+        for (const type of ['focus', 'focusin', 'blur', 'focusout', 'change'])\
+          target.addEventListener(type, event => {\
+            if (event.target !== target) return;\
+            const local = type === 'change' ? global.Event : global.FocusEvent;\
+            const view = type === 'change' || event.view.document === global.document;\
+            log.push(`${label}:${type}:${event instanceof local && view}`);\
+          });\
+    }\
+    const child = document.getElementById('child');\
+    child.onload = () => {\
+      watch(window, 'own');\
+      watch(child.contentWindow, 'field');\
+      globalThis.ready = true;\
+    };\
+    child.srcdoc = '<input id=field><script>globalThis.run = () => parent.document.getElementById(\"own\").focus()</' + 'script>';\
+    </script>";
+
+// https://dom.spec.whatwg.org/#concept-event-fire
+#[test]
+fn focus_events_are_created_in_the_realm_of_their_target() {
+    let mut page = Page::open("tinybrowser-event-realms", REALMS);
+    page.evaluate(
+        "new Promise(resolve => { const wait = () => globalThis.ready ? resolve(0) : setTimeout(wait, 10); wait(); })",
+    );
+    page.evaluate(
+        "document.getElementById('child').contentDocument.getElementById('field').focus(); 0",
+    );
+    page.input("Input.insertText", &json!({"text": "typed"}));
+    page.evaluate("document.getElementById('child').contentWindow.run(); 0");
+    let log = page.evaluate("log.join(' ')");
+    let log = log.as_str().unwrap_or_default();
+    for expected in [
+        "window:focus:true",
+        "field:focus:true",
+        "field:focusin:true",
+        "field:change:true",
+        "field:blur:true",
+        "field:focusout:true",
+        "window:blur:true",
+        "own:focus:true",
+    ] {
+        assert!(log.contains(expected), "{expected} in {log}");
+    }
+    assert!(!log.contains("false"), "{log}");
+}
