@@ -196,3 +196,35 @@ fn unsafe_markup_methods_run_reactions_before_they_return() {
         json!(["connected", "set", "disconnected", "cleared"])
     );
 }
+
+// https://dom.spec.whatwg.org/#concept-node-replace-all
+#[test]
+fn replacing_markup_disconnects_the_old_elements_before_it_builds_the_new_ones() {
+    assert_eq!(
+        evaluate_page(
+            "tinybrowser-replace-reactions",
+            b"<!doctype html><body><div id=box></div>",
+            "(() => {
+                let log = [];
+                customElements.define('a-a', class extends HTMLElement {
+                    constructor() { super(); log.push('constructed'); }
+                    connectedCallback() { log.push('connected'); }
+                    disconnectedCallback() { log.push('disconnected'); }
+                });
+                const box = document.getElementById('box');
+                return [
+                    () => box.setHTMLUnsafe('<a-a></a-a>'),
+                    () => { box.innerHTML = '<a-a></a-a>'; },
+                    () => { box.firstChild.outerHTML = '<a-a></a-a>'; },
+                    () => box.firstChild.replaceWithHTMLUnsafe('<a-a></a-a>'),
+                ].map(replace => {
+                    box.replaceChildren(document.createElement('a-a'));
+                    log = [];
+                    replace();
+                    return log.join();
+                });
+            })()",
+        ),
+        json!(vec!["disconnected,constructed,connected"; 4])
+    );
+}

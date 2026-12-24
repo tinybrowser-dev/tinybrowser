@@ -721,6 +721,8 @@ pub(super) fn upgrade(ctx: &Ctx<'_>, roots: &[NodeId]) -> Result<()> {
     if !crate::js::reactions::any_defined(ctx)? {
         return Ok(());
     }
+    // https://dom.spec.whatwg.org/#concept-node-replace-all — the reactions of the nodes a replacement removed come before the upgrades of the nodes it inserted.
+    collect(ctx)?;
     let elements: Vec<NodeId> = {
         let (_, documents) = shared(ctx)?;
         let documents = documents.borrow();
