@@ -656,13 +656,20 @@ import {
     const range = selection.getRangeAt(0);
     return element.contains(range.commonAncestorContainer) ? range : null;
   };
+  const graphemeBoundary = (text, offset, forward) => host.__tbGraphemeBoundary(text, offset, forward);
+  // https://w3c.github.io/input-events/#interface-InputEvent-Attributes — like Chromium, Backspace takes a CRLF or an emoji sequence whole and otherwise the last code point, so a combining mark goes alone
+  const BACKSPACE_UNIT = /(?:\r\n|\p{Regional_Indicator}{2}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*(?:[\u{E0020}-\u{E007E}]+\u{E007F})?|[^\p{M}\p{Variation_Selector}]\p{Variation_Selector}|[^])$/u;
+  const backspaceStart = (text, offset) => {
+    const cluster = text.slice(graphemeBoundary(text, offset, false), offset);
+    return offset - BACKSPACE_UNIT.exec(cluster)[0].length;
+  };
   const extendDeletion = (range, text, inputType) => {
     if (!range.collapsed || text || range.startContainer.nodeType !== 3) return;
-    const textLen = range.startContainer.nodeValue ? range.startContainer.nodeValue.length : 0;
+    const value = range.startContainer.nodeValue || '';
     if (inputType === 'deleteContentBackward' && range.startOffset > 0) {
-      range.setStart(range.startContainer, range.startOffset - 1);
-    } else if (inputType === 'deleteContentForward' && range.endOffset < textLen) {
-      range.setEnd(range.endContainer, range.endOffset + 1);
+      range.setStart(range.startContainer, backspaceStart(value, range.startOffset));
+    } else if (inputType === 'deleteContentForward' && range.endOffset < value.length) {
+      range.setEnd(range.endContainer, graphemeBoundary(value, range.endOffset, true));
     }
   };
   const endOfContents = element => {
@@ -738,8 +745,9 @@ import {
       if (start === end) {
         if (backwards && start === 0) return;
         if (!backwards && end === length) return;
-        const from = backwards ? start - 1 : start;
-        const to = backwards ? end : end + 1;
+        const value = editText(element);
+        const from = backwards ? backspaceStart(value, start) : start;
+        const to = backwards ? end : graphemeBoundary(value, end, true);
         replaceRange(element, '', from, to, backwards ? 'deleteContentBackward' : 'deleteContentForward', null);
       } else {
         replaceRange(element, '', start, end, 'deleteContentBackward', null);
@@ -809,18 +817,41 @@ import {
     }
     return false;
   };
-  const moveCaret = (to, doc = document) => {
+  // https://w3c.github.io/selection-api/#dom-selection-modify — like Chromium, the caret stays in its editing host
+  const moveEditableCaret = (element, direction, extend) => {
+    const selection = (element.ownerDocument || document).getSelection();
+    if (!selection || selection.rangeCount === 0) return;
+    const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+    selection.modify(extend ? 'extend' : 'move', direction, 'character');
+    if (!element.contains(selection.focusNode)) {
+      selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+    }
+  };
+  const moveCaret = (to, extend, doc = document) => {
     const element = textControl(doc);
-    if (!element) return;
-    const length = editText(element).length;
+    if (!element) {
+      const editable = contentEditableHost(doc);
+      if (editable && (to === 'left' || to === 'right')) moveEditableCaret(editable, to, extend);
+      return;
+    }
+    const value = editText(element);
     const start = caretStart(element);
     const end = Math.max(start, caretEnd(element));
+    const backward = supportsSelection(element) && element.selectionDirection === 'backward';
+    const anchor = backward ? end : start;
+    const focus = backward ? start : end;
     let position;
     if (to === 'home') position = 0;
-    else if (to === 'end') position = length;
-    else if (to === 'left') position = start === end ? Math.max(0, start - 1) : start;
-    else position = start === end ? Math.min(length, end + 1) : end;
-    setCaret(element, position);
+    else if (to === 'end') position = value.length;
+    else if (!extend && start !== end) position = to === 'left' ? start : end;
+    else if (to === 'left') position = focus === 0 ? 0 : graphemeBoundary(value, focus, false);
+    else position = graphemeBoundary(value, focus, true);
+    if (extend && supportsSelection(element)) {
+      element.setSelectionRange(Math.min(anchor, position), Math.max(anchor, position),
+        position < anchor ? 'backward' : 'forward');
+    } else {
+      setCaret(element, position);
+    }
   };
   // https://html.spec.whatwg.org/multipage/form-elements.html#the-input-element:radio-button-group
   const radioArrow = direction => {
@@ -1087,16 +1118,16 @@ import {
         deleteText(false, doc);
         return;
       } else if (value === '\uE011' || value === '\uE057') {
-        moveCaret('home', doc);
+        moveCaret('home', mods.shiftKey, doc);
         return;
       } else if (value === '\uE010' || value === '\uE056') {
-        moveCaret('end', doc);
+        moveCaret('end', mods.shiftKey, doc);
         return;
       } else if (value === '\uE012' || value === '\uE058') {
-        moveCaret('left', doc);
+        moveCaret('left', mods.shiftKey, doc);
         return;
       } else if (value === '\uE014' || value === '\uE05A') {
-        moveCaret('right', doc);
+        moveCaret('right', mods.shiftKey, doc);
         return;
       }
       // https://w3c.github.io/webdriver/#dfn-dispatch-a-keydown-action
