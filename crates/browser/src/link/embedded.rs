@@ -532,6 +532,7 @@ async fn wait_for_deadline(deadline: Option<Instant>, manual: bool) {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
+    use std::num::NonZeroUsize;
     use std::pin::Pin;
     use std::sync::Arc;
     use std::time::Duration;
