@@ -3061,6 +3061,7 @@ fn dnr_resource_type(
         DialKind::Stylesheet => dnr::ResourceType::Stylesheet,
         DialKind::Image => dnr::ResourceType::Image,
         DialKind::Font => dnr::ResourceType::Font,
+        DialKind::Object => dnr::ResourceType::Object,
         DialKind::CspReport => dnr::ResourceType::CspReport,
         DialKind::FrameLoad => {
             if frame == Some(renderer::FrameId::MAIN) {
@@ -3181,7 +3182,7 @@ fn resource_type_for(kind: DialKind) -> ResourceType {
         DialKind::FrameLoad => ResourceType::Document,
         DialKind::ClassicScript | DialKind::ModuleScript => ResourceType::Script,
         DialKind::Stylesheet => ResourceType::Stylesheet,
-        DialKind::Image => ResourceType::Image,
+        DialKind::Image | DialKind::Object => ResourceType::Image,
         DialKind::Font => ResourceType::Font,
         DialKind::JsFetch => ResourceType::Fetch,
         DialKind::Ping => ResourceType::Ping,

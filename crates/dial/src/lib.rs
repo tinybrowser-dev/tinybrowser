@@ -421,6 +421,7 @@ fn sec_fetch_dest(destination: Destination, kind: DialKind) -> &'static str {
             DialKind::Stylesheet => "style",
             DialKind::Image => "image",
             DialKind::Font => "font",
+            DialKind::Object => "object",
             DialKind::FrameLoad => "iframe",
             DialKind::CspReport => "report",
         },
