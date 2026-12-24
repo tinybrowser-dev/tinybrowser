@@ -3699,10 +3699,12 @@ impl World {
 
     pub(crate) fn queue_script(&mut self, element: NodeId, run: ScriptRunMode) {
         self.block_rendering_on_script(element);
+        // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — the URL is parsed at insertion, before the inserting script can change or revoke it.
+        let prepared = super::script_at(self, element).filter(super::Script::has_url);
         self.outbox.borrow_mut().push_back(RealmRequest::Script {
             element,
             run,
-            prepared: None,
+            prepared,
         });
     }
 

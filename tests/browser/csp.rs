@@ -216,3 +216,124 @@ addEventListener('securitypolicyviolation', event =>
         "{after}"
     );
 }
+
+// https://w3c.github.io/webappsec-csp/#script-src
+#[test]
+fn a_blob_script_is_checked_against_script_src() {
+    const PAGE: &str = r#"<!doctype html><body>
+<script>
+window.__violations = [];
+window.__events = [];
+window.__ran = [];
+addEventListener('securitypolicyviolation', event =>
+  __violations.push([event.effectiveDirective, event.blockedURI]));
+for (const type of ['text/javascript', 'module']) {
+  const script = document.createElement('script');
+  script.type = type;
+  script.src = URL.createObjectURL(new Blob([`__ran.push('${type}')`], { type: 'text/javascript' }));
+  script.onload = script.onerror = event => __events.push(`${type} ${event.type}`);
+  document.body.append(script);
+}
+const parsed = URL.createObjectURL(new Blob(["__ran.push('parser')"], { type: 'text/javascript' }));
+document.write(`<script src="${parsed}" onload="__events.push('parser load')"
+  onerror="__events.push('parser error')"><\/script>`);
+</script>
+"#;
+    let (listener, origin) = server();
+    let page_with =
+        |policy: &str| ok("text/html", PAGE.as_bytes()).header("Content-Security-Policy", policy);
+    let _server = TestServer::serve_on(
+        listener,
+        vec![
+            ("/self", page_with("script-src 'self' 'unsafe-inline'")),
+            (
+                "/blob",
+                page_with("script-src 'self' 'unsafe-inline' blob:"),
+            ),
+        ],
+    );
+    let state = "[__violations, __events.sort(), __ran.sort()]";
+    let blocked = json!(["script-src-elem", "blob"]);
+    for (path, expected) in [
+        (
+            "self",
+            json!([
+                [blocked, blocked, blocked],
+                ["module error", "parser error", "text/javascript error"],
+                []
+            ]),
+        ),
+        (
+            "blob",
+            json!([
+                [],
+                ["module load", "parser load", "text/javascript load"],
+                ["module", "parser", "text/javascript"]
+            ]),
+        ),
+    ] {
+        let (_fixture, mut client, session) = open_page(
+            &format!("tinybrowser-csp-blob-script-{path}"),
+            &format!("http://{origin}/{path}"),
+        );
+        poll_until(path, || {
+            (evaluate(&mut client, &session, state) == expected).then_some(())
+        });
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
+// https://w3c.github.io/webappsec-csp/#should-block-request
+#[test]
+fn import_scripts_is_checked_against_the_worker_script_src() {
+    const PAGE: &str = r"<!doctype html><body><script>
+window.__outcomes = {};
+for (const policy of ['none', 'self', 'blob']) {
+  new Worker(`/${policy}.js`).onmessage = event => { __outcomes[policy] = event.data; };
+}
+</script>
+";
+    const WORKER: &str = r"
+const blob = URL.createObjectURL(new Blob(['self.ran = 1'], { type: 'text/javascript' }));
+const outcome = ['/lib.js', '/moved.js', blob].map(source => {
+  try {
+    importScripts(source);
+    return 'ran';
+  } catch (error) {
+    return error.name;
+  }
+});
+postMessage(outcome);
+";
+    let (listener, origin) = server();
+    let (other_listener, other) = server();
+    let _other = TestServer::serve_on(
+        other_listener,
+        vec![("/lib.js", ok("text/javascript", b"self.ran = 1"))],
+    );
+    let worker = |policy: &str| {
+        ok("text/javascript", WORKER.as_bytes()).header("Content-Security-Policy", policy)
+    };
+    let location: &'static str = Box::leak(format!("http://{other}/lib.js").into_boxed_str());
+    let _server = TestServer::serve_on(
+        listener,
+        vec![
+            ("/", ok("text/html", PAGE.as_bytes())),
+            ("/none.js", worker("script-src 'none'")),
+            ("/self.js", worker("script-src 'self'")),
+            ("/blob.js", worker("script-src 'self' blob:")),
+            ("/lib.js", ok("text/javascript", b"self.ran = 1")),
+            ("/moved.js", redirect_status(302, "Found", location)),
+        ],
+    );
+    let (_fixture, mut client, session) =
+        open_page("tinybrowser-csp-import", &format!("http://{origin}/"));
+    let expected = json!({
+        "none": ["NetworkError", "NetworkError", "NetworkError"],
+        "self": ["ran", "NetworkError", "NetworkError"],
+        "blob": ["ran", "NetworkError", "ran"],
+    });
+    poll_until("every worker's imports", || {
+        (evaluate(&mut client, &session, "__outcomes") == expected).then_some(())
+    });
+}
