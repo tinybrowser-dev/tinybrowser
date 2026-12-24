@@ -84,7 +84,7 @@ fn send(addr: &str, method: &str, path: &str, body: Option<&str>) -> HttpRespons
     )
 }
 
-fn request(addr: &str, method: &str, path: &str, body: Option<&str>) -> Value {
+pub(crate) fn request(addr: &str, method: &str, path: &str, body: Option<&str>) -> Value {
     serde_json::from_slice(&send(addr, method, path, body).body).expect("json")
 }
 
@@ -635,7 +635,7 @@ fn spawn_page(html: &'static str) -> TestServer {
     )
 }
 
-fn create_session(addr: &str) -> String {
+pub(crate) fn create_session(addr: &str) -> String {
     let created = request(addr, "POST", "/session", Some("{}"));
     created["value"]["sessionId"]
         .as_str()
@@ -643,7 +643,7 @@ fn create_session(addr: &str) -> String {
         .to_owned()
 }
 
-fn navigate(addr: &str, id: &str, url: &str) {
+pub(crate) fn navigate(addr: &str, id: &str, url: &str) {
     let navigated = request(
         addr,
         "POST",

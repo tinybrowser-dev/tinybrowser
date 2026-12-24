@@ -31,7 +31,7 @@ import {
       pointerIds.push(id);
       pointerStates.set(id, {
         x: 0, y: 0, buttons: 0, pressed: [], target: null, path: [], pointerType: type, pointerId,
-        isPrimary, clicks: 0, lastDown: null,
+        isPrimary, clicks: 0, lastDown: null, clickOrigin: null,
       });
     }
     return pointerStates.get(id);
@@ -136,6 +136,12 @@ import {
     }
     return path;
   };
+  // https://w3c.github.io/uievents/#event-type-click — Chromium sends none once the pressed element was removed
+  const clickTarget = (origin, release) => {
+    if (origin === null || !origin.isConnected) return null;
+    const pressed = flatPath(origin);
+    return flatPath(release).find(node => pressed.includes(node)) ?? null;
+  };
   // https://w3c.github.io/uievents/#events-mouseevent-event-order
   // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
   const pointAt = (state, next, props, compatMouse = hovers(state)) => {
@@ -210,6 +216,7 @@ import {
       });
       const node = targetAt(state, state.x, state.y);
       pointAt(state, node, extra);
+      if (button === 0) state.clickOrigin = node;
       setActive(node);
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
       if (!fire(node, new __tbPointerEventConstructor('pointerdown', pointerInit(state, state.x, state.y, extra)))) {
@@ -256,10 +263,12 @@ import {
       }
       preventMouseEvents.delete(state.pointerType);
       if (button === 0) {
+        const clicked = clickTarget(state.clickOrigin, node);
+        state.clickOrigin = null;
         // https://html.spec.whatwg.org/multipage/interaction.html#activation-behavior
-        fire(node, new __tbPointerEventConstructor('click', pointerInit(state, state.x, state.y, extra)));
+        fire(clicked, new __tbPointerEventConstructor('click', pointerInit(state, state.x, state.y, extra)));
         if (detail === 2) {
-          fire(node, new __tbMouseEventConstructor('dblclick', mouseInit(state.x, state.y, 0, extra)));
+          fire(clicked, new __tbMouseEventConstructor('dblclick', mouseInit(state.x, state.y, 0, extra)));
         }
       }
     } else if (item.type === 'pointerCancel') {
@@ -270,8 +279,10 @@ import {
       preventMouseEvents.delete(state.pointerType);
       state.buttons = 0;
       state.pressed.length = 0;
-      // https://w3c.github.io/pointerevents/#the-pointercancel-event
-      if (!hovers(state)) pointAt(state, null, {});
+      state.clickOrigin = null;
+      clearActive();
+      // https://w3c.github.io/pointerevents/#the-pointercancel-event — Chromium sends a mouse no boundary events
+      if (state.pointerType !== 'mouse') pointAt(state, null, {}, false);
     } else throw new TypeError('unknown pointer action type: ' + item.type);
   };
   // https://w3c.github.io/webdriver/#keyboard-actions

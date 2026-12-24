@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::fixture::{Fixture, TestServer, evaluate, ok, open_page};
+use crate::webdriver;
 
 struct Page {
     _server: TestServer,
@@ -305,6 +306,40 @@ fn boundary_events_follow_closed_slots_and_a_moved_target() {
     );
 }
 
+const CLICKS: &[u8] = b"<!doctype html><style>\
+    button { display: block; margin: 0; height: 30px; width: 100px }\
+    </style>\
+    <div id=pair><button id=first>1</button><button id=second>2</button></div>\
+    <div id=holder><button id=removed>3</button></div>\
+    <script>\
+    globalThis.log = [];\
+    for (const type of ['click', 'dblclick'])\
+      addEventListener(type, event => log.push(`${type}:${event.target.id}`), true);\
+    removed.addEventListener('mousedown', () => removed.remove());\
+    </script>";
+
+// https://w3c.github.io/uievents/#event-type-click
+#[test]
+fn a_click_goes_to_the_common_ancestor_of_press_and_release() {
+    let mut page = Page::open("tinybrowser-click-target", CLICKS);
+    page.mouse("mousePressed", "#first");
+    page.mouse("mouseReleased", "#second");
+    assert_eq!(page.evaluate("log.join(' ')"), json!("click:pair"));
+    page.evaluate("log.length = 0");
+    let second = page.center("second");
+    page.mouse("mousePressed", "#first");
+    page.mouse_at("mouseReleased", &second, 2);
+    assert_eq!(
+        page.evaluate("log.join(' ')"),
+        json!("click:pair dblclick:pair")
+    );
+    page.evaluate("log.length = 0");
+    let removed = page.center("removed");
+    page.mouse_at("mousePressed", &removed, 1);
+    page.mouse_at("mouseReleased", &removed, 1);
+    assert_eq!(page.evaluate("log.join(' ')"), json!(""));
+}
+
 const FOCUS: &[u8] = b"<!doctype html><style>\
     div, p, span, input, button, label, iframe { display: block; margin: 0; border: 0; padding: 0; height: 30px; width: 100px }\
     </style>\
@@ -350,3 +385,65 @@ fn mousedown_focuses_the_nearest_focusable_area() {
     assert_eq!(page.evaluate("name()"), json!("frame"));
 }
 
+const CANCEL: &str = "<!doctype html><style>\
+    button { display: block; margin: 0; height: 30px; width: 100px }\
+    </style>\
+    <button id=target>x</button>\
+    <script>\
+    globalThis.log = [];\
+    for (const type of ['pointercancel', 'pointerout', 'pointerleave', 'mouseout', 'mouseleave'])\
+      target.addEventListener(type, () => log.push(type));\
+    </script>";
+
+// https://w3c.github.io/pointerevents/#the-pointercancel-event
+#[test]
+fn a_canceled_pointer_stops_being_active_and_a_pen_leaves() {
+    let server = TestServer::start(vec![("/", ok("text/html", CANCEL.as_bytes()))], None);
+    let (address, _fixture) = webdriver::start(Vec::new());
+    let session = webdriver::create_session(&address);
+    webdriver::navigate(&address, &session, &format!("http://{}/", server.address()));
+    let post = |command: &str, body: Value| {
+        webdriver::request(
+            &address,
+            "POST",
+            &format!("/session/{session}/{command}"),
+            Some(&body.to_string()),
+        )["value"]
+            .clone()
+    };
+    let run = |script: &str| post("execute/sync", json!({"script": script, "args": []}));
+    let perform = |pointer: &str, actions: Value| {
+        let reply = post(
+            "actions",
+            json!({"actions": [{
+                "type": "pointer", "id": pointer,
+                "parameters": {"pointerType": pointer}, "actions": actions,
+            }]}),
+        );
+        assert_eq!(reply, Value::Null);
+    };
+    for (pointer, after) in [
+        ("mouse", "pointercancel"),
+        ("pen", "pointercancel pointerout pointerleave"),
+    ] {
+        perform(
+            pointer,
+            json!([
+                {"type": "pointerMove", "x": 10, "y": 10},
+                {"type": "pointerDown", "button": 0},
+            ]),
+        );
+        assert_eq!(
+            run("return target.matches(':active')"),
+            json!(true),
+            "{pointer}"
+        );
+        run("log.length = 0");
+        perform(pointer, json!([{"type": "pointerCancel"}]));
+        assert_eq!(
+            run("return [log.join(' '), target.matches(':active')]"),
+            json!([after, false]),
+            "{pointer}"
+        );
+    }
+}
