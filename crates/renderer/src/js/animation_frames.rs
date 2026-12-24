@@ -9,14 +9,14 @@ use super::JsRealm;
 // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#animation-frames
 #[derive(Default)]
 pub(crate) struct AnimationFrames {
-    callbacks: BTreeMap<u64, Persistent<Function<'static>>>,
-    next_handle: u64,
+    callbacks: BTreeMap<u32, Persistent<Function<'static>>>,
+    next_handle: u32,
 }
 
 impl AnimationFrames {
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-animationframeprovider-requestanimationframe
-    fn request<'js>(&mut self, ctx: &Ctx<'js>, callback: Function<'js>) -> u64 {
-        self.next_handle += 1;
+    fn request<'js>(&mut self, ctx: &Ctx<'js>, callback: Function<'js>) -> u32 {
+        self.next_handle = self.next_handle.wrapping_add(1);
         let handle = self.next_handle;
         self.callbacks
             .insert(handle, Persistent::save(ctx, callback));
@@ -24,7 +24,7 @@ impl AnimationFrames {
     }
 
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-animationframeprovider-cancelanimationframe
-    fn cancel(&mut self, handle: u64) {
+    fn cancel(&mut self, handle: u32) {
         self.callbacks.remove(&handle);
     }
 
@@ -37,12 +37,12 @@ impl AnimationFrames {
     }
 
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
-    fn handles(&self) -> Vec<u64> {
+    fn handles(&self) -> Vec<u32> {
         self.callbacks.keys().copied().collect()
     }
 
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
-    fn remove(&mut self, handle: u64) -> Option<Persistent<Function<'static>>> {
+    fn remove(&mut self, handle: u32) -> Option<Persistent<Function<'static>>> {
         self.callbacks.remove(&handle)
     }
 
@@ -60,14 +60,14 @@ impl JsRealm {
         let request = Rc::clone(frames);
         super::bridge::object(ctx)?.set(
             "__tbRequestAnimationFrame",
-            rquickjs::function::Func::from(move |ctx: Ctx<'js>, callback: Function<'js>| -> u64 {
+            rquickjs::function::Func::from(move |ctx: Ctx<'js>, callback: Function<'js>| -> u32 {
                 request.borrow_mut().request(&ctx, callback)
             }),
         )?;
         let cancel = Rc::clone(frames);
         super::bridge::object(ctx)?.set(
             "__tbCancelAnimationFrame",
-            rquickjs::function::Func::from(move |handle: u64| {
+            rquickjs::function::Func::from(move |handle: u32| {
                 cancel.borrow_mut().cancel(handle);
             }),
         )?;

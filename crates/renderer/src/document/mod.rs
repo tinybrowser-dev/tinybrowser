@@ -28,6 +28,7 @@ use self::load::{FrameLoads, LoadDelay, LoadDelayGuard};
 use self::modules::{ModuleContinuation, ModuleFetches, ModuleJobId, ModuleRoot};
 use self::state::{CspState, InitialBlank, RefreshState, ResponseStage};
 use crate::body_streams::{BodyEvent, DocumentBodies};
+use crate::js::world::DocumentLifecycle;
 use crate::render::TinyNetProvider;
 
 mod csp;
@@ -429,6 +430,10 @@ fn subresource_request(
             crate::protocol::RequestPolicy::Font,
             Some(net::csp::Destination::Font),
         ),
+        RequestKind::Object => (
+            crate::protocol::RequestPolicy::Object,
+            Some(net::csp::Destination::Object),
+        ),
         RequestKind::Other => (
             crate::protocol::RequestPolicy::Fetch(net::CorsRequest {
                 mode: net::CorsMode::NoCors,
@@ -438,6 +443,33 @@ fn subresource_request(
             None,
         ),
     }
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element — the "determine the resource type" steps.
+fn object_resource_type(
+    headers: &[(String, String)],
+    type_attribute: Option<&net::mime::MimeType>,
+    body: &[u8],
+) -> Option<net::mime::MimeType> {
+    let octet_stream = |mime: &net::mime::MimeType| mime.essence() == "application/octet-stream";
+    let content_type = net::combined_header_in(headers, "content-type")
+        .and_then(|value| ::dom::sniff::extract_mime_type(&value));
+    if let Some(content_type) = content_type {
+        let binary = octet_stream(&content_type)
+            || (content_type.essence() == "text/plain"
+                && ::dom::sniff::sniff_mime(body, Some(&content_type), false, true)
+                    != "text/plain");
+        if !binary {
+            return Some(content_type);
+        }
+        return type_attribute
+            .filter(|mime| !octet_stream(mime) && mime.image() && !mime.xml())
+            .cloned();
+    }
+    let tentative = type_attribute.cloned().or_else(|| {
+        net::mime::parse_mime_type(&::dom::sniff::sniff_mime(body, None, false, false))
+    });
+    tentative.filter(|mime| !octet_stream(mime))
 }
 
 fn frame_host(new_frames: &Rc<RefCell<Vec<CreatedFrame>>>) -> crate::js::world::ChildFrameHost {
@@ -575,6 +607,11 @@ const SUBRESOURCE_CACHE_CAPACITY: usize = 4 * 1024 * 1024;
 const SUBRESOURCE_ENTRY_MAX: usize = 2 * 1024 * 1024;
 // https://html.spec.whatwg.org/multipage/rendering.html#the-noscript-element — scripting is enabled, so the element is not rendered; the namespace guard keeps an SVG `noscript` visible.
 const NOSCRIPT_HIDDEN_CSS: &str = "@namespace html url(http://www.w3.org/1999/xhtml);\nhtml|noscript { display: none !important; }";
+
+enum HeldSubresource {
+    Blob(crate::protocol::BlobRecord),
+    Delivered(blitz_traits::net::Bytes),
+}
 
 // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
 #[derive(Default)]
@@ -1767,8 +1804,8 @@ impl Document {
         self.load_html("", ContentScriptSource::Keep);
         self.defer_js = false;
         self.initial_blank.active = true;
-        self.initial_blank.document_shown = true;
         let world = self.world.borrow();
+        world.doc_mut().lifecycle = DocumentLifecycle::InitialAboutBlank;
         let doc = world.doc();
         self.initial_blank.origin = Some(InheritedOrigin {
             origin: doc.origin.clone(),
@@ -1783,11 +1820,11 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the initial about:blank stays the active document until a response commits, so every navigation before that replaces its entry.
     pub(crate) fn shows_initial_blank(&self) -> bool {
-        self.initial_blank.document_shown
+        self.world.borrow().doc().lifecycle == DocumentLifecycle::InitialAboutBlank
     }
 
     pub(crate) fn leave_initial_blank(&mut self) {
-        self.initial_blank.document_shown = false;
+        self.world.borrow().doc_mut().lifecycle = DocumentLifecycle::CompletelyLoaded;
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
@@ -1871,8 +1908,8 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
-    pub(crate) fn navigate_fragment(&mut self, url: &Url) {
-        let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(url, false);
+    pub(crate) fn navigate_fragment(&mut self, url: &Url, replace: bool) {
+        let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(url, replace);
         self.finish_fragment_navigation(&old_url, url, handling);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
         self.fire_js(|js| {
@@ -2794,7 +2831,6 @@ impl Document {
             parsed.content_type = crate::xml::document_content_type(header);
         }
         let window = std::mem::replace(&mut self.initial_blank.window, WindowObject::New);
-        self.initial_blank.document_shown = false;
         let document = self.world.borrow_mut().replace_document(parsed, window);
         self.register_document(document);
         self.apply_viewport();
@@ -3116,6 +3152,8 @@ impl Document {
         self.parser_end_waiting = false;
         self.stream_guard = None;
         self.loading_stopped = true;
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — Chromium counts a stopped document as loaded.
+        self.world.borrow().doc_mut().finish_loading();
         // https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness — Chromium completes the document and skips the load event when loading is stopped.
         self.set_ready_state(ReadyState::Complete);
         self.record_event(RendererEvent::Browser(BrowserEvent::LoadStopped));
@@ -3402,7 +3440,8 @@ impl Document {
         {
             let mut shared = self.shared.lock();
             shared.close_target_ports(self.frame.into());
-            shared.detach_child_frames(self.frame);
+            let history = shared.history.nested_history_on_unload(self.frame);
+            shared.detach_child_frames(self.frame, history);
         }
         // https://drafts.csswg.org/cssom-view/#run-the-resize-steps — a resize of the previous document is not a change of the new one
         self.viewport_changes.resize_pending = false;
@@ -3621,7 +3660,6 @@ impl Document {
             let has_init_scripts = !self.world.borrow().win().init_scripts.borrow().is_empty();
             let skip_js =
                 (self.defer_js && !has_init_scripts) || self.skip_nested_html_realm(&parsed);
-            self.initial_blank.document_shown = false;
             let document = self.world.borrow_mut().replace_document(parsed, window);
             self.register_document(document);
             self.apply_viewport();
@@ -4533,6 +4571,7 @@ impl Document {
             Some(net::csp::Destination::Img) => "img",
             Some(net::csp::Destination::StyleSheet) => "link",
             Some(net::csp::Destination::Font) => "css",
+            Some(net::csp::Destination::Object) => "object",
             Some(
                 net::csp::Destination::Connect
                 | net::csp::Destination::Script
@@ -5051,13 +5090,20 @@ impl Document {
                     .insert(request.key.url.to_string(), policy);
             }
         }
+        let succeeded = succeeded
+            && (destination != Some(net::csp::Destination::Object)
+                || self.object_resource_is_image(
+                    request.node,
+                    &outcome.headers,
+                    body.unwrap_or_default(),
+                ));
         if !succeeded || self.link_sheet_request_superseded(&request) {
             self.fail_blitz_request(request);
             return;
         }
         self.blitz_response_pending = true;
         let shared = blitz_traits::net::Bytes::from(body.unwrap_or_default().to_vec());
-        if !destination.is_some_and(net::csp::Destination::is_image) {
+        if !destination.is_some_and(net::csp::Destination::settles_as_image) {
             self.subresource_bytes.insert(
                 (request.key.url.clone(), request.key.crossorigin),
                 shared.clone(),
@@ -5071,6 +5117,24 @@ impl Document {
         if destination == Some(net::csp::Destination::StyleSheet) {
             self.stylesheet_delivered(request.key.url.as_str(), request.node);
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element — only an image is represented; SVG is an XML type the spec loads in a child navigable, which `<object>` does not have, so it is represented as an image.
+    fn object_resource_is_image(
+        &self,
+        element: Option<crate::dom::tree::NodeId>,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> bool {
+        let type_attribute = element.and_then(|element| {
+            let world = self.world.borrow();
+            let parsed = world.document(element)?;
+            crate::dom::tree::attr(&parsed.document.base, element.node, "type")
+                .and_then(net::mime::parse_mime_type)
+        });
+        object_resource_type(headers, type_attribute.as_ref(), body).is_some_and(|resource| {
+            resource.image() && (!resource.xml() || resource.essence() == "image/svg+xml")
+        })
     }
 
     pub(in crate::document) fn fail_dial(&mut self, fail: &FailedDial) {
@@ -6120,6 +6184,8 @@ impl Document {
             url: self.url.to_string(),
         }));
         self.fire_js(crate::js::JsRealm::fire_load);
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading
+        self.world.borrow().doc_mut().finish_loading();
         // https://w3c.github.io/navigation-timing/#marking-navigation-timing
         if self.js.get().is_some() {
             self.fire_js(crate::js::JsRealm::fire_navigation_timing_entry);
@@ -6149,17 +6215,41 @@ impl Document {
         url: &url::Url,
         crossorigin: Option<blitz_traits::net::CorsSetting>,
         destination: Option<net::csp::Destination>,
-    ) -> Option<blitz_traits::net::Bytes> {
+    ) -> Option<HeldSubresource> {
         // https://w3c.github.io/FileAPI/#blob-url-entry — a blob URL names bytes the document already holds, so it never reaches the network.
         if url.scheme() == "blob"
-            && let Some(bytes) = self.world.borrow().object_url_bytes(url.as_str())
+            && let Some(record) = self.world.borrow().object_url(url.as_str())
         {
-            return Some(blitz_traits::net::Bytes::from(bytes));
+            return Some(HeldSubresource::Blob(record));
         }
-        if destination.is_some_and(net::csp::Destination::is_image) {
+        if destination.is_some_and(net::csp::Destination::settles_as_image) {
             return None;
         }
-        self.subresource_bytes.get(&(url.clone(), crossorigin))
+        self.subresource_bytes
+            .get(&(url.clone(), crossorigin))
+            .map(HeldSubresource::Delivered)
+    }
+
+    fn deliver_held_subresource(&mut self, held: HeldSubresource, request: BlitzRequest) {
+        let bytes = match held {
+            HeldSubresource::Blob(record) => {
+                // https://w3c.github.io/FileAPI/#blob-url-entry — the entry's type is the response's Content-Type.
+                if request.destination == Some(net::csp::Destination::Object) {
+                    let headers = [("content-type".to_owned(), record.content_type)];
+                    if !self.object_resource_is_image(request.node, &headers, &record.contents) {
+                        self.fail_blitz_request(request);
+                        return;
+                    }
+                }
+                blitz_traits::net::Bytes::from(record.contents)
+            }
+            HeldSubresource::Delivered(bytes) => bytes,
+        };
+        self.blitz_response_pending = true;
+        request.handler.bytes(request.key.url.to_string(), bytes);
+        if request.destination == Some(net::csp::Destination::StyleSheet) {
+            self.stylesheet_delivered(request.key.url.as_str(), request.node);
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data — the fetch starts in a microtask, so a request that the same script replaced is never sent.
@@ -6211,16 +6301,7 @@ impl Document {
             {
                 self.start_link_sheet_request(link, fetch.id);
             }
-            if let Some(bytes) =
-                self.held_subresource(&incoming.url, incoming.crossorigin, destination)
-            {
-                self.blitz_response_pending = true;
-                handler.bytes(incoming.url.to_string(), bytes);
-                if destination == Some(net::csp::Destination::StyleSheet) {
-                    self.stylesheet_delivered(incoming.url.as_str(), element);
-                }
-                continue;
-            }
+            let held = self.held_subresource(&incoming.url, incoming.crossorigin, destination);
             let key = blitz_dom::ImageKey {
                 url: incoming.url.clone(),
                 crossorigin: incoming.crossorigin,
@@ -6244,7 +6325,13 @@ impl Document {
             }
             // https://w3c.github.io/webappsec-csp/#should-block-request
             if let Some(destination) = destination {
-                let violations = self.subresource_violations(&incoming.url, destination);
+                let mut violations = self.subresource_violations(&incoming.url, destination);
+                // https://w3c.github.io/webappsec-csp/#report-violation — bytes already delivered were reported when they were fetched; only a policy added since can block them.
+                if matches!(held, Some(HeldSubresource::Delivered(_))) {
+                    violations.retain(|violation| {
+                        violation.disposition == net::csp::Disposition::Enforce
+                    });
+                }
                 let target = element.or_else(|| self.document_node());
                 if !violations.is_empty()
                     && let Some(target) = target
@@ -6255,6 +6342,10 @@ impl Document {
                     self.fail_blitz_request(request);
                     continue;
                 }
+            }
+            if let Some(held) = held {
+                self.deliver_held_subresource(held, request);
+                continue;
             }
             let (referrer, referrer_policy) =
                 self.blitz_fetch_referrer(incoming.style_sheet.clone(), request.referrer_policy);
@@ -6349,7 +6440,7 @@ impl Document {
         if destination == Some(net::csp::Destination::StyleSheet) {
             self.stylesheet_settled(key.url.as_str(), node);
         }
-        if superseded || destination.is_some_and(net::csp::Destination::is_image) {
+        if superseded || destination.is_some_and(net::csp::Destination::settles_as_image) {
             return;
         }
         if let Some(node) = node {

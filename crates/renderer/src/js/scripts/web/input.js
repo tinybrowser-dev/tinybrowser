@@ -1,24 +1,22 @@
 import {
-  Array, Object, Set, String, TypeError, Uint8Array, __tbApply, __tbMath, __tbPrivateMap,
+  Array, Object, Set, String, TypeError, Uint8Array, __tbAsciiLower, __tbMath, __tbNumberCtor,
+  __tbNumberIsFinite, __tbNumberParseFloat, __tbPrivateMap,
   __tbPrivateSet,
 } from '../primordials.js';
 import { __tbEventConstructor } from './constructors.js';
 import { __tbDataTransferConstructor } from './file.js';
 import {
   __tbInputEventConstructor, __tbKeyboardEventConstructor, __tbMouseEventConstructor,
-  __tbNodeAddEventListener, __tbPointerEventConstructor, __tbStaticRange,
+  __tbPointerEventConstructor, __tbStaticRange,
   __tbWheelEventConstructor,
 } from './ui_events.js';
 
 // https://w3c.github.io/webdriver/#perform-actions
 {
   const { atan, cos, sin, tan, round, abs, PI } = __tbMath;
-  const changeState = host.slots('input change state');
   const uploadPaths = host.slots('input upload paths');
   const pointerStates = new __tbPrivateMap();
   const pointerIds = [];
-  const pressedKeys = [];
-  const pressedKeySources = new __tbPrivateMap();
   const primaryPointers = new __tbPrivateMap();
   const restingPointers = new __tbPrivateMap();
   const preventMouseEvents = new __tbPrivateSet();
@@ -50,17 +48,13 @@ import {
     }
     return found || document.documentElement || document.body;
   };
-  let shiftDown = false;
-  let ctrlDown = false;
-  let altDown = false;
-  let metaDown = false;
   const modifierInit = mask => {
-    const m = mask || 0;
+    const m = (mask || 0) | host.__tbHeldModifiers();
     return {
-      altKey: altDown || !!(m & 1),
-      ctrlKey: ctrlDown || !!(m & 2),
-      metaKey: metaDown || !!(m & 4),
-      shiftKey: shiftDown || !!(m & 8),
+      altKey: !!(m & 1),
+      ctrlKey: !!(m & 2),
+      metaKey: !!(m & 4),
+      shiftKey: !!(m & 8),
     };
   };
   const mouseInit = (x, y, buttons, extra) => Object.assign({
@@ -111,6 +105,9 @@ import {
     }
     return [round(tx * 180 / PI), round(ty * 180 / PI)];
   };
+  // https://drafts.csswg.org/cssom-view/#dom-mouseevent-screenx — a frame's client coordinates are its own, its screen coordinates the top-level ones
+  const screenPoint = item =>
+    item.screenX === undefined ? null : { screenX: item.screenX, screenY: item.screenY };
   // https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerdown-action
   const pointerProps = (state, item) => {
     const altitude = item.altitudeAngle === undefined ? PI / 2 : item.altitudeAngle;
@@ -123,6 +120,7 @@ import {
       tangentialPressure: item.tangentialPressure || 0,
       twist: item.twist || 0,
       tiltX: tilt[0], tiltY: tilt[1], altitudeAngle: altitude, azimuthAngle: azimuth,
+      ...screenPoint(item),
     };
   };
   // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
@@ -194,6 +192,96 @@ import {
     state.lastDown = { button, time, x: state.x, y: state.y };
     return state.clicks;
   };
+  // https://html.spec.whatwg.org/multipage/input.html#common-input-element-events
+  const setValueByUser = (element, value) => {
+    const before = element.value;
+    host.__tbMarkUserEdited(element);
+    host.__tbSetNativeValue(element, value);
+    if (element.type === 'number') {
+      host.__tbSetNumberBuffer(element, value);
+      host.__tbSetBadInput(element, false);
+      host.__tbSetCaret(element, value.length);
+    }
+    if (element.value !== before) {
+      fire(element, new __tbEventConstructor('input', { bubbles: true, composed: true }));
+    }
+  };
+  // https://html.spec.whatwg.org/multipage/input.html#number-state-(type=number
+  const numberKeyDown = (element, key) => {
+    const direction = key === 'ArrowUp' ? 1 : -1;
+    const step = element.getAttribute('step');
+    if (step !== null && __tbAsciiLower(step) === 'any') return;
+    const value = host.__tbSteppedValue(element, 1, direction);
+    if (value === undefined) return;
+    setValueByUser(element, value);
+    host.__tbCommitChange(element);
+  };
+  // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range)
+  const rangeBounds = element => {
+    const read = (name, fallback) => {
+      const parsed = __tbNumberParseFloat(element.getAttribute(name));
+      return __tbNumberIsFinite(parsed) ? parsed : fallback;
+    };
+    return { min: read('min', 0), max: read('max', 100) };
+  };
+  const inlineAxis = element => {
+    const style = getComputedStyle(element);
+    return {
+      vertical: /^(vertical|sideways)/.test(style.writingMode || ''),
+      reversed: style.direction === 'rtl',
+      style: style,
+    };
+  };
+  const rangeKeyDown = (element, key) => {
+    const { vertical, reversed } = inlineAxis(element);
+    const forward = vertical ? 'ArrowDown' : 'ArrowRight';
+    const backward = vertical ? 'ArrowUp' : 'ArrowLeft';
+    const inlineEnd = reversed ? backward : forward;
+    const inlineStart = reversed ? forward : backward;
+    const lineOver = vertical ? 'ArrowRight' : 'ArrowUp';
+    const lineUnder = vertical ? 'ArrowLeft' : 'ArrowDown';
+    const { min, max } = rangeBounds(element);
+    const attribute = element.getAttribute('step');
+    const parsed = __tbNumberParseFloat(attribute);
+    let step = __tbNumberIsFinite(parsed) && parsed > 0 ? parsed : 1;
+    if (attribute !== null && __tbAsciiLower(attribute) === 'any') step = (max - min) / 100;
+    const bigStep = Math.max((max - min) / 10, step);
+    const current = __tbNumberCtor(element.value);
+    let next;
+    if (key === inlineEnd || key === lineOver) next = current + step;
+    else if (key === inlineStart || key === lineUnder) next = current - step;
+    else if (key === 'PageUp') next = current + bigStep;
+    else if (key === 'PageDown') next = current - bigStep;
+    else if (key === 'Home') next = min;
+    else if (key === 'End') next = max;
+    else return false;
+    if (max >= min) {
+      setValueByUser(element, String(Math.min(max, Math.max(min, next))));
+      host.__tbCommitChange(element);
+    }
+    return true;
+  };
+  const dragRange = (element, x, y) => {
+    const { vertical, reversed, style } = inlineAxis(element);
+    const rect = element.getBoundingClientRect();
+    const [startSide, endSide] = vertical ? ['Top', 'Bottom'] : ['Left', 'Right'];
+    const inset = side => __tbNumberParseFloat(style['border' + side + 'Width'])
+      + __tbNumberParseFloat(style['padding' + side]);
+    const length = (vertical ? rect.height : rect.width) - inset(startSide) - inset(endSide);
+    const offset = (vertical ? y - rect.top : x - rect.left) - inset(startSide);
+    const { min, max } = rangeBounds(element);
+    if (!(length > 0) || max < min) return;
+    const ratio = Math.min(1, Math.max(0, offset / length));
+    setValueByUser(element, String(min + (reversed ? 1 - ratio : ratio) * (max - min)));
+  };
+  const endRangeDrag = state => {
+    const element = state.rangeDrag;
+    if (!element) return;
+    state.rangeDrag = null;
+    if (isConnected(element)) host.__tbCommitChange(element);
+  };
+  const isRange = node => !!node && node.tagName === 'INPUT' && node.type === 'range'
+    && !node.matches(':disabled');
   const isTextField = node => !!node && node.nodeType === 1
     && (node.localName === 'textarea' || (node.localName === 'input' && EDITABLE_TYPES.has(node.type)));
   const editingRoot = node => {
@@ -311,7 +399,18 @@ import {
     if (!hovers(state) && !state.buttons) host.__tbPointerRemove(document, state.pointerId);
   };
   const pointerItem = (state, item) => {
-    if (item.type === 'pointerMove') {
+    if (item.type === 'pointerPosition') {
+      state.x = item.x;
+      state.y = item.y;
+    } else if (item.type === 'pointerOver') {
+      // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover — the pointer is in this frame's child, so this document only sees it enter the container
+      state.x = item.x;
+      state.y = item.y;
+      if (hovers(state)) pointAt(state, targetAt(state, item.x, item.y), screenPoint(item));
+    } else if (item.type === 'pointerLeave') {
+      host.__tbSetHover(document, -1, -1);
+      pointAt(state, null, screenPoint(item));
+    } else if (item.type === 'pointerMove') {
       // https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin — the tick prelude resolves the origin into viewport coordinates
       const x = item.x || 0;
       const y = item.y || 0;
@@ -329,6 +428,7 @@ import {
         const accepted = fire(next, new __tbMouseEventConstructor('mousemove', mouseInit(x, y, state.buttons, moveExtra)));
         if (accepted && state.buttons & 1) dragSelection(state);
       }
+      if (state.rangeDrag && isConnected(state.rangeDrag)) dragRange(state.rangeDrag, x, y);
     } else if (item.type === 'pointerDown') {
       if (item.x !== undefined) state.x = item.x;
       if (item.y !== undefined) state.y = item.y;
@@ -361,7 +461,13 @@ import {
         // https://w3c.github.io/uievents/#event-type-mousedown
         if (accepted) {
           host.__tbMouseFocus(state.path.find(isConnected) ?? document.documentElement);
-          if (button === 0 && node && isConnected(node)) startSelection(state, node, detail, modifierInit(item.modifiers || 0).shiftKey);
+          if (button === 0 && node && isConnected(node) && !isRange(node)) {
+            startSelection(state, node, detail, modifierInit(item.modifiers || 0).shiftKey);
+          }
+        }
+        if (accepted && button === 0 && isRange(node)) {
+          state.rangeDrag = node;
+          dragRange(node, state.x, state.y);
         }
       }
       if (button === 2) {
@@ -400,6 +506,7 @@ import {
       if (!preventMouseEvents.has(state.pointerType)) {
         fire(hovers(state) ? node : hit, new __tbMouseEventConstructor('mouseup', mouseInit(state.x, state.y, state.buttons, extra)));
       }
+      if (button === 0) endRangeDrag(state);
       if (!state.buttons) preventMouseEvents.delete(state.pointerType);
       // https://w3c.github.io/pointerevents/#implicit-release-of-pointer-capture — Chromium releases a mouse after its mouseup
       if (!state.buttons) releaseCapture(state, extra);
@@ -427,6 +534,7 @@ import {
       state.pressed.length = 0;
       state.pressOrigins.length = 0;
       state.selecting = null;
+      endRangeDrag(state);
       clearActive();
       activate(state);
       releaseCapture(state, {});
@@ -546,7 +654,7 @@ import {
     if (!element) return null;
     const editable = element.tagName === 'TEXTAREA'
       || (element.tagName === 'INPUT' && EDITABLE_TYPES.has(element.type));
-    if (!editable || element.disabled || element.readOnly) return null;
+    if (!editable || element.matches(':disabled') || element.readOnly) return null;
     return element;
   };
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#default-button
@@ -563,8 +671,11 @@ import {
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
   const implicitSubmission = (doc = document) => {
     const element = focusedElement(activeDocument(doc));
-    if (!element || element.tagName !== 'INPUT' || element.disabled
-        || !(EDITABLE_TYPES.has(element.type) || TOGGLE_TYPES.has(element.type))) return;
+    if (!element || element.matches(':disabled')) return;
+    const submits = element.tagName === 'SELECT' || (element.tagName === 'INPUT'
+      && (EDITABLE_TYPES.has(element.type) || TOGGLE_TYPES.has(element.type)));
+    if (!submits) return;
+    host.__tbCommitChange(element);
     const form = element.form;
     if (form === null) return;
     const button = defaultButton(form);
@@ -622,12 +733,31 @@ import {
       dataTransfer: dataTransfer,
     }));
   };
+  // https://html.spec.whatwg.org/multipage/input.html#attr-input-maxlength
+  const MAXLENGTH_TYPES = new Set(['text', 'search', 'url', 'tel', 'email', 'password']);
+  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fe-maxlength — like Chromium, the inserted text is cut to fit, never inside a surrogate pair
+  const limitInsertion = (element, text, replaced) => {
+    const multiline = element.tagName === 'TEXTAREA';
+    if (!multiline && !MAXLENGTH_TYPES.has(element.type)) return text;
+    const limit = element.maxLength;
+    if (limit < 0) return text;
+    const normalized = multiline ? text.replace(/\r\n?/g, '\n') : text.replace(/[\r\n]/g, '');
+    let room = Math.max(0, limit - (element.value.length - replaced));
+    if (normalized.length <= room) return normalized;
+    const last = normalized.charCodeAt(room - 1);
+    if (last >= 0xD800 && last <= 0xDBFF) room -= 1;
+    return normalized.slice(0, room);
+  };
   // https://w3c.github.io/uievents/#events-inputevents
   const replaceRange = (element, text, start, end, inputType, data) => {
     const before = new __tbInputEventConstructor('beforeinput', {
       bubbles: true, cancelable: true, composed: true, inputType: inputType, data: data,
     });
     if (!fire(element, before)) return;
+    const inserted = limitInsertion(element, text, end - start);
+    if (inserted === '' && text !== '' && start === end) return;
+    if (data === text) data = inserted;
+    text = inserted;
     host.__tbMarkUserEdited(element);
     if (element.tagName === 'INPUT' && element.type === 'number') {
       const buffer = editText(element);
@@ -682,13 +812,20 @@ import {
     const range = selection.getRangeAt(0);
     return element.contains(range.commonAncestorContainer) ? range : null;
   };
+  const graphemeBoundary = (text, offset, forward) => host.__tbGraphemeBoundary(text, offset, forward);
+  // https://w3c.github.io/input-events/#interface-InputEvent-Attributes — like Chromium, Backspace takes a CRLF or an emoji sequence whole and otherwise the last code point, so a combining mark goes alone
+  const BACKSPACE_UNIT = /(?:\r\n|\p{Regional_Indicator}{2}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*(?:[\u{E0020}-\u{E007E}]+\u{E007F})?|[^\p{M}\p{Variation_Selector}]\p{Variation_Selector}|[^])$/u;
+  const backspaceStart = (text, offset) => {
+    const cluster = text.slice(graphemeBoundary(text, offset, false), offset);
+    return offset - BACKSPACE_UNIT.exec(cluster)[0].length;
+  };
   const extendDeletion = (range, text, inputType) => {
     if (!range.collapsed || text || range.startContainer.nodeType !== 3) return;
-    const textLen = range.startContainer.nodeValue ? range.startContainer.nodeValue.length : 0;
+    const value = range.startContainer.nodeValue || '';
     if (inputType === 'deleteContentBackward' && range.startOffset > 0) {
-      range.setStart(range.startContainer, range.startOffset - 1);
-    } else if (inputType === 'deleteContentForward' && range.endOffset < textLen) {
-      range.setEnd(range.endContainer, range.endOffset + 1);
+      range.setStart(range.startContainer, backspaceStart(value, range.startOffset));
+    } else if (inputType === 'deleteContentForward' && range.endOffset < value.length) {
+      range.setEnd(range.endContainer, graphemeBoundary(value, range.endOffset, true));
     }
   };
   const endOfContents = element => {
@@ -764,8 +901,9 @@ import {
       if (start === end) {
         if (backwards && start === 0) return;
         if (!backwards && end === length) return;
-        const from = backwards ? start - 1 : start;
-        const to = backwards ? end : end + 1;
+        const value = editText(element);
+        const from = backwards ? backspaceStart(value, start) : start;
+        const to = backwards ? end : graphemeBoundary(value, end, true);
         replaceRange(element, '', from, to, backwards ? 'deleteContentBackward' : 'deleteContentForward', null);
       } else {
         replaceRange(element, '', start, end, 'deleteContentBackward', null);
@@ -835,18 +973,41 @@ import {
     }
     return false;
   };
-  const moveCaret = (to, doc = document) => {
+  // https://w3c.github.io/selection-api/#dom-selection-modify — like Chromium, the caret stays in its editing host
+  const moveEditableCaret = (element, direction, extend) => {
+    const selection = (element.ownerDocument || document).getSelection();
+    if (!selection || selection.rangeCount === 0) return;
+    const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+    selection.modify(extend ? 'extend' : 'move', direction, 'character');
+    if (!element.contains(selection.focusNode)) {
+      selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+    }
+  };
+  const moveCaret = (to, extend, doc = document) => {
     const element = textControl(doc);
-    if (!element) return;
-    const length = editText(element).length;
+    if (!element) {
+      const editable = contentEditableHost(doc);
+      if (editable && (to === 'left' || to === 'right')) moveEditableCaret(editable, to, extend);
+      return;
+    }
+    const value = editText(element);
     const start = caretStart(element);
     const end = Math.max(start, caretEnd(element));
+    const backward = supportsSelection(element) && element.selectionDirection === 'backward';
+    const anchor = backward ? end : start;
+    const focus = backward ? start : end;
     let position;
     if (to === 'home') position = 0;
-    else if (to === 'end') position = length;
-    else if (to === 'left') position = start === end ? Math.max(0, start - 1) : start;
-    else position = start === end ? Math.min(length, end + 1) : end;
-    setCaret(element, position);
+    else if (to === 'end') position = value.length;
+    else if (!extend && start !== end) position = to === 'left' ? start : end;
+    else if (to === 'left') position = focus === 0 ? 0 : graphemeBoundary(value, focus, false);
+    else position = graphemeBoundary(value, focus, true);
+    if (extend && supportsSelection(element)) {
+      element.setSelectionRange(Math.min(anchor, position), Math.max(anchor, position),
+        position < anchor ? 'backward' : 'forward');
+    } else {
+      setCaret(element, position);
+    }
   };
   // https://html.spec.whatwg.org/multipage/form-elements.html#the-input-element:radio-button-group
   const radioArrow = direction => {
@@ -854,13 +1015,189 @@ import {
     if (!current || current.localName !== 'input' || current.type !== 'radio') return false;
     if (current.name === '') return true;
     const radios = Array.from(current.getRootNode().querySelectorAll('input[type=radio]')).filter(radio =>
-      radio.name === current.name && radio.form === current.form && !radio.disabled);
+      radio.name === current.name && radio.form === current.form && !radio.matches(':disabled'));
     const index = radios.indexOf(current);
     if (index < 0) return true;
     const next = radios[(index + direction + radios.length) % radios.length];
     next.focus();
     next.click();
     return true;
+  };
+  // https://html.spec.whatwg.org/multipage/form-elements.html#send-select-update-notifications
+  const selectednessOf = select => Array.from(select.options, option => option.selected);
+  const notifySelectUpdate = (select, before) => {
+    if (selectednessOf(select).every((selected, index) => selected === before[index])) return;
+    fire(select, new __tbEventConstructor('input', { bubbles: true, composed: true }));
+    fire(select, new __tbEventConstructor('change', { bubbles: true }));
+  };
+  // https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+  const isListBox = select => select.multiple || select.size > 1;
+  const selectListItems = select => {
+    const options = new Set(select.options);
+    return Array.from(select.querySelectorAll('optgroup, hr, option'))
+      .filter(item => item.tagName !== 'OPTION' || options.has(item));
+  };
+  const isSelectableOption = (select, item) => item.tagName === 'OPTION' && !item.matches(':disabled')
+    && !(isListBox(select) ? getComputedStyle(item).display === 'none' : item.hidden);
+  const nextSelectableOption = (select, items, index, direction, skip) => {
+    let found = null;
+    for (let i = index + direction; i >= 0 && i < items.length; i += direction) {
+      skip -= 1;
+      if (!isSelectableOption(select, items[i])) continue;
+      found = items[i];
+      if (skip <= 0) break;
+    }
+    return found;
+  };
+  const selectOnly = (select, chosen) => {
+    for (const option of select.options) {
+      if (option !== chosen && option.selected) option.selected = false;
+    }
+    chosen.selected = true;
+  };
+  const listBoxStates = host.slots('list box selection state');
+  const listBoxState = (select, direction) => {
+    const flags = selectednessOf(select);
+    const state = listBoxStates.get(select);
+    if (state && state.flags.length === flags.length
+        && state.flags.every((selected, index) => selected === flags[index])) return state;
+    const selected = Array.from(select.selectedOptions);
+    const start = (direction > 0 ? selected[selected.length - 1] : selected[0]) || null;
+    return { anchor: start, end: start, active: true, nonContiguous: false, cache: flags, flags: flags };
+  };
+  const saveListBoxState = (select, state) => {
+    state.flags = selectednessOf(select);
+    listBoxStates.set(select, state);
+  };
+  const toggleListBoxOption = (select, state) => {
+    const before = selectednessOf(select);
+    const option = state.end;
+    if (!option.matches(':disabled')) option.selected = !option.selected;
+    state.anchor = option;
+    state.active = option.selected;
+    state.cache = selectednessOf(select);
+    saveListBoxState(select, state);
+    notifySelectUpdate(select, before);
+  };
+  const moveListBoxSelection = (select, state, end, modifiers) => {
+    const before = selectednessOf(select);
+    state.nonContiguous = select.multiple && modifiers.ctrlKey;
+    const selectNew = !select.multiple || modifiers.shiftKey || !state.nonContiguous;
+    const deselectOthers = !select.multiple || (!modifiers.shiftKey && selectNew);
+    if (selectNew) state.active = true;
+    state.end = end;
+    const options = Array.from(select.options);
+    if (!state.anchor || deselectOthers || !options.includes(state.anchor)) {
+      if (deselectOthers) {
+        for (const option of options) if (option !== end && option.selected) option.selected = false;
+      }
+      state.anchor = end;
+      state.cache = selectednessOf(select);
+    }
+    if (selectNew) {
+      const from = options.indexOf(state.anchor);
+      const to = options.indexOf(end);
+      options.forEach((option, index) => {
+        if (option.matches(':disabled')) return;
+        const inRange = index >= Math.min(from, to) && index <= Math.max(from, to);
+        const selected = inRange ? state.active : !deselectOthers && !!state.cache[index];
+        if (option.selected !== selected) option.selected = selected;
+      });
+    }
+    if (end.scrollIntoView) end.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    saveListBoxState(select, state);
+    notifySelectUpdate(select, before);
+  };
+  const SELECT_KEY_DIRECTIONS = { ArrowDown: 1, ArrowUp: -1, PageDown: 1, PageUp: -1, Home: -1, End: 1 };
+  const menuListKeyDown = (select, key, modifiers) => {
+    if (modifiers.shiftKey || modifiers.ctrlKey || modifiers.altKey || modifiers.metaKey) return false;
+    const items = selectListItems(select);
+    const current = items.indexOf(select.options[select.selectedIndex]);
+    let option;
+    if (key === 'ArrowDown' || key === 'ArrowRight') option = nextSelectableOption(select, items, current, 1, 1);
+    else if (key === 'ArrowUp' || key === 'ArrowLeft') option = nextSelectableOption(select, items, current, -1, 1);
+    else if (key === 'PageDown') option = nextSelectableOption(select, items, current, 1, 3);
+    else if (key === 'PageUp') option = nextSelectableOption(select, items, current, -1, 3);
+    else if (key === 'Home') option = nextSelectableOption(select, items, -1, 1, 1);
+    else if (key === 'End') option = nextSelectableOption(select, items, items.length, -1, 1);
+    else return false;
+    if (option) {
+      const before = selectednessOf(select);
+      selectOnly(select, option);
+      notifySelectUpdate(select, before);
+    }
+    return true;
+  };
+  const listBoxKeyDown = (select, key, modifiers) => {
+    const direction = SELECT_KEY_DIRECTIONS[key];
+    const state = listBoxState(select, direction || 1);
+    if (key === ' ' && select.multiple && modifiers.ctrlKey && state.end) {
+      toggleListBoxOption(select, state);
+      return true;
+    }
+    if (!direction) return false;
+    const items = selectListItems(select);
+    const current = items.indexOf(state.end);
+    let end;
+    if (key === 'Home') end = nextSelectableOption(select, items, -1, 1, 1);
+    else if (key === 'End') end = nextSelectableOption(select, items, items.length, -1, 1);
+    else if (key === 'PageDown' || key === 'PageUp') {
+      const edge = direction > 0 ? 0 : items.length - 1;
+      const pageSize = (select.size || 4) - 1;
+      const skip = pageSize + (direction > 0 ? current : edge - current);
+      end = nextSelectableOption(select, items, edge, direction, skip);
+    } else {
+      const from = current < 0 && direction < 0 ? items.length : current;
+      end = nextSelectableOption(select, items, from, direction, 1);
+    }
+    if (!end) return false;
+    moveListBoxSelection(select, state, end, modifiers);
+    return true;
+  };
+  const selectKeyDown = (select, key, modifiers) => isListBox(select)
+    ? listBoxKeyDown(select, key, modifiers) : menuListKeyDown(select, key, modifiers);
+  const typeAheadStates = host.slots('select type-ahead state');
+  const TYPE_AHEAD_TIMEOUT = 1000;
+  const foldForTypeAhead = text => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+  const selectTypeAhead = (select, character, time) => {
+    const state = typeAheadStates.get(select) || { buffer: '', repeating: '', time: time };
+    if (time - state.time > TYPE_AHEAD_TIMEOUT) state.buffer = '';
+    state.time = time;
+    state.buffer += character;
+    typeAheadStates.set(select, state);
+    let prefix = character;
+    let offset = 1;
+    if (character !== state.repeating) {
+      prefix = state.buffer;
+      if (state.buffer.length > 1) {
+        state.repeating = '';
+        offset = 0;
+      } else {
+        state.repeating = character;
+      }
+    }
+    const items = selectListItems(select);
+    const current = Math.max(0, items.indexOf(select.options[select.selectedIndex]));
+    const wanted = foldForTypeAhead(prefix);
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[(current + offset + i) % items.length];
+      if (item.tagName !== 'OPTION' || item.matches(':disabled')
+          || !foldForTypeAhead(item.label.trimStart()).startsWith(wanted)) continue;
+      const before = selectednessOf(select);
+      selectOnly(select, item);
+      if (isListBox(select)) {
+        saveListBoxState(select, {
+          anchor: item, end: item, active: true, nonContiguous: false, cache: selectednessOf(select),
+        });
+      }
+      notifySelectUpdate(select, before);
+      return;
+    }
+  };
+  const selectKeyPress = (select, text, time) => {
+    const state = select.multiple ? listBoxState(select, 1) : null;
+    if (text === ' ' && state && state.nonContiguous && state.end) toggleListBoxOption(select, state);
+    else selectTypeAhead(select, text, time);
   };
   // https://w3c.github.io/webdriver/#keyboard-actions
   const keyItem = (item, down, target, source) => {
@@ -871,7 +1208,7 @@ import {
       : focusedElement(activeDocument(doc));
     const node = keyTarget();
     const mods = modifierInit(item.modifiers || 0);
-    const resolveKey = () => (shiftDown && info.key.length === 1 && info.key >= 'a' && info.key <= 'z')
+    const resolveKey = () => (modifierInit().shiftKey && info.key.length === 1 && info.key >= 'a' && info.key <= 'z')
       ? info.key.toUpperCase()
       : info.key;
     const keyEvent = type => {
@@ -883,6 +1220,7 @@ import {
       return new __tbKeyboardEventConstructor(type, Object.assign({
         bubbles: true,
         cancelable: true,
+        composed: true,
         key: resolvedKey,
         code: info.code,
         location: info.location,
@@ -892,14 +1230,7 @@ import {
       }, modifierInit(item.modifiers || 0)));
     };
     if (down) {
-      if (!pressedKeys.includes(value)) {
-        pressedKeys.push(value);
-        pressedKeySources.set(value, source);
-      }
-      if (value === '\uE008' || value === '\uE050') shiftDown = true;
-      else if (value === '\uE009' || value === '\uE051') ctrlDown = true;
-      else if (value === '\uE00A' || value === '\uE052') altDown = true;
-      else if (value === '\uE03D' || value === '\uE053') metaDown = true;
+      host.__tbKeyDown(value, source);
       if (!fire(node, keyEvent('keydown'))) return;
       const activation = keyActivation(node);
       if (activation === 'link' && info.key === 'Enter') {
@@ -912,7 +1243,17 @@ import {
         host.__tbArmKeyPress(node);
       } else if (value === '\uE004') {
         clearActive();
-        host.__tbFocusNext(shiftDown);
+        host.__tbFocusNext(mods.shiftKey);
+        return;
+      } else if (node && node.tagName === 'SELECT' && selectKeyDown(node, info.key, mods)) {
+        return;
+      } else if (isRange(node) && !mods.ctrlKey && !mods.altKey && !mods.metaKey
+          && rangeKeyDown(node, info.key)) {
+        return;
+      } else if ((info.key === 'ArrowUp' || info.key === 'ArrowDown')
+          && !mods.ctrlKey && !mods.altKey && !mods.metaKey
+          && node && node.tagName === 'INPUT' && node.type === 'number' && textControl(doc) === node) {
+        numberKeyDown(node, info.key);
         return;
       } else if (value === '\uE015') {
         radioArrow(1);
@@ -927,16 +1268,16 @@ import {
         deleteText(false, doc);
         return;
       } else if (value === '\uE011' || value === '\uE057') {
-        moveCaret('home', doc);
+        moveCaret('home', mods.shiftKey, doc);
         return;
       } else if (value === '\uE010' || value === '\uE056') {
-        moveCaret('end', doc);
+        moveCaret('end', mods.shiftKey, doc);
         return;
       } else if (value === '\uE012' || value === '\uE058') {
-        moveCaret('left', doc);
+        moveCaret('left', mods.shiftKey, doc);
         return;
       } else if (value === '\uE014' || value === '\uE05A') {
-        moveCaret('right', doc);
+        moveCaret('right', mods.shiftKey, doc);
         return;
       }
       // https://w3c.github.io/webdriver/#dfn-dispatch-a-keydown-action
@@ -950,8 +1291,13 @@ import {
         : (!specialKeys[value] || printable.length === 1) ? printable : null;
       if (text === null) return;
       const pressTarget = keyTarget();
-      if (!fire(pressTarget, keyEvent('keypress'))) return;
+      const keypress = keyEvent('keypress');
+      if (!fire(pressTarget, keypress)) return;
       if (mods.ctrlKey || mods.altKey || mods.metaKey) return;
+      if (pressTarget && pressTarget.tagName === 'SELECT' && text !== '\n') {
+        selectKeyPress(pressTarget, text, keypress.timeStamp);
+        return;
+      }
       const pressed = keyActivation(pressTarget);
       // https://html.spec.whatwg.org/multipage/interaction.html#activation — a button or checkbox is pressed even where it is editable
       if (pressed === 'button' || pressed === 'toggle') {
@@ -968,14 +1314,7 @@ import {
       }
     } else {
       // https://w3c.github.io/webdriver/#dfn-dispatch-a-keyup-action
-      const keyIdx = pressedKeys.indexOf(value);
-      if (keyIdx === -1) return;
-      pressedKeys.splice(keyIdx, 1);
-      pressedKeySources.delete(value);
-      if (value === '\uE008' || value === '\uE050') shiftDown = false;
-      else if (value === '\uE009' || value === '\uE051') ctrlDown = false;
-      else if (value === '\uE00A' || value === '\uE052') altDown = false;
-      else if (value === '\uE03D' || value === '\uE053') metaDown = false;
+      if (!host.__tbKeyUp(value)) return;
       const accepted = fire(node, keyEvent('keyup'));
       if (info.key === ' ' && host.__tbTakeKeyPress(node)) {
         clearActive();
@@ -985,18 +1324,8 @@ import {
       }
     }
   };
-  const wheelItem = item => {
-    const x = item.x || 0;
-    const y = item.y || 0;
-    const dx = item.deltaX || 0;
-    const dy = item.deltaY || 0;
-    const node = at(x, y);
-    if (!node) return;
-    // https://w3c.github.io/uievents/#events-wheel
-    const accepted = fire(node, new __tbWheelEventConstructor('wheel', mouseInit(x, y, 0, {
-      deltaX: dx, deltaY: dy,
-    })));
-    if (!accepted) return;
+  // https://drafts.csswg.org/cssom-view/#scrolling-events — answers whether no box of this frame could take the scroll
+  const scrollFrom = (node, dx, dy) => {
     for (let current = node; current && current.nodeType === 1; current = current.parentElement) {
       if (current === document.documentElement || current === document.body) break;
       const canScrollY = dy !== 0 && current.scrollHeight > current.clientHeight;
@@ -1005,10 +1334,26 @@ import {
         const beforeX = current.scrollLeft;
         const beforeY = current.scrollTop;
         current.scrollBy(dx, dy);
-        if (current.scrollLeft !== beforeX || current.scrollTop !== beforeY) return;
+        if (current.scrollLeft !== beforeX || current.scrollTop !== beforeY) return false;
       }
     }
-    if (typeof globalThis.scrollBy === 'function') globalThis.scrollBy(dx, dy);
+    const beforeX = globalThis.scrollX;
+    const beforeY = globalThis.scrollY;
+    globalThis.scrollBy(dx, dy);
+    return globalThis.scrollX === beforeX && globalThis.scrollY === beforeY;
+  };
+  const wheelItem = item => {
+    const x = item.x || 0;
+    const y = item.y || 0;
+    const dx = item.deltaX || 0;
+    const dy = item.deltaY || 0;
+    const node = at(x, y);
+    if (!node) return false;
+    // https://w3c.github.io/uievents/#events-wheel
+    const accepted = fire(node, new __tbWheelEventConstructor('wheel', mouseInit(x, y, 0, {
+      deltaX: dx, deltaY: dy, ...screenPoint(item),
+    })));
+    return accepted && scrollFrom(node, dx, dy);
   };
   // https://w3c.github.io/webdriver/#element-click
   host.__tbWebDriverElementClick = function(element) {
@@ -1110,21 +1455,12 @@ import {
     if (sameSelection) {
       fire(element, new __tbEventConstructor('cancel', { bubbles: true }));
     } else {
-      fire(element, new __tbEventConstructor('input', { bubbles: true }));
+      fire(element, new __tbEventConstructor('input', { bubbles: true, composed: true }));
       fire(element, new __tbEventConstructor('change', { bubbles: true }));
     }
     return 'ok';
   };
   // https://w3c.github.io/webdriver/#element-send-keys
-  const hookChangeOnBlur = element => {
-    if (changeState.has(element)) return;
-    changeState.set(element, { baseline: element.value });
-    __tbApply(__tbNodeAddEventListener, element, ['blur', () => {
-      if (element.value !== changeState.get(element).baseline) {
-        fire(element, new __tbEventConstructor('change', { bubbles: true }));
-      }
-    }]);
-  };
   host.__tbWebDriverSendKeys = function(element, text) {
     if (!element || typeof element.focus !== 'function') return 'not_interactable';
     const doc = element.ownerDocument || document;
@@ -1160,12 +1496,12 @@ import {
         try { element.focus(); } catch (error) {}
         if (!holdsFocus()) return 'not_interactable';
         const editable = (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA')
-          ? !element.readOnly && !element.disabled
+          ? !element.readOnly && !element.matches(':disabled')
           : element.isContentEditable;
         if (editable) {
           if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') {
             try { element.setSelectionRange(element.value.length, element.value.length); } catch (error) {}
-          } else if (!selectionInside()) {
+          } else {
             placeContentEditableCaret(element, false);
           }
         }
@@ -1174,10 +1510,6 @@ import {
         placeContentEditableCaret(element, true);
       }
       node = focusedElement(doc);
-    }
-    if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') {
-      hookChangeOnBlur(element);
-      changeState.get(element).baseline = element.value;
     }
     const target = { node: node, doc: eventDoc };
     for (const character of String(text)) {
@@ -1199,10 +1531,11 @@ import {
       else throw new TypeError('unknown key action type: ' + item.type);
     } else if (source.type === 'wheel') {
       if (item.type !== 'scroll') throw new TypeError('unknown wheel action type: ' + item.type);
-      wheelItem(item);
+      return wheelItem(item);
     } else if (source.type !== 'none') {
       throw new TypeError('unknown action source type: ' + source.type);
     }
+    return false;
   };
   const resetInputState = () => {
     // https://w3c.github.io/webdriver/#release-actions — only the input state is reset; the pointer still rests on its target and leaves it on the next move
@@ -1214,14 +1547,9 @@ import {
     }
     pointerStates.clear();
     pointerIds.length = 0;
-    pressedKeys.length = 0;
-    pressedKeySources.clear();
+    host.__tbForgetKeys();
     primaryPointers.clear();
     preventMouseEvents.clear();
-    shiftDown = false;
-    ctrlDown = false;
-    altDown = false;
-    metaDown = false;
     clearActive();
   };
   const clearClickChain = () => {
@@ -1234,8 +1562,8 @@ import {
     }
   };
   const releaseAll = () => {
-    for (const value of pressedKeys.toReversed()) {
-      keyItem({ type: 'keyUp', value }, false, null, pressedKeySources.get(value));
+    for (const [value, source] of host.__tbPressedKeys().toReversed()) {
+      keyItem({ type: 'keyUp', value }, false, null, source);
     }
     for (const id of pointerIds.slice()) {
       const state = pointerStates.get(id);
@@ -1250,11 +1578,11 @@ import {
     const state = pointerStates.get(id);
     return state ? [state.x, state.y] : [0, 0];
   };
-  host.__tbWebDriverDispatchInput = entries => {
-    for (const entry of entries) {
-      if (entry.kind === 'clearClickChain') clearClickChain();
-      else if (entry.kind === 'releaseAll') releaseAll();
-      else dispatchAction(entry.source, entry.item);
-    }
+  host.__tbWebDriverDispatchInput = entry => {
+    if (entry.kind === 'clearClickChain') clearClickChain();
+    else if (entry.kind === 'releaseAll') releaseAll();
+    else if (entry.kind === 'scrollFrom') return scrollFrom(entry.node, entry.deltaX, entry.deltaY);
+    else return dispatchAction(entry.source, entry.item);
+    return false;
   };
 }

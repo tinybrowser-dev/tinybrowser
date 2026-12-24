@@ -104,3 +104,115 @@ for (const path of ['deny', 'list', 'reset', 'allowed']) {
         json!({"deny": "error", "list": "error", "reset": "error", "allowed": "document"})
     );
 }
+
+// https://w3c.github.io/webappsec-csp/#should-block-request
+#[test]
+fn a_blob_image_is_checked_against_img_src() {
+    const PAGE: &str = r#"<!doctype html><body>
+<img id="img"><div id="background" style="width: 10px; height: 10px"></div>
+<script>
+window.__violations = [];
+window.__events = [];
+addEventListener('securitypolicyviolation', event =>
+  __violations.push([event.effectiveDirective, event.blockedURI]));
+const url = () => URL.createObjectURL(new Blob([Uint8Array.from(atob(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+), c => c.charCodeAt(0))], { type: 'image/png' }));
+const img = document.getElementById('img');
+img.onload = img.onerror = event => __events.push(event.type);
+img.src = url();
+document.getElementById('background').style.backgroundImage = `url(${url()})`;
+</script>
+"#;
+    let (listener, origin) = server();
+    let _server = TestServer::serve_on(
+        listener,
+        vec![(
+            "/",
+            ok("text/html", PAGE.as_bytes()).header("Content-Security-Policy", "img-src 'self'"),
+        )],
+    );
+    let (_fixture, mut client, session) =
+        open_page("tinybrowser-csp-blob-image", &format!("http://{origin}/"));
+    poll_until("both violations and the image event", || {
+        (evaluate(&mut client, &session, "[__violations, __events]")
+            == json!([[["img-src", "blob"], ["img-src", "blob"]], ["error"]]))
+        .then_some(())
+    });
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "document.getElementById('img').naturalWidth"
+        ),
+        json!(0)
+    );
+}
+
+// https://w3c.github.io/webappsec-csp/#should-block-request
+#[test]
+fn a_style_sheet_already_fetched_is_checked_again_when_it_is_requested_again() {
+    const PAGE: &str = r#"<!doctype html><body>
+<script>
+window.__violations = [];
+addEventListener('securitypolicyviolation', event =>
+  __violations.push([event.effectiveDirective, event.disposition]));
+</script>
+<link id="sheet" rel="stylesheet" href="/sheet.css">
+<p id="styled">text</p>
+"#;
+    let (listener, origin) = server();
+    let _server = TestServer::serve_on(
+        listener,
+        vec![
+            (
+                "/",
+                ok("text/html", PAGE.as_bytes())
+                    .header("Content-Security-Policy-Report-Only", "style-src 'none'"),
+            ),
+            ("/sheet.css", ok("text/css", b"#styled { width: 40px }")),
+        ],
+    );
+    let (_fixture, mut client, session) =
+        open_page("tinybrowser-csp-held-sheet", &format!("http://{origin}/"));
+    let state =
+        "[__violations, getComputedStyle(document.getElementById('styled')).width === '40px']";
+    let report = json!(["style-src-elem", "report"]);
+    poll_until("the sheet", || {
+        (evaluate(&mut client, &session, state) == json!([[report], true])).then_some(())
+    });
+
+    evaluate(
+        &mut client,
+        &session,
+        "window.__loads = 0; const sheet = document.getElementById('sheet');
+         sheet.onload = () => __loads++; sheet.remove(); document.head.append(sheet)",
+    );
+    poll_until("the sheet again", || {
+        (evaluate(&mut client, &session, "__loads") == json!(1)).then_some(())
+    });
+    assert_eq!(
+        evaluate(&mut client, &session, state),
+        json!([[report], true])
+    );
+
+    evaluate(
+        &mut client,
+        &session,
+        "const meta = document.createElement('meta');
+         meta.httpEquiv = 'Content-Security-Policy'; meta.content = \"style-src 'none'\";
+         document.head.append(meta);
+         sheet.onerror = () => { window.__failed = true }; sheet.remove(); document.head.append(sheet)",
+    );
+    poll_until("the blocked sheet", || {
+        (evaluate(&mut client, &session, "window.__failed === true") == json!(true)).then_some(())
+    });
+    let after = evaluate(&mut client, &session, state);
+    assert_eq!(after[1], json!(false), "{after}");
+    assert!(
+        after[0]
+            .as_array()
+            .is_some_and(|reports| reports.contains(&json!(["style-src-elem", "enforce"]))),
+        "{after}"
+    );
+}

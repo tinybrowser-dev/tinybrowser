@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::fixture::{
-    Fixture, TestServer, attach, create_target, evaluate, load_page, navigate, ok, open_page,
+    Fixture, Page, TestServer, attach, create_target, evaluate, load_page, navigate, ok, open_page,
     poll_until, start_daemon,
 };
 
@@ -332,4 +332,223 @@ fn a_blob_url_works_only_under_the_top_level_site_that_created_it() {
         ),
         json!("revoked")
     );
+}
+
+const INPUT_HOST: &[u8] = b"<!doctype html><style>\
+    body { margin: 0; height: 2000px }\
+    iframe { display: block; border: 10px solid; padding: 5px; width: 200px; height: 60px }\
+    </style>\
+    <script>\
+    globalThis.log = [];\
+    addEventListener('message', event => log.push(event.data));\
+    for (const type of ['pointerdown', 'mouseover', 'mouseout'])\
+      addEventListener(type, event => log.push(`top:${type}:${event.target.id}`), true);\
+    </script>\
+    <iframe id=a name=a></iframe><iframe id=b name=b src=/child></iframe>\
+    <iframe id=c name=c></iframe><iframe id=d name=d></iframe>\
+    <input id=own>\
+    <script>\
+    for (const type of ['focus', 'change', 'blur', 'focusout'])\
+      own.addEventListener(type, () => log.push(`own:${type}`));\
+    </script>\
+    <script>\
+    const child = url => fetch(url).then(response => response.text());\
+    const frame = id => document.getElementById(id);\
+    child('/child').then(text => frame('a').srcdoc = text);\
+    frame('c').src = `http://localhost:${location.port}/child`;\
+    frame('d').srcdoc = `<style>body{margin:0}iframe{border:0;width:200px;height:60px}</style><iframe name=e src=/child></iframe>`;\
+    </script>";
+
+const INPUT_CHILD: &[u8] = b"<!doctype html><style>\
+    body { margin: 0; height: 100px }\
+    button, input { display: block; box-sizing: border-box; margin: 0; height: 20px; width: 100px }\
+    </style><button>b</button><input>\
+    <script>\
+    const report = message => top.postMessage(`${name}:${message}`, '*');\
+    onload = () => report('load');\
+    for (const type of ['pointerdown', 'click'])\
+      addEventListener(type, event => report(`${type}:${event.target.localName}:${event.clientX},${event.clientY}:${event.screenX},${event.screenY}`));\
+    for (const type of ['mouseover', 'mouseout', 'wheel'])\
+      addEventListener(type, event => report(`${type}:${event.target.localName}`));\
+    addEventListener('input', event => report(`input:${event.target.value}:${document.hasFocus()}`));\
+    addEventListener('focus', event => report(`focus:${event.target.localName ?? 'window'}`), true);\
+    addEventListener('blur', event => report(`blur:${event.target.localName ?? 'window'}`), true);\
+    addEventListener('change', event => report(`change:${event.target.value}`));\
+    addEventListener('focusout', event => report(`focusout:${event.target.localName}`));\
+    </script>";
+
+fn reports(page: &mut Page, prefix: &str) -> Value {
+    page.evaluate(&format!(
+        "new Promise(resolve => setTimeout(() => {{ \
+         resolve(log.filter(entry => entry.startsWith('{prefix}'))); log.length = 0; }}, 50))"
+    ))
+}
+
+fn contains(log: &Value, entry: &str) -> bool {
+    log.as_array()
+        .is_some_and(|log| log.contains(&json!(entry)))
+}
+
+fn key(page: &mut Page, key: &str, modifiers: u32) {
+    for kind in ["keyDown", "keyUp"] {
+        page.input(
+            "Input.dispatchKeyEvent",
+            &json!({"type": kind, "key": key, "modifiers": modifiers}),
+        );
+    }
+}
+
+fn click_at(page: &mut Page, x: u32, y: u32) {
+    for kind in ["mousePressed", "mouseReleased"] {
+        page.mouse_at(kind, &json!([x, y]), 1);
+    }
+}
+
+fn wheel(page: &mut Page, x: u32, y: u32, delta: u32) {
+    page.input(
+        "Input.dispatchMouseEvent",
+        &json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": delta}),
+    );
+}
+
+fn open_input_frames(prefix: &str) -> Page {
+    let mut page = Page::serve(
+        prefix,
+        vec![
+            ("/", ok("text/html", INPUT_HOST)),
+            ("/child", ok("text/html", INPUT_CHILD)),
+        ],
+    );
+    page.evaluate(
+        "new Promise(resolve => { const loaded = () => \
+         log.filter(entry => entry.endsWith(':load')).length === 4 ? resolve() : setTimeout(loaded, 10); \
+         loaded(); })",
+    );
+    reports(&mut page, "");
+    page
+}
+
+// https://w3c.github.io/uievents/#event-flow
+#[test]
+fn input_reaches_the_document_of_the_frame_under_the_pointer_or_with_the_focus() {
+    let mut page = open_input_frames("tinybrowser-frame-input");
+    for (frame, id, x, y) in [
+        ("a", "a", 25, 25),
+        ("b", "b", 25, 115),
+        ("c", "c", 25, 205),
+        ("e", "d", 25, 295),
+    ] {
+        click_at(&mut page, x, y);
+        let log = reports(&mut page, &format!("{frame}:"));
+        for expected in [
+            format!("{frame}:pointerdown:button:10,10:{x},{y}"),
+            format!("{frame}:click:button:10,10:{x},{y}"),
+            format!("{frame}:focus:window"),
+            format!("{frame}:focus:button"),
+        ] {
+            assert!(contains(&log, &expected), "{expected} in {log}");
+        }
+        assert_eq!(page.evaluate("document.activeElement.id"), json!(id));
+        click_at(&mut page, x, y + 20);
+        key(&mut page, "x", 0);
+        assert_eq!(
+            reports(&mut page, &format!("{frame}:input")),
+            json!([format!("{frame}:input:x:true")])
+        );
+    }
+
+    click_at(&mut page, 25, 45);
+    reports(&mut page, "");
+    key(&mut page, "Tab", 0);
+    assert_eq!(
+        reports(&mut page, ""),
+        json!([
+            "a:blur:input",
+            "a:focusout:input",
+            "a:blur:window",
+            "b:focus:window",
+            "b:focus:button"
+        ])
+    );
+    assert_eq!(page.evaluate("document.activeElement.id"), json!("b"));
+    key(&mut page, "Tab", 8);
+    assert_eq!(page.evaluate("document.activeElement.id"), json!("a"));
+    reports(&mut page, "");
+    assert_eq!(
+        page.evaluate("document.getElementById('c').focus(); document.activeElement.id"),
+        json!("c")
+    );
+    assert_eq!(reports(&mut page, "c:focus"), json!(["c:focus:window"]));
+    assert_eq!(
+        page.evaluate("document.getElementById('c').blur(); document.activeElement.localName"),
+        json!("body")
+    );
+    assert_eq!(reports(&mut page, "c:blur"), json!(["c:blur:window"]));
+    click_at(&mut page, 5, 95);
+    assert_eq!(
+        reports(&mut page, "top:pointerdown"),
+        json!(["top:pointerdown:b"])
+    );
+
+    page.mouse_at("mouseMoved", &json!([5, 5]), 0);
+    reports(&mut page, "");
+    page.mouse_at("mouseMoved", &json!([25, 25]), 0);
+    let entered = reports(&mut page, "");
+    assert_eq!(entered, json!(["a:mouseover:button"]));
+    page.mouse_at("mouseMoved", &json!([300, 25]), 0);
+    let left = reports(&mut page, "");
+    assert_eq!(
+        left,
+        json!(["top:mouseout:a", "top:mouseover:", "a:mouseout:button"])
+    );
+
+    wheel(&mut page, 25, 25, 20);
+    assert_eq!(reports(&mut page, "a:wheel"), json!(["a:wheel:button"]));
+    click_at(&mut page, 25, 25);
+    assert_eq!(
+        reports(&mut page, "a:click"),
+        json!(["a:click:input:10,10:25,25"])
+    );
+    wheel(&mut page, 25, 25, 1000);
+    assert_eq!(page.evaluate("scrollY"), json!(0));
+    wheel(&mut page, 25, 25, 30);
+    assert_eq!(
+        page.evaluate("[scrollY, document.getElementById('a').contentWindow.scrollY]"),
+        json!([30, 40])
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps
+#[test]
+fn a_field_losing_focus_to_another_frame_gets_change_and_blur() {
+    let mut page = open_input_frames("tinybrowser-frame-blur");
+    let cases: [(&str, [u32; 2]); 2] = [("a", [25, 45]), ("b", [25, 135])];
+    let own = page.center("document.getElementById('own')");
+    for (frame, [x, y]) in cases {
+        click_at(&mut page, x, y);
+        key(&mut page, "y", 0);
+        reports(&mut page, "");
+        page.mouse_at("mousePressed", &own, 1);
+        page.mouse_at("mouseReleased", &own, 1);
+        let log = reports(&mut page, "");
+        for expected in [
+            format!("{frame}:blur:input"),
+            format!("{frame}:focusout:input"),
+            "own:focus".to_owned(),
+        ] {
+            assert!(contains(&log, &expected), "{expected} in {log}");
+        }
+        assert!(
+            log.as_array()
+                .is_some_and(|log| log.iter().any(|entry| entry
+                    .as_str()
+                    .is_some_and(|entry| entry.starts_with(&format!("{frame}:change:"))))),
+            "{frame}: {log}"
+        );
+        key(&mut page, "z", 0);
+        reports(&mut page, "");
+        click_at(&mut page, x, y);
+        let log = reports(&mut page, "own:");
+        assert_eq!(log, json!(["own:change", "own:blur", "own:focusout"]));
+    }
 }

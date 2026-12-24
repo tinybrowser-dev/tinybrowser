@@ -1,4 +1,4 @@
-import { __tbIDLDescriptor, __tbInstallGlobal } from '../bindings.js';
+import { __tbIDLDescriptor, __tbIDLUnsignedLong, __tbInstallGlobal } from '../bindings.js';
 import { TypeError, __tbApply, __tbDefineProperty } from '../primordials.js';
 
 // https://w3c.github.io/selection-api/#selection-interface
@@ -245,11 +245,15 @@ import { TypeError, __tbApply, __tbDefineProperty } from '../primordials.js';
       setRange(end, end, currentDirection());
     }
     // https://w3c.github.io/selection-api/#dom-selection-extend
-    extend(node, offset) {
+    extend(node, offset = 0) {
+      const index = __tbIDLUnsignedLong(offset);
       if (!inDocumentTree(node)) return;
       const range = requireRange();
+      if (index > lengthOf(node)) {
+        throw new DOMException('offset is past the node length', 'IndexSizeError');
+      }
       const anchor = anchorPoint(range, currentDirection());
-      const focus = point(node, offset);
+      const focus = point(node, index);
       // https://w3c.github.io/selection-api/#dom-selection-extend
       if (!sameNode(focus.node.getRootNode(), range.startContainer.getRootNode())) {
         setRange(focus, focus, 'forward');

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::messaging::SharedHandle;
 use crate::protocol::{
-    ExecutionTarget, FrameId, HistoryHandling, JointHistory, JointHistorySnapshot,
+    ExecutionTarget, FrameId, HistoryHandling, JointHistory, JointHistorySnapshot, NestedHistory,
 };
 
 #[derive(Default)]
@@ -30,6 +30,23 @@ impl TabHistory {
     pub(crate) fn remove_frame(&mut self, frame: FrameId) {
         self.pending_commits.remove(&frame);
         self.joint.remove_frame(frame);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps
+    pub(crate) fn retain_frame(&mut self, frame: FrameId, owner: FrameId) {
+        self.pending_commits.remove(&frame);
+        self.joint.retained.insert(frame, owner);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — replacing an entry drops its document state with the nested histories; a new top-level document keeps none here.
+    pub(crate) fn nested_history_on_unload(&self, owner: FrameId) -> NestedHistory {
+        if owner == FrameId::MAIN
+            || self.pending_commits.get(&owner) == Some(&HistoryHandling::Replace)
+        {
+            NestedHistory::Destroyed
+        } else {
+            NestedHistory::Retained
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation

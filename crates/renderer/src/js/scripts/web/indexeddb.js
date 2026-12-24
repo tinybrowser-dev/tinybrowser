@@ -1,4 +1,6 @@
-import { __tbBrand, __tbDefineGlobalAttribute, __tbDefineInterface } from '../bindings.js';
+import {
+  __tbBrand, __tbDefineGlobalAttribute, __tbDefineInterface, __tbIDLUnsignedLong,
+} from '../bindings.js';
 import {
   Boolean, Date, Number, Object, Promise, String, Symbol, TypeError, __tbApply, __tbArray,
   __tbConstruct, __tbDefineProperty, __tbHasOwnProperty, __tbIsArray, __tbIteratorSymbol,
@@ -1564,8 +1566,8 @@ const DOMStringList = class DOMStringList {
   }
   item(index) {
     const state = __tbBrand(this, __tbIdbStringListState);
-    const at = __tbMathTrunc(Number(index));
-    return at >= 0 && at < state.length ? state[at] : null;
+    const at = __tbIDLUnsignedLong(index);
+    return at < state.length ? state[at] : null;
   }
   contains(value) {
     const state = __tbBrand(this, __tbIdbStringListState);
