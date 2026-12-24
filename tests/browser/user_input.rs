@@ -227,3 +227,31 @@ fn a_pressed_element_and_its_ancestors_match_active() {
     page.mouse("mouseReleased", "label");
     assert_eq!(page.evaluate(state), json!(["", "1"]));
 }
+
+const FRAGMENT: &[u8] = b"<!doctype html><a id=link href='#clicked'>x</a><script>\
+    globalThis.log = [];\
+    addEventListener('popstate', event => {\
+      log.push(`popstate:${event.state}:${location.hash}`);\
+      history.replaceState(log.length, '');\
+    });\
+    addEventListener('hashchange', () => log.push(`hashchange:${history.state}`));\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+#[test]
+fn a_fragment_link_fires_popstate_before_hashchange() {
+    let mut page = Page::open("tinybrowser-fragment-link", FRAGMENT);
+    page.click("#link");
+    assert_eq!(
+        page.evaluate("new Promise(done => setTimeout(() => done(log.join(' ')), 0))"),
+        json!("popstate:null:#clicked hashchange:1")
+    );
+    assert_eq!(
+        page.evaluate(
+            "log.length = 0; location.hash = 'script'; \
+             new Promise(done => setTimeout(() => done(log.join(' ')), 0))"
+        ),
+        json!("popstate:null:#script hashchange:1")
+    );
+    assert_eq!(page.evaluate("history.length"), json!(3));
+}
