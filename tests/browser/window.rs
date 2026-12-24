@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::fixture::{Fixture, TestServer, attach, evaluate, ok, open_page, poll_until, server};
+use crate::fixture::{
+    Fixture, Page, TestServer, attach, evaluate, ok, open_page, poll_until, server,
+};
 
 fn open_popup(
     page_host: &str,
@@ -1646,6 +1648,52 @@ fn a_same_origin_document_takes_over_the_window_of_the_initial_blank_document() 
             true,
             "/child",
             ["window load", "frame load"]
+        ])
+    );
+}
+
+// https://webidl.spec.whatwg.org/#js-unsigned-long
+// https://webidl.spec.whatwg.org/#js-long
+#[test]
+fn a_number_passed_for_a_handle_or_an_index_is_converted_by_web_idl() {
+    let mut page = Page::open("tinybrowser-idl-numbers", b"<!doctype html><p id=p>ab</p>");
+    assert_eq!(
+        page.evaluate(
+            "(async () => {
+              const frames = [];
+              cancelAnimationFrame(-1);
+              cancelAnimationFrame(NaN);
+              cancelAnimationFrame(1e20);
+              const kept = requestAnimationFrame(() => frames.push('kept'));
+              const dropped = requestAnimationFrame(() => frames.push('dropped'));
+              cancelAnimationFrame(dropped + 2 ** 32);
+              await new Promise(resolve => requestAnimationFrame(resolve));
+              const timers = [];
+              clearTimeout(-1);
+              clearTimeout(1e10);
+              clearInterval(Infinity);
+              clearTimeout('length');
+              clearTimeout(1000000);
+              const first = setTimeout(() => timers.push('first'), 0);
+              const second = setTimeout(() => timers.push('second'), 0);
+              clearTimeout(first + 2 ** 32);
+              await new Promise(resolve => setTimeout(resolve, 0));
+              getSelection().collapse(p.firstChild, 0);
+              let extended = 'no error';
+              try { getSelection().extend(p.firstChild, -1); } catch (error) { extended = error.name; }
+              const transfer = new DataTransfer();
+              transfer.items.add(new File(['a'], 'a.txt'));
+              return [frames, timers, second - first, extended,
+                transfer.files.item(2 ** 32).name, transfer.files.item(0.5).name];
+            })()"
+        ),
+        json!([
+            ["kept"],
+            ["second"],
+            1,
+            "IndexSizeError",
+            "a.txt",
+            "a.txt"
         ])
     );
 }

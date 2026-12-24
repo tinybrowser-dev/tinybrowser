@@ -1,4 +1,4 @@
-import { __tbIDLUSVString } from '../bindings.js';
+import { __tbIDLUSVString, __tbIDLUnsignedLong } from '../bindings.js';
 import {
   Array, Boolean, Date, Number, Object, Proxy, Reflect, RegExp, Set, String, Symbol, TypeError,
   WeakMap, __tbArray, __tbAsciiLower, __tbBytesConcat, __tbPrivateArray, __tbToDOMString, __tbUint8Array,
@@ -1436,7 +1436,7 @@ import { __tbMultipartFormData } from './multipart.js';
       get(target, property, receiver) {
         const list = getList();
         if (property === 'length') return list.length;
-        if (property === 'item') return index => list[Number(index)] ?? null;
+        if (property === 'item') return index => list[__tbIDLUnsignedLong(index)] ?? null;
         if (property === 'namedItem') return name => namedItemIn(getList(), String(name), getList);
         if (property === 'value' && radioList) {
           const checked = list.find(element => element.type === 'radio' && element.checked);

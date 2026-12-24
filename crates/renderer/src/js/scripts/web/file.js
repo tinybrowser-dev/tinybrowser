@@ -1,4 +1,4 @@
-import { __tbBrand, __tbIDLString } from '../bindings.js';
+import { __tbBrand, __tbIDLString, __tbIDLUnsignedLong } from '../bindings.js';
 import {
   ArrayBuffer, Boolean, Date, Number, Object, Promise, String, Symbol, TypeError, __tbApply,
   __tbArray, __tbAsciiLower, __tbBytesConcat, __tbBytesCopy, __tbDefineProperty, __tbFreeze, __tbObjectCreate,
@@ -210,8 +210,8 @@ globalThis.FileList = class FileList {
   get length() { return __tbBrand(this, __tbFileListData).files.length; }
   item(index) {
     const files = __tbBrand(this, __tbFileListData).files;
-    index = Number(index);
-    return index >= 0 && index < files.length ? files[index] : null;
+    index = __tbIDLUnsignedLong(index);
+    return index < files.length ? files[index] : null;
   }
   [Symbol.iterator]() {
     return __tbArray.iterator(__tbBrand(this, __tbFileListData).files);
