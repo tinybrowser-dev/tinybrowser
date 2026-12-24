@@ -842,3 +842,36 @@ fn keys_cross_shadow_boundaries_and_tab_walks_the_flat_tree() {
         )
     );
 }
+
+const EDITING_HOSTS: &[u8] = b"<!doctype html>\
+    <input id=first><div id=plain contenteditable>abc</div>\
+    <div id=nested contenteditable>\n  <p><b>def</b></p></div>\
+    <div id=empty contenteditable></div>";
+
+// https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
+#[test]
+fn focusing_an_editing_host_without_the_pointer_puts_the_caret_at_its_start() {
+    let mut page = Page::open("tinybrowser-editing-host-caret", EDITING_HOSTS);
+    let press = |page: &mut Page, key: &str| {
+        for kind in ["keyDown", "keyUp"] {
+            page.input("Input.dispatchKeyEvent", &json!({"type": kind, "key": key}));
+        }
+    };
+    page.evaluate("first.focus(); 0");
+    for typed in ["x", "y", "z"] {
+        press(&mut page, "Tab");
+        press(&mut page, typed);
+    }
+    assert_eq!(
+        page.evaluate(
+            "[plain.textContent, nested.querySelector('b').textContent, empty.textContent]"
+        ),
+        json!(["xabc", "ydef", "z"])
+    );
+    page.evaluate("plain.focus(); 0");
+    press(&mut page, "w");
+    assert_eq!(page.evaluate("plain.textContent"), json!("wxabc"));
+    page.evaluate("getSelection().collapse(plain.lastChild, 2); first.focus(); plain.focus(); 0");
+    press(&mut page, "v");
+    assert_eq!(page.evaluate("plain.textContent"), json!("wxabvc"));
+}

@@ -13,8 +13,9 @@ use blitz_dom::Dirtiness;
 use markup5ever::{LocalName, Namespace, QualName};
 use rquickjs::{Ctx, Exception, Function, Result, Value, prelude::This};
 
-use crate::documents::JournalEntry;
+use crate::documents::{JournalEntry, SelectionDirection};
 use crate::dom::input::InputType;
+use crate::dom::range::{BoundaryPoint, RangeState};
 use crate::dom::tree::{
     BlitzId, NodeId, attr, form_owner_of, html_namespace, is_connected, shadow_root_host,
 };
@@ -408,6 +409,90 @@ enum MouseFocus {
     Area(BlitzId),
     NavigableContainer(BlitzId),
     Viewport,
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#dom-focus — as in Chromium, focusing an editing host that does not hold the selection puts the caret at its start
+pub(crate) fn select_start_of_editing_host(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
+    let world = world_for_node(ctx, node)?;
+    if world.borrow().active_element(node.document_id()) != Some(node) {
+        return Ok(());
+    }
+    {
+        let world = world.borrow();
+        let Some(mut parsed) = world.document_mut(node) else {
+            return Ok(());
+        };
+        let base = &parsed.document.base;
+        if attr(base, node.node, "contenteditable").is_none()
+            || !crate::dom::accessibility::is_editing_host(base, node.node)
+        {
+            return Ok(());
+        }
+        let held = parsed
+            .document
+            .document_selection()
+            .and_then(|selection| parsed.document.side.ranges.get(selection.range_slot))
+            .is_some_and(|range| {
+                is_shadow_including_inclusive_ancestor(base, node.node, range.start.node.node)
+            });
+        if held {
+            return Ok(());
+        }
+        let start = BoundaryPoint {
+            node: NodeId {
+                document: node.document,
+                node: first_caret_container(base, node.node),
+            },
+            offset: 0,
+        };
+        parsed.document.set_document_selection_range(
+            RangeState {
+                start,
+                end: start,
+                attr: None,
+            },
+            SelectionDirection::Directionless,
+        );
+    }
+    world
+        .borrow_mut()
+        .handles
+        .caches
+        .selection_range
+        .remove(&node.document);
+    Ok(())
+}
+
+// https://w3c.github.io/editing/docs/execCommand/#editing-host — the first position that shows a caret: the leading text, else inside the leading element that can hold one
+fn first_caret_container(base: &blitz_dom::BaseDocument, host: BlitzId) -> BlitzId {
+    let mut container = host;
+    loop {
+        let first = base.get_node(container).and_then(|node| {
+            node.children.iter().copied().find(|child| {
+                base.get_node(*child)
+                    .is_some_and(|child| match &child.data {
+                        blitz_dom::NodeData::Text(text) => !text.content.trim_ascii().is_empty(),
+                        blitz_dom::NodeData::Element(_) => true,
+                        _ => false,
+                    })
+            })
+        });
+        let Some(first) = first else {
+            return container;
+        };
+        let Some(element) = base.get_node(first).and_then(|node| node.element_data()) else {
+            return first;
+        };
+        // https://html.spec.whatwg.org/multipage/syntax.html#void-elements
+        let holds_no_caret = matches!(
+            element.name.local.as_str(),
+            "br" | "img" | "input" | "hr" | "textarea" | "select" | "button" | "iframe" | "video"
+        ) || attr(base, first, "contenteditable") == Some("false");
+        if holds_no_caret {
+            return container;
+        }
+        container = first;
+    }
 }
 
 // https://w3c.github.io/uievents/#event-type-mousedown
@@ -1716,7 +1801,10 @@ fn focus_next(ctx: Ctx<'_>, backward: bool) -> Result<()> {
         None => positions.iter().find(tabbable),
     };
     match next {
-        Some(next) => focus_node(&ctx, next.node),
+        Some(next) => {
+            focus_node(&ctx, next.node)?;
+            select_start_of_editing_host(&ctx, next.node)
+        }
         None => Ok(()),
     }
 }

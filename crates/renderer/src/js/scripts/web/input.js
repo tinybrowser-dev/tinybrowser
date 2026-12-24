@@ -1323,7 +1323,7 @@ import {
         if (editable) {
           if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') {
             try { element.setSelectionRange(element.value.length, element.value.length); } catch (error) {}
-          } else if (!selectionInside()) {
+          } else {
             placeContentEditableCaret(element, false);
           }
         }

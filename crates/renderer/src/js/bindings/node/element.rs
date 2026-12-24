@@ -15,6 +15,7 @@ use super::forms::fixup_controls_on_insert;
 use super::offset::cssom_round;
 use crate::dom::adoption::materialize_children;
 use crate::dom::custom_element_registry::Registries;
+use crate::js::bindings::focus::select_start_of_editing_host;
 use std::collections::HashSet;
 
 use blitz_dom::NodeData;
@@ -3034,7 +3035,8 @@ pub(super) fn sibling_not_in(
 // https://html.spec.whatwg.org/multipage/forms.html#the-label-element
 pub(super) fn focus_element(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
     if focusable_area_of(ctx, id)?.is_some() {
-        return focus_node(ctx, id);
+        focus_node(ctx, id)?;
+        return select_start_of_editing_host(ctx, id);
     }
     let control = {
         let owner = world_for_node(ctx, id)?;
