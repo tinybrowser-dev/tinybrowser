@@ -32,9 +32,11 @@ pub(crate) fn resolve_until_settled(
         if !base.has_changes() && !first_animation_sample {
             break;
         }
-        base.resolve_frame(
+        base.set_frame_time(
             base.time_origin() + std::time::Duration::from_secs_f64(animation_seconds.max(0.0)),
         );
+        // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — only a rendering update re-resolves hover, so this never does.
+        base.resolve_at_frame_time();
         passes += 1;
         if !base.has_changes() {
             break;
