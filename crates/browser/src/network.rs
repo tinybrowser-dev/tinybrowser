@@ -6,12 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use dial::body::{BodyEvent, BodyMode, BodyReader};
-use dial::{Admission, BodyStream, DialDelivery, DialHead, Dialer, StreamInput};
+use dial::{BodyStream, DialDelivery, DialHead, Dialer, StreamInput};
 use net::{Agent, AgentOptions, Method, Request, Transport};
 use renderer::{
     DialFailure, DialKind, DialOutcome, DialRequest, ResponseBody, StreamId, UploadId, UploadPart,
 };
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
 
@@ -78,29 +77,6 @@ impl Drop for KeepaliveReservation {
 
 pub(crate) use dial::dial_failure;
 
-struct DialPermits {
-    _global: tokio::sync::OwnedSemaphorePermit,
-    _tab: tokio::sync::OwnedSemaphorePermit,
-}
-
-struct TabAdmission<'a> {
-    global: &'a Arc<Semaphore>,
-    tab: &'a Arc<Semaphore>,
-}
-
-impl Admission for TabAdmission<'_> {
-    type Permit = DialPermits;
-
-    async fn acquire(&self, deadline: Instant) -> Result<DialPermits, DialFailure> {
-        let global = TabNetworkHandle::acquire(self.global, deadline).await?;
-        let tab = TabNetworkHandle::acquire(self.tab, deadline).await?;
-        Ok(DialPermits {
-            _global: global,
-            _tab: tab,
-        })
-    }
-}
-
 struct TabBodySink<'a> {
     handle: &'a TabNetworkHandle,
     owner: RendererAssignmentId,
@@ -111,7 +87,6 @@ struct StreamStart<'a> {
     request: &'a DialRequest,
     owner: RendererAssignmentId,
     response: net::Response,
-    permits: DialPermits,
     request_id: Option<NetworkRequestId>,
 }
 
@@ -120,7 +95,6 @@ struct HeldBody {
     id: StreamId,
     response: net::Response,
     completion: Option<ResponseMeta>,
-    _permits: DialPermits,
 }
 
 #[derive(Default)]
@@ -169,13 +143,9 @@ struct HeldBodySink<'a> {
     slot: &'a HeldSlot,
 }
 
-impl BodyStream<DialPermits> for HeldBodySink<'_> {
-    fn start(&self, input: StreamInput<'_, DialPermits>) -> DialOutcome {
-        let StreamInput {
-            request,
-            response,
-            permit,
-        } = input;
+impl BodyStream for HeldBodySink<'_> {
+    fn start(&self, input: StreamInput<'_>) -> DialOutcome {
+        let StreamInput { request, response } = input;
         let mut outcome = DialHead::for_policy(request.policy, &response)
             .into_outcome(ResponseBody::Bytes(Vec::new()));
         let id = self.handle.mint_stream();
@@ -183,7 +153,6 @@ impl BodyStream<DialPermits> for HeldBodySink<'_> {
             id,
             response: *response,
             completion: None,
-            _permits: permit,
         });
         outcome.body = ResponseBody::Streamed(id);
         outcome
@@ -209,7 +178,6 @@ impl NavigationResponse {
         let Some(HeldBody {
             response,
             completion,
-            _permits,
             ..
         }) = held
         else {
@@ -308,13 +276,12 @@ impl From<NavOutcome> for DownloadResponse {
     }
 }
 
-impl BodyStream<DialPermits> for TabBodySink<'_> {
-    fn start(&self, input: StreamInput<'_, DialPermits>) -> DialOutcome {
+impl BodyStream for TabBodySink<'_> {
+    fn start(&self, input: StreamInput<'_>) -> DialOutcome {
         self.handle.start_stream(StreamStart {
             request: input.request,
             owner: self.owner,
             response: *input.response,
-            permits: input.permit,
             request_id: self.request_id,
         })
     }
@@ -364,7 +331,6 @@ pub(crate) struct NavOutcome {
     pub headers: Vec<(String, String)>,
     pub request_meta: Option<RequestMeta>,
     pub dnr: Option<Box<DnrDocument>>,
-    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 pub(crate) struct DnrDocument {
@@ -439,7 +405,6 @@ impl TransportConfig {
 
 pub(crate) struct NetworkContext {
     agent: Agent,
-    permits: NetworkPermits,
     streams: StreamMap,
     uploads: UploadMap,
     next_stream: Arc<AtomicU64>,
@@ -466,7 +431,6 @@ impl NetworkContext {
         }
         Self {
             agent: Agent::with_transport(options, transport),
-            permits: NetworkPermits::new(),
             streams: Arc::new(SyncMutex::new(HashMap::new())),
             uploads: Arc::new(SyncMutex::new(HashMap::new())),
             next_stream: Arc::new(AtomicU64::new(1)),
@@ -483,8 +447,6 @@ impl NetworkContext {
     pub(crate) fn tab_handle(&self) -> TabNetworkHandle {
         TabNetworkHandle {
             dialer: Dialer::new(self.agent.clone()),
-            permits: self.permits.clone(),
-            tab: Arc::new(Semaphore::new(MAX_TAB_DIALS)),
             keepalive: Arc::new(AtomicUsize::new(0)),
             streams: Arc::clone(&self.streams),
             uploads: Arc::clone(&self.uploads),
@@ -518,25 +480,6 @@ impl NetworkContext {
     }
 }
 
-#[derive(Clone)]
-struct NetworkPermits {
-    global: Arc<Semaphore>,
-    navigation: Arc<Semaphore>,
-}
-
-impl NetworkPermits {
-    fn new() -> Self {
-        Self {
-            global: Arc::new(Semaphore::new(MAX_GLOBAL_DIALS)),
-            navigation: Arc::new(Semaphore::new(MAX_NAVIGATION_DIALS)),
-        }
-    }
-}
-
-const MAX_GLOBAL_DIALS: usize = 32;
-const MAX_NAVIGATION_DIALS: usize = 8;
-const MAX_TAB_DIALS: usize = 8;
-
 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — a served package file becomes the response a renderer sees
 fn extension_outcome(
     request: &DialRequest,
@@ -563,8 +506,6 @@ fn extension_outcome(
 #[derive(Clone)]
 pub(crate) struct TabNetworkHandle {
     dialer: Dialer,
-    permits: NetworkPermits,
-    tab: Arc<Semaphore>,
     keepalive: Arc<AtomicUsize>,
     streams: StreamMap,
     uploads: UploadMap,
@@ -1084,8 +1025,6 @@ impl TabNetworkHandle {
         let redacted = crate::actor::log_url(url);
         logging::trace!(target: "browser::net", "nav start {redacted}");
         let deadline = self.dialer.agent().clock().monotonic() + dial::PAGE_FETCH_TIMEOUT;
-        let permits =
-            Self::acquire(&self.permits.navigation, started + dial::PAGE_FETCH_TIMEOUT).await?;
         let tab = self.tab_id();
         let mut request_meta = self.begin_navigation(url, source, navigation, cache, deadline);
         if self.broker.is_blocked_url(tab, url.as_str()) {
@@ -1138,7 +1077,6 @@ impl TabNetworkHandle {
             source,
             deadline,
             request_meta,
-            permits,
             request_origin,
             dnr: preflight.dnr,
             target_url,
@@ -1189,7 +1127,6 @@ impl TabNetworkHandle {
                     response,
                     &probe,
                     attempt.request_meta.take(),
-                    attempt.permits,
                     &attempt.request_origin,
                     &mut attempt.dnr,
                 )
@@ -1200,7 +1137,6 @@ impl TabNetworkHandle {
                     let NavRetry {
                         credentials,
                         request_meta,
-                        permits,
                         url,
                         method,
                     } = *retry;
@@ -1208,7 +1144,6 @@ impl TabNetworkHandle {
                         .prepared
                         .retry_with_credentials(url, method, credentials);
                     attempt.request_meta = request_meta;
-                    attempt.permits = permits;
                 }
             }
         }
@@ -1377,7 +1312,6 @@ impl TabNetworkHandle {
         response: net::Response,
         request: &net::Request,
         request_meta: Option<RequestMeta>,
-        permits: tokio::sync::OwnedSemaphorePermit,
         request_origin: &url::Origin,
         dnr: &mut DnrPreflight,
     ) -> Result<NavStep, DialFailure> {
@@ -1442,7 +1376,6 @@ impl TabNetworkHandle {
                         NavStep::RetryWithCredentials(Box::new(NavRetry {
                             credentials,
                             request_meta,
-                            permits,
                             url: resp_meta.url,
                             method: final_method,
                         }))
@@ -1470,7 +1403,6 @@ impl TabNetworkHandle {
             headers: nav.headers,
             request_meta,
             dnr: Some(Box::new(document)),
-            _permit: Some(permits),
         })))
     }
 
@@ -1559,7 +1491,6 @@ impl TabNetworkHandle {
             headers: served.headers,
             request_meta,
             dnr: Some(Box::new(dnr)),
-            _permit: None,
         })
     }
 
@@ -1681,7 +1612,6 @@ impl TabNetworkHandle {
             headers: resp.headers,
             request_meta: Some(meta),
             dnr: Some(Box::new(dnr)),
-            _permit: None,
         }
     }
 
@@ -1770,11 +1700,6 @@ impl TabNetworkHandle {
             }
         }
         let deadline = Instant::now() + dial::PAGE_FETCH_TIMEOUT;
-        let admission = TabAdmission {
-            global: &self.permits.global,
-            tab: &self.tab,
-        };
-        let _permit = admission.acquire(deadline).await?;
         // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
         if self.offline() {
             return Err(DialFailure::Connect);
@@ -1867,7 +1792,6 @@ impl TabNetworkHandle {
             headers: outcome.headers,
             request_meta,
             dnr: Some(Box::new(dnr)),
-            _permit: None,
         }
     }
 
@@ -1987,10 +1911,6 @@ impl TabNetworkHandle {
             mut dnr,
             bodies,
         } = exchange;
-        let admission = TabAdmission {
-            global: &self.permits.global,
-            tab: &self.tab,
-        };
         let sink = TabBodySink {
             handle: self,
             owner,
@@ -2016,7 +1936,7 @@ impl TabNetworkHandle {
             };
             let result = self
                 .dialer
-                .dial(current, initiator, options, &admission, delivery)
+                .dial(current, initiator, options, delivery)
                 .await;
             let result = match result {
                 Ok(dial::Dialed {
@@ -2501,7 +2421,6 @@ impl TabNetworkHandle {
             request,
             owner,
             response,
-            permits,
             request_id,
         } = start;
         let head = DialHead::for_policy(request.policy, &response);
@@ -2515,7 +2434,6 @@ impl TabNetworkHandle {
         let task = spawn_stream_body(StreamJob {
             response,
             integrity: request.integrity.clone(),
-            permits,
             kind: request.policy.kind(),
             url: crate::actor::log_url(&request.url),
             tx,
@@ -2666,24 +2584,11 @@ impl TabNetworkHandle {
             abort_stream(streams.remove(&id));
         }
     }
-
-    async fn acquire(
-        semaphore: &Arc<Semaphore>,
-        deadline: Instant,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, DialFailure> {
-        let permit = rt::timeout_at(deadline, Arc::clone(semaphore).acquire_owned()).await;
-        match permit {
-            Ok(Ok(permit)) => Ok(permit),
-            Ok(Err(_)) => Err(DialFailure::Cancelled),
-            Err(_) => Err(DialFailure::QueueFull),
-        }
-    }
 }
 
 struct StreamJob {
     response: net::Response,
     integrity: Option<String>,
-    permits: DialPermits,
     kind: DialKind,
     url: String,
     tx: tokio::sync::mpsc::Sender<StreamMessage>,
@@ -2695,7 +2600,6 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
     let StreamJob {
         response,
         integrity,
-        permits,
         kind,
         url,
         tx,
@@ -2703,7 +2607,6 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
         record,
     } = job;
     rt::spawn(async move {
-        let _permits = permits;
         let mode = if integrity.is_some() {
             BodyMode::Buffer { integrity }
         } else {
@@ -2896,7 +2799,6 @@ enum NavAuth {
 struct NavRetry {
     credentials: AuthCredentials,
     request_meta: Option<RequestMeta>,
-    permits: tokio::sync::OwnedSemaphorePermit,
     url: Url,
     method: Method,
 }
@@ -3029,7 +2931,6 @@ struct NavAttempt<'a> {
     source: Option<&'a NavigationInitiator>,
     deadline: Instant,
     request_meta: Option<RequestMeta>,
-    permits: tokio::sync::OwnedSemaphorePermit,
     request_origin: url::Origin,
     dnr: DnrPreflight,
     target_url: Url,

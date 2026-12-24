@@ -1,6 +1,6 @@
 use std::io::Write as _;
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::mpsc;
+use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -566,4 +566,102 @@ fn a_navigation_uses_the_http_cache_and_a_reload_revalidates_it() {
         ) == json!([null, "stored", "complete"]))
         .then_some(())
     });
+}
+
+const HELD_REQUESTS: usize = 40;
+
+// https://www.rfc-editor.org/rfc/rfc9112#section-9.4 — answers `/held` with a body that ends only on release, and reports each request it reads.
+fn start_holding_server() -> (SocketAddr, mpsc::Receiver<String>, Arc<Barrier>) {
+    let (listener, address) = server();
+    let (sender, receiver) = mpsc::channel();
+    let release = Arc::new(Barrier::new(2));
+    let released = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate = Arc::clone(&released);
+    let opened = Arc::clone(&release);
+    thread::spawn(move || {
+        opened.wait();
+        *gate.0.lock().expect("the gate") = true;
+        gate.1.notify_all();
+    });
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let sender = sender.clone();
+            let released = Arc::clone(&released);
+            thread::spawn(move || {
+                while let Some(head) = read_request_head(&mut stream) {
+                    let held = head.starts_with("GET /held");
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n\
+                          Access-Control-Allow-Origin: *\r\nContent-Length: 4\r\n\r\nbo",
+                    );
+                    if held {
+                        let _ = sender.send(head);
+                        let open = released.0.lock().expect("the gate");
+                        drop(
+                            released
+                                .1
+                                .wait_while(open, |open| !*open)
+                                .expect("the gate"),
+                        );
+                    }
+                    if stream.write_all(b"dy").is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (address, receiver, release)
+}
+
+// https://www.rfc-editor.org/rfc/rfc9112#section-9.4
+#[test]
+fn a_host_gets_six_http1_connections_and_a_busy_one_blocks_no_other_host() {
+    let (address, held, release) = start_holding_server();
+    let (_fixture, mut client) = start_daemon("tinybrowser-connection-limit", RESOLVE_TEST_HOSTS);
+    let busy = format!("http://busy.test:{}", address.port());
+    let other = format!("http://other.test:{}", address.port());
+    let session = load_page(&mut client, &format!("{busy}/page"), LOAD);
+    evaluate(
+        &mut client,
+        &session,
+        &format!(
+            "void (window.held = Promise.all(Array.from({{length: {HELD_REQUESTS}}}, (_, index) => \
+             fetch('/held?' + index).then(response => response.text()))))"
+        ),
+    );
+    for _ in 0..6 {
+        held.recv_timeout(LOAD).expect("a held request");
+    }
+    assert!(
+        held.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a seventh connection to one host"
+    );
+
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            &format!("fetch('{other}/plain').then(response => response.text())"),
+        ),
+        json!("body"),
+        "the same tab reaches another host"
+    );
+    let second = load_page(&mut client, &format!("{other}/page"), LOAD);
+    assert_eq!(
+        evaluate(&mut client, &second, "document.body.textContent"),
+        json!("body"),
+        "another tab reaches another host"
+    );
+
+    release.wait();
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "window.held.then(bodies => bodies.filter(body => body === 'body').length)",
+        ),
+        json!(HELD_REQUESTS),
+        "a freed connection serves the next request"
+    );
 }

@@ -27,10 +27,18 @@ fn response(status: u16, header: Option<(&str, &str)>, body: Bytes) -> http::Res
     response.body(Full::new(body)).expect("response")
 }
 
+const TOGETHER: usize = 20;
+static ARRIVED: std::sync::LazyLock<tokio::sync::Barrier> =
+    std::sync::LazyLock::new(|| tokio::sync::Barrier::new(TOGETHER));
+
 async fn answer(
     request: http::Request<Incoming>,
 ) -> Result<http::Response<Full<Bytes>>, Infallible> {
     Ok(match request.uri().path() {
+        "/together" => {
+            let _ = ARRIVED.wait().await;
+            response(200, None, Bytes::new())
+        }
         "/early" => response(200, None, Bytes::from_static(b"early")),
         "/307" => response(307, Some(("location", "/echo")), Bytes::new()),
         "/303" => response(303, Some(("location", "/echo")), Bytes::new()),
@@ -174,4 +182,26 @@ async fn an_http1_connection_refuses_a_streamed_body() {
         Err(NetError::Transport(_))
     ));
     assert!(server.requests().is_empty());
+}
+
+// https://www.rfc-editor.org/rfc/rfc9113#section-5.1.2 — the server answers none of them before all of them arrive, so a client that sends fewer at a time never finishes.
+#[tokio::test]
+async fn an_http2_connection_carries_more_requests_than_an_http1_host_may_open() {
+    let url = h2_server().await;
+    let agent = agent();
+    let first = loopback_request(Method::GET, url.join("/early").expect("path"));
+    assert_eq!(agent.send(first).await.expect("first").status(), 200);
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..TOGETHER {
+        let agent = agent.clone();
+        let request = loopback_request(Method::GET, url.join("/together").expect("path"));
+        requests.spawn(async move { agent.send(request).await.map(|response| response.status()) });
+    }
+    let statuses = tokio::time::timeout(std::time::Duration::from_secs(10), requests.join_all())
+        .await
+        .expect("every request is in flight at once");
+    assert!(
+        statuses.iter().all(|status| matches!(status, Ok(200))),
+        "{statuses:?}"
+    );
 }

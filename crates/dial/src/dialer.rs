@@ -2,7 +2,6 @@
 
 use rt::SyncMutex;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,38 +22,18 @@ pub struct DialOptions {
     pub cors_exempt: bool,
 }
 
-pub trait Admission: Send + Sync {
-    type Permit: Send;
-
-    fn acquire(
-        &self,
-        deadline: Instant,
-    ) -> impl Future<Output = Result<Self::Permit, DialFailure>> + Send;
-}
-
-pub struct Unlimited;
-
-impl Admission for Unlimited {
-    type Permit = ();
-
-    fn acquire(&self, _deadline: Instant) -> impl Future<Output = Result<(), DialFailure>> + Send {
-        std::future::ready(Ok(()))
-    }
-}
-
-pub struct StreamInput<'a, P> {
+pub struct StreamInput<'a> {
     pub request: &'a DialRequest,
     pub response: Box<net::Response>,
-    pub permit: P,
 }
 
-pub trait BodyStream<P>: Send + Sync {
-    fn start(&self, input: StreamInput<'_, P>) -> DialOutcome;
+pub trait BodyStream: Send + Sync {
+    fn start(&self, input: StreamInput<'_>) -> DialOutcome;
 }
 
-pub enum DialDelivery<'a, P> {
+pub enum DialDelivery<'a> {
     Buffered,
-    Streamed(&'a dyn BodyStream<P>),
+    Streamed(&'a dyn BodyStream),
 }
 
 pub struct Dialed {
@@ -92,22 +71,18 @@ impl Dialer {
         &self.agent
     }
 
-    pub async fn dial<A>(
+    pub async fn dial(
         &self,
         request: &DialRequest,
         initiator: Initiator<'_>,
         options: DialOptions,
-        admission: &A,
-        delivery: DialDelivery<'_, A::Permit>,
-    ) -> Result<Dialed, DialFailure>
-    where
-        A: Admission,
-    {
+        delivery: DialDelivery<'_>,
+    ) -> Result<Dialed, DialFailure> {
         let Dialed {
             outcome,
             from_cache,
         } = self
-            .dial_unfiltered(request, initiator, options, admission, delivery)
+            .dial_unfiltered(request, initiator, options, delivery)
             .await?;
         Ok(Dialed {
             outcome: orb_filter(request, outcome),
@@ -115,17 +90,13 @@ impl Dialer {
         })
     }
 
-    async fn dial_unfiltered<A>(
+    async fn dial_unfiltered(
         &self,
         request: &DialRequest,
         initiator: Initiator<'_>,
         options: DialOptions,
-        admission: &A,
-        delivery: DialDelivery<'_, A::Permit>,
-    ) -> Result<Dialed, DialFailure>
-    where
-        A: Admission,
-    {
+        delivery: DialDelivery<'_>,
+    ) -> Result<Dialed, DialFailure> {
         // https://fetch.spec.whatwg.org/#concept-request — the deadline is read against the injected clock, so build it from that clock.
         let deadline = self.agent.clock().monotonic() + crate::budget(request);
         let mut outbound = self.build_outbound(request, initiator, deadline)?;
@@ -137,9 +108,6 @@ impl Dialer {
             outbound.body = Some(net::RequestBody::Stream(upload));
         }
         watch_redirects(request, initiator.origin, &mut outbound);
-        let permit = admission
-            .acquire(Instant::now() + crate::budget(request))
-            .await?;
         let response = match self.agent.send(outbound).await {
             Ok(response) => response,
             Err(net::NetError::RedirectBlocked { url }) => {
@@ -161,11 +129,10 @@ impl Dialer {
         }
         let from_cache = response.from_cache();
         let outcome = match delivery {
-            DialDelivery::Buffered => buffer_response(request, response, permit).await?,
+            DialDelivery::Buffered => buffer_response(request, response).await?,
             DialDelivery::Streamed(stream) => stream.start(StreamInput {
                 request,
                 response: Box::new(response),
-                permit,
             }),
         };
         self.remember_sheet(
@@ -216,12 +183,10 @@ impl Dialer {
     }
 }
 
-async fn buffer_response<P>(
+async fn buffer_response(
     request: &DialRequest,
     response: net::Response,
-    permit: P,
 ) -> Result<DialOutcome, DialFailure> {
-    let _permit = permit;
     let head = DialHead::for_policy(request.policy, &response);
     let body = if head.null_body() {
         ResponseBody::Bytes(Vec::new())
