@@ -1,8 +1,9 @@
 // https://w3c.github.io/webdriver/
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+mod request;
 
 use browser::{
     ActionElementRef, ActionOriginError, BrowserHandle, Cookie, CookieDomain, DirectCookie,
@@ -12,8 +13,12 @@ use browser::{
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
-use unicode_segmentation::UnicodeSegmentation;
 
+use self::request::{
+    AddCookie, ExecuteScript, FindElements, InvalidArgument, LocationStrategy, NavigateTo,
+    NewWindow, PerformActions, Properties, Request, SendText, SetPermission, SwitchToFrame,
+    SwitchToWindow,
+};
 use crate::actions::{self, ActionError};
 use crate::navigation::{self, ReadinessError};
 use crate::session::{
@@ -467,6 +472,17 @@ fn parse_optional_body(body: &str) -> Result<Value, Reply> {
     parse_body(body)
 }
 
+// https://w3c.github.io/webdriver/#processing-model
+fn parse_request<T: Request>(body: &str) -> Result<T, Reply> {
+    request_from(&parse_body(body)?)
+}
+
+fn request_from<T: Request>(parameters: &Value) -> Result<T, Reply> {
+    Properties::of(parameters, "parameters")
+        .and_then(T::from_parameters)
+        .map_err(|InvalidArgument(message)| error(400, "invalid argument", &message))
+}
+
 async fn set_current_frame(sessions: &Mutex<Sessions>, session: &str, frame: FrameId) {
     let mut guard = sessions.lock().await;
     if let Some(found) = guard.open.get_mut(session) {
@@ -476,14 +492,11 @@ async fn set_current_frame(sessions: &Mutex<Sessions>, session: &str, frame: Fra
 
 // https://w3c.github.io/webdriver/#navigate-to
 async fn navigate(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
-    let parsed = parse_body(body)?;
-    let Some(url) = parsed.get("url").and_then(Value::as_str) else {
-        return Err(error(400, "invalid argument", "missing url"));
-    };
+    let NavigateTo { url } = parse_request(body)?;
     set_current_frame(sessions, session, FrameId::MAIN).await;
     let snapshot = snapshot_checking_alert(sessions, session).await?;
     let watch = NavigationWatch::subscribe(&snapshot);
-    match snapshot.tab.goto(url).await {
+    match snapshot.tab.goto(&url).await {
         Ok(GotoOutcome::Fragment) => Ok(Value::Null),
         Ok(GotoOutcome::CrossDocument) => watch.wait(&snapshot).await,
         Err(TabError::InvalidUrl { spec }) => Err(error(400, "invalid argument", &spec)),
@@ -699,82 +712,52 @@ async fn take_element_screenshot(
 
 // https://w3c.github.io/webdriver/#switch-to-frame
 async fn switch_to_frame(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
-    let parsed = parse_body(body)?;
-    let Some(id_val) = parsed.get("id") else {
-        return Err(error(400, "invalid argument", "id is required"));
-    };
+    let request: SwitchToFrame = parse_request(body)?;
     let snapshot = snapshot_checking_alert(sessions, session).await?;
-    if id_val.is_null() {
-        set_current_frame(sessions, session, FrameId::MAIN).await;
-        return Ok(Value::Null);
-    }
-    let target_frame = if let Some(index) = crate::session::parse_integer_in::<u64>(id_val) {
-        if index > 65_535 {
-            return Err(error(400, "invalid argument", "frame index out of range"));
-        }
-        let Ok(frames) = snapshot.tab.frames().await else {
-            return Err(error(500, "unknown error", "failed to inspect frames"));
-        };
-        let children: Vec<FrameId> = frames
-            .into_iter()
-            .filter(|f| f.parent == Some(snapshot.frame))
-            .map(|f| f.id)
-            .collect();
-        let idx = usize::try_from(index).unwrap_or(usize::MAX);
-        match children.get(idx) {
-            Some(frame) => *frame,
-            None => return Err(error(400, "no such frame", "frame index not found")),
-        }
-    } else if let Some(element_ref) = id_val.get(ELEMENT_KEY).and_then(Value::as_str) {
-        let remote = resolve_element_remote(&snapshot, element_ref)?;
-        let script = element_script(
-            remote,
-            "if(el===null)return -1;const tag=el.tagName?el.tagName.toUpperCase():'';if(tag!=='IFRAME'&&tag!=='FRAME')return -2;return host.__tbFrameOwner(el);",
-        );
-        match exec_in_frame(&snapshot, &script).await {
-            Ok(RemoteValue::Number(n)) => {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "frame index is a small non-negative integer or sentinel -1/-2/-3"
-                )]
-                let i = n as i64;
-                match i {
-                    -1 => return Err(error(404, "no such element", "element not found")),
-                    -2 => return Err(error(400, "no such frame", "element is not a frame")),
-                    -3 => {
-                        return Err(error(
-                            400,
-                            "no such frame",
-                            "frame element has no browsing context",
-                        ));
-                    }
-                    i if i < 0 => {
-                        return Err(error(
-                            400,
-                            "no such frame",
-                            "failed to locate frame element",
-                        ));
-                    }
-                    i => FrameId::new(u64::try_from(i).unwrap_or(u64::MAX)),
-                }
-            }
-            _ => {
-                return Err(error(
-                    400,
-                    "no such frame",
-                    "failed to locate frame element",
-                ));
-            }
-        }
-    } else {
-        return Err(error(
-            400,
-            "invalid argument",
-            "id must be null, integer, or element",
-        ));
+    let frame = match request {
+        SwitchToFrame::TopLevel => FrameId::MAIN,
+        SwitchToFrame::Index(index) => child_frame(&snapshot, index).await?,
+        SwitchToFrame::Element(element) => element_frame(&snapshot, &element).await?,
     };
-    set_current_frame(sessions, session, target_frame).await;
+    set_current_frame(sessions, session, frame).await;
     Ok(Value::Null)
+}
+
+async fn child_frame(snapshot: &WindowSnapshot, index: u16) -> Result<FrameId, Reply> {
+    let Ok(frames) = snapshot.tab.frames().await else {
+        return Err(error(500, "unknown error", "failed to inspect frames"));
+    };
+    frames
+        .into_iter()
+        .filter(|frame| frame.parent == Some(snapshot.frame))
+        .map(|frame| frame.id)
+        .nth(usize::from(index))
+        .ok_or_else(|| error(400, "no such frame", "frame index not found"))
+}
+
+async fn element_frame(snapshot: &WindowSnapshot, element: &str) -> Result<FrameId, Reply> {
+    let remote = resolve_element_remote(snapshot, element)?;
+    let script = element_script(
+        remote,
+        "if(el===null)return -1;const tag=el.tagName?el.tagName.toUpperCase():'';if(tag!=='IFRAME'&&tag!=='FRAME')return -2;return host.__tbFrameOwner(el);",
+    );
+    let found = match exec_in_frame(snapshot, &script).await {
+        Ok(RemoteValue::Number(found)) => dom::number::f64_to_integer(found),
+        _ => None,
+    };
+    match found {
+        Some(-1) => Err(error(404, "no such element", "element not found")),
+        Some(-2) => Err(error(400, "no such frame", "element is not a frame")),
+        Some(-3) => Err(error(
+            400,
+            "no such frame",
+            "frame element has no browsing context",
+        )),
+        found => found
+            .and_then(|frame| u64::try_from(frame).ok())
+            .map(FrameId::new)
+            .ok_or_else(|| error(400, "no such frame", "failed to locate frame element")),
+    }
 }
 
 // https://w3c.github.io/webdriver/#switch-to-parent-frame
@@ -807,13 +790,8 @@ async fn execute(
     body: &str,
     asynchronous: bool,
 ) -> CommandResult {
-    let parsed = parse_body(body)?;
-    let Some(script) = parsed.get("script").and_then(Value::as_str) else {
-        return Err(error(400, "invalid argument", "script must be a string"));
-    };
-    let Some(args_val) = parsed.get("args").filter(|v| v.is_array()) else {
-        return Err(error(400, "invalid argument", "args must be an array"));
-    };
+    let ExecuteScript { script, arguments } = parse_request(body)?;
+    let arguments = Value::Array(arguments);
     let snapshot = snapshot_checking_alert(sessions, session).await?;
     let (slot_id, known_handles) = {
         let mut guard = sessions.lock().await;
@@ -823,7 +801,7 @@ async fn execute(
     };
     let started = Instant::now();
     let wrap = if asynchronous { wrap_async } else { wrap_sync };
-    let wrapped = wrap(script, args_val, slot_id, &snapshot, &known_handles)?;
+    let wrapped = wrap(&script, &arguments, slot_id, &snapshot, &known_handles)?;
     let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
     let exec_result = {
         let exec_fut = snapshot.tab.execute_script(browser::ExecuteScriptOptions {
@@ -1414,8 +1392,7 @@ async fn run_in_frame(snapshot: &WindowSnapshot, script: &str) -> Result<RemoteV
 // https://w3c.github.io/webdriver/#find-elements
 async fn find_matches_once(
     snapshot: &WindowSnapshot,
-    using: &str,
-    selector: &str,
+    FindElements { strategy, selector }: &FindElements,
     root_remote: Option<u64>,
     is_shadow: bool,
 ) -> Result<Vec<u64>, Reply> {
@@ -1429,21 +1406,21 @@ async fn find_matches_once(
         ),
     };
     let sel_json = json!(selector);
-    let body = match using {
-        "css selector" => format!(
+    let body = match strategy {
+        LocationStrategy::CssSelector => format!(
             "try {{ return Array.from(root.querySelectorAll({sel_json})); }} catch (e) {{ return '__tb_invalid_selector'; }}"
         ),
-        "tag name" => format!(
+        LocationStrategy::TagName => format!(
             "if ({sel_json} === '') return '__tb_invalid_selector';\n\
              try {{ return Array.from(root.getElementsByTagName({sel_json})); }} catch (e) {{ return '__tb_invalid_selector'; }}"
         ),
-        "link text" => format!(
+        LocationStrategy::LinkText => format!(
             "return Array.from(root.querySelectorAll('a')).filter(a => (a.innerText ?? a.textContent ?? '').trim() === {sel_json});"
         ),
-        "partial link text" => format!(
+        LocationStrategy::PartialLinkText => format!(
             "return Array.from(root.querySelectorAll('a')).filter(a => (a.innerText ?? a.textContent ?? '').includes({sel_json}));"
         ),
-        "xpath" => format!(
+        LocationStrategy::XPath => format!(
             "try {{\n\
                const snap = document.evaluate({sel_json}, root, null, 7, null);\n\
                const out = [];\n\
@@ -1454,13 +1431,6 @@ async fn find_matches_once(
                return out;\n\
              }} catch (e) {{ return '__tb_invalid_selector'; }}"
         ),
-        _ => {
-            return Err(error(
-                400,
-                "invalid argument",
-                "unsupported locator strategy",
-            ));
-        }
     };
     let script = format!(
         "(function(){{\n\
@@ -1500,25 +1470,8 @@ async fn find_matches_with_implicit(
     snapshot: &WindowSnapshot,
     root_element: Option<&str>,
     is_shadow: bool,
-    body: &str,
+    request: &FindElements,
 ) -> Result<Vec<u64>, Reply> {
-    let parsed = parse_body(body)?;
-    let Some(using) = parsed.get("using").and_then(Value::as_str) else {
-        return Err(error(400, "invalid argument", "using is required"));
-    };
-    let Some(selector) = parsed.get("value").and_then(Value::as_str) else {
-        return Err(error(400, "invalid argument", "value is required"));
-    };
-    if !matches!(
-        using,
-        "css selector" | "link text" | "partial link text" | "tag name" | "xpath"
-    ) {
-        return Err(error(
-            400,
-            "invalid argument",
-            "unsupported locator strategy",
-        ));
-    }
     let root_remote = match root_element {
         Some(el) if is_shadow => Some(resolve_shadow_remote(snapshot, el)?),
         Some(el) => Some(resolve_element_remote(snapshot, el)?),
@@ -1526,7 +1479,7 @@ async fn find_matches_with_implicit(
     };
     let deadline = Instant::now() + snapshot.implicit_timeout.unwrap_or(Duration::ZERO);
     loop {
-        let matches = find_matches_once(snapshot, using, selector, root_remote, is_shadow).await?;
+        let matches = find_matches_once(snapshot, request, root_remote, is_shadow).await?;
         if !matches.is_empty() || Instant::now() >= deadline {
             return Ok(matches);
         }
@@ -1542,8 +1495,9 @@ async fn find_element(
     is_shadow: bool,
     body: &str,
 ) -> CommandResult {
+    let request: FindElements = parse_request(body)?;
     let snapshot = snapshot_checking_alert(sessions, session).await?;
-    let matches = find_matches_with_implicit(&snapshot, root, is_shadow, body).await?;
+    let matches = find_matches_with_implicit(&snapshot, root, is_shadow, &request).await?;
     let first = matches
         .first()
         .ok_or_else(|| error(404, "no such element", "no element matches the selector"))?;
@@ -1558,8 +1512,9 @@ async fn find_elements(
     is_shadow: bool,
     body: &str,
 ) -> CommandResult {
+    let request: FindElements = parse_request(body)?;
     let snapshot = snapshot_checking_alert(sessions, session).await?;
-    let matches = find_matches_with_implicit(&snapshot, root, is_shadow, body).await?;
+    let matches = find_matches_with_implicit(&snapshot, root, is_shadow, &request).await?;
     Ok(matches
         .iter()
         .map(|remote| element_reference(&snapshot, *remote))
@@ -1840,11 +1795,7 @@ async fn element_send_keys(
     element: &str,
     body: &str,
 ) -> CommandResult {
-    let parsed = parse_body(body)?;
-    let text = match parsed.get("text") {
-        Some(Value::String(text)) => text.clone(),
-        _ => return Err(error(400, "invalid argument", "text must be a string")),
-    };
+    let SendText { text } = parse_request(body)?;
     let (snapshot, remote) = locate_element(sessions, session, element).await?;
     let probe = element_script(
         remote,
@@ -1921,277 +1872,33 @@ async fn send_file_keys(
 
 // https://w3c.github.io/permissions/#webdriver-command-set-permission
 fn set_permission(sessions: &mut Sessions, session: &str, body: &str) -> CommandResult {
-    let parsed = parse_body(body)?;
-    let Some(name) = parsed
-        .get("descriptor")
-        .and_then(|descriptor| descriptor.get("name"))
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-    else {
-        return Err(error(
-            400,
-            "invalid argument",
-            "descriptor.name is required",
-        ));
-    };
-    let Some(state) = parsed.get("state").and_then(Value::as_str) else {
-        return Err(error(400, "invalid argument", "state is required"));
-    };
-    if !matches!(state, "granted" | "denied" | "prompt") {
-        return Err(error(400, "invalid argument", "unknown permission state"));
-    }
+    let SetPermission { name, state } = parse_request(body)?;
     let Some(entry) = sessions.open.get_mut(session) else {
         return Err(error(404, "invalid session id", session));
     };
-    entry.permissions.insert(name.to_owned(), state.to_owned());
+    entry.permissions.insert(name, state.as_str().to_owned());
     Ok(Value::Null)
-}
-
-// https://w3c.github.io/webdriver/#process-an-input-source-action-sequence
-fn validate_actions(actions: &Value) -> Result<(), String> {
-    let Some(sources) = actions.as_array() else {
-        return Err("actions must be an array".into());
-    };
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    for source in sources {
-        validate_action_source(source, &mut seen)?;
-    }
-    Ok(())
-}
-
-// https://w3c.github.io/webdriver/#dfn-process-an-input-source
-fn validate_action_source(
-    source: &Value,
-    seen: &mut HashSet<(String, String)>,
-) -> Result<(), String> {
-    let Some(source) = source.as_object() else {
-        return Err("input source must be an object".into());
-    };
-    let Some(kind) = source.get("type").and_then(Value::as_str) else {
-        return Err("input source type is required".into());
-    };
-    if !matches!(kind, "none" | "key" | "pointer" | "wheel") {
-        return Err(format!("unknown input source type: {kind}"));
-    }
-    let Some(id) = source.get("id").and_then(Value::as_str) else {
-        return Err("input source id is required".into());
-    };
-    if !seen.insert((kind.to_owned(), id.to_owned())) {
-        return Err(format!("duplicate input source id: {id}"));
-    }
-    if kind == "pointer"
-        && let Some(parameters) = source.get("parameters")
-    {
-        let Some(parameters) = parameters.as_object() else {
-            return Err("pointer parameters must be an object".into());
-        };
-        if let Some(pointer_type) = parameters.get("pointerType")
-            && !matches!(pointer_type.as_str(), Some("mouse" | "pen" | "touch"))
-        {
-            return Err("unknown pointerType".into());
-        }
-    }
-    let Some(items) = source.get("actions").and_then(Value::as_array) else {
-        return Err("input source actions must be an array".into());
-    };
-    for item in items {
-        let Some(item) = item.as_object() else {
-            return Err("action must be an object".into());
-        };
-        let Some(action) = item.get("type").and_then(Value::as_str) else {
-            return Err("action type is required".into());
-        };
-        validate_action(kind, action, item)?;
-    }
-    Ok(())
-}
-
-// https://w3c.github.io/webdriver/#dfn-process-an-input-source-action
-fn validate_action(kind: &str, action: &str, item: &Map<String, Value>) -> Result<(), String> {
-    if action == "pause" {
-        return action_duration(item);
-    }
-    match kind {
-        "none" => Err(format!("unknown null action type: {action}")),
-        "key" => validate_key_action(action, item),
-        "pointer" => validate_pointer_action(action, item),
-        "wheel" => validate_wheel_action(action, item),
-        _ => Err("unknown input source type".into()),
-    }
-}
-
-// https://w3c.github.io/webdriver/#dfn-key-input-source
-fn validate_key_action(action: &str, item: &Map<String, Value>) -> Result<(), String> {
-    if !matches!(action, "keyDown" | "keyUp") {
-        return Err(format!("unknown key action type: {action}"));
-    }
-    let Some(value) = item.get("value").and_then(Value::as_str) else {
-        return Err("key action value must be a string".into());
-    };
-    if value.graphemes(true).count() != 1 {
-        return Err("key action value must be one grapheme cluster".into());
-    }
-    Ok(())
-}
-
-// https://w3c.github.io/webdriver/#dfn-pointer-input-source
-fn validate_pointer_action(action: &str, item: &Map<String, Value>) -> Result<(), String> {
-    match action {
-        "pointerDown" | "pointerUp" => {
-            if !item
-                .get("button")
-                .is_some_and(|value| action_integer(value, 0.0, 4.0))
-            {
-                return Err("pointer button must be an integer between 0 and 4".into());
-            }
-            pointer_common_properties(item)
-        }
-        "pointerMove" => {
-            for name in ["x", "y"] {
-                if !item.get(name).is_some_and(action_number) {
-                    return Err(format!("pointerMove {name} must be a number"));
-                }
-            }
-            action_duration(item)?;
-            action_origin(item, true)?;
-            pointer_common_properties(item)
-        }
-        "pointerCancel" => pointer_common_properties(item),
-        other => Err(format!("unknown pointer action type: {other}")),
-    }
-}
-
-// https://w3c.github.io/webdriver/#dfn-wheel-input-source
-fn validate_wheel_action(action: &str, item: &Map<String, Value>) -> Result<(), String> {
-    if action != "scroll" {
-        return Err(format!("unknown wheel action type: {action}"));
-    }
-    for name in ["x", "y", "deltaX", "deltaY"] {
-        if !item
-            .get(name)
-            .is_some_and(|value| action_safe_integer(value, false))
-        {
-            return Err(format!("scroll {name} must be an integer"));
-        }
-    }
-    action_duration(item)?;
-    action_origin(item, false)
-}
-
-// https://w3c.github.io/webdriver/#dfn-actions
-fn pointer_common_properties(item: &Map<String, Value>) -> Result<(), String> {
-    for name in ["width", "height"] {
-        if let Some(value) = item.get(name)
-            && !value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0)
-        {
-            return Err(format!("{name} must be a non-negative number"));
-        }
-    }
-    for name in [
-        "pressure",
-        "tangentialPressure",
-        "altitudeAngle",
-        "azimuthAngle",
-    ] {
-        if let Some(value) = item.get(name)
-            && !action_number(value)
-        {
-            return Err(format!("{name} must be a number"));
-        }
-    }
-    if let Some(value) = item.get("twist")
-        && !action_integer(value, 0.0, 359.0)
-    {
-        return Err("twist must be an integer between 0 and 359".into());
-    }
-    for name in ["tiltX", "tiltY"] {
-        if let Some(value) = item.get(name)
-            && !action_integer(value, -90.0, 90.0)
-        {
-            return Err(format!("{name} must be an integer between -90 and 90"));
-        }
-    }
-    Ok(())
-}
-
-fn action_safe_integer(value: &Value, non_negative: bool) -> bool {
-    crate::session::parse_safe_integer(value).is_ok_and(|n| !non_negative || n >= 0)
-}
-
-fn action_integer(value: &Value, min: f64, max: f64) -> bool {
-    value.as_f64().is_some_and(|number| {
-        number.is_finite() && number.fract() == 0.0 && (min..=max).contains(&number)
-    })
-}
-
-fn action_number(value: &Value) -> bool {
-    value.as_f64().is_some_and(f64::is_finite)
-}
-
-fn action_duration(item: &Map<String, Value>) -> Result<(), String> {
-    if let Some(value) = item.get("duration")
-        && !action_safe_integer(value, true)
-    {
-        return Err("duration must be a non-negative integer".into());
-    }
-    Ok(())
-}
-
-fn action_origin(item: &Map<String, Value>, pointer: bool) -> Result<(), String> {
-    let Some(value) = item.get("origin") else {
-        return Ok(());
-    };
-    if let Some(raw) = value.as_str() {
-        if raw == "viewport" || (pointer && raw == "pointer") {
-            return Ok(());
-        }
-        return Err("unknown origin".into());
-    }
-    let Some(object) = value.as_object() else {
-        return Err("origin must be a string or element".into());
-    };
-    match object.get(ELEMENT_KEY) {
-        Some(Value::String(_)) => Ok(()),
-        _ => Err("origin must be an element reference".into()),
-    }
 }
 
 // https://w3c.github.io/webdriver/#perform-actions
 async fn perform_actions(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
-    let parsed = parse_body(body)?;
-    let Some(sources) = parsed.get("actions").and_then(Value::as_array) else {
-        return Err(error(400, "invalid argument", "actions is required"));
-    };
-    if let Err(message) = validate_actions(&Value::Array(sources.clone())) {
-        return Err(error(400, "invalid argument", &message));
-    }
+    let PerformActions { sources } = parse_request(body)?;
     let snapshot = snapshot_checking_alert(sessions, session).await?;
-    let mut resolved = Vec::with_capacity(sources.len());
-    for source in sources {
-        let mut source = source.clone();
-        if let Some(items) = source.get_mut("actions").and_then(Value::as_array_mut) {
-            for item in items {
-                let Some(origin) = item.get_mut("origin") else {
-                    continue;
-                };
-                let Some(element) = origin.get(ELEMENT_KEY).and_then(Value::as_str) else {
-                    continue;
-                };
-                let remote = resolve_element_remote(&snapshot, element)?;
-                if let Ok(value) = serde_json::to_value(ActionElementRef::Classic(remote)) {
-                    *origin = value;
-                }
-            }
-        }
-        resolved.push(source);
-    }
+    let sources = sources
+        .into_iter()
+        .map(|source| {
+            source.try_map_element(|element| {
+                resolve_element_remote(&snapshot, &element).map(ActionElementRef::Classic)
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let queues = Arc::clone(&sessions.lock().await.action_queues);
     let target = actions::Target {
         tab: &snapshot.tab,
         frame: snapshot.frame,
         timeout: snapshot.script_timeout,
     };
-    match actions::perform(&target, &resolved, &queues).await {
+    match actions::perform(&target, &sources, &queues).await {
         Ok(()) => Ok(Value::Null),
         Err(err) => Err(action_error(err)),
     }
@@ -2289,10 +1996,7 @@ async fn get_alert_text(sessions: &Mutex<Sessions>, session: &str) -> CommandRes
 
 // https://w3c.github.io/webdriver/#send-alert-text
 async fn send_alert_text(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
-    let parsed = parse_body(body)?;
-    let Some(text) = parsed.get("text").and_then(Value::as_str) else {
-        return Err(error(400, "invalid argument", "text must be a string"));
-    };
+    let SendText { text } = parse_request(body)?;
     let snapshot = snapshot_session(sessions, session).await?;
     let Some(info) = snapshot
         .browser
@@ -2310,7 +2014,7 @@ async fn send_alert_text(sessions: &Mutex<Sessions>, session: &str, body: &str) 
     }
     let mut guard = sessions.lock().await;
     if let Some(found) = guard.open.get_mut(session) {
-        found.prompt_text = Some(text.to_owned());
+        found.prompt_text = Some(text);
     }
     Ok(Value::Null)
 }
@@ -2462,11 +2166,8 @@ fn direct_cookie(cookie: &Value, url: &url::Url) -> Result<DirectCookie, Reply> 
 
 // https://w3c.github.io/webdriver/#add-cookie
 async fn add_cookie(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
+    let AddCookie { cookie } = parse_request(body)?;
     let snapshot = snapshot_checking_alert(sessions, session).await?;
-    let parsed = parse_body(body)?;
-    let Some(cookie) = parsed.get("cookie") else {
-        return Err(error(400, "invalid argument", "cookie is required"));
-    };
     let url = context_url(&snapshot).await?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(error(
@@ -2490,7 +2191,7 @@ async fn add_cookie(sessions: &Mutex<Sessions>, session: &str, body: &str) -> Co
             ));
         }
     }
-    let direct = direct_cookie(cookie, &url)?;
+    let direct = direct_cookie(&cookie, &url)?;
     match snapshot
         .browser
         .set_direct_cookie(snapshot.tab.user_context(), &direct)
@@ -2586,46 +2287,8 @@ async fn set_window_state(
 
 // https://w3c.github.io/webdriver/#set-window-rect
 async fn set_window_rect(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
-    let parsed = parse_body(body)?;
-    if !parsed.is_object() {
-        return Err(error(
-            400,
-            "invalid argument",
-            "parameters must be an object",
-        ));
-    }
-    match window_bounds(&parsed) {
-        Ok(bounds) => set_window_state(sessions, session, WindowStateRequest::Normal(bounds)).await,
-        Err(message) => Err(error(400, "invalid argument", message)),
-    }
-}
-
-// https://w3c.github.io/webdriver/#set-window-rect — an omitted or null member keeps its value.
-fn window_bounds(parsed: &Value) -> Result<WindowBounds, &'static str> {
-    let member = |name: &str, minimum: f64| -> Result<Option<i64>, &'static str> {
-        let Some(value) = parsed.get(name).filter(|value| !value.is_null()) else {
-            return Ok(None);
-        };
-        let number = value.as_f64().ok_or("window rect values must be numbers")?;
-        if !(minimum..=f64::from(i32::MAX)).contains(&number) {
-            return Err("window rect value is out of range");
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the range check keeps the value inside i32"
-        )]
-        let whole = number as i64;
-        Ok(Some(whole))
-    };
-    let size = |name: &str| -> Result<Option<u32>, &'static str> {
-        Ok(member(name, 0.0)?.and_then(|size| u32::try_from(size.max(1)).ok()))
-    };
-    Ok(WindowBounds {
-        x: member("x", f64::from(i32::MIN))?,
-        y: member("y", f64::from(i32::MIN))?,
-        width: size("width")?,
-        height: size("height")?,
-    })
+    let bounds: WindowBounds = parse_request(body)?;
+    set_window_state(sessions, session, WindowStateRequest::Normal(bounds)).await
 }
 
 // https://w3c.github.io/webdriver/#get-element-rect
@@ -2687,15 +2350,7 @@ fn window_handles(sessions: &Sessions, session: &str) -> CommandResult {
 
 // https://w3c.github.io/webdriver/#switch-to-window — Firefox also selects the tab, so its page is visible.
 async fn switch_window(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
-    let handle = serde_json::from_str::<Value>(body).ok().and_then(|value| {
-        value
-            .get("handle")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    });
-    let Some(handle) = handle else {
-        return Err(error(400, "invalid argument", "missing handle"));
-    };
+    let SwitchToWindow { handle } = parse_request(body)?;
     let (browser, tab) = {
         let mut guard = sessions.lock().await;
         guard.sync_windows(session);
@@ -2719,12 +2374,7 @@ async fn switch_window(sessions: &Mutex<Sessions>, session: &str, body: &str) ->
 
 // https://w3c.github.io/webdriver/#new-window
 async fn new_window(sessions: &Mutex<Sessions>, session: &str, body: &str) -> CommandResult {
-    let parsed = parse_optional_body(body)?;
-    let kind = match parsed.get("type") {
-        Some(Value::String(s)) if s == "window" => "window",
-        None | Some(Value::Null | Value::String(_)) => "tab",
-        Some(_) => return Err(error(400, "invalid argument", "type must be a string")),
-    };
+    let kind: NewWindow = request_from(&parse_optional_body(body)?)?;
     snapshot_top_level_checking_alert(sessions, session).await?;
     let (browser, user_context, current) = {
         let mut guard = sessions.lock().await;
@@ -2739,7 +2389,7 @@ async fn new_window(sessions: &Mutex<Sessions>, session: &str, body: &str) -> Co
             current.map(|window| window.tab.id()),
         )
     };
-    let placement = if kind == "window" {
+    let placement = if kind == NewWindow::Window {
         TabPlacement::NewWindow
     } else {
         current
@@ -2768,7 +2418,7 @@ async fn new_window(sessions: &Mutex<Sessions>, session: &str, body: &str) -> Co
         return Err(error(404, "invalid session id", session));
     };
     found.windows.insert(handle.clone(), Window { tab, order });
-    Ok(json!({"handle": handle, "type": kind}))
+    Ok(json!({"handle": handle, "type": kind.as_str()}))
 }
 
 // https://w3c.github.io/webdriver/#delete-session

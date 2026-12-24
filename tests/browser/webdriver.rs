@@ -4118,6 +4118,90 @@ fn a_session_can_leave_a_window_that_shows_a_prompt() {
     assert_eq!(visibility["value"], "visible");
 }
 
+// https://w3c.github.io/webdriver/#find-element
+// https://w3c.github.io/webdriver/#add-cookie
+#[test]
+fn invalid_arguments_are_rejected_before_an_open_prompt_is_handled() {
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    let post = |path: &str, body: &Value| {
+        request(
+            &addr,
+            "POST",
+            &format!("/session/{id}/{path}"),
+            Some(&body.to_string()),
+        )
+    };
+    post(
+        "execute/sync",
+        &json!({"script": "window.alert('Hello')", "args": []}),
+    );
+    for (path, body) in [
+        ("element", json!({"using": "id", "value": "a"})),
+        ("elements", json!({"using": "css selector"})),
+        ("cookie", json!({"cookie": {"name": "a"}})),
+        ("frame", json!({"id": "a"})),
+    ] {
+        let reply = post(path, &body);
+        assert_eq!(
+            reply["value"]["error"], "invalid argument",
+            "{path}: {reply}"
+        );
+        let text = request(&addr, "GET", &format!("/session/{id}/alert/text"), None);
+        assert_eq!(text["value"], "Hello", "{path}: {text}");
+    }
+    let found = post("element", &json!({"using": "css selector", "value": "a"}));
+    assert_eq!(found["value"]["error"], "unexpected alert open", "{found}");
+}
+
+// https://w3c.github.io/webdriver/#dfn-process-a-pointer-up-or-pointer-down-action
+#[test]
+fn classic_perform_actions_checks_the_range_of_each_pointer_property() {
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    let press = |name: &str, value: f64| {
+        let mut down = json!({"type": "pointerDown", "button": 0});
+        down[name] = json!(value);
+        let actions = json!({"actions": [{
+            "type": "pointer",
+            "id": "mouse",
+            "actions": [down, {"type": "pointerUp", "button": 0}],
+        }]});
+        request(
+            &addr,
+            "POST",
+            &format!("/session/{id}/actions"),
+            Some(&actions.to_string()),
+        )["value"]
+            .clone()
+    };
+    for (name, value) in [
+        ("button", 5.0),
+        ("pressure", 1.0),
+        ("tangentialPressure", -1.0),
+        ("altitudeAngle", std::f64::consts::FRAC_PI_2),
+        ("azimuthAngle", std::f64::consts::TAU),
+        ("width", 0.5),
+    ] {
+        assert_eq!(press(name, value), Value::Null, "{name}: {value}");
+    }
+    for (name, value) in [
+        ("button", -1.0),
+        ("pressure", 1.5),
+        ("tangentialPressure", -1.5),
+        ("altitudeAngle", 1.6),
+        ("azimuthAngle", 6.3),
+        ("width", -1.0),
+        ("twist", 360.0),
+    ] {
+        assert_eq!(
+            press(name, value)["error"],
+            "invalid argument",
+            "{name}: {value}"
+        );
+    }
+}
+
 // https://w3c.github.io/webdriver-bidi/#type-browser-ClientWindowInfo
 #[test]
 fn every_client_sees_the_same_windows() {

@@ -3,18 +3,20 @@
 
 use rt::SyncMutex;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bidi_protocol::JsUint;
+use bidi_protocol::input::PointerType;
 use browser::{
     ActionElementRef, ActionOrigin, ActionOriginError, FrameId, InputEvent, PointerActionProps,
     TabError, TabHandle, TabId,
 };
-use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 // https://w3c.github.io/webdriver/#dfn-perform-a-pointer-move
-const MOVE_STEP_MS: f64 = 16.0;
+const MOVE_STEP: Duration = Duration::from_millis(16);
 const MAX_MOVE_STEPS: f64 = 20.0;
 
 // https://w3c.github.io/webdriver/#dfn-actions-queue
@@ -45,10 +47,208 @@ pub(crate) enum ActionError {
     Script(TabError),
 }
 
+// https://w3c.github.io/webdriver/#dfn-input-source
+pub(crate) enum InputSource<Element> {
+    None(Vec<Tick<Infallible>>),
+    Key {
+        id: String,
+        ticks: Vec<Tick<KeyAction>>,
+    },
+    Pointer {
+        id: String,
+        pointer_type: Option<PointerType>,
+        ticks: Vec<Tick<PointerAction<Element>>>,
+    },
+    Wheel(Vec<Tick<ScrollAction<Element>>>),
+}
+
+pub(crate) enum Tick<Action> {
+    // https://w3c.github.io/webdriver/#dfn-dispatch-a-pause-action
+    Pause(Option<Duration>),
+    Action(Action),
+}
+
+pub(crate) enum KeyAction {
+    Down(String),
+    Up(String),
+}
+
+pub(crate) enum PointerAction<Element> {
+    Down {
+        button: u32,
+        props: PointerActionProps,
+    },
+    Up {
+        button: u32,
+        props: PointerActionProps,
+    },
+    Move {
+        origin: PointerOrigin<Element>,
+        offset: [f64; 2],
+        duration: Option<Duration>,
+        props: PointerActionProps,
+    },
+    Cancel,
+}
+
+pub(crate) enum PointerOrigin<Element> {
+    Viewport,
+    Pointer,
+    Element(Element),
+}
+
+pub(crate) struct ScrollAction<Element> {
+    pub(crate) origin: WheelOrigin<Element>,
+    pub(crate) offset: [f64; 2],
+    pub(crate) delta: [f64; 2],
+    pub(crate) duration: Option<Duration>,
+}
+
+pub(crate) enum WheelOrigin<Element> {
+    Viewport,
+    Element(Element),
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "js-int and js-uint only hold integers an f64 represents exactly"
+)]
+pub(crate) fn number(integer: impl Into<i128>) -> f64 {
+    integer.into() as f64
+}
+
+pub(crate) fn duration(millis: JsUint) -> Duration {
+    Duration::from_millis(millis.get())
+}
+
+// https://w3c.github.io/uievents/#dom-mouseevent-button — WebDriver sets no upper limit; real buttons are small, so a huge number saturates.
+pub(crate) fn button(button: JsUint) -> u32 {
+    u32::try_from(button.get()).unwrap_or(u32::MAX)
+}
+
+impl<Action> Tick<Action> {
+    fn try_map<Mapped, Error>(
+        self,
+        map: impl FnOnce(Action) -> Result<Mapped, Error>,
+    ) -> Result<Tick<Mapped>, Error> {
+        match self {
+            Self::Pause(duration) => Ok(Tick::Pause(duration)),
+            Self::Action(action) => map(action).map(Tick::Action),
+        }
+    }
+}
+
+impl<Element> PointerAction<Element> {
+    fn try_map_element<Mapped, Error>(
+        self,
+        map: &impl Fn(Element) -> Result<Mapped, Error>,
+    ) -> Result<PointerAction<Mapped>, Error> {
+        Ok(match self {
+            Self::Down { button, props } => PointerAction::Down { button, props },
+            Self::Up { button, props } => PointerAction::Up { button, props },
+            Self::Cancel => PointerAction::Cancel,
+            Self::Move {
+                origin,
+                offset,
+                duration,
+                props,
+            } => PointerAction::Move {
+                origin: match origin {
+                    PointerOrigin::Viewport => PointerOrigin::Viewport,
+                    PointerOrigin::Pointer => PointerOrigin::Pointer,
+                    PointerOrigin::Element(element) => PointerOrigin::Element(map(element)?),
+                },
+                offset,
+                duration,
+                props,
+            },
+        })
+    }
+}
+
+impl<Element> ScrollAction<Element> {
+    fn try_map_element<Mapped, Error>(
+        self,
+        map: &impl Fn(Element) -> Result<Mapped, Error>,
+    ) -> Result<ScrollAction<Mapped>, Error> {
+        Ok(ScrollAction {
+            origin: match self.origin {
+                WheelOrigin::Viewport => WheelOrigin::Viewport,
+                WheelOrigin::Element(element) => WheelOrigin::Element(map(element)?),
+            },
+            offset: self.offset,
+            delta: self.delta,
+            duration: self.duration,
+        })
+    }
+}
+
+impl<Element> InputSource<Element> {
+    pub(crate) fn try_map_element<Mapped, Error>(
+        self,
+        map: impl Fn(Element) -> Result<Mapped, Error>,
+    ) -> Result<InputSource<Mapped>, Error> {
+        Ok(match self {
+            Self::None(ticks) => InputSource::None(ticks),
+            Self::Key { id, ticks } => InputSource::Key { id, ticks },
+            Self::Pointer {
+                id,
+                pointer_type,
+                ticks,
+            } => InputSource::Pointer {
+                id,
+                pointer_type,
+                ticks: ticks
+                    .into_iter()
+                    .map(|tick| tick.try_map(|action| action.try_map_element(&map)))
+                    .collect::<Result<_, _>>()?,
+            },
+            Self::Wheel(ticks) => InputSource::Wheel(
+                ticks
+                    .into_iter()
+                    .map(|tick| tick.try_map(|action| action.try_map_element(&map)))
+                    .collect::<Result<_, _>>()?,
+            ),
+        })
+    }
+
+    fn tick_count(&self) -> usize {
+        match self {
+            Self::None(ticks) => ticks.len(),
+            Self::Key { ticks, .. } => ticks.len(),
+            Self::Pointer { ticks, .. } => ticks.len(),
+            Self::Wheel(ticks) => ticks.len(),
+        }
+    }
+
+    // https://w3c.github.io/webdriver/#dfn-computing-the-tick-duration
+    fn tick_duration(&self, tick: usize) -> Option<Duration> {
+        match self {
+            Self::None(ticks) => match ticks.get(tick)? {
+                Tick::Pause(duration) => *duration,
+                Tick::Action(never) => match *never {},
+            },
+            Self::Key { ticks, .. } => match ticks.get(tick)? {
+                Tick::Pause(duration) => *duration,
+                Tick::Action(_) => None,
+            },
+            Self::Pointer { ticks, .. } => match ticks.get(tick)? {
+                Tick::Pause(duration) | Tick::Action(PointerAction::Move { duration, .. }) => {
+                    *duration
+                }
+                Tick::Action(_) => None,
+            },
+            Self::Wheel(ticks) => match ticks.get(tick)? {
+                Tick::Pause(duration) | Tick::Action(ScrollAction { duration, .. }) => *duration,
+            },
+        }
+    }
+}
+
 enum PendingKind {
     PointerMove {
         id: String,
-        pointer_type: Option<String>,
+        pointer_type: Option<PointerType>,
         to: [f64; 2],
         props: PointerActionProps,
     },
@@ -63,91 +263,10 @@ enum PendingKind {
 struct PendingMove {
     kind: PendingKind,
     from: [f64; 2],
-    duration: f64,
+    duration: Duration,
     sent_x: f64,
     sent_y: f64,
     done: bool,
-}
-
-// https://w3c.github.io/webdriver/#dfn-computing-the-tick-duration
-fn tick_duration(sources: &[Value], tick: usize) -> f64 {
-    let mut max = 0.0_f64;
-    for source in sources {
-        let Some(item) = source.get("actions").and_then(|items| items.get(tick)) else {
-            continue;
-        };
-        let source_type = source.get("type").and_then(Value::as_str);
-        let item_type = item.get("type").and_then(Value::as_str);
-        let timed = matches!(item_type, Some("pause"))
-            || matches!(
-                (source_type, item_type),
-                (Some("pointer"), Some("pointerMove")) | (Some("wheel"), Some("scroll"))
-            );
-        if timed && let Some(ms) = item.get("duration").and_then(Value::as_f64) {
-            max = max.max(ms);
-        }
-    }
-    max
-}
-
-// https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
-fn tick_entries(sources: &[Value], tick: usize) -> (Vec<Value>, f64) {
-    let duration = tick_duration(sources, tick);
-    let mut entries = Vec::new();
-    for source in sources {
-        let Some(item) = source.get("actions").and_then(|items| items.get(tick)) else {
-            continue;
-        };
-        let mut item = item.clone();
-        if matches!(
-            item.get("type").and_then(Value::as_str),
-            Some("pointerMove" | "scroll")
-        ) && item.get("duration").is_none()
-        {
-            // https://w3c.github.io/webdriver/#dfn-dispatch-a-pointer-move — an action without a duration runs for the tick duration
-            item["duration"] = json!(duration);
-        }
-        let meta = json!({
-            "type": source.get("type").cloned().unwrap_or(Value::Null),
-            "id": source.get("id").cloned().unwrap_or(Value::Null),
-            "parameters": source.get("parameters").cloned().unwrap_or(Value::Null),
-        });
-        entries.push(json!({ "source": meta, "item": item }));
-    }
-    (entries, duration)
-}
-
-fn pointer_props(item: &Value) -> PointerActionProps {
-    let modifiers = item_u32(item, "modifiers");
-    PointerActionProps {
-        width: item.get("width").and_then(Value::as_f64),
-        height: item.get("height").and_then(Value::as_f64),
-        pressure: item.get("pressure").and_then(Value::as_f64),
-        tangential_pressure: item.get("tangentialPressure").and_then(Value::as_f64),
-        twist: item.get("twist").and_then(Value::as_f64),
-        altitude_angle: item.get("altitudeAngle").and_then(Value::as_f64),
-        azimuth_angle: item.get("azimuthAngle").and_then(Value::as_f64),
-        modifiers,
-    }
-}
-
-fn parse_origin(item: &Value, source_type: &str, source_id: &str) -> ActionOrigin {
-    match item.get("origin") {
-        Some(Value::Object(_)) => {
-            if let Ok(element) = serde_json::from_value::<ActionElementRef>(item["origin"].clone())
-            {
-                ActionOrigin::Element(element)
-            } else {
-                ActionOrigin::Viewport
-            }
-        }
-        Some(Value::String(s)) if s == "pointer" && source_type == "pointer" => {
-            ActionOrigin::Pointer {
-                id: source_id.to_owned(),
-            }
-        }
-        _ => ActionOrigin::Viewport,
-    }
 }
 
 // https://w3c.github.io/webdriver/#dfn-perform-a-pointer-move
@@ -181,12 +300,20 @@ fn move_step(pending: &PendingMove, ratio: f64) -> (InputEvent, f64, f64) {
         } => {
             let [from_x, from_y] = pending.from;
             let [to_x, to_y] = *to;
+            let [x, y] = if ratio >= 1.0 {
+                *to
+            } else {
+                [
+                    (from_x + (to_x - from_x) * ratio).round(),
+                    (from_y + (to_y - from_y) * ratio).round(),
+                ]
+            };
             (
                 InputEvent::PointerMove {
                     id: id.clone(),
-                    pointer_type: pointer_type.clone(),
-                    x: (from_x + (to_x - from_x) * ratio).round(),
-                    y: (from_y + (to_y - from_y) * ratio).round(),
+                    pointer_type: pointer_type_name(*pointer_type),
+                    x,
+                    y,
                     props: props.clone(),
                 },
                 0.0,
@@ -204,182 +331,202 @@ fn scroll_step(total: f64, sent: f64, ratio: f64) -> f64 {
     }
 }
 
-fn millis_since(started: Instant) -> f64 {
-    started.elapsed().as_secs_f64() * 1000.0
+fn pointer_type_name(pointer_type: Option<PointerType>) -> Option<String> {
+    pointer_type.map(|pointer_type| pointer_type.as_str().to_owned())
 }
 
-async fn sleep_until(started: Instant, millis: f64) {
-    let deadline = started + Duration::from_secs_f64(millis.max(0.0) / 1000.0);
+async fn sleep_until(deadline: Instant) {
     if deadline > Instant::now() {
         rt::sleep_until(deadline).await;
     }
 }
 
-// https://w3c.github.io/webdriver/#dfn-integer — a JSON number with an integral value is an Integer, so `2.0` names button 2.
-fn item_u32(item: &Value, key: &str) -> Option<u32> {
-    crate::session::parse_integer_in(item.get(key)?)
+#[derive(Default)]
+struct TickEvents {
+    immediate: Vec<InputEvent>,
+    moves: Vec<PendingMove>,
 }
 
-async fn plan_positioned_action(
+impl TickEvents {
+    fn push_move(&mut self, kind: PendingKind, from: [f64; 2], duration: Duration) {
+        let pending = PendingMove {
+            kind,
+            from,
+            duration,
+            sent_x: 0.0,
+            sent_y: 0.0,
+            done: false,
+        };
+        if duration.is_zero() {
+            let (event, _, _) = move_step(&pending, 1.0);
+            self.immediate.push(event);
+        } else {
+            self.moves.push(pending);
+        }
+    }
+}
+
+// https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin
+async fn resolve_origin(
     target: &Target<'_>,
-    entry: &Value,
-    immediate: &mut Vec<InputEvent>,
-    moves: &mut Vec<PendingMove>,
-) -> Result<(), ActionError> {
-    let source = &entry["source"];
-    let item = &entry["item"];
-    let source_type = source.get("type").and_then(Value::as_str).unwrap_or("");
-    let source_id = source.get("id").and_then(Value::as_str).unwrap_or("");
-    let pointer_type = source
-        .get("parameters")
-        .and_then(|p| p.get("pointerType"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-    let origin = parse_origin(item, source_type, source_id);
-    let offset = [
-        item.get("x").and_then(Value::as_f64).unwrap_or(0.0),
-        item.get("y").and_then(Value::as_f64).unwrap_or(0.0),
-    ];
-    let pointer_id = (source_type == "pointer").then(|| source_id.to_owned());
-    let resolved = target
+    origin: ActionOrigin,
+    offset: [f64; 2],
+    pointer_id: Option<String>,
+) -> Result<browser::ResolvedActionOrigin, ActionError> {
+    target
         .tab
         .resolve_action_origin(target.frame, origin, offset, pointer_id)
         .await
         .map_err(ActionError::Script)?
-        .map_err(ActionError::Origin)?;
-    let duration = item.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
-    if item_type == "pointerMove" {
-        let props = pointer_props(item);
-        if duration > 0.0 {
-            moves.push(PendingMove {
-                kind: PendingKind::PointerMove {
-                    id: source_id.to_owned(),
+        .map_err(ActionError::Origin)
+}
+
+async fn plan_pointer_action(
+    target: &Target<'_>,
+    id: &str,
+    pointer_type: Option<PointerType>,
+    action: &PointerAction<ActionElementRef>,
+    tick_duration: Duration,
+    events: &mut TickEvents,
+) -> Result<(), ActionError> {
+    match action {
+        PointerAction::Down { button, props } => events.immediate.push(InputEvent::PointerDown {
+            id: id.to_owned(),
+            pointer_type: pointer_type_name(pointer_type),
+            button: *button,
+            at: None,
+            click_count: None,
+            props: props.clone(),
+        }),
+        PointerAction::Up { button, props } => events.immediate.push(InputEvent::PointerUp {
+            id: id.to_owned(),
+            pointer_type: pointer_type_name(pointer_type),
+            button: *button,
+            at: None,
+            click_count: None,
+            props: props.clone(),
+        }),
+        PointerAction::Cancel => events.immediate.push(InputEvent::PointerCancel {
+            id: id.to_owned(),
+            pointer_type: pointer_type_name(pointer_type),
+        }),
+        PointerAction::Move {
+            origin,
+            offset,
+            duration,
+            props,
+        } => {
+            let origin = match origin {
+                PointerOrigin::Viewport => ActionOrigin::Viewport,
+                PointerOrigin::Pointer => ActionOrigin::Pointer { id: id.to_owned() },
+                PointerOrigin::Element(element) => ActionOrigin::Element(element.clone()),
+            };
+            let resolved = resolve_origin(target, origin, *offset, Some(id.to_owned())).await?;
+            events.push_move(
+                PendingKind::PointerMove {
+                    id: id.to_owned(),
                     pointer_type,
                     to: resolved.target,
-                    props,
+                    props: props.clone(),
                 },
-                from: resolved.from,
-                duration,
-                sent_x: 0.0,
-                sent_y: 0.0,
-                done: false,
-            });
-        } else {
-            immediate.push(InputEvent::PointerMove {
-                id: source_id.to_owned(),
-                pointer_type,
-                x: resolved.target[0],
-                y: resolved.target[1],
-                props,
-            });
-        }
-    } else {
-        let delta_x = item.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0);
-        let delta_y = item.get("deltaY").and_then(Value::as_f64).unwrap_or(0.0);
-        if duration > 0.0 {
-            moves.push(PendingMove {
-                kind: PendingKind::WheelScroll {
-                    x: resolved.target[0],
-                    y: resolved.target[1],
-                    delta_x,
-                    delta_y,
-                },
-                from: resolved.target,
-                duration,
-                sent_x: 0.0,
-                sent_y: 0.0,
-                done: false,
-            });
-        } else {
-            immediate.push(InputEvent::WheelScroll {
-                x: resolved.target[0],
-                y: resolved.target[1],
-                delta_x,
-                delta_y,
-            });
+                resolved.from,
+                duration.unwrap_or(tick_duration),
+            );
         }
     }
     Ok(())
 }
 
-// https://w3c.github.io/webdriver/#dfn-dispatch-actions-inner
+// https://w3c.github.io/webdriver/#dfn-dispatch-a-scroll-action
+async fn plan_scroll_action(
+    target: &Target<'_>,
+    action: &ScrollAction<ActionElementRef>,
+    tick_duration: Duration,
+    events: &mut TickEvents,
+) -> Result<(), ActionError> {
+    let origin = match &action.origin {
+        WheelOrigin::Viewport => ActionOrigin::Viewport,
+        WheelOrigin::Element(element) => ActionOrigin::Element(element.clone()),
+    };
+    let resolved = resolve_origin(target, origin, action.offset, None).await?;
+    let [x, y] = resolved.target;
+    let [delta_x, delta_y] = action.delta;
+    events.push_move(
+        PendingKind::WheelScroll {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        },
+        resolved.target,
+        action.duration.unwrap_or(tick_duration),
+    );
+    Ok(())
+}
+
+// https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
 async fn dispatch_tick(
     target: &Target<'_>,
-    entries: &[Value],
-    tick_ms: f64,
+    sources: &[InputSource<ActionElementRef>],
+    tick: usize,
 ) -> Result<(), ActionError> {
+    let duration = sources
+        .iter()
+        .filter_map(|source| source.tick_duration(tick))
+        .max()
+        .unwrap_or_default();
     let started = Instant::now();
-    let mut immediate = Vec::new();
-    let mut moves = Vec::new();
-
-    for entry in entries {
-        let source = &entry["source"];
-        let item = &entry["item"];
-        let source_id = source.get("id").and_then(Value::as_str).unwrap_or("");
-        let pointer_type = source
-            .get("parameters")
-            .and_then(|p| p.get("pointerType"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-
-        match item_type {
-            "pointerMove" | "scroll" => {
-                plan_positioned_action(target, entry, &mut immediate, &mut moves).await?;
+    let mut events = TickEvents::default();
+    for source in sources {
+        match source {
+            InputSource::None(_) => {}
+            InputSource::Key { id, ticks } => {
+                if let Some(Tick::Action(action)) = ticks.get(tick) {
+                    events.immediate.push(key_event(id, action));
+                }
             }
-            "pointerDown" => immediate.push(InputEvent::PointerDown {
-                id: source_id.to_owned(),
+            InputSource::Pointer {
+                id,
                 pointer_type,
-                button: item_u32(item, "button").unwrap_or(0),
-                at: None,
-                click_count: None,
-                props: pointer_props(item),
-            }),
-            "pointerUp" => immediate.push(InputEvent::PointerUp {
-                id: source_id.to_owned(),
-                pointer_type,
-                button: item_u32(item, "button").unwrap_or(0),
-                at: None,
-                click_count: None,
-                props: pointer_props(item),
-            }),
-            "pointerCancel" => immediate.push(InputEvent::PointerCancel {
-                id: source_id.to_owned(),
-                pointer_type,
-            }),
-            "keyDown" => immediate.push(InputEvent::KeyDown {
-                id: source_id.to_owned(),
-                value: item
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                modifiers: item_u32(item, "modifiers"),
-            }),
-            "keyUp" => immediate.push(InputEvent::KeyUp {
-                id: source_id.to_owned(),
-                value: item
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                modifiers: item_u32(item, "modifiers"),
-            }),
-            _ => {}
+                ticks,
+            } => {
+                if let Some(Tick::Action(action)) = ticks.get(tick) {
+                    plan_pointer_action(target, id, *pointer_type, action, duration, &mut events)
+                        .await?;
+                }
+            }
+            InputSource::Wheel(ticks) => {
+                if let Some(Tick::Action(action)) = ticks.get(tick) {
+                    plan_scroll_action(target, action, duration, &mut events).await?;
+                }
+            }
         }
     }
-
-    if !immediate.is_empty() {
+    if !events.immediate.is_empty() {
         target
             .tab
-            .dispatch_input(target.frame, immediate, target.timeout)
+            .dispatch_input(target.frame, events.immediate, target.timeout)
             .await
             .map_err(ActionError::Script)?;
     }
-    step_moves(target, moves, started).await?;
-    sleep_until(started, tick_ms).await;
+    step_moves(target, events.moves, started).await?;
+    sleep_until(started + duration).await;
     Ok(())
+}
+
+fn key_event(id: &str, action: &KeyAction) -> InputEvent {
+    match action {
+        KeyAction::Down(value) => InputEvent::KeyDown {
+            id: id.to_owned(),
+            value: value.clone(),
+            modifiers: None,
+        },
+        KeyAction::Up(value) => InputEvent::KeyUp {
+            id: id.to_owned(),
+            value: value.clone(),
+            modifiers: None,
+        },
+    }
 }
 
 // https://w3c.github.io/webdriver/#dfn-perform-a-pointer-move
@@ -388,29 +535,24 @@ async fn step_moves(
     mut moves: Vec<PendingMove>,
     started: Instant,
 ) -> Result<(), ActionError> {
-    let longest = moves
-        .iter()
-        .map(|pending| pending.duration)
-        .fold(0.0, f64::max);
-    if longest <= 0.0 {
+    let Some(longest) = moves.iter().map(|pending| pending.duration).max() else {
         return Ok(());
-    }
-    let steps = (longest / MOVE_STEP_MS).ceil().clamp(1.0, MAX_MOVE_STEPS);
+    };
+    let steps = longest
+        .div_duration_f64(MOVE_STEP)
+        .ceil()
+        .clamp(1.0, MAX_MOVE_STEPS);
     let steps = dom::number::saturating_u32(steps);
     for index in 1..=steps {
-        sleep_until(started, longest * f64::from(index) / f64::from(steps)).await;
-        let elapsed = millis_since(started);
+        sleep_until(started + longest * index / steps).await;
+        let elapsed = started.elapsed();
         let mut finished = true;
         let mut batch = Vec::with_capacity(moves.len());
         for pending in &mut moves {
             if pending.done {
                 continue;
             }
-            let ratio = if pending.duration <= 0.0 {
-                1.0
-            } else {
-                (elapsed / pending.duration).min(1.0)
-            };
+            let ratio = elapsed.div_duration_f64(pending.duration).min(1.0);
             if ratio < 1.0 {
                 finished = false;
             } else {
@@ -438,7 +580,7 @@ async fn step_moves(
 // https://w3c.github.io/webdriver/#perform-actions
 pub(crate) async fn perform(
     target: &Target<'_>,
-    sources: &[Value],
+    sources: &[InputSource<ActionElementRef>],
     queues: &ActionQueues,
 ) -> Result<(), ActionError> {
     // https://w3c.github.io/webdriver/#dfn-wait-for-an-action-queue-token
@@ -456,13 +598,11 @@ pub(crate) async fn perform(
         .map_err(ActionError::Script)?;
     let ticks = sources
         .iter()
-        .filter_map(|source| source.get("actions").and_then(Value::as_array))
-        .map(Vec::len)
+        .map(InputSource::tick_count)
         .max()
-        .unwrap_or(0);
+        .unwrap_or_default();
     for tick in 0..ticks {
-        let (entries, tick_ms) = tick_entries(sources, tick);
-        dispatch_tick(target, &entries, tick_ms).await?;
+        dispatch_tick(target, sources, tick).await?;
     }
     Ok(())
 }
