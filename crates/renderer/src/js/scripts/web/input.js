@@ -577,12 +577,31 @@ import {
       dataTransfer: dataTransfer,
     }));
   };
+  // https://html.spec.whatwg.org/multipage/input.html#attr-input-maxlength
+  const MAXLENGTH_TYPES = new Set(['text', 'search', 'url', 'tel', 'email', 'password']);
+  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fe-maxlength — like Chromium, the inserted text is cut to fit, never inside a surrogate pair
+  const limitInsertion = (element, text, replaced) => {
+    const multiline = element.tagName === 'TEXTAREA';
+    if (!multiline && !MAXLENGTH_TYPES.has(element.type)) return text;
+    const limit = element.maxLength;
+    if (limit < 0) return text;
+    const normalized = multiline ? text.replace(/\r\n?/g, '\n') : text.replace(/[\r\n]/g, '');
+    let room = Math.max(0, limit - (element.value.length - replaced));
+    if (normalized.length <= room) return normalized;
+    const last = normalized.charCodeAt(room - 1);
+    if (last >= 0xD800 && last <= 0xDBFF) room -= 1;
+    return normalized.slice(0, room);
+  };
   // https://w3c.github.io/uievents/#events-inputevents
   const replaceRange = (element, text, start, end, inputType, data) => {
     const before = new __tbInputEventConstructor('beforeinput', {
       bubbles: true, cancelable: true, composed: true, inputType: inputType, data: data,
     });
     if (!fire(element, before)) return;
+    const inserted = limitInsertion(element, text, end - start);
+    if (inserted === '' && text !== '' && start === end) return;
+    if (data === text) data = inserted;
+    text = inserted;
     host.__tbMarkUserEdited(element);
     if (element.tagName === 'INPUT' && element.type === 'number') {
       const buffer = editText(element);

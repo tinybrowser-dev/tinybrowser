@@ -734,3 +734,41 @@ fn number_and_range_inputs_step_by_keyboard_and_drag() {
         assert_eq!(page.evaluate("log.splice(0).join(' ')"), json!(format!("change:{end}")));
     }
 }
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fe-maxlength
+const MAXLENGTH: &[u8] = b"<!doctype html>\
+    <input id=short maxlength=2><textarea id=area maxlength=3></textarea>\
+    <input id=long maxlength=2 value=abcd><input id=number type=number maxlength=1>\
+    <script>\
+    globalThis.log = [];\
+    for (const id of ['short', 'area', 'long']) {\
+      document.getElementById(id).addEventListener('input', event => log.push(`input:${event.data}`));\
+    }\
+    </script>";
+
+#[test]
+fn typed_and_inserted_text_stops_at_maxlength() {
+    let mut page = Page::open("tinybrowser-maxlength", MAXLENGTH);
+    let mut insert = |id: &str, text: &str| {
+        page.evaluate(&format!(
+            "document.getElementById('{id}').focus(); globalThis.log = []; 0"
+        ));
+        page.input("Input.insertText", &json!({"text": text}));
+        page.evaluate(&format!(
+            "[document.getElementById('{id}').value, log.join(' ')]"
+        ))
+    };
+    assert_eq!(insert("short", "a"), json!(["a", "input:a"]));
+    assert_eq!(insert("short", "\u{1f600}"), json!(["a", ""]));
+    assert_eq!(insert("short", "bcd"), json!(["ab", "input:b"]));
+    assert_eq!(insert("short", "e"), json!(["ab", ""]));
+    assert_eq!(insert("area", "a\r\nbc"), json!(["a\nb", "input:a\nb"]));
+    assert_eq!(insert("long", "e"), json!(["abcd", ""]));
+    assert_eq!(insert("number", "12"), json!(["12", ""]));
+    page.evaluate("const s = document.getElementById('short'); s.focus(); s.select(); 0");
+    page.input("Input.insertText", &json!({"text": "xyz"}));
+    assert_eq!(
+        page.evaluate("document.getElementById('short').value"),
+        json!("xy")
+    );
+}
