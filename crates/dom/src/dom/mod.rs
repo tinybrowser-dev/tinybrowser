@@ -3,6 +3,7 @@
 pub mod accessibility;
 pub mod adoption;
 pub mod caret;
+pub mod custom_element_registry;
 pub mod equality;
 pub mod forms;
 pub mod input;
@@ -12,6 +13,7 @@ pub mod namespaces;
 pub mod parse;
 pub mod range;
 pub mod serialization;
+pub mod slots;
 pub mod text;
 pub mod tree;
 

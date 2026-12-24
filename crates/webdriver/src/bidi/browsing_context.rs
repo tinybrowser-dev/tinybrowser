@@ -409,7 +409,13 @@ pub(crate) async fn reload(
         &url,
         WaitCondition::from_readiness(params.wait),
     );
-    let begun = tab.reload_as(nav_id, frame).await;
+    let begun = tab
+        .reload_as(
+            nav_id,
+            frame,
+            browser::ReloadCache::from_bypass(params.ignore_cache.unwrap_or(false)),
+        )
+        .await;
     if let Err(err) = begun {
         state.navigations.lock().await.forget(nav_id);
         return Err(BidiError::unknown_error(err.to_string()));

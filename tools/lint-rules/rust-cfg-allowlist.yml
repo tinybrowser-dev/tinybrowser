@@ -28,6 +28,7 @@ ignores:
   - crates/logging/src/lib.rs
   - crates/net/src/lib.rs
   - crates/net/src/transport/mod.rs
+  - crates/net/tests/net/streamed_body.rs
   - crates/renderer/src/fonts/mod.rs
   - crates/renderer/src/js/stack.rs
   - crates/renderer/src/worker/threaded.rs
@@ -56,6 +57,7 @@ metadata:
     crates/logging/src/lib.rs: "platform boundary: gates native file and stderr logging sink modules"
     crates/net/src/lib.rs: "feature boundary: gates native transport option and constructor re-exports"
     crates/net/src/transport/mod.rs: "feature boundary: dispatches native hyper/TLS transport modules vs non-native CA stub"
+    crates/net/tests/net/streamed_body.rs: "platform boundary: the macOS TLS backend cannot accept ALPN, which the HTTP/2 test server needs"
     crates/renderer/src/fonts/mod.rs: "platform boundary: dispatches Linux fontconfig discovery vs default system fonts"
     crates/renderer/src/js/stack.rs: "platform boundary: JavaScript stack limit per target, because wasm32 frames also use host stack"
     crates/renderer/src/worker/threaded.rs: "platform boundary: native OS-thread worker runner and WorkerHosting dispatch"

@@ -1,10 +1,10 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use blitz_dom::NodeData;
 use rquickjs::class::{Trace, Tracer};
 use rquickjs::{Persistent, Value};
+use rustc_hash::FxHashMap;
 
 use crate::documents::DocumentStore;
 use crate::dom::tree::{NodeId, shadow_including_root, shadow_root, template_contents};
@@ -19,7 +19,7 @@ struct Entry {
 // https://webidl.spec.whatwg.org/#js-platform-objects — a platform object keeps its identity while its node can be reached, so the cache owns every wrapper.
 pub(crate) struct NodeWrappers {
     documents: Rc<RefCell<DocumentStore>>,
-    entries: RefCell<HashMap<NodeId, Entry>>,
+    entries: RefCell<FxHashMap<NodeId, Entry>>,
     next_serial: Cell<u64>,
 }
 
@@ -27,7 +27,7 @@ impl NodeWrappers {
     pub(crate) fn new(documents: &Rc<RefCell<DocumentStore>>) -> Rc<Self> {
         Rc::new(Self {
             documents: Rc::clone(documents),
-            entries: RefCell::new(HashMap::new()),
+            entries: RefCell::new(FxHashMap::default()),
             next_serial: Cell::new(0),
         })
     }
@@ -267,7 +267,7 @@ impl HostingTrees<'_> {
     }
 
     // https://dom.spec.whatwg.org/#garbage-collection
-    fn next_wrapped(&self, entries: &HashMap<NodeId, Entry>, node: NodeId) -> Option<NodeId> {
+    fn next_wrapped(&self, entries: &FxHashMap<NodeId, Entry>, node: NodeId) -> Option<NodeId> {
         if self.node(node).is_none() {
             return Some(node);
         }

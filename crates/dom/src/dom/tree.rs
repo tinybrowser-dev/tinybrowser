@@ -93,6 +93,25 @@ fn is_inclusive_descendant(
     false
 }
 
+// https://dom.spec.whatwg.org/#concept-shadow-including-tree-order
+pub fn shadow_including_inclusive_descendants(
+    base: &blitz_dom::BaseDocument,
+    root: BlitzNodeId,
+) -> impl Iterator<Item = &blitz_dom::Node> {
+    let mut pending = vec![root];
+    std::iter::from_fn(move || {
+        loop {
+            let id = pending.pop()?;
+            let Some(node) = base.get_node(id) else {
+                continue;
+            };
+            pending.extend(node.children.iter().rev());
+            pending.extend(node.element_data().and_then(|element| element.shadow_root));
+            return Some(node);
+        }
+    })
+}
+
 // https://dom.spec.whatwg.org/#concept-element-shadow-root
 pub fn shadow_root(base: &blitz_dom::BaseDocument, host: BlitzNodeId) -> Option<BlitzNodeId> {
     base.get_node(host)?.element_data()?.shadow_root

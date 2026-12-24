@@ -1,4 +1,4 @@
-use renderer::{DialRequest, StreamId};
+use renderer::{DialRequest, StreamId, UploadId, UploadPart};
 use serde::{Deserialize, Serialize};
 
 use crate::exchange::RequestId;
@@ -12,11 +12,17 @@ pub struct CancelDial {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DialRead {
+pub struct ReadBody {
     pub id: StreamId,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CancelStream {
     pub id: StreamId,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SendUpload {
+    pub id: UploadId,
+    pub part: UploadPart,
 }

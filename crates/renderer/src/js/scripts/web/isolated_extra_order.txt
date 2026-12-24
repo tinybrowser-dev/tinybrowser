@@ -1,26 +1,29 @@
-fetch.js
 encoding.js
-webassembly.js
-streams.js
-compression.js
+defer webassembly.js
+defer streams.js
+defer compression.js
 file.js
+fetch.js
 offscreen_canvas.js
-xhr.js
+defer xhr.js
 navigator.js
-geolocation.js
+defer geolocation.js
 origin.js
 custom_elements.js
 messaging.js
-websocket.js
-performance.js
-indexeddb.js
-crypto.js
+window_proxy.js
+web_storage.js
+defer websocket.js
+defer performance.js
+defer scheduler.js
+defer indexeddb.js
+defer crypto.js
 history.js
 form_data.js
 element_internals.js
-input.js
+defer input.js
 fonts.js
 canvas_filter.js
 css_color_api.js
 workers.js
-cookies.js
+defer cookies.js

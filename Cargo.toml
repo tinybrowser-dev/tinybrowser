@@ -92,6 +92,12 @@ stylo_taffy = { path = "third_party/blitz/packages/stylo_taffy" }
 # The html5ever fork's tokenizer discards the document BOM exactly once across
 # streaming feeds; the registry release re-strips a U+FEFF at every feed boundary.
 html5ever = { path = "third_party/html5ever/html5ever" }
+# The tree sink trait of the same fork: it names the intended parent of an
+# element created for a token. Its atoms and tendrils come with it, so the graph
+# keeps one copy of each.
+markup5ever = { path = "third_party/html5ever/markup5ever" }
+tendril = { path = "third_party/html5ever/tendril" }
+web_atoms = { path = "third_party/html5ever/web_atoms" }
 # The xml5ever parser fork, shared with blitz-dom so the XML name and
 # processing-instruction grammar has one implementation.
 xml5ever = { path = "third_party/html5ever/xml5ever" }

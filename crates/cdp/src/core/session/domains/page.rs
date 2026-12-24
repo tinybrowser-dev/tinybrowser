@@ -104,10 +104,8 @@ impl Session {
                 reply::<cdp::GetLayoutMetricsParams>(layout_metrics(tab).await?)
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-reload
-            cdp::Command::Reload(_) => {
-                tab.reload()
-                    .await
-                    .map_err(|error| DispatchError::Failed(error.to_string()))?;
+            cdp::Command::Reload(params) => {
+                reload(tab, &params).await?;
                 reply::<cdp::ReloadParams>(cdp::ReloadResult {})
             }
             cdp::Command::AddScriptToEvaluateOnNewDocument(params) => {
@@ -686,6 +684,15 @@ async fn navigate_to_history_entry(
     tab.traverse_to_entry(browser::EntryId::new(entry))
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-reload
+async fn reload(tab: &TabHandle, params: &cdp::ReloadParams) -> Result<(), DispatchError> {
+    tab.reload(browser::ReloadCache::from_bypass(
+        params.ignore_cache.unwrap_or(false),
+    ))
+    .await
+    .map_err(|error| DispatchError::Failed(error.to_string()))
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-removeScriptToEvaluateOnNewDocument

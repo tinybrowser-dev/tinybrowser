@@ -1,6 +1,6 @@
 use super::{
-    FromJs, HANDLER_ATTRIBUTES, OptString, WINDOW_HANDLER_NAMES, WebIdlString, child_value,
-    deref_weak, is_window_reflecting_handler, make_weak, realm_registry,
+    FromJs, HANDLER_ATTRIBUTES, OptString, WINDOW_HANDLER_NAMES, WebIdlString, build_realm,
+    child_value, deref_weak, is_window_reflecting_handler, make_weak, realm_registry,
     schedule_mutation_delivery, string_value, throw_dom, with_node_data, world, world_for_node,
     wrap_node,
 };
@@ -21,6 +21,7 @@ use crate::js::world::{
     AttrAttachError, AttrState, EventTargetKey, FrameNavigation, Handle, NavigationTarget, World,
 };
 use crate::names::qualified_name_eq;
+use crate::task_queue::RealmId;
 
 use rquickjs::{Class, Ctx, Exception, Object, Persistent, Result, Value, class::Trace};
 
@@ -1216,12 +1217,19 @@ pub(crate) fn attr_state(ctx: &Ctx<'_>, scope: NodeId, id: u64) -> Result<AttrSt
 
 fn attr_context<'js>(ctx: &Ctx<'js>, scope: NodeId, id: u64) -> Result<Ctx<'js>> {
     let state = attr_state(ctx, scope, id)?;
-    let owner = world_for_node(ctx, state.document)?;
+    Ok(attr_prototype(ctx, state.document)?.ctx().clone())
+}
+
+// https://dom.spec.whatwg.org/#concept-node-document
+// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
+fn attr_prototype<'js>(ctx: &Ctx<'js>, document: NodeId) -> Result<Object<'js>> {
+    let owner = world_for_node(ctx, document)?;
+    build_realm(ctx, &owner)?;
     let prototype = owner
         .borrow()
         .brand("Attr")
         .ok_or_else(|| Exception::throw_internal(ctx, "missing Attr prototype"))?;
-    Ok(prototype.restore(ctx)?.ctx().clone())
+    prototype.restore(ctx)
 }
 
 pub(crate) fn attr_owner(ctx: &Ctx<'_>, scope: NodeId, id: u64) -> Option<NodeId> {
@@ -1378,12 +1386,7 @@ pub(crate) fn attr_wrapper<'js>(ctx: &Ctx<'js>, id: u64) -> Result<Value<'js>> {
         return Ok(value);
     }
     // https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
-    let owner = world_for_node(&home, state.document)?;
-    let proto = owner
-        .borrow()
-        .brand("Attr")
-        .ok_or_else(|| Exception::throw_internal(ctx, "missing Attr prototype"))?;
-    let proto = proto.restore(ctx)?;
+    let proto = attr_prototype(&home, state.document)?;
     let class = super::host::instance_proto(
         JsAttr {
             id,
@@ -1474,7 +1477,7 @@ pub(crate) fn touch_attr(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum HandlerUpdate {
+pub(crate) enum HandlerUpdate {
     Set,
     IfAbsent,
 }
@@ -1510,7 +1513,12 @@ fn update_handler_attribute(ctx: &Ctx<'_>, element: NodeId, name: &str, mode: Ha
     } else {
         Some(element)
     };
-    if mode == HandlerUpdate::IfAbsent && world.borrow().handler_slot(target, name).is_some() {
+    if mode == HandlerUpdate::IfAbsent
+        && world
+            .borrow()
+            .handler_slot(RealmId::NONE, target, name)
+            .is_some()
+    {
         return;
     }
     let body = world.borrow().document(element).and_then(|parsed| {
@@ -1518,7 +1526,7 @@ fn update_handler_attribute(ctx: &Ctx<'_>, element: NodeId, name: &str, mode: Ha
     });
     let Some(body) = body else {
         if mode == HandlerUpdate::Set {
-            crate::js::events::deactivate_handler(&world, target, name);
+            crate::js::events::deactivate_handler(&world, RealmId::NONE, target, name);
         }
         return;
     };
@@ -1530,15 +1538,22 @@ fn update_handler_attribute(ctx: &Ctx<'_>, element: NodeId, name: &str, mode: Ha
     if !crate::js::events::handler_attribute_allowed(ctx, element, &body, position) {
         return;
     }
-    world
-        .borrow_mut()
-        .set_handler_value(target, name, crate::js::world::HandlerValue::Raw(body));
-    crate::js::events::activate_handler(&mut world.borrow_mut(), target, name);
+    world.borrow_mut().set_handler_value(
+        RealmId::NONE,
+        target,
+        name,
+        crate::js::world::HandlerValue::Raw(body),
+    );
+    crate::js::events::activate_handler(&mut world.borrow_mut(), RealmId::NONE, target, name);
 }
 
 // https://dom.spec.whatwg.org/#concept-node-clone
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
-pub(crate) fn install_parsed_handlers(ctx: &Ctx<'_>, root: NodeId) -> Result<()> {
+pub(crate) fn install_parsed_handlers(
+    ctx: &Ctx<'_>,
+    root: NodeId,
+    update: HandlerUpdate,
+) -> Result<()> {
     let mut found: Vec<(NodeId, String)> = Vec::new();
     {
         let world = world_for_node(ctx, root)?;
@@ -1578,7 +1593,7 @@ pub(crate) fn install_parsed_handlers(ctx: &Ctx<'_>, root: NodeId) -> Result<()>
         }
     }
     for (element, name) in found {
-        update_handler_attribute(ctx, element, &name, HandlerUpdate::IfAbsent);
+        update_handler_attribute(ctx, element, &name, update);
     }
     Ok(())
 }
@@ -2196,7 +2211,7 @@ fn element_attribute(
     ))
 }
 
-fn attribute_ns_value(
+pub(super) fn attribute_ns_value(
     base: &blitz_dom::BaseDocument,
     id: crate::dom::tree::BlitzId,
     namespace: &str,

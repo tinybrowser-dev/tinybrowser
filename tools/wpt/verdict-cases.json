@@ -1,5 +1,5 @@
 {
-  "why": "Unit test cases for the single verdict rule in tools/wpt-report (used by baseline diffs, merge, record scoring, and publish).",
+  "why": "Self-test cases. `cases` runs the verdict rule of tools/wpt-report through a merge. `regression_cases` runs how tools/wpt/regression_issue.py sorts a retried failure.",
   "cases": [
     {
       "why": "a file timeout outranks the subtests it managed to report",
@@ -59,6 +59,30 @@
         ]
       },
       "verdict": "PASS"
+    },
+    {
+      "why": "a subtest that did not run fails the file",
+      "result": {
+        "test": "/dom/notrun.html",
+        "status": "OK",
+        "subtests": [
+          { "name": "one", "status": "PASS" },
+          { "name": "two", "status": "NOTRUN" }
+        ]
+      },
+      "verdict": "FAIL"
+    },
+    {
+      "why": "a subtest whose precondition failed did not run either",
+      "result": {
+        "test": "/dom/precondition.html",
+        "status": "OK",
+        "subtests": [
+          { "name": "one", "status": "PASS" },
+          { "name": "two", "status": "PRECONDITION_FAILED" }
+        ]
+      },
+      "verdict": "FAIL"
     },
     {
       "why": "a failing reftest reports FAIL with no subtests",

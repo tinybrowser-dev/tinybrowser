@@ -83,12 +83,16 @@ fn cmd_summarize(args: &[String]) -> ExitCode {
         .get("results")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let Some(table) = format_results_table(results) else {
-        return die(
-            "summarize",
-            &format!("no results in report {}", path.display()),
-            1,
-        );
+    let table = match format_results_table(results) {
+        Ok(Some(table)) => table,
+        Ok(None) => {
+            return die(
+                "summarize",
+                &format!("no results in report {}", path.display()),
+                1,
+            );
+        }
+        Err(error) => return die("summarize", &error, 1),
     };
     print!("{table}");
     ExitCode::SUCCESS
@@ -229,7 +233,7 @@ fn write_summary_record(
     product_revision: Option<String>,
     corpus: Option<&std::collections::BTreeMap<String, u64>>,
 ) -> Result<(), String> {
-    let record = build_record(merged, product_revision, corpus);
+    let record = build_record(merged, product_revision, corpus)?;
     let body = serde_json::to_string(&record)
         .map_err(|_| String::from("failed to serialize run record"))?;
     write_json_file(summary_path, &body)?;
@@ -240,7 +244,7 @@ fn write_summary_record(
         record.totals.tests
     );
     if record.totals.subtest_unreported > 0 && record.totals.subtests > 0 {
-        let passing = record.totals.subtest_count("subtest_pass");
+        let passing = record.totals.subtest_pass;
         let subtests = record.totals.subtests;
         let permille = (passing * 1000 + subtests / 2) / subtests;
         let (whole, tenth) = (permille / 10, permille % 10);
@@ -337,12 +341,16 @@ fn cmd_merge(args: &[String]) -> ExitCode {
         return die("merge", &error, 2);
     }
 
-    let code = if let Some(table) = format_results_table(results) {
-        print!("{table}");
-        0
-    } else {
-        eprintln!("no results to summarize");
-        1
+    let code = match format_results_table(results) {
+        Ok(Some(table)) => {
+            print!("{table}");
+            0
+        }
+        Ok(None) => {
+            eprintln!("no results to summarize");
+            1
+        }
+        Err(error) => return die("merge", &error, 2),
     };
 
     if strict && skipped > 0 {

@@ -269,7 +269,10 @@ impl Browser {
             context.session_storage(),
             services.clone(),
             tabs.clone(),
-            (*identity).clone(),
+            crate::link::RendererSetup {
+                identity: (*identity).clone(),
+                js_heap_limit: options.config.js_heap_limit,
+            },
             context.clock(),
             carrier,
             renderer_call_policy,

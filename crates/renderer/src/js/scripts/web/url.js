@@ -1,5 +1,11 @@
+import { __tbBrand, __tbHasBrand, __tbIDLUSVString } from '../bindings.js';
+import {
+  Object, RangeError, String, Symbol, TypeError, __tbApply, __tbArray, __tbArrayFrom,
+  __tbObjectKeys, __tbStringSlice,
+} from '../primordials.js';
+import { __tbBlobData, __tbParamsSlots } from './file_data.js';
+
 const __tbUrlSlots = host.slots('URL');
-const __tbParamsSlots = host.slots('URLSearchParams');
 const __tbUrlState = value => __tbBrand(value, __tbUrlSlots);
 const __tbParamsState = value => __tbBrand(value, __tbParamsSlots);
 // https://webidl.spec.whatwg.org/#es-USVString
@@ -112,7 +118,7 @@ globalThis.URL.canParse = function(input, base) {
 globalThis.URLSearchParams = class URLSearchParams {
   constructor(init) {
     __tbParamsSlots.set(this, { pairs: [], sync: null });
-    if (init instanceof URLSearchParams) {
+    if (__tbHasBrand(init, __tbParamsSlots)) {
       __tbParamsState(this).pairs = __tbArray.map(__tbParamsState(init).pairs, pair => [pair[0], pair[1]]);
       return;
     }
@@ -224,3 +230,4 @@ globalThis.URLSearchParams = class URLSearchParams {
   [Symbol.iterator]() { return this.entries(); }
 };
 Object.defineProperty(globalThis.URLSearchParams.prototype, Symbol.toStringTag, { value: 'URLSearchParams', writable: false, enumerable: false, configurable: true });
+export const __tbURLConstructor = globalThis.URL;

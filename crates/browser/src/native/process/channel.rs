@@ -582,14 +582,18 @@ mod tests {
         let message: crate::wire::ToRenderer =
             crate::exchange::Frame::Notify(crate::wire::HostNotice::Hello {
                 identity: Box::new(identity.clone()),
+                js_heap_limit: renderer::JsHeapLimit::from_mebibytes(512).expect("limit"),
             });
         let back: crate::wire::ToRenderer = round_trip(&message);
-        let crate::exchange::Frame::Notify(crate::wire::HostNotice::Hello { identity: back }) =
-            back
+        let crate::exchange::Frame::Notify(crate::wire::HostNotice::Hello {
+            identity: back,
+            js_heap_limit,
+        }) = back
         else {
             panic!("expected a handshake");
         };
         assert_eq!(*back, identity);
+        assert_eq!(js_heap_limit.bytes(), 512 * 1024 * 1024);
     }
 
     #[test]
@@ -613,7 +617,7 @@ mod tests {
         let bytes = (0..=255).collect::<Vec<u8>>();
         let chunk: crate::wire::ToRenderer = crate::exchange::Frame::Reply {
             id: crate::exchange::RequestId::new(3),
-            body: crate::wire::ServicePayload::reply::<crate::wire::service::network::DialRead>(
+            body: crate::wire::ServicePayload::reply::<crate::wire::service::network::ReadBody>(
                 &Ok(Some(crate::wire::BodyChunk::new(bytes.clone()))),
             ),
         };
@@ -643,7 +647,7 @@ mod tests {
                         panic!("{name} must round-trip as a stream chunk");
                     };
                     let Ok(Ok(Ok(Some(chunk)))) =
-                        payload.decode::<crate::wire::service::network::DialRead>()
+                        payload.decode::<crate::wire::service::network::ReadBody>()
                     else {
                         panic!("{name} must decode as a stream chunk");
                     };

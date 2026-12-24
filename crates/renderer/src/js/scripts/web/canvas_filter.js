@@ -1,3 +1,5 @@
+import { Array, Number, Object, Symbol, TypeError } from '../primordials.js';
+
 // https://html.spec.whatwg.org/multipage/canvas.html#canvasfilter
 (function () {
   function fail() {

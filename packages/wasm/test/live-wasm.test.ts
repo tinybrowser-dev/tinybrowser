@@ -1814,7 +1814,12 @@ describe("live Wasm 0.9.0 surface", () => {
         );
 
         popup.evaluate("window.close()");
-        expect(popup.isClosed()).toBe(true);
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-close — the close is a queued task, so it can still be waiting when the script returns.
+        await waitUntil("the popup to close", 2_000, () => {
+          if (popup.isClosed()) return true;
+          popup.step();
+          return popup.isClosed() ? true : undefined;
+        });
         expect(context.takeClosedTabs()).toContain(entry.id);
         expect(context.takeClosedTabs()).toEqual([]);
 

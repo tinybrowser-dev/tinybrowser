@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, NoReturn
@@ -287,6 +288,7 @@ def merge_results(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def make_report(suite: str, sha: str, results: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "run_info": {"product": "tinybrowser", "revision": sha, "suite": suite},
+        "time_end": int(time.time() * 1000),
         "results": results,
     }
 

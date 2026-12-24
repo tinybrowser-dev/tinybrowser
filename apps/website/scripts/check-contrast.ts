@@ -1,27 +1,16 @@
 import { readFileSync } from "node:fs"
-import { parsePalettes, type Palette } from "../src/lib/palette.ts"
+import { parsePalettes, type Palette, type Token } from "../src/lib/palette.ts"
 
 const CSS = "src/styles/themes.css"
-
-function toRgb(hex: string): [number, number, number] {
-  const match = /^#([0-9a-f]{6})$/i.exec(hex)
-  if (!match) throw new Error(`Not a six digit hex colour: ${hex}`)
-
-  return [
-    Number.parseInt(match[1].slice(0, 2), 16),
-    Number.parseInt(match[1].slice(2, 4), 16),
-    Number.parseInt(match[1].slice(4, 6), 16),
-  ]
-}
 
 function channel(value: number): number {
   const scaled = value / 255
   return scaled <= 0.040_45 ? scaled / 12.92 : ((scaled + 0.055) / 1.055) ** 2.4
 }
 
-function contrast(palette: Palette, foreground: string, background: string): number {
-  const [red, green, blue] = toRgb(palette[foreground])
-  const [otherRed, otherGreen, otherBlue] = toRgb(palette[background])
+function contrast(palette: Palette, foreground: Token, background: Token): number {
+  const [red, green, blue] = palette[foreground]
+  const [otherRed, otherGreen, otherBlue] = palette[background]
 
   const first = 0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue)
   const second =
@@ -32,7 +21,7 @@ function contrast(palette: Palette, foreground: string, background: string): num
   return (lighter + 0.05) / (darker + 0.05)
 }
 
-const PAIRS: Array<{ label: string; fg: string; bg: string; min: number }> = [
+const PAIRS: Array<{ label: string; fg: Token; bg: Token; min: number }> = [
   { label: "body text", fg: "--fg-0", bg: "--bg-0", min: 7 },
   { label: "meta text", fg: "--fg-1", bg: "--bg-0", min: 7 },
   { label: "code text", fg: "--fg-0", bg: "--bg-1", min: 7 },

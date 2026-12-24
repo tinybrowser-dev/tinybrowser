@@ -23,6 +23,19 @@
     if (name !== undefined) named[name] = table;
     return table;
   }
+  let events = null;
+  // https://dom.spec.whatwg.org/#interface-event
+  slots.event = (name, scriptValues) => {
+    const known = named[name] !== undefined;
+    const table = slots(name);
+    if (!known) {
+      const values = create(null);
+      if (scriptValues !== undefined) values[scriptValues] = true;
+      events = freeze({ __proto__: null, slots: table, scriptValues: freeze(values), next: events });
+    }
+    return table;
+  };
+  slots.events = () => events;
   slots.bytes = source => new Uint8ArrayConstructor(source);
   return freeze(slots);
 })()

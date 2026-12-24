@@ -1,3 +1,5 @@
+import { Number, Object, TypeError } from '../primordials.js';
+
 // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#animation-frames — the map of animation frame callbacks is native (js/animation_frames.rs) and the rendering step runs it.
 {
   // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-animationframeprovider-requestanimationframe

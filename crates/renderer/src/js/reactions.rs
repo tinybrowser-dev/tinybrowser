@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use crate::dom::tree::NodeId;
@@ -8,6 +8,7 @@ use rquickjs::{Array, Ctx, Exception, FromJs, Function, Object, Persistent, Resu
 
 use crate::protocol::ExecutionTarget;
 
+use super::bindings::custom_elements::collect;
 use super::bindings::{host, host_node_id, world};
 use super::world::RealmRegistry;
 
@@ -24,15 +25,10 @@ pub(crate) struct CustomElementReactions {
     element_reactions: HashMap<NodeId, VecDeque<Reaction>>,
     backup: Vec<NodeId>,
     backup_scheduled: bool,
-    collecting: bool,
-    hooks: BTreeMap<ExecutionTarget, Persistent<Function<'static>>>,
-    defined: BTreeSet<ExecutionTarget>,
 }
 
 impl CustomElementReactions {
     pub(crate) fn forget_owner(&mut self, owner: ExecutionTarget) {
-        self.hooks.remove(&owner);
-        self.defined.remove(&owner);
         self.element_reactions.retain(|_, reactions| {
             reactions.retain(|reaction| reaction.owner != owner);
             !reactions.is_empty()
@@ -41,6 +37,32 @@ impl CustomElementReactions {
 
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    pub(crate) fn is_queueing(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    fn next(&mut self, element: NodeId) -> Option<Reaction> {
+        let reactions = self.element_reactions.get_mut(&element)?;
+        let reaction = reactions.pop_front();
+        if reactions.is_empty() {
+            self.element_reactions.remove(&element);
+        }
+        reaction
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    pub(crate) fn rekey(&mut self, from: NodeId, to: NodeId) {
+        let Some(reactions) = self.element_reactions.remove(&from) else {
+            return;
+        };
+        self.element_reactions.insert(to, reactions);
+        for queue in self.stack.iter_mut().chain([&mut self.backup]) {
+            for element in queue.iter_mut().filter(|element| **element == from) {
+                *element = to;
+            }
+        }
     }
 }
 
@@ -72,50 +94,23 @@ pub(crate) fn finish<'js>(ctx: &Ctx<'js>, result: Result<Value<'js>>) -> Result<
     result
 }
 
-fn collect(ctx: &Ctx<'_>) -> Result<()> {
-    let registry = world(ctx)?.borrow().registry();
-    let hooks = {
-        let mut registry = registry.borrow_mut();
-        if registry.reactions.collecting {
-            return Ok(());
-        }
-        registry.reactions.collecting = true;
-        registry
-            .reactions
-            .hooks
-            .iter()
-            .filter(|(frame, _)| registry.reactions.defined.contains(frame))
-            .map(|(_, hook)| hook.clone())
-            .collect::<Vec<_>>()
-    };
-    let result = (|| {
-        for hook in hooks {
-            let home = hook.clone().restore(ctx)?.realm()?;
-            hook.restore(&home)?.call::<_, ()>(())?;
-        }
-        Ok(())
-    })();
-    registry.borrow_mut().reactions.collecting = false;
-    result
+// https://html.spec.whatwg.org/multipage/custom-elements.html#cereactions
+pub(crate) fn scoped(ctx: &Ctx<'_>, operation: impl FnOnce() -> Result<()>) -> Result<()> {
+    enter(ctx)?;
+    let result = operation().map(|()| Value::new_undefined(ctx.clone()));
+    finish(ctx, result).map(drop)
+}
+
+// https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-reactions
+pub(crate) fn flush(ctx: &Ctx<'_>) -> Result<()> {
+    push(ctx)?;
+    pop(ctx)
 }
 
 pub(crate) fn any_defined(ctx: &Ctx<'_>) -> Result<bool> {
     let registry = world(ctx)?.borrow().registry();
-    let any = !registry.borrow().reactions.defined.is_empty();
-    Ok(any)
-}
-
-fn note_defined(ctx: &Ctx<'_>) -> Result<()> {
-    let world = world(ctx)?;
-    let owner = world.borrow().target();
-    world
-        .borrow()
-        .registry()
-        .borrow_mut()
-        .reactions
-        .defined
-        .insert(owner);
-    Ok(())
+    let active = registry.borrow().custom_elements.is_active();
+    Ok(active)
 }
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#cereactions — changes made inside an outer reaction belong to its queue; the parser's changes have no queue, so the new one takes them.
@@ -159,12 +154,11 @@ fn pop(ctx: &Ctx<'_>) -> Result<()> {
 fn invoke(ctx: &Ctx<'_>, registry: &Rc<RefCell<RealmRegistry>>, queue: Vec<NodeId>) {
     for element in queue {
         loop {
-            let reaction = registry
-                .borrow_mut()
-                .reactions
-                .element_reactions
-                .get_mut(&element)
-                .and_then(VecDeque::pop_front);
+            let reaction = {
+                let mut registry = registry.borrow_mut();
+                let element = registry.live_node_id(element);
+                registry.reactions.next(element)
+            };
             let Some(reaction) = reaction else { break };
             let result: Result<()> = (|| {
                 let home = reaction.callback.clone().restore(ctx)?.realm()?;
@@ -185,11 +179,6 @@ fn invoke(ctx: &Ctx<'_>, registry: &Rc<RefCell<RealmRegistry>>, queue: Vec<NodeI
                 host::report_callback_error(ctx, &error);
             }
         }
-        registry
-            .borrow_mut()
-            .reactions
-            .element_reactions
-            .remove(&element);
     }
 }
 
@@ -199,7 +188,83 @@ enum Bridge {
     Push,
     Pop,
     DeliverBackup,
-    NoteDefined,
+    Drop,
+}
+
+// https://html.spec.whatwg.org/multipage/custom-elements.html#enqueue-a-custom-element-callback-reaction
+fn enqueue(params: &Params<'_, '_>) -> Result<()> {
+    let ctx = params.ctx();
+    host::require_arguments(params, 3)?;
+    let element = params
+        .arg(0)
+        .ok_or_else(|| Exception::throw_type(ctx, "missing reaction element"))?;
+    let id = host_node_id(ctx, &element)
+        .ok_or_else(|| Exception::throw_type(ctx, "reaction element is not a node"))?;
+    let element = Object::from_js(ctx, element)?;
+    let callback = Function::from_js(
+        ctx,
+        params
+            .arg(1)
+            .ok_or_else(|| Exception::throw_type(ctx, "missing reaction callback"))?,
+    )?;
+    let arguments = Array::from_js(
+        ctx,
+        params
+            .arg(2)
+            .ok_or_else(|| Exception::throw_type(ctx, "missing reaction arguments"))?,
+    )?;
+    // https://html.spec.whatwg.org/multipage/webappapis.html#realms-settings-objects-global-objects — a reaction lives as long as the window whose function it calls.
+    let owner = world(&callback.realm()?)?.borrow().target();
+    let world = world(ctx)?;
+    let (registry, microtask) = {
+        let world = world.borrow();
+        (
+            world.registry(),
+            world.handles.pristine_queue_microtask.clone(),
+        )
+    };
+    let schedule = {
+        let mut registry = registry.borrow_mut();
+        let reactions = &mut registry.reactions;
+        reactions
+            .element_reactions
+            .entry(id)
+            .or_default()
+            .push_back(Reaction {
+                element: Persistent::save(ctx, element),
+                callback: Persistent::save(ctx, callback),
+                arguments: Persistent::save(ctx, arguments),
+                owner,
+            });
+        if let Some(queue) = reactions.stack.last_mut() {
+            queue.push(id);
+            false
+        } else {
+            reactions.backup.push(id);
+            let schedule = !reactions.backup_scheduled;
+            reactions.backup_scheduled = true;
+            schedule
+        }
+    };
+    if schedule {
+        let result = (|| {
+            let microtask = microtask
+                .ok_or_else(|| {
+                    Exception::throw_internal(ctx, "custom element microtask scheduler is missing")
+                })?
+                .restore(ctx)?;
+            let deliver = Function::new_native(
+                ctx.clone(),
+                host::HostCall::new(dispatch, host::Operation::new(3)),
+            )?;
+            microtask.call::<_, ()>((deliver,))
+        })();
+        if result.is_err() {
+            registry.borrow_mut().reactions.backup_scheduled = false;
+        }
+        result?;
+    }
+    Ok(())
 }
 
 fn dispatch<'js>(operation: host::Operation, params: &Params<'_, 'js>) -> Result<Value<'js>> {
@@ -208,7 +273,7 @@ fn dispatch<'js>(operation: host::Operation, params: &Params<'_, 'js>) -> Result
         1 => Bridge::Push,
         2 => Bridge::Pop,
         3 => Bridge::DeliverBackup,
-        4 => Bridge::NoteDefined,
+        4 => Bridge::Drop,
         _ => {
             return Err(Exception::throw_internal(
                 params.ctx(),
@@ -225,7 +290,19 @@ impl Bridge {
         match self {
             Self::Push => push(ctx)?,
             Self::Pop => pop(ctx)?,
-            Self::NoteDefined => note_defined(ctx)?,
+            Self::Drop => {
+                let element = params
+                    .arg(0)
+                    .and_then(|element| host_node_id(ctx, &element))
+                    .ok_or_else(|| Exception::throw_type(ctx, "reaction element is not a node"))?;
+                world(ctx)?
+                    .borrow()
+                    .registry()
+                    .borrow_mut()
+                    .reactions
+                    .element_reactions
+                    .remove(&element);
+            }
             Self::DeliverBackup => {
                 let registry = world(ctx)?.borrow().registry();
                 loop {
@@ -237,80 +314,7 @@ impl Bridge {
                 }
                 registry.borrow_mut().reactions.backup_scheduled = false;
             }
-            Self::Enqueue => {
-                host::require_arguments(params, 3)?;
-                let element = params
-                    .arg(0)
-                    .ok_or_else(|| Exception::throw_type(ctx, "missing reaction element"))?;
-                let id = host_node_id(ctx, &element)
-                    .ok_or_else(|| Exception::throw_type(ctx, "reaction element is not a node"))?;
-                let element = Object::from_js(ctx, element)?;
-                let callback = Function::from_js(
-                    ctx,
-                    params
-                        .arg(1)
-                        .ok_or_else(|| Exception::throw_type(ctx, "missing reaction callback"))?,
-                )?;
-                let arguments = Array::from_js(
-                    ctx,
-                    params
-                        .arg(2)
-                        .ok_or_else(|| Exception::throw_type(ctx, "missing reaction arguments"))?,
-                )?;
-                let world = world(ctx)?;
-                let (registry, owner, microtask) = {
-                    let world = world.borrow();
-                    (
-                        world.registry(),
-                        world.target(),
-                        world.handles.pristine_queue_microtask.clone(),
-                    )
-                };
-                let schedule = {
-                    let mut registry = registry.borrow_mut();
-                    let reactions = &mut registry.reactions;
-                    reactions
-                        .element_reactions
-                        .entry(id)
-                        .or_default()
-                        .push_back(Reaction {
-                            element: Persistent::save(ctx, element),
-                            callback: Persistent::save(ctx, callback),
-                            arguments: Persistent::save(ctx, arguments),
-                            owner,
-                        });
-                    if let Some(queue) = reactions.stack.last_mut() {
-                        queue.push(id);
-                        false
-                    } else {
-                        reactions.backup.push(id);
-                        let schedule = !reactions.backup_scheduled;
-                        reactions.backup_scheduled = true;
-                        schedule
-                    }
-                };
-                if schedule {
-                    let result = (|| {
-                        let microtask = microtask
-                            .ok_or_else(|| {
-                                Exception::throw_internal(
-                                    ctx,
-                                    "custom element microtask scheduler is missing",
-                                )
-                            })?
-                            .restore(ctx)?;
-                        let deliver = Function::new_native(
-                            ctx.clone(),
-                            host::HostCall::new(dispatch, host::Operation::new(3)),
-                        )?;
-                        microtask.call::<_, ()>((deliver,))
-                    })();
-                    if result.is_err() {
-                        registry.borrow_mut().reactions.backup_scheduled = false;
-                    }
-                    result?;
-                }
-            }
+            Self::Enqueue => enqueue(params)?,
         }
         Ok(Value::new_undefined(ctx.clone()))
     }
@@ -321,7 +325,7 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
         ("__tbEnqueueCustomReaction", 0),
         ("__tbPushCustomReactions", 1),
         ("__tbPopCustomReactions", 2),
-        ("__tbNoteCustomDefined", 4),
+        ("__tbDropCustomReactions", 4),
     ] {
         super::bridge::object(ctx)?.set(
             name,
@@ -330,28 +334,6 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
                 host::HostCall::new(dispatch, host::Operation::new(operation)),
             )?,
         )?;
-    }
-    Ok(())
-}
-
-pub(crate) fn capture(ctx: &Ctx<'_>) -> Result<()> {
-    let hook: Function = super::bridge::object(ctx)?.get("__tbCollectCustomReactions")?;
-    let world = world(ctx)?;
-    let world = world.borrow();
-    world
-        .registry()
-        .borrow_mut()
-        .reactions
-        .hooks
-        .insert(world.target(), Persistent::save(ctx, hook));
-    for name in [
-        "__tbCollectCustomReactions",
-        "__tbEnqueueCustomReaction",
-        "__tbPushCustomReactions",
-        "__tbPopCustomReactions",
-        "__tbNoteCustomDefined",
-    ] {
-        super::bridge::object(ctx)?.remove(name)?;
     }
     Ok(())
 }

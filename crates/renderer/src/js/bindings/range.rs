@@ -11,13 +11,12 @@ use rquickjs::{Class, Ctx, Exception, FromJs, Result, Value};
 use super::host::{NodeReference, instance_proto};
 use super::node::core::{adopt_node, insert_tree_node, insertion_tree_nodes, split_text_node};
 use super::node::document::{
-    DeclarativeShadowRoots, fragment_base_url, fragment_scripting_enabled, html_fragment_context,
-    parse_html_fragment_snapshots,
+    DeclarativeShadowRoots, html_fragment_context, parse_html_fragment_snapshots,
 };
 use super::{
-    attr_wrapper, character_data, fixup_focus_after_removal, realm_registry,
-    replace_character_data, required_node, schedule_mutation_delivery, set_character_data,
-    throw_dom, throw_dom_error, world, world_for_node, wrap_node,
+    attr_wrapper, character_data, destroy_child_navigables, fixup_focus_after_removal,
+    realm_registry, replace_character_data, required_node, schedule_mutation_delivery,
+    set_character_data, throw_dom, throw_dom_error, world, world_for_node, wrap_node,
 };
 use crate::dom::adoption::CloneDepth;
 use crate::dom::adoption::{
@@ -243,33 +242,37 @@ fn contextual_fragment_context(
             _ => None,
         }
     };
-    let (context, name) = name.unwrap_or((start, synthetic_body_name()));
+    let (context, name) = name
+        .filter(|(_, name)| {
+            content_type != "text/html"
+                || name.local.as_str() != "html"
+                || name.ns != crate::dom::tree::html_namespace()
+        })
+        .unwrap_or_else(|| {
+            let document = NodeId {
+                document: start.document,
+                node: base.root_node().id,
+            };
+            (document, synthetic_body_name())
+        });
     Ok((context, name, content_type))
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-parsing-algorithm
 fn html_contextual_fragment<'js>(
     ctx: &Ctx<'js>,
-    start: NodeId,
+    context: NodeId,
     markup: &str,
     name: &markup5ever::QualName,
 ) -> Result<Value<'js>> {
-    let context = if name.local.as_str() == "html" && name.ns == crate::dom::tree::html_namespace()
-    {
-        "body".to_owned()
-    } else {
-        html_fragment_context(name)
-    };
-    let (base_url, font_ctx) = fragment_base_url(ctx, start);
     let snapshots = parse_html_fragment_snapshots(
+        ctx,
+        context,
+        &html_fragment_context(name),
         markup,
-        &context,
-        &base_url,
-        font_ctx,
-        fragment_scripting_enabled(ctx, start),
         DeclarativeShadowRoots::Ignore,
-    );
-    materialize_fragment_value(ctx, start, &snapshots)
+    )?;
+    materialize_fragment_value(ctx, context, &snapshots)
 }
 
 fn materialize_fragment_value<'js>(
@@ -282,10 +285,17 @@ fn materialize_fragment_value<'js>(
     let Some(mut parsed) = world.document_mut(start) else {
         return Err(Exception::throw_type(ctx, "stale range"));
     };
-    let fragment = materialize_children(&mut parsed.document, start.document, snapshots)
-        .map_err(|error| throw_dom_error(ctx, error))?;
+    let fragment = materialize_children(
+        &mut parsed.document,
+        start.document,
+        snapshots,
+        crate::dom::custom_element_registry::Registries::Copy,
+    )
+    .map_err(|error| throw_dom_error(ctx, error))?;
     drop(parsed);
     drop(world);
+    // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
+    super::custom_elements::upgrade(ctx, &[fragment])?;
     wrap_node(ctx, fragment)
 }
 
@@ -889,7 +899,7 @@ fn move_nodes_out(ctx: &Ctx<'_>, nodes: &[NodeId], fragment: Option<NodeId>) -> 
             fixup_focus_after_removal(ctx, *node)?;
         }
     }
-    world_rc.borrow().destroy_child_navigables(&iframes);
+    destroy_child_navigables(ctx, &iframes)?;
     Ok(())
 }
 
@@ -1668,6 +1678,8 @@ impl<'js> range_generated::Range<'js> for JsRange {
         let state = self.load(&ctx)?;
         let fragment = create_fragment_in(&ctx, state.start.node.document)?;
         self.extract_into_slot(&ctx, fragment, &state)?;
+        // https://dom.spec.whatwg.org/#clone-a-single-node
+        super::custom_elements::upgrade(&ctx, &[fragment])?;
         wrap_node(&ctx, fragment)
     }
 
@@ -1676,6 +1688,8 @@ impl<'js> range_generated::Range<'js> for JsRange {
         let state = self.load(&ctx)?;
         let fragment = create_fragment_in(&ctx, state.start.node.document)?;
         clone_into(&ctx, fragment, &state)?;
+        // https://dom.spec.whatwg.org/#clone-a-single-node
+        super::custom_elements::upgrade(&ctx, &[fragment])?;
         wrap_node(&ctx, fragment)
     }
 
@@ -1789,8 +1803,8 @@ impl<'js> range_generated::Range<'js> for JsRange {
             };
             let iframes = replace_all_journaled(&mut parsed, new_parent, Vec::new());
             drop(parsed);
-            world.destroy_child_navigables(&iframes);
             drop(world);
+            destroy_child_navigables(&ctx, &iframes)?;
         }
         self.insert_node(ctx.clone(), NodeReference::Tree(new_parent))?;
         // https://dom.spec.whatwg.org/#concept-node-adopt

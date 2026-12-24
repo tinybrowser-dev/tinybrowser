@@ -1,36 +1,21 @@
 /**
- * The WPT record helpers. Types and `RECORD_SCHEMA` are generated from the
- * single owner `tools/wpt-report/src/record.rs` into `./record-types`.
+ * The WPT record helpers. The schemas are generated from the single owner
+ * `tools/wpt-report/src/record.rs` into `./record-types`.
  */
 
-export {
-  RECORD_SCHEMA,
-  type Counters,
-  type Failure,
-  type IndexEntry,
-  type Regression,
-  type RunRecord,
-  type Snapshot,
-} from "./record-types"
+export { type Counters, type Failure, type IndexEntry, type Regression } from "./record-types"
 
 import type { Counters } from "./record-types"
 
-export function counter(counters: Counters, key: string): number {
-  const value = (counters as Record<string, number | undefined>)[key]
-  return typeof value === "number" ? value : 0
-}
-
 /** Passing subtests over the scored corpus, including unreported subtests. */
 export function subtestPercent(counters: Counters): number | null {
-  const total = counter(counters, "subtests")
-  if (total === 0) return null
-  return (counter(counters, "subtest_pass") / total) * 100
+  if (counters.subtests === 0) return null
+  return (counters.subtest_pass / counters.subtests) * 100
 }
 
 export function testPercent(counters: Counters): number | null {
-  const total = counter(counters, "tests")
-  if (total === 0) return null
-  return (counter(counters, "pass") / total) * 100
+  if (counters.tests === 0) return null
+  return (counters.pass / counters.tests) * 100
 }
 
 export function formatPercent(value: number | null): string {

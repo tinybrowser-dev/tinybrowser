@@ -19,7 +19,9 @@ use tokio::sync::Notify;
 use crate::exchange::{self, Frame, Lane as _, Queue, RequestId};
 use crate::native::exchange::{self as blocking, BlockingClient};
 use crate::native::process::channel::{FrameKind, decode_control, read_frame, write_frame};
-use crate::renderer_session::{BrowserToRenderer, HostClient, RendererToBrowser, Session};
+use crate::renderer_session::{
+    BrowserToRenderer, HostClient, RendererToBrowser, ServiceCompletion, Session,
+};
 use crate::wire::{
     BrowserCall, FromRenderer, HostNotice, NetworkCall, RendererAssignmentId, RendererNotice,
     ServiceCall, ToRenderer, service::network,
@@ -173,12 +175,9 @@ fn read_messages(
         };
         if !greeted {
             match message {
-                Frame::Notify(HostNotice::Hello { identity }) => {
+                hello @ Frame::Notify(HostNotice::Hello { .. }) => {
                     greeted = true;
-                    if command_tx
-                        .try_send(Frame::Notify(HostNotice::Hello { identity }), Queue::Data)
-                        .is_err()
-                    {
+                    if command_tx.try_send(hello, Queue::Data).is_err() {
                         break;
                     }
                     continue;
@@ -273,6 +272,19 @@ impl HostClient for ProcessHostClient {
         self.client
             .call(BrowserCall { assignment, call }, Queue::Data)
             .ok()
+    }
+
+    fn call_with(
+        &self,
+        assignment: RendererAssignmentId,
+        call: ServiceCall,
+        completion: ServiceCompletion,
+    ) {
+        let _call = self.client.call_with(
+            BrowserCall { assignment, call },
+            Queue::Data,
+            move |reply| completion(reply.ok()),
+        );
     }
 
     fn start_dial(

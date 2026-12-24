@@ -68,3 +68,43 @@ fn fonts_ready_waits_for_the_engine_fetch_of_a_css_face() {
     );
     assert_eq!(late, serde_json::json!(["loaded"]));
 }
+
+// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font
+// https://drafts.csswg.org/css-fonts-4/#family-name-syntax
+#[test]
+fn a_canvas_measures_with_a_loaded_face_named_by_a_quoted_generic_keyword() {
+    let ahem = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/third_party/wpt/fonts/Ahem.ttf"
+    ))
+    .expect("ahem");
+    let ahem: &'static [u8] = Box::leak(ahem.into_boxed_slice());
+    let server = TestServer::start(
+        vec![
+            (
+                "/start",
+                ok(
+                    "text/html",
+                    b"<!doctype html><style>@font-face { font-family: 'math'; src: url(/ahem.ttf) }</style>",
+                ),
+            ),
+            ("/ahem.ttf", ok("font/ttf", ahem)),
+        ],
+        None,
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-canvas-quoted-generic",
+        &format!("http://{}/start", server.address()),
+    );
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "document.fonts.load('25px \"math\"').then(faces => { \
+             const context = document.createElement('canvas').getContext('2d'); \
+             const width = font => { context.font = font; return context.measureText('XXXX').width; }; \
+             return [faces.length, width('25px \"math\"'), width('25px math') === 100]; })",
+        ),
+        serde_json::json!([1, 100, false])
+    );
+}

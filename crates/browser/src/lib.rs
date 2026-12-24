@@ -41,8 +41,8 @@ pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 pub use ::extensions::DetachReason;
 pub use ::extensions::{ExtensionId, MatchPattern, Permission};
 pub use actor::{
-    ExecuteScriptOptions, GotoOutcome, NavigationFailure, NavigationId, RunUntilJsTrueOptions,
-    SameDocumentKind, TabEvent, TabHandle, TabId, TabTargetInfo,
+    ExecuteScriptOptions, GotoOutcome, NavigationFailure, NavigationId, ReloadCache,
+    RunUntilJsTrueOptions, SameDocumentKind, TabEvent, TabHandle, TabId, TabTargetInfo,
 };
 pub use automation::{AutomationSession, AutomationSessionId};
 pub use browser::{
@@ -111,13 +111,13 @@ pub use renderer::{
     DomNode, DomNodeState, DomRect, DomRemoteNode, DomReply, DomRequest, DomStyleSheet,
     DriverScript, EventOverflow, ExecutionTarget, FiniteF64, FontConfig, ForcedColorsTheme,
     FrameId, GeolocationCoordinates, GeolocationEmulation, InitScript, InitScriptId, InputEvent,
-    MediaFeature, MediaFeatureValue, MediaKeyword, MediaMatch, NodeFlag, NodeFlags,
-    OrientationType, Override, PageState, PointerActionProps, PromptKind, PromptOutcome,
-    RemoteValue, RenderRequest, RequestInitiator, ResolvedActionOrigin, ResourceLimit,
-    ScreenOrientation, ScreencastFormat, ScreencastFrame, ScreencastMetadata, ScreencastOptions,
-    ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure, ScriptInstallTiming,
-    ScriptSource, SerializedOrigin, StackFrame, TabError, TimeZone, Viewport, WorkerId,
-    WorkerOwner, WorkerStart, is_structurally_valid_language_tag,
+    InvalidJsHeapLimit, JsHeapLimit, MediaFeature, MediaFeatureValue, MediaKeyword, MediaMatch,
+    NodeFlag, NodeFlags, OrientationType, Override, PageState, PointerActionProps, PromptKind,
+    PromptOutcome, RemoteValue, RenderRequest, RequestInitiator, ResolvedActionOrigin,
+    ResourceLimit, ScreenOrientation, ScreencastFormat, ScreencastFrame, ScreencastMetadata,
+    ScreencastOptions, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
+    ScriptInstallTiming, ScriptSource, SerializedOrigin, StackFrame, TabError, TimeZone, Viewport,
+    WorkerId, WorkerOwner, WorkerStart, is_structurally_valid_language_tag,
 };
 pub use sandbox::RendererSandbox;
 pub use service_workers::{

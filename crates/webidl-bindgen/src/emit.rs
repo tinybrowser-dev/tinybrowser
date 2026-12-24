@@ -1831,7 +1831,10 @@ fn dictionary_field(field: &DictionaryField) -> TokenStream {
         DictionaryFieldType::DomString => {
             quote! { pub(crate) #rust: Option<String> }
         }
-        DictionaryFieldType::Interface { .. } => {
+        DictionaryFieldType::Interface { nullable: true } => {
+            quote! { pub(crate) #rust: host::NullableObject }
+        }
+        DictionaryFieldType::Interface { nullable: false } => {
             quote! { pub(crate) #rust: Option<rquickjs::Persistent<rquickjs::Object<'static>>> }
         }
     }
@@ -1866,8 +1869,11 @@ fn dictionary_default(field: &DictionaryField) -> TokenStream {
         DictionaryFieldType::Enumeration { .. }
         | DictionaryFieldType::StringSequence
         | DictionaryFieldType::DomString
-        | DictionaryFieldType::Interface { .. } => {
+        | DictionaryFieldType::Interface { nullable: false } => {
             quote! { #rust: None }
+        }
+        DictionaryFieldType::Interface { nullable: true } => {
+            quote! { #rust: host::NullableObject::Missing }
         }
     }
 }
@@ -1906,9 +1912,13 @@ fn dictionary_conversion(field: &DictionaryField) -> TokenStream {
                 }
             }
         },
-        DictionaryFieldType::Interface { nullable } => quote! {
+        DictionaryFieldType::Interface { nullable: true } => quote! {
             // https://webidl.spec.whatwg.org/#es-dictionary
-            #rust: host::dict_object(ctx, &object, #key, #nullable)?
+            #rust: host::dict_nullable_object(ctx, &object, #key)?
+        },
+        DictionaryFieldType::Interface { nullable: false } => quote! {
+            // https://webidl.spec.whatwg.org/#es-dictionary
+            #rust: host::dict_object(ctx, &object, #key)?
         },
     }
 }

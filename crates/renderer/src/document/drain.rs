@@ -6,10 +6,15 @@ use super::modules::{ModuleContinuation, ModuleRoot};
 use super::{
     CompletedDial, DialContext, Document, FailedDial, MAX_PENDING_JS_FETCHES, QueuedDial, Task,
 };
+use crate::body_streams::BodyEvent;
 use crate::document::dials::AdoptedDials;
 use crate::dom::tree::NodeId;
 use crate::js::{JsFetchId, RealmRequest};
-use crate::protocol::{BrowserEvent, RendererEvent, TimerId, WebSocketEvent, WebSocketId};
+use crate::protocol::{
+    BrowserEvent, RendererEvent, StreamId, TimerId, UploadId, UploadPart, WebSocketEvent,
+    WebSocketId,
+};
+use crate::scheduler::{SchedulerTaskId, Urgency};
 use crate::task_queue::{RealmId, TaskSource};
 
 const MAX_REALM_REQUESTS_PER_TURN: usize = 1024;
@@ -23,17 +28,18 @@ impl Document {
         while let Some(id) = self.due_timer() {
             self.tasks.push(TaskSource::Timer, Task::Timer(id));
         }
+        self.adopt_body_events();
         self.adopt_js_work();
         self.note_modulepreloads();
         self.drain_blitz_fetches();
         self.launch_queued_dials();
         self.adopt_dial_completions();
-        let Some(task) = self.tasks.pop_front() else {
+        let Some(task) = self.next_task() else {
             let fired = self.check_load();
             // https://fetch.spec.whatwg.org/#concept-fetch — a frame load or proxy replay that waits on the host is not runnable work: the host replies with a new turn, so reporting it as ready only spins the event loop.
             return !self.stop.is_set() && (fired || !self.tasks.is_empty());
         };
-        let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
+        let _turn = self.js.get().map(crate::js::JsRealm::enter_turn);
         self.run_task(task);
         self.retry_pending_module_evals();
         let parser_active = self.world.borrow().doc().parser_active;
@@ -47,17 +53,54 @@ impl Document {
         !self.stop.is_set()
     }
 
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    fn next_scheduler_task(&self, least: Urgency) -> Option<(RealmId, SchedulerTaskId)> {
+        let next = self.world.borrow().runtime.scheduler_tasks.borrow().next();
+        next.filter(|(_, realm, urgency)| *urgency >= least && self.realm_js(*realm).is_some())
+            .map(|(id, realm, _)| (realm, id))
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+    fn next_task(&mut self) -> Option<Task> {
+        if let Some((container, delay)) = self.frame_loads.next_event() {
+            return Some(Task::FrameLoad(container, delay));
+        }
+        if self.next_scheduler_task(Urgency::Urgent).is_some() {
+            return Some(Task::SchedulerTurn);
+        }
+        if let Some(task) = self.tasks.pop_front() {
+            return Some(task);
+        }
+        (!self.load_ready() && self.next_scheduler_task(Urgency::Deferred).is_some())
+            .then_some(Task::DeferredSchedulerTurn)
+    }
+
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    fn run_scheduler_task(&mut self, least: Urgency) {
+        let Some((realm, id)) = self.next_scheduler_task(least) else {
+            return;
+        };
+        self.world
+            .borrow()
+            .runtime
+            .scheduler_tasks
+            .borrow_mut()
+            .remove(id);
+        self.fire_realm(realm, |js| js.run_scheduler_task(id));
+        self.adopt_js_work();
+    }
+
     pub(crate) fn has_ready_work(&self) -> bool {
         if self.has_pending_frame_install() {
             return true;
         }
-        if !self.blitz_fetch_rx.is_empty() {
+        if !self.blitz_fetch_rx.is_empty() || self.bodies.has_event() {
             return true;
         }
         if self.blitz_response_pending {
             return true;
         }
-        if !self.tasks.is_empty() || self.dials.has_queued() {
+        if !self.tasks.is_empty() || self.frame_loads.has_event() || self.dials.has_queued() {
             return true;
         }
         if !self.frame_traversals.is_empty() || self.world.borrow().has_frame_navigations() {
@@ -69,7 +112,18 @@ impl Document {
         if self.load_ready() {
             return true;
         }
+        if self.next_scheduler_task(Urgency::Deferred).is_some() {
+            return true;
+        }
         self.timers.has_due(self.world.borrow().runtime.now())
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — a frame with a `src` delays the load event from its insertion, before the engine starts its navigation.
+    pub(in crate::document) fn frame_load_unstarted(&self) -> bool {
+        self.new_frames.borrow().iter().any(|created| {
+            self.frame_srcdoc(created.container).is_none()
+                && self.frame_src(created.container).is_some()
+        }) || self.world.borrow().has_container_navigations()
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
@@ -78,6 +132,7 @@ impl Document {
             || self.loading_stopped
             || self.parser_end_waiting
             || self.load_delay.is_pending()
+            || self.frame_load_unstarted()
         {
             return false;
         }
@@ -94,13 +149,11 @@ impl Document {
             return false;
         }
         drop(world);
-        !self.timers.has_due(now)
-            && !self.tasks.has_source(TaskSource::Timer)
-            && !self.awaits_proxy_replay()
+        !self.timers.has_due(now) && !self.tasks.has_source(TaskSource::Timer)
     }
 
     pub(crate) fn has_pending_dials(&self) -> bool {
-        self.dials.has_pending()
+        self.dials.has_pending() || self.bodies.streams.is_reading()
     }
 
     fn adopt_dial_completions(&mut self) {
@@ -119,6 +172,59 @@ impl Document {
         for completed in abandoned {
             self.abandon_dial(completed);
         }
+    }
+
+    fn adopt_body_events(&mut self) {
+        while let Some((realm, event)) = self.bodies.next_event() {
+            self.tasks
+                .push(TaskSource::Networking, Task::Body(realm, event));
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch
+    fn start_body_read(&mut self, realm: RealmId, stream: StreamId) {
+        let events = self.bodies.sender();
+        let wake = std::sync::Arc::clone(&self.wake);
+        self.bodies.streams.read(
+            &*self.services,
+            stream,
+            Box::new(move |read| {
+                if events
+                    .send((realm, BodyEvent::Read { stream, read }))
+                    .is_ok()
+                {
+                    wake.notify_one();
+                }
+            }),
+        );
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+    fn send_upload(&self, realm: RealmId, upload: UploadId, part: UploadPart) {
+        let events = self.bodies.sender();
+        let wake = std::sync::Arc::clone(&self.wake);
+        self.services.send_upload(
+            upload,
+            part,
+            Box::new(move |wants_more| {
+                let event = BodyEvent::Upload { upload, wants_more };
+                if events.send((realm, event)).is_ok() {
+                    wake.notify_one();
+                }
+            }),
+        );
+    }
+
+    fn run_body_event(&mut self, realm: RealmId, event: BodyEvent) {
+        if self.realm_js(realm).is_none() {
+            if let BodyEvent::Read { stream, .. } = event {
+                self.bodies.streams.cancel(&*self.services, stream);
+            }
+            return;
+        }
+        self.bodies.streams.observe(&event);
+        self.fire_realm(realm, |js| js.deliver_body_event(event));
+        self.adopt_js_work();
     }
 
     // https://fetch.spec.whatwg.org/#concept-response-body
@@ -154,6 +260,7 @@ impl Document {
             ),
         );
         old.terminate();
+        self.bodies.streams.cancel_all(&*self.services);
         self.decoder = None;
         self.pending_frame_install = None;
         self.shared.lock().close_target_ports(self.frame.into());
@@ -175,7 +282,15 @@ impl Document {
                 if dial.req.url.scheme() == "data" {
                     completed_data = true;
                     if let Some((content_type, body)) =
-                        crate::engine::decode_data_url_bounded(dial.req.url.as_str())
+                        crate::engine::decode_data_url_bounded(dial.req.url.as_str()).filter(
+                            // https://www.w3.org/TR/SRI/#verify-integrity
+                            |(_, body)| {
+                                dial.req
+                                    .integrity
+                                    .as_deref()
+                                    .is_none_or(|metadata| net::integrity_verifies(metadata, body))
+                            },
+                        )
                     {
                         drop(delay);
                         let final_url = dial.req.url.clone();
@@ -184,7 +299,6 @@ impl Document {
                             req: dial.req,
                             started: dial.started,
                             ancestors: dial.ancestors,
-                            integrity: dial.integrity,
                             outcome: crate::protocol::DialOutcome {
                                 status: 200,
                                 status_text: "OK".to_owned(),
@@ -212,6 +326,21 @@ impl Document {
                         });
                     }
                     continue;
+                }
+                // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+                if let (DialContext::JsFetch { realm, .. }, Some(upload)) =
+                    (&dial.context, dial.req.upload)
+                {
+                    self.tasks.push(
+                        TaskSource::Networking,
+                        Task::Body(
+                            *realm,
+                            BodyEvent::Upload {
+                                upload,
+                                wants_more: true,
+                            },
+                        ),
+                    );
                 }
                 let services = &*self.services;
                 self.dials.start(dial, delay, &|request, completion| {
@@ -281,7 +410,7 @@ impl Document {
             Task::PortClosed { endpoint } => self.deliver_port_close(endpoint),
             Task::WorkerMessage { worker, message } => {
                 if let Some(Err(_)) = self.with_message_buffers(&message, || {
-                    self.js.as_ref().map(|js| {
+                    self.js.get().map(|js| {
                         js.deliver_worker_event(worker.get(), &message.data, &message.ports)
                     })
                 }) {
@@ -305,23 +434,20 @@ impl Document {
             Task::NodeLoad(element) => {
                 self.fire_node_load(element);
             }
-            Task::NodeError(element) => {
-                self.fire_js(|js| js.fire_node_error(element));
-                self.adopt_js_work();
+            Task::FrameLoad(container, delay) => {
+                self.run_frame_load(container);
+                drop(delay);
             }
+            Task::NodeError(element) => self.fire_js_task(|js| js.fire_node_error(element)),
             Task::CspViolation(violations) => self.deliver_csp_violations(&violations),
-            Task::SelectionChanged(node) => {
-                self.fire_js(|js| js.fire_selection_changed(node));
-                self.adopt_js_work();
+            Task::TextControlSelect(node) => {
+                self.fire_js_task(|js| js.fire_text_control_select(node));
             }
+            Task::SelectionChange(node) => self.fire_js_task(|js| js.fire_selectionchange(node)),
             Task::ToggleEvent(node) => self.run_toggle_task(node),
-            Task::DialogClose(node) => {
-                self.fire_js(|js| js.fire_dialog_close(node));
-                self.adopt_js_work();
-            }
+            Task::DialogClose(node) => self.fire_js_task(|js| js.fire_dialog_close(node)),
             Task::FilePickerCancel(node) => {
-                self.fire_js(|js| js.fire_file_picker_cancel(node));
-                self.adopt_js_work();
+                self.fire_js_task(|js| js.fire_file_picker_cancel(node));
             }
             Task::RejectionTasks(realm) => {
                 self.fire_realm(realm, |js| {
@@ -330,14 +456,29 @@ impl Document {
                 });
                 self.adopt_js_work();
             }
+            Task::Body(realm, event) => self.run_body_event(realm, event),
+            Task::SchedulerTurn => self.run_scheduler_task(Urgency::Normal),
+            Task::DeferredSchedulerTurn => self.run_scheduler_task(Urgency::Deferred),
             Task::WebSocketEvent { realm, id, event } => {
                 self.run_websocket_event(realm, id, &event);
             }
         }
     }
 
+    fn fire_js_task(
+        &mut self,
+        fire: impl FnOnce(&crate::js::JsRealm) -> Result<(), crate::js::JsError>,
+    ) {
+        self.fire_js(fire);
+        self.adopt_js_work();
+    }
+
     // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
     pub(crate) fn run_service_worker_notice(&mut self, notice: &str) {
+        // https://w3c.github.io/ServiceWorker/#service-worker-container-interface — the container of a client without a realm would miss the change.
+        if self.js.get().is_none() && !self.ensure_js_ok() {
+            return;
+        }
         self.fire_js(|js| js.deliver_service_worker_notice(notice));
         self.adopt_js_work();
         if !notice.starts_with("{\"FlushUpdateFound\"") && !notice.starts_with("{\"ControllerSet\"")
@@ -376,6 +517,7 @@ impl Document {
     }
 
     pub(crate) fn adopt_js_work(&mut self) {
+        self.world.borrow().queue_selectionchange_events();
         for _ in 0..MAX_REALM_REQUESTS_PER_TURN {
             let Some(request) = self.world.borrow().pop_outbox() else {
                 break;
@@ -408,6 +550,13 @@ impl Document {
             RealmRequest::AbortFetch(request) => {
                 self.dials.cancel_fetch(request.realm, request.js_id);
             }
+            RealmRequest::ReadBody { realm, stream } => self.start_body_read(realm, stream),
+            RealmRequest::CancelBody(stream) => self.bodies.streams.cancel(&*self.services, stream),
+            RealmRequest::SendUpload {
+                realm,
+                upload,
+                part,
+            } => self.send_upload(realm, upload, part),
             // https://websockets.spec.whatwg.org/#the-websocket-interface
             RealmRequest::WebSocketOpen(request) => self.open_websocket(request),
             RealmRequest::WebSocketFail { target, id } => self.fail_websocket(target, id),
@@ -701,7 +850,7 @@ impl Document {
             .or(self.world.borrow().doc().policy.referrer_policy)
             .unwrap_or_default();
         dial.req.csp = Some(Box::new(self.redirect_gate(net::csp::Destination::Script)));
-        dial.integrity = self.script_integrity(element);
+        dial.req.integrity = self.script_integrity(element);
         // https://html.spec.whatwg.org/multipage/parsing.html#the-end
         self.queue_dial(dial);
     }
@@ -834,7 +983,7 @@ impl Document {
         let name = key.name();
         self.with_module_root(Some(element), |this| {
             this.js
-                .as_ref()
+                .get()
                 .map_or(Ok(()), |js| js.eval_cached_module(&name))
         })
     }
@@ -931,6 +1080,7 @@ impl Document {
         dial.req.initiator_type = fetch.options.initiator_type;
         dial.req.keepalive = fetch.options.keepalive;
         dial.req.body_len = fetch.options.has_body.then_some(fetch.options.body_len);
+        dial.req.upload = fetch.options.upload;
         dial.req.integrity = fetch.options.integrity;
         dial.req.cache = fetch.options.cache;
         dial.req.delivery = fetch.options.delivery;

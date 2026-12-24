@@ -1,5 +1,9 @@
+import {
+  Number, Object, String, Symbol, TypeError, __tbApply, __tbSetPrototypeOf,
+} from '../primordials.js';
+
 (function() {
-  const SLOT = host.slots('tb-security-policy-violation-event');
+  const SLOT = host.slots.event('tinybrowser.securitypolicyviolationevent.data');
 
   function usv(value, fallback) {
     return value === undefined ? fallback : String(value);
@@ -69,6 +73,10 @@
     value: SecurityPolicyViolationEvent,
     writable: true,
     configurable: true,
+  });
+  // https://webidl.spec.whatwg.org/#dfn-class-string
+  Object.defineProperty(proto, Symbol.toStringTag, {
+    value: 'SecurityPolicyViolationEvent', writable: false, enumerable: false, configurable: true,
   });
   Object.defineProperty(SecurityPolicyViolationEvent, 'prototype', { value: proto, writable: false });
   Object.defineProperty(globalThis, 'SecurityPolicyViolationEvent', {

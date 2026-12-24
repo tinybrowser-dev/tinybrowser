@@ -1,3 +1,8 @@
+import {
+  Array, ArrayBuffer, Date, Error, JSON, Map, Number, Object, Promise, RegExp, Set, String,
+  TypeError, Uint8Array,
+} from './primordials.js';
+
 // https://developer.chrome.com/docs/extensions/reference/api
 (function () {
   'use strict';

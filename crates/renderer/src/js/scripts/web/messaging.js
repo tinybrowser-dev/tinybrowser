@@ -1,9 +1,23 @@
+import { __tbBrand, __tbWindowData } from '../bindings.js';
+import {
+  Array, ArrayBuffer, Boolean, Date, Error, Map, Number, Object, Promise, RegExp, Set, String,
+  Symbol, TypeError, Uint8Array, WeakMap, WeakSet, __tbApply, __tbArray, __tbArrayFrom,
+  __tbConstruct, __tbDefineProperty, __tbEventEntry, __tbFreeze, __tbHasOwnProperty, __tbIsArray,
+  __tbIsArrayBufferView, __tbJsonParse, __tbJsonStringify, __tbPrivateArray, __tbPrivateMap,
+  __tbPrivateSet, __tbSetPrototypeOf, __tbUint8Array,
+} from '../primordials.js';
+import { __tbBase64Encode, __tbIsArrayBuffer } from './encoding.js';
+import { __tbEventConstructor, __tbEventTargetConstructor } from './constructors.js';
+import { __tbBlobData, __tbFileData, __tbFileListData } from './file_data.js';
+import { __tbIsReadableStream } from './stream_data.js';
+import defer * as streams from './streams.js';
+
 // https://html.spec.whatwg.org/multipage/web-messaging.html#messageevent
-const __tbMessageEventData = host.slots('tinybrowser.messageevent.data');
+const __tbMessageEventData = host.slots.event('tinybrowser.messageevent.data', 'data');
 const __tbFreshMessageEvent = () => ({
   data: null, origin: '', lastEventId: '', source: null, ports: __tbFreeze([]),
 });
-const __tbMessageEventConstructor = globalThis.MessageEvent = class MessageEvent extends Event {
+export const __tbMessageEventConstructor = globalThis.MessageEvent = class MessageEvent extends Event {
   constructor(type, init) {
     const eventInit = init === undefined ? {} : Object(init);
     const event = __tbConstruct(__tbEventConstructor, [String(type), eventInit], new.target);
@@ -24,27 +38,14 @@ const __tbMessageEventConstructor = globalThis.MessageEvent = class MessageEvent
 };
 Object.defineProperty(globalThis.MessageEvent.prototype, Symbol.toStringTag, { value: 'MessageEvent', writable: false, enumerable: false, configurable: true });
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
-const __tbPayloadVersion = 'tb1:';
-const __tbPlatform = host.slots('tinybrowser.platform');
+export const __tbPayloadVersion = 'tb1:';
+export const __tbPlatform = host.slots('tinybrowser.platform');
+const __tbCryptoKeyData = host.slots('tinybrowser.cryptokey.data');
 const __tbPortData = host.slots('tinybrowser.messageport.data');
-const __tbFrameId = host.__tb_frameId;
-__tbWindowData.set(globalThis, { frame: __tbFrameId });
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#window
-const __tbFrameProxies = Object.create(null);
-// https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-const __tbFramePendingSets = Object.create(null);
-const __tbFramePending = frame => {
-  let pending = __tbFramePendingSets[frame];
-  if (pending === undefined) {
-    pending = __tbObjectCreate(null);
-    __tbFramePendingSets[frame] = pending;
-  }
-  return pending;
-};
-// https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
-// https://dom.spec.whatwg.org/#interface-eventtarget
-const __tbFramePendingCalls = Object.create(null);
 // https://html.spec.whatwg.org/multipage/browsers.html#the-origin-interface
+host.__tbSetEventMessage = (event, payload, ports) => {
+  __tbMessageEventData.get(event).message = { payload, ports };
+};
 host.__tbOriginOfMessageEvent = event => {
   const entry = __tbMessageEventData.get(event);
   if (entry === undefined) return undefined;
@@ -64,87 +65,9 @@ host.__tbWindowProxyAccess = value => {
   return host.__tbFrameSameOrigin(entry.frame) ? 'same' : 'cross';
 };
 
-// https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
-const __tbFrameForwardedNamespaces = {
-  __proto__: null,
-  Math: true, JSON: true, Reflect: true, Atomics: true, Intl: true,
-  console: true,
-};
-const __tbFrameIntrinsics = {
-  __proto__: null,
-  Object: true, Function: true, Array: true, String: true, Number: true,
-  Boolean: true, Symbol: true, BigInt: true, Date: true, RegExp: true,
-  Error: true, TypeError: true, RangeError: true, SyntaxError: true,
-  ReferenceError: true, EvalError: true, URIError: true, AggregateError: true,
-  Promise: true, Map: true, Set: true, WeakMap: true, WeakSet: true,
-  WeakRef: true, FinalizationRegistry: true, Proxy: true,
-  ArrayBuffer: true, SharedArrayBuffer: true, DataView: true,
-  Int8Array: true, Uint8Array: true, Uint8ClampedArray: true, Int16Array: true,
-  Uint16Array: true, Int32Array: true, Uint32Array: true, Float32Array: true,
-  Float64Array: true, BigInt64Array: true, BigUint64Array: true,
-};
-// https://cookiestore.spec.whatwg.org/#cookie-store
-const __tbFrameForwardedState = {
-  __proto__: null,
-  cookieStore: true,
-};
-const __tbFrameOwnMembers = {
-  __proto__: null,
-  location: true, name: true, document: true, parent: true, top: true,
-  window: true, self: true, frames: true, length: true, close: true,
-  closed: true, postMessage: true, opener: true,
-  addEventListener: true, removeEventListener: true, dispatchEvent: true,
-};
-const __tbFrameForwarded = (property, value) => {
-  if (typeof property !== 'string' || __tbFrameOwnMembers[property] === true) return false;
-  if (value === undefined) return false;
-  if (typeof value !== 'function' || value.prototype === undefined) {
-    return __tbFrameForwardedNamespaces[property] === true ||
-        __tbFrameForwardedState[property] === true;
-  }
-  if (__tbFrameIntrinsics[property] === true) return true;
-  // https://webidl.spec.whatwg.org/#es-interfaces
-  return value.prototype[__tbSymbolToStringTag] !== undefined;
-};
-// https://html.spec.whatwg.org/multipage/system-state.html#the-navigator-object
-const __tbNavigatorBrand = host.slots('webidl.Navigator');
-const __tbFrameNavigators = new __tbPrivateMap();
-const __tbSymbolToStringTag = Symbol.toStringTag;
-const __tbFrameNavigator = frame => {
-  const existing = __tbFrameNavigators.get(frame);
-  if (existing !== undefined) return existing;
-  const navigator = __tbObjectCreate(globalThis.Navigator.prototype);
-  __tbNavigatorBrand.set(navigator, { __proto__: null, Uint8Array: __tbUint8Array });
-  __tbFrameNavigators.set(frame, navigator);
-  return navigator;
-};
-host.__tbFlushFrameSets = function(frame) {
-  const pending = __tbFramePendingSets[frame];
-  const calls = __tbFramePendingCalls[frame];
-  if (pending === undefined && calls === undefined) return false;
-  const target = host.__tbFrameGlobal(frame);
-  // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-  if (target == null) return false;
-  delete __tbFramePendingCalls[frame];
-  for (const key of pending === undefined ? [] : Reflect.ownKeys(pending)) {
-    if (key === '__proto__' || typeof key === 'symbol') {
-      Object.defineProperty(target, key, {
-        value: pending[key], writable: true, enumerable: true, configurable: true,
-      });
-    } else {
-      target[key] = pending[key];
-    }
-  }
-  if (calls !== undefined) {
-    for (const [hostName, args] of calls) {
-      __tbApply(host[hostName], undefined, [frame, ...args]);
-    }
-  }
-  return true;
-};
 
 const __tbCloneFailure = () => new globalThis.DOMException('The object could not be cloned.', 'DataCloneError');
-const __tbBase64Bytes = text => {
+export const __tbBase64Bytes = text => {
   const binary = globalThis.atob(text);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
@@ -153,13 +76,13 @@ const __tbBase64Bytes = text => {
 const __tbProbe = (read, value) => {
   try { read(value); return true; } catch (error) { return false; }
 };
-const __tbIsDate = value => __tbProbe(candidate => Date.prototype.getTime.call(candidate), value);
+export const __tbIsDate = value => __tbProbe(candidate => Date.prototype.getTime.call(candidate), value);
 const __tbIsRegExp = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get.call(candidate), value);
 const __tbIsMap = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(Map.prototype, 'size').get.call(candidate), value);
 const __tbIsSet = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(Set.prototype, 'size').get.call(candidate), value);
-const __tbIsDataView = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get.call(candidate), value);
+export const __tbIsDataView = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get.call(candidate), value);
 const __tbTypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
-const __tbIsTypedArray = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(__tbTypedArrayPrototype, 'length').get.call(candidate), value);
+export const __tbIsTypedArray = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(__tbTypedArrayPrototype, 'length').get.call(candidate), value);
 const __tbIsBoxedBoolean = value => __tbProbe(candidate => Boolean.prototype.valueOf.call(candidate), value);
 const __tbIsBoxedNumber = value => __tbProbe(candidate => Number.prototype.valueOf.call(candidate), value);
 const __tbIsBoxedString = value => __tbProbe(candidate => String.prototype.valueOf.call(candidate), value);
@@ -259,7 +182,7 @@ const __tbTransferList = transfer => {
 };
 
 // https://webidl.spec.whatwg.org/#dfn-overload-resolution-algorithm
-const __tbPostMessageTransfer = transfer => {
+export const __tbPostMessageTransfer = transfer => {
   if (transfer !== null && typeof transfer === 'object'
       && typeof transfer[Symbol.iterator] === 'function') {
     return transfer;
@@ -313,7 +236,7 @@ const __tbStartStreamTransfer = (stream, port) => {
 };
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializewithtransfer
-const __tbEncode = (value, transfer, sourcePort) => {
+export const __tbEncode = (value, transfer, sourcePort) => {
   host.__tbBeginSharedSerialization();
   let encoded;
   try {
@@ -329,7 +252,7 @@ const __tbEncode = (value, transfer, sourcePort) => {
 const __tbSerialize = (value, transfer, sourcePort) => {
   const buffers = new __tbPrivateMap();
   const transferred = new __tbPrivateMap();
-  const streams = new __tbPrivateMap();
+  const streamIndexes = new __tbPrivateMap();
   const pendingStreams = __tbPrivateArray();
   const canvases = new __tbPrivateMap();
   const transferredBitmaps = new __tbPrivateSet();
@@ -345,16 +268,15 @@ const __tbSerialize = (value, transfer, sourcePort) => {
       if (itemData.closed) throw new globalThis.DOMException('Cannot transfer a detached MessagePort', 'DataCloneError');
       if (transferred.has(item)) throw new globalThis.DOMException('Transfer list contains duplicate ports', 'DataCloneError');
       transferred.set(item, itemData.id);
-    } else if (typeof globalThis.ReadableStream === 'function'
-               && item instanceof globalThis.ReadableStream) {
+    } else if (__tbIsReadableStream(item)) {
       // https://streams.spec.whatwg.org/#readable-stream-transfer
       if (item.locked) {
         throw new globalThis.DOMException('Cannot transfer a locked ReadableStream', 'DataCloneError');
       }
-      if (streams.has(item)) {
+      if (streamIndexes.has(item)) {
         throw new globalThis.DOMException('Transfer list contains duplicate streams', 'DataCloneError');
       }
-      streams.set(item, -1);
+      streamIndexes.set(item, -1);
     } else if (typeof globalThis.OffscreenCanvas === 'function'
                && item instanceof globalThis.OffscreenCanvas) {
       if (canvases.has(item)) {
@@ -405,10 +327,9 @@ const __tbSerialize = (value, transfer, sourcePort) => {
       seen.set(input, index);
       return index;
     }
-    if (typeof globalThis.ReadableStream === 'function'
-        && input instanceof globalThis.ReadableStream) {
+    if (__tbIsReadableStream(input)) {
       // https://streams.spec.whatwg.org/#readable-stream-transfer
-      if (!streams.has(input)) throw __tbCloneFailure();
+      if (!streamIndexes.has(input)) throw __tbCloneFailure();
       const channel = new globalThis.MessageChannel();
       const id = __tbBrand(channel.port2, __tbPortData).id;
       const index = slot(['stream', id]);
@@ -449,7 +370,7 @@ const __tbSerialize = (value, transfer, sourcePort) => {
       return index;
     }
     // https://w3c.github.io/webcrypto/#cryptokey-interface-clone
-    const cryptoKey = host.__tbSerializeCryptoKey?.(input);
+    const cryptoKey = __tbCryptoKeyData.has(input) ? host.__tbSerializeCryptoKey(input) : undefined;
     if (cryptoKey !== undefined) {
       const index = slot(cryptoKey);
       seen.set(input, index);
@@ -655,7 +576,7 @@ const __tbSerialize = (value, transfer, sourcePort) => {
   return { __proto__: null, payload: __tbPayloadVersion + __tbJsonStringify({ __proto__: null, root, nodes }), ports };
 };
 
-const __tbDecode = (payload, ports, local) => {
+export const __tbDecode = (payload, ports, local) => {
   const text = String(payload);
   if (text.indexOf(__tbPayloadVersion) !== 0) throw new Error('structured clone payload mismatch');
   const wire = __tbJsonParse(text.slice(__tbPayloadVersion.length));
@@ -787,7 +708,7 @@ const __tbDecode = (payload, ports, local) => {
       case 'stream': {
         const port = ports[descriptor[1]];
         if (port === undefined) throw new Error('missing transferred ReadableStream');
-        values[index] = __tbStreamFromPort(port);
+        values[index] = streams.__tbStreamFromPort(port);
         break;
       }
     }
@@ -853,7 +774,7 @@ const __tbDecode = (payload, ports, local) => {
   return values[wire.root];
 };
 // https://html.spec.whatwg.org/multipage/structured-data.html#dom-structuredclone
-globalThis.structuredClone = function(value, options) {
+export const __tbStructuredClone = globalThis.structuredClone = function(value, options) {
   if (options != null && typeof options !== 'object') {
     throw new TypeError('The provided value is not of type StructuredSerializeOptions');
   }
@@ -873,7 +794,7 @@ globalThis.structuredClone = function(value, options) {
 const __tbPorts = Object.create(null);
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#disentangle
-const __tbMaterializePorts = ids => {
+export const __tbMaterializePorts = ids => {
   const ports = { __proto__: null };
   const closes = __tbPrivateArray();
   for (let index = 0; index < ids.length; index++) {
@@ -885,7 +806,7 @@ const __tbMaterializePorts = ids => {
   }
    return { __proto__: null, ports, closes };
 };
-const __tbFirePortCloses = ids => {
+export const __tbFirePortCloses = ids => {
   for (let index = 0; index < ids.length; index++) {
     const id = ids[index];
     const port = __tbPortLookup(id);
@@ -896,7 +817,7 @@ const __tbFirePortCloses = ids => {
     host.__tbDispatchTargetTrusted(port, new __tbEventConstructor('close'));
   }
 };
-const __tbDiscardPorts = ids => {
+export const __tbDiscardPorts = ids => {
   for (let index = 0; index < ids.length; index++) {
     const id = ids[index];
     const port = __tbPortLookup(id);
@@ -905,7 +826,7 @@ const __tbDiscardPorts = ids => {
     host.__tbPortClose(id);
   }
 };
-const __tbMaterializePort = id => {
+export const __tbMaterializePort = id => {
   if (__tbPorts[id] !== undefined) return __tbPorts[id];
   const port = __tbConstruct(__tbEventTargetConstructor, [], __tbMessagePortConstructor);
   __tbPortData.set(port, { id: id, closed: false, onmessage: null, onclose: null });
@@ -913,7 +834,7 @@ const __tbMaterializePort = id => {
   return port;
 };
 // https://webidl.spec.whatwg.org/#idl-event-handler
-const __tbEventHandler = value => {
+export const __tbEventHandler = value => {
   if (value === null || value === undefined) return null;
   if (typeof value === 'function') return value;
   if (typeof value === 'object' && typeof value.handleEvent === 'function') return value;
@@ -994,7 +915,7 @@ const __tbMessagePortConstructor = globalThis.MessagePort = class MessagePort ex
 };
 Object.defineProperty(globalThis.MessagePort.prototype, Symbol.toStringTag, { value: 'MessagePort', writable: false, enumerable: false, configurable: true });
 // https://html.spec.whatwg.org/multipage/web-messaging.html#messagechannel
-globalThis.MessageChannel = class MessageChannel {
+export const __tbMessageChannelConstructor = globalThis.MessageChannel = class MessageChannel {
   constructor() {
     const pair = host.__tbPortNew();
     const port1 = __tbMaterializePort(pair[0]);
@@ -1005,323 +926,6 @@ globalThis.MessageChannel = class MessageChannel {
 };
 Object.defineProperty(globalThis.MessageChannel.prototype, Symbol.toStringTag, { value: 'MessageChannel', writable: false, enumerable: false, configurable: true });
 
-// https://html.spec.whatwg.org/multipage/window-object.html#the-windowproxy-exotic-object
-// https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-getownproperty
-const __tbFrameNamedChild = (frame, name) => {
-  const count = host.__tbFrameChildCount(frame);
-  for (let index = 0; index < count; index += 1) {
-    const child = host.__tbFrameChild(frame, index);
-    if (child != null && host.__tbFrameName(child) === name) return child;
-  }
-  return null;
-};
-const __tbFrameProxy = frame => {
-  if (frame == null) return undefined;
-  if (frame === __tbFrameId) return globalThis;
-  if (__tbFrameProxies[frame] !== undefined) return __tbFrameProxies[frame];
-  let proxy;
-  let pendingLocation;
-  const crossOrigin = () => {
-    throw new globalThis.DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError');
-  };
-  const crossOriginNoop = function() {};
-  // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-location-interface
-  const crossOriginLocation = () => cachedMember('crossOriginLocation', 'frame', () => {
-    const location = __tbObjectCreate(null);
-    for (const name of ['href', 'protocol', 'host', 'hostname', 'port', 'pathname',
-                        'search', 'hash', 'origin', 'toString']) {
-      __tbDefineProperty(location, name, {
-        get: crossOrigin,
-        set: crossOriginNoop,
-        configurable: false,
-        enumerable: true,
-      });
-    }
-    return location;
-  });
-  const postMessage = function(message, targetOrigin, transfer) {
-    try {
-      return __tbPostMessage(frame, arguments.length, message, targetOrigin, transfer);
-    } catch (error) {
-      if (error instanceof globalThis.DOMException) {
-        const global = host.__tbFrameGlobal(frame);
-        const constructor = global == null ? undefined : global.DOMException;
-        if (typeof constructor === 'function' && error.constructor !== constructor) {
-          throw new constructor(error.message, error.name);
-        }
-      }
-      throw error;
-    }
-  };
-  const proxyCache = __tbObjectCreate(null);
-  const cachedMember = (key, targetGlobal, make) => {
-    const entry = proxyCache[key];
-    if (entry !== undefined && entry.global === targetGlobal) return entry.fn;
-    const fn = make();
-    proxyCache[key] = { global: targetGlobal, fn };
-    return fn;
-  };
-  // https://dom.spec.whatwg.org/#interface-eventtarget
-  // https://html.spec.whatwg.org/multipage/window-object.html#the-windowproxy-exotic-object
-  const eventTargetMethod = (key, hostName) => cachedMember(key, 'frame', () =>
-    function() {
-      if (host.__tbFrameGlobal(frame) != null && !host.__tbFrameAwaitingReplay(frame)) {
-        return __tbApply(host[hostName], undefined, [frame, ...arguments]);
-      }
-      // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
-      if (key === 'dispatchEvent') {
-        return true;
-      }
-      let calls = __tbFramePendingCalls[frame];
-      if (calls === undefined) {
-        calls = [];
-        __tbFramePendingCalls[frame] = calls;
-      }
-      calls.push([hostName, __tbArrayFrom(arguments)]);
-      return undefined;
-    });
-  const handler = {
-    get(target, property) {
-      // https://html.spec.whatwg.org/multipage/browsers.html#crossoriginproperties-(-o-
-      switch (property) {
-        case 'postMessage':
-          return postMessage;
-        case 'parent': {
-          const parent = host.__tbFrameParent(frame);
-          return parent == null ? proxy : __tbFrameProxy(parent);
-        }
-        case 'top': {
-          const top = host.__tbFrameTop(frame);
-          return top == null || top === frame ? proxy : __tbFrameProxy(top);
-        }
-        case 'window': case 'self': case 'frames': return proxy;
-        case 'length': return host.__tbFrameChildCount(frame);
-        case 'close': return () => host.__tbCloseFrame(frame);
-        case 'closed': return !host.__tbFrameRegistered(frame);
-      }
-      const sameOrigin = host.__tbFrameGlobal(frame);
-      if (sameOrigin == null) {
-        if (host.__tbFrameSameOrigin(frame)) {
-          if (property === 'document') return host.__tbFrameDocument(frame);
-          if (property === __tbSymbolToStringTag) return 'Window';
-          const pending = __tbFramePendingSets[frame];
-          if (pending !== undefined && __tbApply(__tbHasOwnProperty, pending, [property])) {
-            return pending[property];
-          }
-          // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
-          if (property === 'name') return host.__tbFrameName(frame);
-          if (property === 'navigator') return __tbFrameNavigator(frame);
-          // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-clientinformation
-          if (property === 'clientInformation') return __tbFrameNavigator(frame);
-          // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
-          if (property === 'getComputedStyle') return globalThis.getComputedStyle;
-          // https://drafts.csswg.org/cssom-view/#the-visualviewport-interface
-          if (property === 'visualViewport') return host.__tbFrameVisualViewport(frame);
-          if (property === 'scroll' || property === 'scrollTo' || property === 'scrollBy') {
-            return host.__tbFrameScrollMethod(frame, property === 'scrollBy');
-          }
-          if (property === 'addEventListener') {
-            return eventTargetMethod(property, '__tbFrameAddEventListener');
-          }
-          if (property === 'removeEventListener') {
-            return eventTargetMethod(property, '__tbFrameRemoveEventListener');
-          }
-          if (property === 'dispatchEvent') {
-            return eventTargetMethod(property, '__tbFrameDispatchEvent');
-          }
-          if (property === 'location') {
-            if (pendingLocation === undefined) {
-              pendingLocation = host.__tbFrameLocation(frame);
-              if (pendingLocation !== null && pendingLocation !== undefined) {
-                __tbDefineProperty(pendingLocation, 'toString', {
-                  value: function() { return String(this.href); },
-                  writable: true, enumerable: false, configurable: true,
-                });
-              }
-            }
-            return pendingLocation;
-          }
-          const value = globalThis[property];
-          if (__tbFrameForwarded(property, value)) return value;
-          return undefined;
-        }
-        // https://html.spec.whatwg.org/multipage/browsers.html#crossoriginproperties-(-o-
-        // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-focus
-        // https://html.spec.whatwg.org/multipage/window-object.html#dom-opener
-        switch (property) {
-          case 'location': return crossOriginLocation();
-          case 'focus': case 'blur': return crossOriginNoop;
-          case 'opener': return null;
-        }
-        // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-getownproperty
-        if (typeof property === 'string') {
-          const child = __tbFrameNamedChild(frame, property);
-          if (child != null) return __tbFrameProxy(child);
-        }
-        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#crossoriginpropertyfallback-(-p-)
-        switch (property) {
-          case 'then': case Symbol.toStringTag: case Symbol.hasInstance: case Symbol.isConcatSpreadable:
-            return undefined;
-        }
-        // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
-        if (!host.__tbFrameRegistered(frame)) return undefined;
-        crossOrigin();
-      }
-      switch (property) {
-        case 'name': return host.__tbFrameName(frame);
-        case 'document': return host.__tbFrameDocument(frame);
-        // https://dom.spec.whatwg.org/#dom-comment-comment
-        case 'Comment': case 'Text': return cachedMember(property, sameOrigin, () => {
-          const ctor = function() {
-            return __tbApply(host.__tb_construct_in_frame, globalThis, [frame, property, ...arguments]);
-          };
-          const original = sameOrigin[property];
-          const proto = original && original.prototype;
-          if (proto) ctor.prototype = proto;
-          __tbDefineProperty(ctor, 'name', { value: property, configurable: true });
-          return ctor;
-        });
-        // https://dom.spec.whatwg.org/#interface-eventtarget
-        // https://html.spec.whatwg.org/multipage/window-object.html#the-windowproxy-exotic-object
-        case 'addEventListener': return eventTargetMethod(property, '__tbFrameAddEventListener');
-        case 'removeEventListener': return eventTargetMethod(property, '__tbFrameRemoveEventListener');
-        case 'dispatchEvent': return eventTargetMethod(property, '__tbFrameDispatchEvent');
-      }
-      return sameOrigin[property];
-    },
-    set(target, property, value) {
-      const sameOrigin = host.__tbFrameGlobal(frame);
-      if (sameOrigin == null) {
-        if (host.__tbFrameRegistered(frame)) {
-          // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
-          if (property === 'location' && host.__tbFrameSameOrigin(frame)) {
-            host.__tbFrameSetLocation(frame, value);
-            return true;
-          }
-          __tbFramePending(frame)[property] = value;
-          return true;
-        }
-        crossOrigin();
-      }
-      if (property === 'name') {
-        host.__tbSetFrameName(frame, __tbStringCtor(value));
-        return true;
-      }
-      if (property === '__proto__') {
-        __tbDefineProperty(sameOrigin, property, {
-          __proto__: null, value, writable: true, enumerable: true, configurable: true,
-        });
-        return true;
-      }
-      sameOrigin[property] = value;
-      return true;
-    },
-    has(target, property) {
-      switch (property) {
-        case 'postMessage': case 'parent': case 'top': case 'window': case 'self':
-        case 'frames': case 'length': case 'close': case 'closed':
-          return true;
-      }
-      const sameOrigin = host.__tbFrameGlobal(frame);
-      if (sameOrigin != null) {
-        switch (property) {
-          case 'name': case 'document': case 'Comment': case 'Text':
-          case 'addEventListener': case 'removeEventListener': case 'dispatchEvent':
-            return true;
-          default:
-            return property in sameOrigin;
-        }
-      }
-      const pending = __tbFramePendingSets[frame];
-      if (pending !== undefined && property in pending) return true;
-      if (!host.__tbFrameSameOrigin(frame)) {
-        switch (property) {
-          case 'location': case 'opener': case 'focus': case 'blur':
-            return true;
-        }
-        return typeof property === 'string' && __tbFrameNamedChild(frame, property) != null;
-      }
-      if (property === 'location' || property === 'name' || property === 'document') return true;
-      if (property === 'visualViewport' || property === 'scroll' ||
-          property === 'scrollTo' || property === 'scrollBy') return true;
-      if (property === 'addEventListener' || property === 'removeEventListener'
-          || property === 'dispatchEvent') return true;
-      return __tbFrameForwarded(property, globalThis[property]);
-    },
-    getPrototypeOf() {
-      // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-getprototypeof
-      const sameOrigin = host.__tbFrameGlobal(frame);
-      return sameOrigin == null
-        ? __tbObjectPrototype
-        : __tbApply(__tbGetPrototypeOf, null, [sameOrigin]);
-    },
-    ownKeys() {
-      const sameOrigin = host.__tbFrameGlobal(frame);
-      return sameOrigin == null ? [] : __tbApply(__tbOwnKeys, null, [sameOrigin]);
-    },
-    getOwnPropertyDescriptor() { return undefined; },
-  };
-  proxy = new Proxy({}, handler);
-  __tbWindowData.set(proxy, { frame });
-  __tbFrameProxies[frame] = proxy;
-  return proxy;
-};
-host.__tbFrameProxy = __tbFrameProxy;
-// https://w3c.github.io/webdriver-bidi/#get-the-navigable
-host.__tbWindowFrame = value => {
-  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return undefined;
-  const data = __tbWindowData.get(value);
-  return data === undefined ? undefined : data.frame;
-};
-
-// https://html.spec.whatwg.org/multipage/web-messaging.html#dom-window-postmessage
-function __tbNormalizeTargetOrigin(targetOrigin) {
-  return targetOrigin === undefined ? '/' : String(targetOrigin);
-}
-function __tbPostMessage(targetFrame, argumentCount, message, targetOrigin, transfer) {
-  if (argumentCount === 0) {
-    throw new TypeError(`Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.`);
-  }
-  if (targetFrame == null) {
-    throw new TypeError(`Failed to execute 'postMessage' on 'Window': the target window is missing.`);
-  }
-  // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-window-postmessage
-  if (targetOrigin !== null && typeof targetOrigin === 'object') {
-    transfer = targetOrigin.transfer;
-    targetOrigin = targetOrigin.targetOrigin;
-  }
-  // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
-  const checkedOrigin = __tbNormalizeTargetOrigin(targetOrigin);
-  host.__tbValidateTargetOrigin(checkedOrigin);
-  const encoded = __tbEncode(message, transfer, null);
-  host.__tbPostWindowMessage(targetFrame, checkedOrigin, encoded.payload, encoded.ports);
-}
-globalThis.postMessage = function(message, targetOrigin, transfer) {
-  return __tbPostMessage(__tbFrameId, arguments.length, message, targetOrigin, transfer);
-};
-// https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
-host.__tbDeliverMessage = function(payload, sourceFrame, origin, portIds) {
-  if (String(payload).indexOf(__tbPayloadVersion) !== 0) return false;
-  const materialized = __tbMaterializePorts(portIds);
-  let data;
-  try {
-    data = __tbDecode(payload, materialized.ports, false);
-  } catch (error) {
-    __tbDiscardPorts(portIds);
-    return false;
-  }
-  const portArray = __tbArray.map(portIds, id => materialized.ports[id]);
-  host.__tbDispatchTrusted(new __tbMessageEventConstructor('message', {
-    data: data, origin: origin, source: __tbFrameProxy(sourceFrame), ports: Object.freeze(portArray),
-  }));
-  __tbFirePortCloses(materialized.closes);
-  return true;
-};
-host.__tbDeliverMessageError = function(sourceFrame, origin) {
-  host.__tbDispatchTrusted(new __tbMessageEventConstructor('messageerror', {
-    data: null, origin: origin, source: __tbFrameProxy(sourceFrame),
-  }));
-};
 // https://html.spec.whatwg.org/multipage/web-messaging.html#broadcastchannel
 const __tbBroadcastData = host.slots('tinybrowser.broadcastchannel.data');
 const __tbBroadcastChannels = new __tbPrivateSet();
@@ -1415,6 +1019,10 @@ host.__tbDeliverPortMessageError = function(endpoint) {
   if (port === null) return;
   host.__tbDispatchTargetTrusted(port, new __tbMessageEventConstructor('messageerror'));
 };
+// https://html.spec.whatwg.org/multipage/structured-data.html#structuredserialize
+host.__tbCloneValue = value =>
+  __tbDecode(__tbEncode(value, [], null).payload, Object.create(null), false);
+host.__tbDecodeMessage = (payload, ports) => __tbDecode(payload, ports, false);
 host.__tbEncodeMessage = (value) => __tbEncode(value, [], null);
 host.__tbDeliverPortClose = function(endpoint) {
   const port = __tbPortLookup(endpoint);
@@ -1424,628 +1032,6 @@ host.__tbDeliverPortClose = function(endpoint) {
   host.__tbDispatchTargetTrusted(port, new __tbEventConstructor('close'));
 };
 
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-length
-Object.defineProperty(globalThis, 'length', {
-  get() { return host.__tbFrameChildCount(__tbFrameId); },
-  configurable: true, enumerable: false,
-});
-// https://html.spec.whatwg.org/multipage/window-object.html#dom-origin
-Object.defineProperty(globalThis, 'origin', {
-  get() {
-    const value = host.__tbStorageOrigin();
-    return value === null || value === undefined ? 'null' : value;
-  },
-  configurable: true, enumerable: true,
-});
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-item
-for (let index = 0; index < host.__tb_maxFrames; index++) {
-  Object.defineProperty(globalThis, String(index), {
-    get() {
-      const child = host.__tbFrameChild(__tbFrameId, index);
-      return child == null ? undefined : __tbFrameProxy(child);
-    },
-    configurable: true, enumerable: false,
-  });
-}
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-parent
-Object.defineProperty(globalThis, 'parent', {
-  get() {
-    const parent = host.__tbFrameParent(__tbFrameId);
-    return parent == null ? globalThis : __tbFrameProxy(parent);
-  },
-  configurable: true, enumerable: true,
-});
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-top
-Object.defineProperty(globalThis, 'top', {
-  get() {
-    const top = host.__tbFrameTop(__tbFrameId);
-    return top === __tbFrameId ? globalThis : __tbFrameProxy(top);
-  },
-  configurable: true, enumerable: true,
-});
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-name
-Object.defineProperty(globalThis, 'name', {
-  get() { return host.__tbFrameName(__tbFrameId); },
-  set(value) { host.__tbSetFrameName(__tbFrameId, __tbStringCtor(value)); },
-  configurable: true, enumerable: true,
-});
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
-(function() {
-  const names = host.__tb_handlerNames;
-  if (names === undefined) return;
-  // https://html.spec.whatwg.org/multipage/dom.html#documents
-  // https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
-  // https://w3c.github.io/mathml-core/#dom-mathmlelement
-  const elementProtos = [
-    globalThis.Document.prototype,
-    globalThis.HTMLElement.prototype,
-    globalThis.SVGElement.prototype,
-  ];
-  if (globalThis.MathMLElement) elementProtos.push(globalThis.MathMLElement.prototype);
-  for (const name of names) {
-    // https://w3c.github.io/pointerevents/#extensions-to-the-globaleventhandlers-mixin
-    if (name === 'onpointerrawupdate' && !globalThis.isSecureContext) continue;
-    // https://webidl.spec.whatwg.org/#LegacyLenientThis
-    const lenient = name === 'onmouseenter' || name === 'onmouseleave';
-    Object.defineProperty(globalThis, name, {
-      get() { return lenient && this !== globalThis ? undefined : host.__tbGetWindowHandler(name); },
-      set(value) {
-        if (lenient && this !== globalThis) return;
-        host.__tbSetWindowHandler(name, value);
-      },
-      enumerable: true, configurable: true,
-    });
-    for (const proto of elementProtos) {
-      Object.defineProperty(proto, name, {
-        get() {
-          if (lenient && !(this instanceof Node)) return undefined;
-          return host.__tbGetNodeHandler(this, name);
-        },
-        set(value) {
-          if (lenient && !(this instanceof Node)) return;
-          host.__tbSetNodeHandler(this, name, value);
-        },
-        enumerable: true, configurable: true,
-      });
-    }
-  }
-  // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-window-object
-  if (typeof globalThis.Window !== 'function') {
-    function Window() {
-      throw new TypeError('Illegal constructor');
-    }
-    Object.defineProperty(Window, Symbol.hasInstance, {
-      value(instance) { return instance === globalThis; },
-      configurable: true,
-    });
-    Object.defineProperty(globalThis, 'Window', {
-      value: Window,
-      writable: true,
-      enumerable: false,
-      configurable: true,
-    });
-    if (typeof Symbol !== 'undefined' && Symbol.toStringTag) {
-      Object.defineProperty(globalThis, Symbol.toStringTag, {
-        value: 'Window',
-        configurable: true,
-      });
-    }
-  }
-  // https://html.spec.whatwg.org/multipage/interaction.html#contenteditable
-  Object.defineProperties(globalThis.HTMLElement.prototype, {
-    contentEditable: {
-      get() {
-        const attr = this.getAttribute('contenteditable');
-        if (attr === null) return 'inherit';
-        const lower = attr.toLowerCase();
-        if (lower === '' || lower === 'true') return 'true';
-        if (lower === 'false') return 'false';
-        if (lower === 'plaintext-only') return 'plaintext-only';
-        return 'inherit';
-      },
-      set(value) {
-        const lower = String(value).toLowerCase();
-        if (lower === 'inherit') {
-          this.removeAttribute('contenteditable');
-        } else if (lower === 'true' || lower === 'false' || lower === 'plaintext-only') {
-          this.setAttribute('contenteditable', lower);
-        } else {
-          throw new DOMException(
-            `The value provided ('${value}') is not one of 'true', 'false', 'plaintext-only', or 'inherit'.`,
-            'SyntaxError',
-          );
-        }
-      },
-      enumerable: true,
-      configurable: true,
-    },
-    isContentEditable: {
-      get() {
-        for (let node = this; node && node.nodeType === 1; node = node.parentElement) {
-          const attr = node.getAttribute('contenteditable');
-          if (attr === null) continue;
-          const lower = attr.toLowerCase();
-          if (lower === '' || lower === 'true' || lower === 'plaintext-only') return true;
-          if (lower === 'false') return false;
-        }
-        return false;
-      },
-      enumerable: true,
-      configurable: true,
-    },
-    // https://html.spec.whatwg.org/multipage/popover.html#the-popover-attribute
-    popover: {
-      get() {
-        const attr = this.getAttribute('popover');
-        if (attr === null) return null;
-        const lower = attr.toLowerCase();
-        if (lower === '' || lower === 'auto') return 'auto';
-        if (lower === 'manual') return 'manual';
-        return 'manual';
-      },
-      set(value) {
-        if (value === null) this.removeAttribute('popover');
-        else this.setAttribute('popover', String(value));
-      },
-      enumerable: true,
-      configurable: true,
-    },
-    showPopover: {
-      value() {},
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    },
-    hidePopover: {
-      value() {},
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    },
-    togglePopover: {
-      value(force) { return Boolean(force); },
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    },
-  });
-  // https://html.spec.whatwg.org/multipage/webappapis.html#windoweventhandlers
-  for (const name of host.__tb_windowHandlerNames || []) {
-    Object.defineProperty(globalThis, name, {
-      get() { return host.__tbGetWindowHandler(name); },
-      set(value) { host.__tbSetWindowHandler(name, value); },
-      enumerable: true, configurable: true,
-    });
-  }
-  // https://html.spec.whatwg.org/multipage/dom.html#the-document-object
-  for (const name of host.__tb_documentHandlerNames || []) {
-    // https://html.spec.whatwg.org/multipage/dom.html#the-document-object
-    const lenient = name === 'onreadystatechange';
-    Object.defineProperty(globalThis.Document.prototype, name, {
-      get() {
-        if (lenient && !(this instanceof Document)) return undefined;
-        return host.__tbGetNodeHandler(this, name);
-      },
-      set(value) {
-        if (lenient && !(this instanceof Document)) return;
-        host.__tbSetNodeHandler(this, name, value);
-      },
-      enumerable: true, configurable: true,
-    });
-  }
-  // https://html.spec.whatwg.org/multipage/webappapis.html#window-reflecting-body-element-event-handler-set
-  // https://html.spec.whatwg.org/multipage/dom.html#body-element-event-handlers
-  const windowReflecting = [
-    ...(host.__tb_windowHandlerNames || []),
-    ...(host.__tb_bodyWindowHandlers || []),
-  ];
-  for (const proto of [globalThis.HTMLBodyElement.prototype, globalThis.HTMLFrameSetElement.prototype]) {
-    for (const name of windowReflecting) {
-      Object.defineProperty(proto, name, {
-        get() { return host.__tbGetWindowReflectingHandler(this, name); },
-        set(value) { host.__tbSetWindowReflectingHandler(this, name, value); },
-        enumerable: true, configurable: true,
-      });
-    }
-  }
-})();
-
-// https://html.spec.whatwg.org/multipage/window-object.html#dom-open
-(function() {
-  const remoteWindows = new __tbPrivateMap();
-  const remoteSessions = new __tbPrivateMap();
-  const closedTabs = new __tbPrivateSet();
-  const __tbReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
-  const __tbReflectOwnKeys = Reflect.ownKeys;
-  const __tbReflectDefineProperty = Reflect.defineProperty;
-  const __tbReflectDeleteProperty = Reflect.deleteProperty;
-
-  function remoteWindow(tab) {
-    const existing = remoteWindows.get(tab);
-    if (existing !== undefined) return existing;
-    const postMessage = function(message, targetOrigin, transfer) {
-      // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-window-postmessage
-      if (arguments.length === 0) {
-        throw new TypeError(`Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.`);
-      }
-      if (targetOrigin !== null && typeof targetOrigin === 'object') {
-        transfer = targetOrigin.transfer;
-        targetOrigin = targetOrigin.targetOrigin;
-      }
-      const checkedOrigin = __tbNormalizeTargetOrigin(targetOrigin);
-      host.__tbValidateTargetOrigin(checkedOrigin);
-      const encoded = __tbEncode(message, transfer, null);
-      host.__tbWindowPostMessage(tab, checkedOrigin, encoded.payload);
-    };
-    const close = () => {
-      host.__tbWindowClose(tab);
-      closedTabs.add(tab);
-    };
-    const handler = {
-      get(target, property) {
-        switch (property) {
-          case 'close': return close;
-          case 'closed': return closedTabs.has(tab);
-          case 'postMessage': return postMessage;
-          case 'opener': {
-            const opener = host.__tbWindowOpenerId(tab);
-            if (opener === null || opener === undefined) return null;
-            return opener === host.__tbOwnWindow() ? globalThis : remoteWindow(opener);
-          }
-          case 'window': case 'self': case 'frames': case 'top': case 'parent': return proxy;
-          case Symbol.toStringTag: return 'Window';
-        }
-        // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
-        const sameOrigin = host.__tbWindowGlobal(tab);
-        if (sameOrigin != null) {
-          if (property === 'document') return host.__tbWindowDocument(tab);
-          if (property === 'name') return host.__tbWindowName(tab);
-          return sameOrigin[property];
-        }
-        switch (property) {
-          case 'localStorage': return host.__tbStorageArea('local');
-          case 'sessionStorage': return remoteSession(tab);
-          default: return undefined;
-        }
-      },
-      set(target, property, value) {
-        const sameOrigin = host.__tbWindowGlobal(tab);
-        if (sameOrigin == null) return false;
-        if (property === 'name') {
-          host.__tbSetWindowName(tab, __tbStringCtor(value));
-          return true;
-        }
-        sameOrigin[property] = value;
-        return true;
-      },
-      has(target, property) {
-        switch (property) {
-          case 'close': case 'closed': case 'postMessage':
-          case 'window': case 'self': case 'frames': case 'top': case 'parent':
-            return true;
-        }
-        const sameOrigin = host.__tbWindowGlobal(tab);
-        if (sameOrigin != null) {
-          if (property === 'document' || property === 'name') return true;
-          return property in sameOrigin;
-        }
-        return property === 'localStorage' || property === 'sessionStorage';
-      },
-      getOwnPropertyDescriptor(target, property) {
-        const sameOrigin = host.__tbWindowGlobal(tab);
-        if (sameOrigin == null) return undefined;
-        return __tbReflectGetOwnPropertyDescriptor(sameOrigin, property);
-      },
-      ownKeys() {
-        const sameOrigin = host.__tbWindowGlobal(tab);
-        if (sameOrigin == null) return [];
-        return __tbReflectOwnKeys(sameOrigin);
-      },
-      defineProperty(target, property, descriptor) {
-        const sameOrigin = host.__tbWindowGlobal(tab);
-        if (sameOrigin == null) return false;
-        return __tbReflectDefineProperty(sameOrigin, property, descriptor);
-      },
-      deleteProperty(target, property) {
-        const sameOrigin = host.__tbWindowGlobal(tab);
-        if (sameOrigin == null) return false;
-        return __tbReflectDeleteProperty(sameOrigin, property);
-      },
-    };
-    const proxy = new Proxy({}, handler);
-    remoteWindows.set(tab, proxy);
-    __tbWindowData.set(proxy, { tab });
-    return proxy;
-  }
-
-  // https://w3c.github.io/webdriver-bidi/#get-the-navigable
-  host.__tbRemoteWindowTab = value => {
-    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return undefined;
-    const data = __tbWindowData.get(value);
-    return data === undefined ? undefined : data.tab;
-  };
-
-  // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
-  host.__tbDeliverRemoteMessage = function(origin, payload, sourceTab) {
-    if (String(payload).indexOf(__tbPayloadVersion) !== 0) return;
-    const source = sourceTab === undefined ? null : remoteWindow(sourceTab);
-    let data;
-    try {
-      data = __tbDecode(payload, [], false);
-    } catch {
-      host.__tbDispatchTrusted(new __tbMessageEventConstructor('messageerror', {
-        data: null, origin, source,
-      }));
-      return;
-    }
-    host.__tbDispatchTrusted(new __tbMessageEventConstructor('message', {
-      data, origin, source, ports: Object.freeze([]),
-    }));
-  };
-
-  function remoteSession(tab) {
-    const existing = remoteSessions.get(tab);
-    if (existing !== undefined) return existing;
-    const session = {
-      getItem(key) {
-        if (arguments.length < 1) {
-          throw new TypeError("Failed to execute 'getItem' on 'Storage': 1 argument required, but only 0 present.");
-        }
-        const value = host.__tbRemoteSessionGet(tab, host.__tbStorageEncode(String(key)));
-        return value === undefined ? null : host.__tbStorageDecode(value);
-      },
-    };
-    remoteSessions.set(tab, session);
-    return session;
-  }
-
-  globalThis.open = function(url, target, features) {
-    if (arguments.length < 1 || url === undefined || url === null) url = '';
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
-    const href = host.__tbUSVString(url);
-    if (href !== '' && host.__tbResolveUrl(href, undefined) == null) {
-      throw new globalThis.DOMException('Invalid URL', 'SyntaxError');
-    }
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
-    const name = target === undefined || target === null ? '' : String(target);
-    const featureString = features === undefined || features === null ? '' : String(features);
-    const answer = host.__tbOpen(href, name, featureString);
-    if (answer === null || answer === undefined) return null;
-    let proxy;
-    switch (answer.kind) {
-      case 'frame': proxy = __tbFrameProxy(answer.id); break;
-      case 'tab': proxy = remoteWindow(answer.id); break;
-      default: throw new TypeError(`unknown window open answer: ${answer.kind}`);
-    }
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
-    return answer.withholds ? null : proxy;
-  };
-
-  // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
-  // https://webidl.spec.whatwg.org/#es-operations
-  globalThis.close = function close() {
-    __tbCheckWindowReceiver(this, 'close');
-    host.__tbCloseWindow();
-  };
-
-  // https://html.spec.whatwg.org/multipage/window-object.html#dom-opener
-  Object.defineProperty(globalThis, 'opener', {
-    get() {
-      const frame = host.__tbWindowOpenerFrame();
-      if (frame !== null && frame !== undefined) return __tbFrameProxy(frame);
-      const tab = host.__tbWindowOpener();
-      return tab === null || tab === undefined ? null : remoteWindow(tab);
-    },
-    configurable: true,
-  });
-})();
-
-// https://html.spec.whatwg.org/multipage/webstorage.html#the-storage-interface
-// https://webidl.spec.whatwg.org/#legacy-platform-object
-(function() {
-  const kindSlot = host.slots('storageKind');
-  const holders = new __tbPrivateMap();
-
-  function kindOf(storage) {
-    const kind = storage == null ? undefined : kindSlot.get(storage);
-    if (kind !== 'local' && kind !== 'session') {
-      throw new TypeError('Illegal invocation');
-    }
-    return kind;
-  }
-
-  const quotaError = key => new globalThis.QuotaExceededError(
-    "Failed to execute 'setItem' on 'Storage': Setting the value of '" + key +
-    "' exceeded the quota.");
-
-  // https://webidl.spec.whatwg.org/#idl-DOMString
-  const encode = value => JSON.stringify(value);
-  const decode = value => (value === null || value === undefined ? null : JSON.parse(value));
-
-  // https://storage.spec.whatwg.org/#quotaexceedederror
-  globalThis.QuotaExceededError = class QuotaExceededError extends globalThis.DOMException {
-    constructor(message = '') {
-      super(message, 'QuotaExceededError');
-    }
-    get requested() { return null; }
-    get quota() { return null; }
-  };
-  Object.defineProperty(globalThis.QuotaExceededError.prototype, Symbol.toStringTag, {
-    value: 'QuotaExceededError', writable: false, enumerable: false, configurable: true,
-  });
-
-  class Storage {
-    constructor(kind) {
-      kindSlot.set(this, kind);
-    }
-    get length() {
-      return host.__tbStorageKeys(kindOf(this)).length;
-    }
-    key(index) {
-      if (arguments.length < 1) {
-        throw new TypeError("Failed to execute 'key' on 'Storage': 1 argument required, but only 0 present.");
-      }
-      const keys = host.__tbStorageKeys(kindOf(this));
-      const n = Number(index) >>> 0;
-      return n < keys.length ? decode(keys[n]) : null;
-    }
-    getItem(key) {
-      if (arguments.length < 1) {
-        throw new TypeError("Failed to execute 'getItem' on 'Storage': 1 argument required, but only 0 present.");
-      }
-      const item = host.__tbStorageGet(kindOf(this), encode(String(key)));
-      return item === undefined ? null : decode(item);
-    }
-    setItem(key, value) {
-      if (arguments.length < 2) {
-        throw new TypeError("Failed to execute 'setItem' on 'Storage': 2 arguments required.");
-      }
-      key = String(key);
-      if (!host.__tbStorageSet(kindOf(this), encode(key), encode(String(value)))) {
-        throw quotaError(key);
-      }
-    }
-    removeItem(key) {
-      if (arguments.length < 1) {
-        throw new TypeError("Failed to execute 'removeItem' on 'Storage': 1 argument required, but only 0 present.");
-      }
-      host.__tbStorageRemove(kindOf(this), encode(String(key)));
-    }
-    clear() {
-      host.__tbStorageClear(kindOf(this));
-    }
-  }
-  globalThis.Storage = Storage;
-  Object.defineProperty(Storage.prototype, Symbol.toStringTag, {
-    value: 'Storage', writable: false, enumerable: false, configurable: true,
-  });
-
-  function area(kind) {
-    const existing = holders.get(kind);
-    if (existing !== undefined) return existing;
-    const origin = host.__tbStorageOrigin();
-    if (origin === null || origin === undefined) {
-      throw new globalThis.DOMException(
-        "Failed to read the '" + (kind === 'session' ? 'sessionStorage' : 'localStorage') +
-        "' property from 'Window': Storage is unavailable for opaque origins.", 'SecurityError');
-    }
-    const target = new Storage(kind);
-    const handler = {
-      get(t, property, receiver) {
-        if (typeof property === 'symbol' || property in t) {
-          return Reflect.get(t, property, receiver);
-        }
-        const item = host.__tbStorageGet(kind, encode(property));
-        return item === null || item === undefined ? undefined : decode(item);
-      },
-      set(t, property, value) {
-        if (typeof property === 'symbol') return Reflect.set(t, property, value);
-        if (!host.__tbStorageSet(kind, encode(property), encode(String(value)))) {
-          throw quotaError(property);
-        }
-        return true;
-      },
-      has(t, property) {
-        if (typeof property === 'symbol' || property in t) return true;
-        const item = host.__tbStorageGet(kind, encode(property));
-        return item !== null && item !== undefined;
-      },
-      deleteProperty(t, property) {
-        if (typeof property === 'symbol') return Reflect.deleteProperty(t, property);
-        host.__tbStorageRemove(kind, encode(property));
-        return true;
-      },
-      defineProperty(t, property, descriptor) {
-        if (typeof property === 'symbol') return Reflect.defineProperty(t, property, descriptor);
-        const value = 'value' in descriptor ? String(descriptor.value) : 'undefined';
-        if (!host.__tbStorageSet(kind, encode(property), encode(value))) throw quotaError(property);
-        return true;
-      },
-      getOwnPropertyDescriptor(t, property) {
-        if (typeof property === 'symbol') return Reflect.getOwnPropertyDescriptor(t, property);
-        if (property in t) return undefined;
-        const item = host.__tbStorageGet(kind, encode(property));
-        if (item === null || item === undefined) return undefined;
-        return { value: decode(item), writable: true, enumerable: true, configurable: true };
-      },
-      ownKeys(t) {
-        const names = host.__tbStorageKeys(kind).map(decode).filter(key => !(key in t));
-        return Reflect.ownKeys(t).concat(names);
-      },
-    };
-    const proxy = new Proxy(target, handler);
-    kindSlot.set(proxy, kind);
-    holders.set(kind, proxy);
-    return proxy;
-  }
-
-  // https://html.spec.whatwg.org/multipage/webstorage.html#the-storageevent-interface
-  const eventData = host.slots('tinybrowser.storageevent.data');
-  const freshStorageEvent = () => ({ key: null, oldValue: null, newValue: null, url: '', storageArea: null });
-  function dataOf(event) {
-    return __tbEventEntry(event, eventData, freshStorageEvent);
-  }
-  function nullableString(value) {
-    return value === undefined || value === null ? null : String(value);
-  }
-  const StorageEvent = globalThis.StorageEvent = class StorageEvent extends Event {
-    constructor(type, init = undefined) {
-      if (arguments.length < 1) {
-        throw new TypeError("Failed to construct 'StorageEvent': 1 argument required, but only 0 present.");
-      }
-      const eventInit = init === undefined ? {} : Object(init);
-      const event = __tbConstruct(__tbEventConstructor, [String(type), eventInit], new.target);
-      eventData.set(event, {
-          key: nullableString(eventInit.key),
-          oldValue: nullableString(eventInit.oldValue),
-          newValue: nullableString(eventInit.newValue),
-          url: eventInit.url === undefined ? '' : String(eventInit.url),
-          storageArea: eventInit.storageArea === undefined ? null : eventInit.storageArea,
-      });
-      return event;
-    }
-    get key() { return dataOf(this).key; }
-    get oldValue() { return dataOf(this).oldValue; }
-    get newValue() { return dataOf(this).newValue; }
-    get url() { return dataOf(this).url; }
-    get storageArea() { return dataOf(this).storageArea; }
-    initStorageEvent(type, bubbles = false, cancelable = false, key = null, oldValue = null, newValue = null, url = '', storageArea = null) {
-      if (arguments.length < 1) {
-        throw new TypeError("Failed to execute 'initStorageEvent' on 'StorageEvent': 1 argument required, but only 0 present.");
-      }
-      Event.prototype.initEvent.call(this, String(type), Boolean(bubbles), Boolean(cancelable));
-      const data = dataOf(this);
-      data.key = key === null ? null : String(key);
-      data.oldValue = oldValue === null ? null : String(oldValue);
-      data.newValue = newValue === null ? null : String(newValue);
-      data.url = String(url);
-      data.storageArea = storageArea;
-    }
-  };
-  Object.defineProperty(globalThis.StorageEvent.prototype, Symbol.toStringTag, {
-    value: 'StorageEvent', writable: false, enumerable: false, configurable: true,
-  });
-
-  // https://html.spec.whatwg.org/multipage/webstorage.html#concept-storage-broadcast
-  host.__tbFireStorageEvent = function(kind, key, oldValue, newValue, url) {
-    host.__tbDispatchTrusted(new StorageEvent('storage', {
-      key: decode(key), oldValue: decode(oldValue), newValue: decode(newValue),
-      url: url, storageArea: area(kind),
-    }));
-  };
-
-  Object.defineProperty(globalThis, 'localStorage', {
-    get() { return area('local'); }, configurable: true,
-  });
-  Object.defineProperty(globalThis, 'sessionStorage', {
-    get() { return area('session'); }, configurable: true,
-  });
-  host.__tbStorageArea = area;
-  host.__tbStorageEncode = encode;
-  host.__tbStorageDecode = decode;
-})();
-
 // https://html.spec.whatwg.org/multipage/structured-data.html#serializable-objects
 (function() {
   const names = [
@@ -2053,10 +1039,9 @@ Object.defineProperty(globalThis, 'name', {
     'TokenList', 'Implementation', 'DOMParser', 'XMLSerializer', 'MutationObserver',
     'MutationRecord', 'AbstractRange', 'Range', 'MessageEvent', 'MessagePort', 'MessageChannel', 'Headers',
     'Request', 'Response', 'Blob', 'File', 'FileList', 'FileReader', 'ProgressEvent',
-    'XMLHttpRequest', 'XMLHttpRequestUpload',
-    'ReadableStream', 'TextDecoder', 'TextEncoder', 'URL', 'URLSearchParams',
+    'TextDecoder', 'TextEncoder', 'URL', 'URLSearchParams',
     'AbortController', 'AbortSignal', 'CustomEvent', 'Document',
-    'Storage', 'StorageEvent', 'QuotaExceededError', 'Navigator', 'WorkerNavigator',
+    'Navigator', 'WorkerNavigator',
   ];
   for (const name of names) {
     const ctor = globalThis[name];

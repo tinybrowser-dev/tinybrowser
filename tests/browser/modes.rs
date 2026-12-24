@@ -403,17 +403,21 @@ fn renderer_processes_run_with_seccomp_by_default() {
         "data:text/html,<p>sandbox</p>",
         std::time::Duration::from_secs(10),
     );
-    let children = crate::fixture::poll_until("renderer children", || {
-        let pids = crate::fixture::renderer_children(daemon_pid);
-        (!pids.is_empty()).then_some(pids)
+    let modes = || -> Vec<Option<u32>> {
+        crate::fixture::renderer_children(daemon_pid)
+            .into_iter()
+            .map(proc_seccomp_mode)
+            .collect()
+    };
+    let after_load = modes();
+    assert!(
+        after_load.contains(&Some(2)),
+        "the renderer that loaded the page must run in seccomp filter mode: {after_load:?}"
+    );
+    crate::fixture::poll_until("every renderer in seccomp filter mode", || {
+        let modes = modes();
+        (!modes.is_empty() && modes.iter().all(|mode| *mode == Some(2))).then_some(())
     });
-    for pid in children {
-        assert_eq!(
-            proc_seccomp_mode(pid),
-            Some(2),
-            "default renderer pid {pid} must run in seccomp filter mode"
-        );
-    }
 }
 
 #[cfg(target_os = "linux")]

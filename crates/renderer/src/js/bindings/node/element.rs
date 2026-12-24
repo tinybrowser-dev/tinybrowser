@@ -2,18 +2,19 @@ use super::super::{
     AttrArgument, CollectionKind, JsNamedNodeMap, JsTokenList, LegacyNullString, NodeContext,
     NodeOrString, OptString, ReflectedReference, WebIdlString, active_world,
     after_attribute_change, attached_attr_id, attr_owner, attr_state, attr_wrapper,
-    attribute_local_name, attribute_value, blur_node, deref_weak, document_name_case, dom_string,
-    element_click, fixup_focus_after_removal, focus_node, get_element_reference,
-    get_element_reference_list, host, host_node_id, is_focusable, js_string_to_utf8,
-    live_collection, make_weak, node_is_shadow_root, rect_object, remove_attribute_sync,
-    schedule_mutation_delivery, set_attribute_node, set_attribute_sync, set_element_reference,
-    set_element_reference_list, string_value, throw_dom, throw_dom_error, touch_attr,
-    valid_attribute_local_name, validate_and_extract, with_node_data, world, world_for_node,
-    wrap_node,
+    attribute_local_name, attribute_value, blur_node, deref_weak, destroy_child_navigables,
+    document_name_case, dom_string, element_click, fixup_focus_after_removal, focus_node,
+    get_element_reference, get_element_reference_list, host, host_node_id, is_focusable,
+    js_string_to_utf8, live_collection, make_weak, node_is_shadow_root, rect_object,
+    remove_attribute_sync, schedule_mutation_delivery, set_attribute_node, set_attribute_sync,
+    set_element_reference, set_element_reference_list, string_value, throw_dom, throw_dom_error,
+    touch_attr, valid_attribute_local_name, validate_and_extract, with_node_data, world,
+    world_for_node, wrap_node,
 };
 use super::forms::fixup_controls_on_insert;
 use super::offset::cssom_round;
 use crate::dom::adoption::materialize_children;
+use crate::dom::custom_element_registry::Registries;
 use std::collections::HashSet;
 
 use blitz_dom::NodeData;
@@ -37,11 +38,12 @@ use crate::Parsed;
 use crate::documents::JournalEntry;
 use crate::js::world::{NodeReference, SameObject, World};
 
+use super::super::custom_elements;
 use super::JsNode;
-use super::core::{adopt_node, insert_tree_node, insertion_tree_nodes, upgrade_parsed_trees};
+use super::core::{adopt_node, insert_tree_node, insertion_tree_nodes};
 use super::document::{
-    DeclarativeShadowRoots, fragment_base_url, fragment_scripting_enabled, html_fragment_context,
-    parse_html_fragment_snapshots, place_adjacent_rest, register_inserted_iframes,
+    DeclarativeShadowRoots, html_fragment_context, parse_html_fragment_snapshots,
+    place_adjacent_rest, register_inserted_iframes,
 };
 
 include!(concat!(env!("OUT_DIR"), "/Element.rs"));
@@ -93,6 +95,40 @@ fn collect_scripts(ctx: &Ctx<'_>, id: NodeId, out: &mut Vec<NodeId>) -> Result<(
     Ok(())
 }
 
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-insertadjacenthtml — only insertAdjacentHTML parses inside a body when the context is an html element.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HtmlContext {
+    Keep,
+    Body,
+}
+
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-outerhtml
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-insertadjacenthtml — the body made for a ShadowRoot parent takes the registry of that root, as WPT custom-elements/registries/Element-innerHTML.html expects.
+fn legacy_fragment_context(
+    ctx: &Ctx<'_>,
+    context: NodeId,
+    html_context: HtmlContext,
+) -> Result<(NodeId, String)> {
+    let (name, shadow_root) = with_node_data(ctx, context, |data| match data {
+        Some(NodeData::Element(element))
+            if html_context == HtmlContext::Keep
+                || element.name.ns != html_namespace()
+                || element.name.local.as_str() != "html" =>
+        {
+            (Some(html_fragment_context(&element.name)), false)
+        }
+        data => (None, matches!(data, Some(NodeData::ShadowRoot { .. }))),
+    })?;
+    match name {
+        Some(name) => Ok((context, name)),
+        None if shadow_root => Ok((context, "body".to_owned())),
+        None => Ok((
+            super::document::document_node(ctx, context)?,
+            "body".to_owned(),
+        )),
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#fragment-parsing-algorithm-steps
 pub(super) fn replace_with_markup(
     ctx: &Ctx<'_>,
@@ -108,17 +144,8 @@ pub(super) fn replace_with_markup(
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-shadowroot-innerhtml
     let context = super::document::inner_html_fragment_context(ctx, element)?;
 
-    let snapshots = {
-        let (base_url, font_ctx) = fragment_base_url(ctx, element);
-        parse_html_fragment_snapshots(
-            markup,
-            &context,
-            &base_url,
-            font_ctx,
-            fragment_scripting_enabled(ctx, element),
-            declarative_shadow_roots,
-        )
-    };
+    let snapshots =
+        parse_html_fragment_snapshots(ctx, element, &context, markup, declarative_shadow_roots)?;
 
     let container = element;
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-innerhtml
@@ -133,24 +160,29 @@ pub(super) fn replace_with_markup(
     let Some(mut parsed) = world.document_mut(container) else {
         return Err(Exception::throw_type(ctx, "no document"));
     };
-    let replacement = materialize_children(&mut parsed.document, container.document, &snapshots)
-        .map_err(|err| throw_dom_error(ctx, err))?;
+    let replacement = materialize_children(
+        &mut parsed.document,
+        container.document,
+        &snapshots,
+        Registries::Copy,
+    )
+    .map_err(|err| throw_dom_error(ctx, err))?;
     let added = fragment_children(&parsed.document, replacement);
     let iframes = replace_all_journaled(&mut parsed, container, added.clone());
     drop(parsed);
-    world.destroy_child_navigables(&iframes);
     drop(world);
+    destroy_child_navigables(ctx, &iframes)?;
     fixup_controls_on_insert(ctx, container.document, &added)?;
     register_inserted_iframes(ctx, &added)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
     for root in &added {
-        super::super::install_parsed_handlers(ctx, *root)?;
+        super::super::install_parsed_handlers(ctx, *root, super::super::HandlerUpdate::IfAbsent)?;
     }
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-sethtmlunsafe
     if run_scripts {
         run_inserted_scripts(ctx, &added)?;
     }
-    upgrade_parsed_trees(ctx, &added)?;
+    custom_elements::upgrade(ctx, &added)?;
     schedule_mutation_delivery(ctx)
 }
 
@@ -182,13 +214,15 @@ pub(crate) fn set_html_unsafe_host<'js>(
             "setHTMLUnsafe requires an element or shadow root",
         ));
     }
-    replace_with_markup(
-        &ctx,
-        target,
-        &html,
-        DeclarativeShadowRoots::Allow,
-        run_scripts,
-    )
+    crate::js::reactions::scoped(&ctx, || {
+        replace_with_markup(
+            &ctx,
+            target,
+            &html,
+            DeclarativeShadowRoots::Allow,
+            run_scripts,
+        )
+    })
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-gethtml
@@ -263,6 +297,7 @@ impl InsertPosition {
 struct InsertionPoint {
     container: NodeId,
     reference: Option<NodeId>,
+    context_node: NodeId,
     context: String,
     replaced: Option<NodeId>,
 }
@@ -321,6 +356,7 @@ fn insertion_point(
             Ok(Some(InsertionPoint {
                 container,
                 reference,
+                context_node: target,
                 context,
                 replaced: None,
             }))
@@ -360,6 +396,7 @@ fn insertion_point(
             Ok(Some(InsertionPoint {
                 container: parent,
                 reference,
+                context_node: parent,
                 context,
                 replaced,
             }))
@@ -457,35 +494,34 @@ pub(crate) fn insert_html_unsafe_host<'js>(
     let Some(point) = insertion_point(&ctx, target, position)? else {
         return Ok(());
     };
-    insert_html_unsafe(&ctx, target, &html, point, run_scripts)
+    crate::js::reactions::scoped(&ctx, || insert_html_unsafe(&ctx, &html, point, run_scripts))
 }
 
 fn insert_html_unsafe(
     ctx: &Ctx<'_>,
-    target: NodeId,
     markup: &str,
     point: InsertionPoint,
     run_scripts: bool,
 ) -> Result<()> {
-    let snapshots = {
-        let (base_url, font_ctx) = fragment_base_url(ctx, target);
-        parse_html_fragment_snapshots(
-            markup,
-            &point.context,
-            &base_url,
-            font_ctx,
-            fragment_scripting_enabled(ctx, target),
-            DeclarativeShadowRoots::Allow,
-        )
-    };
+    let snapshots = parse_html_fragment_snapshots(
+        ctx,
+        point.context_node,
+        &point.context,
+        markup,
+        DeclarativeShadowRoots::Allow,
+    )?;
     let owner = world_for_node(ctx, point.container)?;
     let world = owner.borrow();
     let Some(mut parsed) = world.document_mut(point.container) else {
         return Err(Exception::throw_type(ctx, "no document"));
     };
-    let replacement =
-        materialize_children(&mut parsed.document, point.container.document, &snapshots)
-            .map_err(|err| throw_dom_error(ctx, err))?;
+    let replacement = materialize_children(
+        &mut parsed.document,
+        point.container.document,
+        &snapshots,
+        Registries::Copy,
+    )
+    .map_err(|err| throw_dom_error(ctx, err))?;
     let added = fragment_children(&parsed.document, replacement);
     // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
     let mut iframes = Vec::new();
@@ -503,19 +539,19 @@ fn insert_html_unsafe(
         place_journaled(&mut parsed, point.container, *child, reference);
     }
     drop(parsed);
-    world.destroy_child_navigables(&iframes);
     drop(world);
+    destroy_child_navigables(ctx, &iframes)?;
     fixup_controls_on_insert(ctx, point.container.document, &added)?;
     register_inserted_iframes(ctx, &added)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
     for root in &added {
-        super::super::install_parsed_handlers(ctx, *root)?;
+        super::super::install_parsed_handlers(ctx, *root, super::super::HandlerUpdate::IfAbsent)?;
     }
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-appendhtmlunsafe
     if run_scripts {
         run_inserted_scripts(ctx, &added)?;
     }
-    upgrade_parsed_trees(ctx, &added)?;
+    custom_elements::upgrade(ctx, &added)?;
     schedule_mutation_delivery(ctx)
 }
 
@@ -763,6 +799,11 @@ impl<'js> element_generated::Element<'js> for JsNode {
         arg_0: element_generated::ShadowRootInit,
     ) -> Result<Value<'js>> {
         self.attach_shadow(ctx, arg_0)
+    }
+
+    // https://dom.spec.whatwg.org/#dom-element-customelementregistry
+    fn get_custom_element_registry(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        custom_elements::registry_value(ctx, self.handle.get().0)
     }
 
     // https://dom.spec.whatwg.org/#dom-element-shadowroot
@@ -2664,46 +2705,44 @@ impl JsNode {
         }
         // https://dom.spec.whatwg.org/#concept-node-adopt
         let element = self.handle.get().0;
-        let context = with_node_data(&ctx, element, |data| match data {
-            Some(NodeData::Element(element)) => Some(html_fragment_context(&element.name)),
-            _ => None,
-        })?
-        .ok_or_else(|| Exception::throw_type(&ctx, "insertAdjacentHTML requires an element"))?;
-        let snapshots = {
-            let (base_url, font_ctx) = fragment_base_url(&ctx, element);
-            parse_html_fragment_snapshots(
-                &text.0,
-                &context,
-                &base_url,
-                font_ctx,
-                fragment_scripting_enabled(&ctx, element),
-                DeclarativeShadowRoots::Ignore,
-            )
+        let parent = tree_parent(&ctx, element)?;
+        let context_node = if matches!(position.as_str(), "beforebegin" | "afterend") {
+            parent.ok_or_else(|| {
+                throw_dom(&ctx, "NoModificationAllowedError", "element has no parent")
+            })?
+        } else {
+            element
         };
+        if with_node_data(&ctx, context_node, |data| {
+            matches!(data, Some(NodeData::Document(_)))
+        })? {
+            return Err(throw_dom(
+                &ctx,
+                "NoModificationAllowedError",
+                "the parent of the element is a Document",
+            ));
+        }
+        let (context_node, context) =
+            legacy_fragment_context(&ctx, context_node, HtmlContext::Body)?;
+        let snapshots = parse_html_fragment_snapshots(
+            &ctx,
+            context_node,
+            &context,
+            &text.0,
+            DeclarativeShadowRoots::Ignore,
+        )?;
         let world = world(&ctx)?;
         let world = world.borrow();
         let Some(mut parsed) = world.document_mut(element) else {
             return Err(Exception::throw_type(&ctx, "no document"));
         };
-        let needs_parent = matches!(position.as_str(), "beforebegin" | "afterend");
-        let parent = parsed
-            .document
-            .base
-            .get_node(element.node)
-            .and_then(|node| node.parent)
-            .map(|node| NodeId {
-                document: element.document,
-                node,
-            });
-        if needs_parent && parent.is_none() {
-            return Err(throw_dom(
-                &ctx,
-                "NoModificationAllowedError",
-                "element has no parent",
-            ));
-        }
-        let fragment = materialize_children(&mut parsed.document, element.document, &snapshots)
-            .map_err(|err| throw_dom_error(&ctx, err))?;
+        let fragment = materialize_children(
+            &mut parsed.document,
+            element.document,
+            &snapshots,
+            Registries::Copy,
+        )
+        .map_err(|err| throw_dom_error(&ctx, err))?;
         let moved = fragment_children(&parsed.document, fragment);
         match position.as_str() {
             "beforebegin" => {
@@ -2722,9 +2761,13 @@ impl JsNode {
         register_inserted_iframes(&ctx, &moved)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
         for root in &moved {
-            super::super::install_parsed_handlers(&ctx, *root)?;
+            super::super::install_parsed_handlers(
+                &ctx,
+                *root,
+                super::super::HandlerUpdate::IfAbsent,
+            )?;
         }
-        upgrade_parsed_trees(&ctx, &moved)?;
+        custom_elements::upgrade(&ctx, &moved)?;
         schedule_mutation_delivery(&ctx)
     }
 
@@ -2733,7 +2776,7 @@ impl JsNode {
         // https://dom.spec.whatwg.org/#concept-node-adopt
         let element = self.handle.get().0;
         let world_rc = world(ctx)?;
-        let (parent, context) = {
+        let parent = {
             let world = world_rc.borrow();
             let Some(parsed) = world.document(element) else {
                 return Err(Exception::throw_type(ctx, "no document"));
@@ -2756,34 +2799,28 @@ impl JsNode {
                     "the parent of the element is a Document",
                 ));
             }
-            // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-outerhtml
-            let context = base
-                .get_node(parent.node)
-                .and_then(|node| node.data.downcast_element())
-                .map_or_else(
-                    || "body".to_owned(),
-                    |element| html_fragment_context(&element.name),
-                );
-            (parent, context)
+            parent
         };
-        let snapshots = {
-            let (base_url, font_ctx) = fragment_base_url(ctx, element);
-            parse_html_fragment_snapshots(
-                &value.0,
-                &context,
-                &base_url,
-                font_ctx,
-                fragment_scripting_enabled(ctx, element),
-                DeclarativeShadowRoots::Ignore,
-            )
-        };
+        let (context_node, context) = legacy_fragment_context(ctx, parent, HtmlContext::Keep)?;
+        let snapshots = parse_html_fragment_snapshots(
+            ctx,
+            context_node,
+            &context,
+            &value.0,
+            DeclarativeShadowRoots::Ignore,
+        )?;
 
         let world = world_rc.borrow();
         let Some(mut parsed) = world.document_mut(element) else {
             return Err(Exception::throw_type(ctx, "no document"));
         };
-        let replacement = materialize_children(&mut parsed.document, element.document, &snapshots)
-            .map_err(|err| throw_dom_error(ctx, err))?;
+        let replacement = materialize_children(
+            &mut parsed.document,
+            element.document,
+            &snapshots,
+            Registries::Copy,
+        )
+        .map_err(|err| throw_dom_error(ctx, err))?;
         drop(parsed);
         drop(world);
         let replacement = super::core::replace_target(ctx, parent, replacement)?;
@@ -2799,9 +2836,13 @@ impl JsNode {
         register_inserted_iframes(ctx, &added)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
         for root in &added {
-            super::super::install_parsed_handlers(ctx, *root)?;
+            super::super::install_parsed_handlers(
+                ctx,
+                *root,
+                super::super::HandlerUpdate::IfAbsent,
+            )?;
         }
-        upgrade_parsed_trees(ctx, &added)?;
+        custom_elements::upgrade(ctx, &added)?;
         schedule_mutation_delivery(ctx)
     }
 
@@ -3437,9 +3478,7 @@ impl JsNode {
         }
         drop(parsed);
         drop(world);
-        world_for_node(ctx, self.handle.get().0)?
-            .borrow()
-            .destroy_child_navigables(&iframes);
+        destroy_child_navigables(ctx, &iframes)?;
         fixup_focus_after_removal(ctx, self.handle.get().0)?;
         schedule_mutation_delivery(ctx)
     }
@@ -3472,8 +3511,8 @@ impl JsNode {
         let added = crate::dom::text::rendered_text_fragment(&mut parsed, &value, false);
         let iframes = replace_all_journaled(&mut parsed, self.handle.get().0, added);
         drop(parsed);
-        world.destroy_child_navigables(&iframes);
         drop(world);
+        destroy_child_navigables(ctx, &iframes)?;
         schedule_mutation_delivery(ctx)
     }
 }
@@ -3510,24 +3549,10 @@ pub(crate) fn element_client_rects(world: &World, id: NodeId) -> Vec<(f64, f64, 
     if !node.has_boxes() {
         return Vec::new();
     }
-    let mut rects: Vec<(f64, f64, f64, f64)> = base
-        .node_client_rects(id.node)
+    base.node_client_rects(id.node)
         .into_iter()
         .map(|rect| (rect.x, rect.y, rect.width, rect.height))
-        .collect();
-    // https://drafts.csswg.org/css-inline-3/#invisible-line-boxes
-    if rects.is_empty() {
-        let position = node.absolute_position(0.0, 0.0);
-        let size = node.final_layout().size;
-        let scroll = base.viewport_scroll();
-        rects.push((
-            f64::from(position.x) - scroll.x,
-            f64::from(position.y) - scroll.y,
-            f64::from(size.width),
-            f64::from(size.height),
-        ));
-    }
-    rects
+        .collect()
 }
 
 pub(crate) fn bounding_rect(rects: &[(f64, f64, f64, f64)]) -> Option<(f64, f64, f64, f64)> {

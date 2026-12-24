@@ -10,7 +10,7 @@ pub use net::fetch::{
     BodyDelivery, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome, DialRequest,
     ExecutionTarget, FrameId, MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache,
     RequestInitiator, RequestPolicy, ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin,
-    StreamId, WorkerId, cross_origin_credentials,
+    StreamId, UploadId, UploadPart, WorkerId, cross_origin_credentials,
 };
 pub use webstorage::{
     BlobRecord, STORAGE_QUOTA_BYTES, StorageChange, StorageError, StorageKey, StorageKind,
@@ -124,14 +124,6 @@ impl EntryId {
     pub const fn get(self) -> u64 {
         self.0
     }
-}
-
-// https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
-// https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FrameKind {
-    Child,
-    Auxiliary,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1608,7 +1600,58 @@ pub enum DomReply {
     },
 }
 
+// https://tc39.es/ecma262/#sec-agents — UA-chosen ceiling for the JS heap all windows of one renderer share; V8 also uses half of the memory of the machine, from 256 MB up to 4 GB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsHeapLimit(u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidJsHeapLimit;
+
+impl std::fmt::Display for InvalidJsHeapLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "expected {}..={} MiB",
+            JsHeapLimit::MIN_MEBIBYTES,
+            JsHeapLimit::MAX_MEBIBYTES
+        )
+    }
+}
+
+impl std::error::Error for InvalidJsHeapLimit {}
+
+impl JsHeapLimit {
+    pub const MIN_MEBIBYTES: u32 = 32;
+    pub const MAX_MEBIBYTES: u32 = 4095;
+
+    pub const fn from_mebibytes(mebibytes: u32) -> Result<Self, InvalidJsHeapLimit> {
+        if mebibytes < Self::MIN_MEBIBYTES || mebibytes > Self::MAX_MEBIBYTES {
+            return Err(InvalidJsHeapLimit);
+        }
+        Ok(Self(mebibytes))
+    }
+
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        self.0 as usize * 1024 * 1024
+    }
+}
+
+impl Default for JsHeapLimit {
+    fn default() -> Self {
+        Self(1024)
+    }
+}
+
 pub type DialCompletion = Box<dyn FnOnce(Result<DialOutcome, DialFailure>) + Send + 'static>;
+
+// https://fetch.spec.whatwg.org/#concept-body-stream — `None` is the end of the body.
+pub type BodyRead = Result<Option<Vec<u8>>, DialFailure>;
+
+pub type BodyReadCompletion = Box<dyn FnOnce(BodyRead) + Send + 'static>;
+
+// https://fetch.spec.whatwg.org/#concept-request-transmit-body — false once the network reads no more of the body.
+pub type UploadCompletion = Box<dyn FnOnce(bool) + Send + 'static>;
 
 pub type DialCancellation = Box<dyn FnOnce() + Send + 'static>;
 
@@ -1628,9 +1671,13 @@ pub trait NetworkHost: Send + Sync + 'static {
         timeout: std::time::Duration,
     ) -> Result<DialOutcome, DialFailure>;
 
-    fn dial_read(&self, stream: StreamId) -> Result<Option<Vec<u8>>, DialFailure>;
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch — a chunk may take arbitrarily long to arrive, so the wait never blocks the event loop.
+    fn read_body(&self, stream: StreamId, completion: BodyReadCompletion);
 
     fn cancel_stream(&self, stream: StreamId);
+
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+    fn send_upload(&self, upload: UploadId, part: UploadPart, completion: UploadCompletion);
 
     // https://xhr.spec.whatwg.org/#the-send(
     fn dial_sync(&self, request: DialRequest) -> Result<DialOutcome, DialFailure>;
@@ -1678,11 +1725,15 @@ impl NetworkHost for NoNetwork {
         Err(DialFailure::Connect)
     }
 
-    fn dial_read(&self, _stream: StreamId) -> Result<Option<Vec<u8>>, DialFailure> {
-        Err(DialFailure::Connect)
+    fn read_body(&self, _stream: StreamId, completion: BodyReadCompletion) {
+        completion(Err(DialFailure::Connect));
     }
 
     fn cancel_stream(&self, _stream: StreamId) {}
+
+    fn send_upload(&self, _upload: UploadId, _part: UploadPart, completion: UploadCompletion) {
+        completion(false);
+    }
 
     // https://xhr.spec.whatwg.org/#the-send(
     fn dial_sync(&self, _request: DialRequest) -> Result<DialOutcome, DialFailure> {
@@ -2012,17 +2063,8 @@ pub trait BrowsingContextHost: Send + Sync + 'static {
 
     fn for_assignment(&self, assignment: u64) -> Option<std::sync::Arc<dyn BrowserServices>>;
 
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-    fn opens_window_as_tab(&self) -> bool;
-
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
-    fn frame_created(
-        &self,
-        frame: FrameId,
-        parent: FrameId,
-        kind: crate::FrameKind,
-        sandbox: SandboxFlags,
-    );
+    fn frame_created(&self, frame: FrameId, parent: FrameId, sandbox: SandboxFlags);
 
     fn frame_destroyed(&self, frame: FrameId);
 
@@ -2079,20 +2121,8 @@ impl BrowsingContextHost for NoBrowsingContextHost {
         None
     }
 
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-    fn opens_window_as_tab(&self) -> bool {
-        true
-    }
-
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
-    fn frame_created(
-        &self,
-        _frame: FrameId,
-        _parent: FrameId,
-        _kind: crate::FrameKind,
-        _sandbox: SandboxFlags,
-    ) {
-    }
+    fn frame_created(&self, _frame: FrameId, _parent: FrameId, _sandbox: SandboxFlags) {}
 
     fn frame_destroyed(&self, _frame: FrameId) {}
 

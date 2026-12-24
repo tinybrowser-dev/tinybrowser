@@ -1,3 +1,8 @@
+import { __tbIDLBoolean, __tbIDLDictionary, __tbIDLSequence, __tbIDLString } from '../bindings.js';
+import {
+  Array, Boolean, Date, Number, Object, Proxy, Reflect, Set, String, Symbol, TypeError, WeakMap,
+} from '../primordials.js';
+
 // https://html.spec.whatwg.org/multipage/dom.html#domstringmap
 const __tbDOMStringMapPrototype = Object.create(Object.prototype);
 const __tbDOMStringMap = function () {

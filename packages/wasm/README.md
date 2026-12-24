@@ -184,8 +184,9 @@ a custom string sets only the header.
 
 The engine options are `profile` (default `"default"`), `identity`, `userAgent`,
 `proxy`, `resolve`, `tlsCa`, `logLevel` (default `"info"`),
-`rendererRequestTimeoutMs`, `serviceWorkerIdleTimeoutMs`, and `allowUserScripts`
-(default `false`). Validation and defaults match `tinybrowser daemon serve`. The
+`rendererRequestTimeoutMs`, `serviceWorkerIdleTimeoutMs`, `jsHeapLimitMib`, and
+`allowUserScripts` (default `false`). `jsHeapLimitMib` (32 to 4095, default 1024)
+caps the JS heap that all windows of one renderer share; it reserves nothing. Validation and defaults match `tinybrowser daemon serve`. The
 wasm surface has no native socket, so `proxy`, `resolve`, and `tlsCa` are
 accepted by the type and rejected with an error naming the option and the
 `wasm` surface.

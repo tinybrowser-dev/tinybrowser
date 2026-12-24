@@ -10,14 +10,15 @@ use net::{Agent, DialFailure, DialKind, DialOutcome, DialRequest, Request, Respo
 use url::Url;
 
 use crate::body::{BodyEvent, BodyMode, BodyReader};
-use crate::cache::{CacheDecision, HttpCache, Validators};
-use crate::{DialHead, Initiator, dial_failure, outbound_request, sent_headers, watch_redirects};
+use crate::{DialHead, Initiator, dial_failure, outbound_request, watch_redirects};
 
 // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
 #[derive(Default)]
 pub struct DialOptions {
     pub overrides: net::RequestOverrides,
     pub credentials: Option<net::BasicCredentials>,
+    // https://fetch.spec.whatwg.org/#concept-body-source — the stream behind the request's upload.
+    pub upload: Option<net::RequestStream>,
     // https://developer.chrome.com/docs/extensions/develop/concepts/network-requests — an extension whose manifest grants the host reaches it without a CORS check
     pub cors_exempt: bool,
 }
@@ -43,12 +44,8 @@ impl Admission for Unlimited {
 
 pub struct StreamInput<'a, P> {
     pub request: &'a DialRequest,
-    pub sent: &'a [(String, String)],
-    pub initiator: &'a url::Origin,
-    pub partition: u64,
     pub response: Box<net::Response>,
     pub permit: P,
-    pub cache: &'a Arc<HttpCache>,
 }
 
 pub trait BodyStream<P>: Send + Sync {
@@ -60,16 +57,6 @@ pub enum DialDelivery<'a, P> {
     Streamed(&'a dyn BodyStream<P>),
 }
 
-enum HeadResult<P> {
-    Done(Box<DialOutcome>),
-    // https://w3c.github.io/webdriver-bidi/#type-network-ResponseData
-    Stored(Box<DialOutcome>),
-    Response {
-        response: Box<net::Response>,
-        permit: P,
-    },
-}
-
 pub struct Dialed {
     pub outcome: DialOutcome,
     // https://w3c.github.io/webdriver-bidi/#type-network-ResponseData
@@ -79,7 +66,6 @@ pub struct Dialed {
 #[derive(Clone)]
 pub struct Dialer {
     agent: Agent,
-    cache: Arc<HttpCache>,
     // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
     sheets: Arc<SyncMutex<HashMap<url::Origin, HashSet<Url>>>>,
     owner: Option<u64>,
@@ -87,10 +73,9 @@ pub struct Dialer {
 
 impl Dialer {
     #[must_use]
-    pub fn new(agent: Agent, cache: Arc<HttpCache>) -> Self {
+    pub fn new(agent: Agent) -> Self {
         Self {
             agent,
-            cache,
             sheets: Arc::new(SyncMutex::new(HashMap::new())),
             owner: None,
         }
@@ -107,16 +92,10 @@ impl Dialer {
         &self.agent
     }
 
-    #[must_use]
-    pub fn cache(&self) -> &Arc<HttpCache> {
-        &self.cache
-    }
-
     pub async fn dial<A>(
         &self,
         request: &DialRequest,
         initiator: Initiator<'_>,
-        partition: u64,
         options: DialOptions,
         admission: &A,
         delivery: DialDelivery<'_, A::Permit>,
@@ -128,7 +107,7 @@ impl Dialer {
             outcome,
             from_cache,
         } = self
-            .dial_unfiltered(request, initiator, partition, options, admission, delivery)
+            .dial_unfiltered(request, initiator, options, admission, delivery)
             .await?;
         Ok(Dialed {
             outcome: orb_filter(request, outcome),
@@ -140,7 +119,6 @@ impl Dialer {
         &self,
         request: &DialRequest,
         initiator: Initiator<'_>,
-        partition: u64,
         options: DialOptions,
         admission: &A,
         delivery: DialDelivery<'_, A::Permit>,
@@ -155,153 +133,51 @@ impl Dialer {
         outbound.overrides = options.overrides;
         outbound.owner = self.owner;
         outbound.cors_exempt = options.cors_exempt;
-        // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
-        let mut sent = sent_headers(&outbound)?;
-        if let Some(cookie) = self.agent.outbound_cookie_header(&outbound) {
-            sent.push(("cookie".to_owned(), cookie));
+        if let Some(upload) = options.upload {
+            outbound.body = Some(net::RequestBody::Stream(upload));
         }
-        let mut from_cache = false;
-        let result = match self
-            .fetch_head(request, &sent, initiator, partition, outbound, admission)
-            .await?
-        {
-            HeadResult::Stored(outcome) => {
-                from_cache = true;
-                self.cache
-                    .remember(request, &sent, initiator.origin, partition, &outcome);
-                Ok(*outcome)
-            }
-            HeadResult::Done(outcome) => {
-                self.cache
-                    .remember(request, &sent, initiator.origin, partition, &outcome);
-                Ok(*outcome)
-            }
-            HeadResult::Response { response, permit } => match delivery {
-                DialDelivery::Buffered => {
-                    self.buffer_response(
-                        request,
-                        &sent,
-                        initiator.origin,
-                        partition,
-                        *response,
-                        permit,
-                    )
-                    .await
-                }
-                DialDelivery::Streamed(stream) => Ok(stream.start(StreamInput {
-                    request,
-                    sent: &sent,
-                    initiator: initiator.origin,
-                    partition,
-                    response,
-                    permit,
-                    cache: &self.cache,
-                })),
-            },
-        };
-        if let Ok(outcome) = &result {
-            self.remember_sheet(
-                request,
-                initiator.origin,
-                outcome.status,
-                &outcome.final_url,
-            );
-        }
-        result.map(|outcome| Dialed {
-            outcome,
-            from_cache,
-        })
-    }
-
-    async fn fetch_head<A: Admission>(
-        &self,
-        request: &DialRequest,
-        sent: &[(String, String)],
-        initiator: Initiator<'_>,
-        partition: u64,
-        outbound: Request,
-        admission: &A,
-    ) -> Result<HeadResult<A::Permit>, DialFailure> {
-        // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
-        let (stored, validators) =
-            match self
-                .cache
-                .read(request, sent, initiator.origin, partition)?
-            {
-                CacheDecision::Hit(hit) => return Ok(HeadResult::Stored(Box::new(hit))),
-                CacheDecision::Miss {
-                    stored, validators, ..
-                } => (stored, validators),
-            };
-        self.send_head(
-            request,
-            initiator,
-            stored.as_ref(),
-            &validators,
-            outbound,
-            admission,
-        )
-        .await
-    }
-
-    async fn send_head<A: Admission>(
-        &self,
-        request: &DialRequest,
-        initiator: Initiator<'_>,
-        stored: Option<&DialOutcome>,
-        validators: &Validators,
-        mut outbound: Request,
-        admission: &A,
-    ) -> Result<HeadResult<A::Permit>, DialFailure> {
-        let deadline = Instant::now() + crate::budget(request);
-        let permit = admission.acquire(deadline).await?;
-        validators.apply(&mut outbound)?;
         watch_redirects(request, initiator.origin, &mut outbound);
+        let permit = admission
+            .acquire(Instant::now() + crate::budget(request))
+            .await?;
         let response = match self.agent.send(outbound).await {
             Ok(response) => response,
             Err(net::NetError::RedirectBlocked { url }) => {
-                return Ok(HeadResult::Done(Box::new(DialOutcome::blocked_by_csp(url))));
+                return Ok(Dialed {
+                    outcome: DialOutcome::blocked_by_csp(url),
+                    from_cache: false,
+                });
             }
             Err(error) => return Err(dial_failure(&error)),
         };
         // https://fetch.spec.whatwg.org/#concept-main-fetch
-        if request.integrity.is_some() && response.response_type().is_opaque() {
+        if request
+            .integrity
+            .as_deref()
+            .is_some_and(|metadata| !metadata.is_empty())
+            && response.response_type().is_opaque()
+        {
             return Err(DialFailure::Connect);
         }
-        if response.status() == 304
-            && let Some(stored) = stored
-        {
-            // https://www.rfc-editor.org/rfc/rfc9111#section-4.3.4
-            let merged = HttpCache::merge_not_modified(stored, &response, validators)
-                .ok_or(DialFailure::Connect)?;
-            return Ok(HeadResult::Done(Box::new(merged)));
-        }
-        Ok(HeadResult::Response {
-            response: Box::new(response),
-            permit,
-        })
-    }
-
-    async fn buffer_response<P>(
-        &self,
-        request: &DialRequest,
-        sent: &[(String, String)],
-        initiator: &url::Origin,
-        partition: u64,
-        response: net::Response,
-        permit: P,
-    ) -> Result<DialOutcome, DialFailure> {
-        let _permit = permit;
-        let head = DialHead::for_policy(request.policy, &response);
-        let body = if head.null_body() {
-            ResponseBody::Bytes(Vec::new())
-        } else {
-            read_body(response, request.integrity.clone()).await?
+        let from_cache = response.from_cache();
+        let outcome = match delivery {
+            DialDelivery::Buffered => buffer_response(request, response, permit).await?,
+            DialDelivery::Streamed(stream) => stream.start(StreamInput {
+                request,
+                response: Box::new(response),
+                permit,
+            }),
         };
-        let outcome = head.into_outcome(body);
-        self.cache
-            .remember(request, sent, initiator, partition, &outcome);
-        Ok(outcome)
+        self.remember_sheet(
+            request,
+            initiator.origin,
+            outcome.status,
+            &outcome.final_url,
+        );
+        Ok(Dialed {
+            outcome,
+            from_cache,
+        })
     }
 
     // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
@@ -338,6 +214,21 @@ impl Dialer {
         let sheets = self.sheets.lock();
         outbound_request(request, initiator, deadline, &sheets)
     }
+}
+
+async fn buffer_response<P>(
+    request: &DialRequest,
+    response: net::Response,
+    permit: P,
+) -> Result<DialOutcome, DialFailure> {
+    let _permit = permit;
+    let head = DialHead::for_policy(request.policy, &response);
+    let body = if head.null_body() {
+        ResponseBody::Bytes(Vec::new())
+    } else {
+        read_body(response, request.integrity.clone()).await?
+    };
+    Ok(head.into_outcome(body))
 }
 
 // https://fetch.spec.whatwg.org/#body-fully-read

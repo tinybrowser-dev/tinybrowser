@@ -1,3 +1,11 @@
+import {
+  __tbBrand, __tbDefineInterface, __tbIDLBoolean, __tbIDLDictionary, __tbIDLResultDictionary,
+  __tbIDLUSVString,
+} from '../bindings.js';
+import {
+  RegExp, Symbol, TypeError, __tbApply, __tbArray, __tbDefineProperty, __tbRegExpExec,
+} from '../primordials.js';
+
 // https://urlpattern.spec.whatwg.org/#urlpattern-class
 {
   const componentNames = [
@@ -14,7 +22,6 @@
   const specialSchemes = ['ftp', 'file', 'http', 'https', 'ws', 'wss'];
   const patterns = host.slots('URLPattern');
   const PatternRegExp = RegExp;
-  const execute = RegExp.prototype.exec;
 
   const isDictionary = value => value === undefined || value === null ||
     typeof value === 'object' || typeof value === 'function';
@@ -37,7 +44,7 @@
   const matchesSpecialScheme = source => {
     const regexp = createRegExp(source, 'v');
     for (let index = 0; index < specialSchemes.length; index++) {
-      if (__tbApply(execute, regexp, [specialSchemes[index]]) !== null) return true;
+      if (__tbApply(__tbRegExpExec, regexp, [specialSchemes[index]]) !== null) return true;
     }
     return false;
   };
@@ -100,7 +107,7 @@
     const result = { __proto__: null, inputs };
     for (let index = 0; index < componentNames.length; index++) {
       const name = componentNames[index];
-      const matched = __tbApply(execute, pattern[name].regexp, [values[index]]);
+      const matched = __tbApply(__tbRegExpExec, pattern[name].regexp, [values[index]]);
       if (matched === null) return null;
       result[name] = componentResult(pattern[name], values[index], matched);
     }
@@ -148,7 +155,5 @@
   __tbDefineProperty(URLPattern.prototype, Symbol.toStringTag, {
     __proto__: null, value: 'URLPattern', configurable: true,
   });
-  __tbDefineProperty(globalThis, 'URLPattern', {
-    __proto__: null, value: URLPattern, writable: true, enumerable: false, configurable: true,
-  });
+  __tbDefineInterface('URLPattern', URLPattern);
 }

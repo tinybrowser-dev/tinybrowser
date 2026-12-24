@@ -9,7 +9,7 @@ use http_body_util::BodyExt;
 use net::{NetError, TransportError, WireRequest, WireResponse};
 use url::Url;
 
-use crate::sidecar::Sidecar;
+use crate::sidecar::{self, Sidecar};
 use crate::template::{self, Context};
 use crate::wrapper::Wrapper;
 
@@ -385,10 +385,11 @@ impl FrameTransport {
 impl net::Transport for FrameTransport {
     fn exchange(
         &self,
-        request: WireRequest,
+        mut request: WireRequest,
         _budget: net::HopBudget,
     ) -> Pin<Box<dyn Future<Output = Result<WireResponse, NetError>> + Send + '_>> {
         Box::pin(async move {
+            let body = sidecar::read_request_body(&request.url, request.body.take()).await?;
             let headers: Vec<(String, String)> = request
                 .headers
                 .iter()
@@ -400,14 +401,11 @@ impl net::Transport for FrameTransport {
                     let Some(sidecar) = self.sidecar else {
                         return Err(connect("wptserve is not running"));
                     };
-                    let served = sidecar.exchange(request).await?;
-                    let body = http_body_util::Full::new(served.body)
-                        .map_err(|infallible| match infallible {})
-                        .boxed_unsync();
+                    let served = sidecar.exchange(request, body).await?;
                     return Ok(WireResponse {
                         status: served.status,
                         headers: served.headers,
-                        body,
+                        body: served.body,
                         http2: false,
                         address_space: net::AddressSpace::Public,
                     });

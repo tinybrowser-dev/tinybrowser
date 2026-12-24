@@ -1,23 +1,38 @@
+import {
+  __tbBrand, __tbHasBrand, __tbIDLTypedArrayTag, __tbIDLUSVString,
+} from '../bindings.js';
+import {
+  ArrayBuffer, Boolean, JSON, Number, Object, Promise, RangeError, Reflect, RegExp, String, Symbol,
+  TypeError, Uint8Array, __tbApply, __tbArray, __tbArrayFrom, __tbBytesCopy,
+  __tbGetOwnPropertyDescriptor, __tbObjectCreate, __tbPrivateMap, __tbToDOMString, __tbUint8Array,
+} from '../primordials.js';
+import { __tbDecodeBytes, __tbIsArrayBuffer, __tbUtf8Encode } from './encoding.js';
+import { __tbBlobData, __tbFormDataLists, __tbParamsSlots } from './file_data.js';
+import { __tbMakeBlob } from './file.js';
+import { __tbMultipartFormData } from './multipart.js';
+import { __tbIsReadableStream } from './stream_data.js';
+import defer * as streams from './streams.js';
+
 // https://fetch.spec.whatwg.org/#headers-class
 const __tbHeadersData = host.slots('tinybrowser.headers.data');
 const __tbHeadersIteratorState = host.slots('tinybrowser.headers.iterator');
 const __tbResponseData = host.slots('tinybrowser.response.data');
 const __tbRequestData = host.slots('tinybrowser.request.data');
 // https://webidl.spec.whatwg.org/#es-ByteString
-const __tbByteString = value => {
+export const __tbByteString = value => {
   const text = __tbToDOMString(value);
   for (let index = 0; index < text.length; index++) {
     if (text.charCodeAt(index) > 0xFF) throw new TypeError('Value is not a byte string');
   }
   return text;
 };
-const __tbIsHeaderName = value => /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(value);
+export const __tbIsHeaderName = value => /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(value);
 const __tbHeaderName = value => {
   const name = __tbByteString(value);
   if (!__tbIsHeaderName(name)) throw new TypeError('Invalid header name');
   return name.toLowerCase();
 };
-const __tbIsHeaderValue = value => {
+export const __tbIsHeaderValue = value => {
   for (let index = 0; index < value.length; index++) {
     const code = value.charCodeAt(index);
     if (code === 0x00 || code === 0x0A || code === 0x0D || code > 0xFF) return false;
@@ -31,13 +46,13 @@ const __tbHeaderValue = value => {
 };
 const __tbHttpTrim = value => value.replace(/^[\t ]+|[\t ]+$/g, '');
 const __tbHeadersRecord = headers => __tbBrand(headers, __tbHeadersData);
-const __tbHeadersList = headers => __tbHeadersRecord(headers).list;
+export const __tbHeadersList = headers => __tbHeadersRecord(headers).list;
 const __tbHeadersGuardOf = headers => __tbHeadersRecord(headers).guard;
 const __tbHeadersTouch = record => {
   record.version += 1;
   record.sorted = null;
 };
-const __tbHeadersLookupRaw = (headers, name) => {
+export const __tbHeadersLookupRaw = (headers, name) => {
   const entries = __tbHeadersList(headers);
   const values = [];
   for (let index = 0; index < entries.length; index++) {
@@ -110,7 +125,7 @@ const __tbHeadersAllowed = (record, name, value, existing) => {
       throw new TypeError('Invalid headers guard');
   }
 };
-const __tbHeadersAppendRaw = (headers, name, value) => {
+export const __tbHeadersAppendRaw = (headers, name, value) => {
   const record = __tbHeadersRecord(headers);
   const header = [__tbHeaderName(name), __tbHeaderValue(value)];
   if (!__tbHeadersAllowed(record, header[0], header[1], __tbHeadersLookupRaw(headers, header[0]))) return;
@@ -231,8 +246,8 @@ globalThis.Headers = class Headers {
   [Symbol.iterator]() { return this.entries(); }
 };
 Object.defineProperty(globalThis.Headers.prototype, Symbol.toStringTag, { value: 'Headers', writable: false, enumerable: false, configurable: true });
-const __tbHeadersConstructor = globalThis.Headers;
-const __tbHeadersGet = __tbHeadersConstructor.prototype.get;
+export const __tbHeadersConstructor = globalThis.Headers;
+export const __tbHeadersGet = __tbHeadersConstructor.prototype.get;
 // https://fetch.spec.whatwg.org/#concept-headers-guard
 const __tbMakeHeaders = (entries, guard) => {
   const headers = Object.create(__tbHeadersConstructor.prototype);
@@ -246,77 +261,29 @@ const __tbNewHeaders = (init, guard) => {
   return headers;
 };
 // https://fetch.spec.whatwg.org/#bodyinit
-const __tbConcatBytes = chunks => {
-  let length = 0;
-  for (let index = 0; index < chunks.length; index++) length += chunks[index].length;
-  const bytes = new __tbUint8Array(length);
-  let offset = 0;
-  for (let index = 0; index < chunks.length; index++) {
-    const chunk = chunks[index];
-    for (let byte = 0; byte < chunk.length; byte++) bytes[offset + byte] = chunk[byte];
-    offset += chunk.length;
-  }
-  return bytes;
-};
-const __tbNormalizeLineEndings = value => String(value).replace(/\r\n|\r|\n/g, '\r\n');
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
-const __tbMultipartEscape = value =>
-  String(value).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
-const __tbMultipartBoundary = () => {
-  const bytes = new __tbUint8Array(16);
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let index = 0; index < bytes.length; index++) bytes[index] = Math.floor(Math.random() * 256);
-  }
-  let boundary = '----tinybrowser';
-  for (let index = 0; index < bytes.length; index++) boundary += bytes[index].toString(16).padStart(2, '0');
-  return boundary;
-};
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
-const __tbMultipartFormData = (entries, encode) => {
-  const boundary = __tbMultipartBoundary();
-  const type = 'multipart/form-data; boundary=' + boundary;
-  const chunks = [];
-  const push = text => __tbArray.push(chunks, encode(text));
-  for (const entry of entries) {
-    const name = __tbMultipartEscape(__tbNormalizeLineEndings(entry[0]));
-    const value = entry[1];
-    const stored = value !== null && typeof value === 'object'
-      ? __tbBlobData.get(value)
-      : undefined;
-    push('--' + boundary + '\r\nContent-Disposition: form-data; name="' + name + '"');
-    if (stored !== undefined) {
-      const filename = __tbMultipartEscape(value.name === undefined ? 'blob' : value.name);
-      push('; filename="' + filename + '"\r\nContent-Type: '
-        + (value.type === '' ? 'application/octet-stream' : value.type) + '\r\n\r\n');
-      __tbArray.push(chunks, __tbBytesCopy(stored.bytes));
-    } else {
-      push('\r\n\r\n' + __tbNormalizeLineEndings(value));
-    }
-    push('\r\n');
-  }
-  push('--' + boundary + '--\r\n');
-  return { bytes: __tbConcatBytes(chunks), type };
-};
 const __tbFormDataBody = formData => __tbMultipartFormData(formData, __tbUtf8Encode);
-const __tbExtractBody = body => {
+// https://fetch.spec.whatwg.org/#bodyinit
+export const __tbIsBodyObject = value =>
+  __tbIsReadableStream(value) || __tbHasBrand(value, __tbBlobData)
+  || __tbHasBrand(value, __tbFormDataLists) || __tbHasBrand(value, __tbParamsSlots)
+  || __tbIsArrayBuffer(value) || ArrayBuffer.isView(value);
+export const __tbExtractBody = body => {
   if (body === null || body === undefined) return { bytes: null, type: null, stream: null };
-  if (body instanceof ReadableStream) {
-    if (body.locked || __tbStreamDisturbed(body)) throw new TypeError('Stream is locked or disturbed');
+  if (__tbIsReadableStream(body)) {
+    if (body.locked || streams.__tbStreamDisturbed(body)) throw new TypeError('Stream is locked or disturbed');
     return { bytes: null, type: null, stream: body };
   }
-  if (body instanceof Blob) {
+  if (__tbHasBrand(body, __tbBlobData)) {
     return { bytes: __tbBytesCopy(__tbBlobData.get(body).bytes), type: body.type === '' ? null : body.type, stream: null };
   }
-  if (body instanceof URLSearchParams) {
+  if (__tbHasBrand(body, __tbParamsSlots)) {
     return { bytes: __tbUtf8Encode(String(body)), type: 'application/x-www-form-urlencoded;charset=UTF-8', stream: null };
   }
-  if (body instanceof FormData) {
+  if (__tbHasBrand(body, __tbFormDataLists)) {
     const encoded = __tbFormDataBody(body);
     return { bytes: encoded.bytes, type: encoded.type, stream: null };
   }
-  if (body instanceof ArrayBuffer) return { bytes: __tbBytesCopy(new __tbUint8Array(body)), type: null, stream: null };
+  if (__tbIsArrayBuffer(body)) return { bytes: __tbBytesCopy(new __tbUint8Array(body)), type: null, stream: null };
   if (ArrayBuffer.isView(body)) {
     return { bytes: __tbBytesCopy(new __tbUint8Array(body.buffer, body.byteOffset, body.byteLength)), type: null, stream: null };
   }
@@ -330,7 +297,7 @@ const __tbBodyMimeType = headers => {
 const __tbBodyStream = extracted => {
   if (extracted.stream !== null) return extracted.stream;
   if (extracted.bytes === null) return null;
-  return new ReadableStream({
+  return new streams.ReadableStream({
     type: 'bytes',
     start(controller) {
       // https://streams.spec.whatwg.org/#readable-byte-stream-controller-enqueue — an empty body has no chunks to enqueue.
@@ -340,7 +307,7 @@ const __tbBodyStream = extracted => {
   });
 };
 const __tbBodyUsed = data =>
-  data.bodyUsed || (data.stream !== null && __tbStreamDisturbed(data.stream));
+  data.bodyUsed || (data.stream !== null && streams.__tbStreamDisturbed(data.stream));
 const __tbReadResult = bytes => {
   const result = __tbObjectCreate(null);
   result.bytes = bytes;
@@ -357,7 +324,7 @@ const __tbConsumeBody = data => __tbBodyCheckAbort(data, () => {
   if (data.stream.locked || __tbBodyUsed(data)) return Promise.reject(new TypeError('Body already used'));
   data.bodyUsed = true;
   const stream = data.stream;
-  const markDisturbed = () => { __tbReadableBrand(stream).disturbed = true; };
+  const markDisturbed = () => { streams.__tbReadableBrand(stream).disturbed = true; };
   // https://streams.spec.whatwg.org/#is-readable-stream-disturbed
   return __tbReadAllBytes(stream).then(
     result => { markDisturbed(); return result; },
@@ -381,12 +348,12 @@ const __tbInstallBody = (proto, slots) => {
         if (__tbBodyUsed(data)) throw new TypeError('Body already used');
         const source = data.stream;
         if (source === null) {
-          return new ReadableStream({ start(controller) { controller.close(); } });
+          return new streams.ReadableStream({ start(controller) { controller.close(); } });
         }
         data.bodyUsed = true;
         const reader = source.getReader();
         const decoder = new TextDecoder();
-        return new ReadableStream({
+        return new streams.ReadableStream({
           async pull(controller) {
             const step = await reader.read();
             if (step.done) {
@@ -570,7 +537,7 @@ const __tbStatusText = value => {
   }
   return text;
 };
-const __tbErroredStream = () => new ReadableStream({
+const __tbErroredStream = () => new streams.ReadableStream({
   type: 'bytes',
   start(controller) { controller.error(new TypeError('Body decoding failed')); },
 });
@@ -698,11 +665,17 @@ globalThis.Response = class Response {
 const __tbChunkBytes = chunk => {
   if (chunk instanceof Uint8Array) return chunk;
   if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  if (__tbIsArrayBuffer(chunk)) return new Uint8Array(chunk);
   throw new TypeError('A body stream chunk must be a BufferSource');
 };
+// https://fetch.spec.whatwg.org/#body-incrementally-read
+const __tbUint8ArrayChunk = chunk => {
+  const typed = ArrayBuffer.isView(chunk) && __tbApply(__tbIDLTypedArrayTag, chunk, []);
+  if (typed === 'Uint8Array') return chunk;
+  throw new TypeError('A body stream chunk must be a Uint8Array');
+};
 const __tbReadAllBytes = async stream => {
-  const drained = __tbDrainClosedStream(stream);
+  const drained = streams.__tbDrainClosedStream(stream);
   if (drained !== null) {
     const chunks = [];
     let length = 0;
@@ -738,7 +711,7 @@ const __tbReadAllBytes = async stream => {
   return __tbReadResult(bytes);
 };
 Object.defineProperty(globalThis.Response.prototype, Symbol.toStringTag, { value: 'Response', writable: false, enumerable: false, configurable: true });
-const __tbLookupObjectUrl = url => {
+export const __tbLookupObjectUrl = url => {
   const key = url.split('#')[0];
   const contents = host.__tbObjectUrlBytes(key);
   if (contents === null) return null;
@@ -819,23 +792,17 @@ globalThis.Request = class Request {
     } else {
       referrer = source === null ? 'about:client' : source.referrer;
     }
-    let signal = options.signal !== undefined
-      ? options.signal === null ? new AbortController().signal : options.signal
-      : source === null ? new AbortController().signal : source.signal;
-    if (typeof AbortSignal.any === 'function') {
-      signal = AbortSignal.any([signal]);
-    } else {
-      const controller = new AbortController();
-      if (signal.aborted) controller.abort(signal.reason);
-      else signal.addEventListener('abort', () => controller.abort(signal.reason));
-      signal = controller.signal;
-    }
+    const { AbortSignal, createDependent, toSignal } = host.__tbAbort;
+    let followed = [];
+    if (options.signal === undefined) followed = source === null ? [] : [source.signal];
+    else if (options.signal !== null) followed = [toSignal(options.signal)];
+    const signal = createDependent(AbortSignal, followed);
     // https://fetch.spec.whatwg.org/#dom-request
     const inheritedBody = options.body === undefined && source !== null;
     if (inheritedBody && source.stream !== null && (__tbBodyUsed(source) || source.stream.locked)) {
       throw new TypeError('Body already used');
     }
-    if (options.body !== undefined && options.body !== null && options.body instanceof ReadableStream && options.duplex === undefined) {
+    if (options.body !== undefined && options.body !== null && __tbIsReadableStream(options.body) && options.duplex === undefined) {
       throw new TypeError('A stream body requires duplex');
     }
     if ((method === 'GET' || method === 'HEAD') && (inheritedBody ? source.stream !== null : options.body !== undefined && options.body !== null)) {
@@ -855,7 +822,7 @@ globalThis.Request = class Request {
       } else {
         const reader = source.stream.getReader();
         source.bodyUsed = true;
-        stream = new ReadableStream({
+        stream = new streams.ReadableStream({
           pull(controller) {
             return reader.read().then(step => {
               if (step.done) controller.close();
@@ -866,13 +833,13 @@ globalThis.Request = class Request {
         bodySize = source.bodySize === undefined ? 0 : source.bodySize;
       }
     } else {
-      bodySourceIsStream = options.body instanceof ReadableStream;
+      bodySourceIsStream = __tbIsReadableStream(options.body);
       if (source !== null && source.stream !== null && !__tbBodyUsed(source) && !source.stream.locked) {
         source.stream.getReader();
         source.bodyUsed = true;
       }
       const extracted = __tbExtractBody(options.body === undefined ? null : options.body);
-      if (options.body instanceof FormData) {
+      if (__tbHasBrand(options.body, __tbFormDataLists)) {
         let empty = true;
         for (const _entry of options.body) {
           empty = false;
@@ -934,7 +901,7 @@ globalThis.Request = class Request {
       __tbArray.map(__tbHeadersList(data.headers), entry => [entry[0], entry[1]]),
       __tbHeadersGuardOf(data.headers),
     );
-    const signal = AbortSignal.any([data.signal]);
+    const signal = host.__tbAbort.createDependent(host.__tbAbort.AbortSignal, [data.signal]);
     __tbRequestData.set(copy, { ...data, stream, signal, bodyUsed: false, headers });
     return copy;
   }
@@ -970,42 +937,125 @@ const __tbMakeResponse = (body, status, statusText, url, type, fields, responseT
   });
 };
 
+const __tbBodyReads = new __tbPrivateMap();
+host.__tbFinishBodyRead = (id, chunk, failed) => {
+  const finish = __tbBodyReads.get(id);
+  if (finish !== undefined) finish(chunk, failed);
+};
+
+// https://fetch.spec.whatwg.org/#concept-http-network-fetch — the network fills a buffer of one chunk ahead of the reads, so the end or the failure of the body reaches a reader that waits for neither.
+const __tbNetworkBody = (id, signal) => {
+  const { addAlgorithm, removeAlgorithm, stateOf } = host.__tbAbort;
+  let controller;
+  let buffer = null;
+  let pulled = null;
+  const settlePull = () => {
+    if (pulled !== null) pulled();
+    pulled = null;
+  };
+  const abort = () => {
+    host.__tbCancelBody(id);
+    settle();
+    controller.error(stateOf(signal).reason);
+    settlePull();
+  };
+  const settle = () => {
+    buffer = null;
+    __tbBodyReads.delete(id);
+    if (signal !== null) removeAlgorithm(signal, abort);
+  };
+  const deliver = () => {
+    const chunk = buffer;
+    buffer = null;
+    host.__tbReadBody(id);
+    controller.enqueue(chunk);
+    settlePull();
+  };
+  const finishRead = (chunk, failed) => {
+    if (chunk !== undefined && chunk !== null) {
+      buffer = chunk;
+      if (pulled !== null) deliver();
+      return;
+    }
+    settle();
+    if (failed) {
+      controller.error(new TypeError('Failed to fetch'));
+    } else {
+      controller.close();
+      // https://streams.spec.whatwg.org/#readablestream-close
+      if (controller.byobRequest !== null) controller.byobRequest.respond(0);
+    }
+    settlePull();
+  };
+  return new streams.ReadableStream({
+    type: 'bytes',
+    start(value) {
+      controller = value;
+      if (signal !== null && stateOf(signal).aborted) {
+        abort();
+        return;
+      }
+      if (signal !== null) addAlgorithm(signal, abort);
+      __tbBodyReads.set(id, finishRead);
+      host.__tbReadBody(id);
+    },
+    pull() {
+      return new Promise(resolve => {
+        pulled = resolve;
+        if (buffer !== null) deliver();
+      });
+    },
+    cancel() {
+      host.__tbCancelBody(id);
+      settle();
+    },
+  });
+};
+
+const __tbUploads = new __tbPrivateMap();
+host.__tbResumeUpload = (id, wantsMore) => {
+  const upload = __tbUploads.get(id);
+  if (upload !== undefined) upload.resume(wantsMore);
+};
+
+// https://fetch.spec.whatwg.org/#concept-request-transmit-body
+const __tbTransmitBody = (stream, terminate) => {
+  const id = host.__tbOpenUpload();
+  const reader = stream.getReader();
+  const cancel = reason => {
+    if (!__tbUploads.has(id)) return;
+    __tbUploads.delete(id);
+    host.__tbAbortUpload(id);
+    reader.cancel(reason).catch(() => {});
+  };
+  const sendChunk = async () => {
+    try {
+      const step = await reader.read();
+      if (!__tbUploads.has(id)) return;
+      if (step.done) {
+        __tbUploads.delete(id);
+        host.__tbSendUpload(id, null);
+        return;
+      }
+      host.__tbSendUpload(id, __tbUint8ArrayChunk(step.value));
+    } catch (error) {
+      cancel(error);
+      terminate();
+    }
+  };
+  __tbUploads.set(id, {
+    resume(wantsMore) {
+      if (wantsMore) sendChunk();
+      else cancel(new TypeError('The network stopped reading the request body'));
+    },
+  });
+  return { id, cancel };
+};
+
 const __tbMakeStreamingResponse = (outcome, signal) => {
   const headers = __tbMakeHeaders(outcome.headers, 'response');
   __tbHeadersRecord(headers).guard = 'immutable';
-  const id = outcome.body.id;
-  const stream = new ReadableStream({
-    type: 'bytes',
-    start(controller) {
-      if (signal !== undefined && signal !== null) {
-        const abort = () => {
-          host.__tbFetchCancel(id);
-          controller.error(signal.reason);
-        };
-        if (signal.aborted) {
-          abort();
-          return;
-        }
-        signal.addEventListener('abort', abort, { once: true });
-      }
-    },
-    pull(controller) {
-      if (signal !== undefined && signal !== null && signal.aborted) {
-        controller.error(signal.reason);
-        return;
-      }
-      let chunk;
-      try {
-        chunk = host.__tbFetchRead(id);
-      } catch (error) {
-        controller.error(error);
-        return;
-      }
-      if (chunk === null || chunk === undefined) controller.close();
-      else controller.enqueue(new Uint8Array(chunk));
-    },
-    cancel() { host.__tbFetchCancel(id); },
-  });
+  const stream = __tbNetworkBody(outcome.body.id, signal);
   return __tbCreateResponse({
     stream,
     bodyUsed: false,
@@ -1020,24 +1070,16 @@ const __tbMakeStreamingResponse = (outcome, signal) => {
 };
 
 // https://fetch.spec.whatwg.org/#bodyinit-safely-extract
-const __tbPageRequestBody = async body => {
-  if (body === null || body === undefined) return { bytes: new __tbUint8Array(0), type: null };
-  if (body instanceof ReadableStream) {
-    const result = await __tbReadAllBytes(body);
-    return { bytes: result.bytes, type: null };
-  }
+const __tbPageRequestPayload = body => {
   const extracted = __tbExtractBody(body);
   return { bytes: extracted.bytes === null ? new __tbUint8Array(0) : extracted.bytes, type: extracted.type };
 };
-const __tbQueuePageRequest = (url, method, body, headers, cors, referrer, callback, initiator) => {
+export const __tbQueuePageRequest = (url, method, body, headers, cors, referrer, callback, initiator) => {
   const id = ++host.__tb_fetchSeq;
   // https://w3c.github.io/resource-timing/#sec-resource-timing
-  const started = performance.now();
+  const started = host.__tbPerformanceNow();
   const queuedInitiator = initiator === undefined ? 'fetch' : initiator;
   const reportResource = outcome => {
-    const queue = host.__tbQueueResourceTiming;
-    if (typeof queue !== 'function') return;
-    const name = outcome && outcome.url ? String(outcome.url) : String(url);
     const status = outcome && outcome.status ? outcome.status : 0;
     const bytes = outcome && outcome.body && outcome.body.bytes ? outcome.body.bytes.length : 0;
     let tao = outcome && outcome.responseType === 'basic';
@@ -1058,14 +1100,17 @@ const __tbQueuePageRequest = (url, method, body, headers, cors, referrer, callba
         if (tao) break;
       }
     }
-    queue(name, queuedInitiator, started, performance.now(), status, bytes, bytes, tao);
+    host.__tbAddResourceTiming({
+      name: String(url), initiatorType: queuedInitiator, startTime: started, endTime: host.__tbPerformanceNow(),
+      responseStatus: status, bodySize: bytes, taoPassed: tao !== false,
+    });
   };
   host.__tb_fetchCbs[id] = function(outcome) {
     delete host.__tb_fetchCbs[id];
     reportResource(outcome);
     callback(outcome);
   };
-  __tbPageRequestBody(body).then(payload => {
+  const send = payload => {
     if (!host.__tb_fetchCbs[id]) return;
     const type = __tbApply(__tbHeadersGet, headers, ['content-type']) === null ? payload.type : null;
     const fields = __tbArray.map(__tbSortedHeaders(headers), entry => [entry[0], entry[1]]);
@@ -1083,15 +1128,31 @@ const __tbQueuePageRequest = (url, method, body, headers, cors, referrer, callba
       beacon: initiator === 'beacon',
       initiator: queuedInitiator,
       hasBody: body !== null && body !== undefined,
+      upload: cors.upload === undefined ? null : cors.upload,
     });
-  }).catch(() => {
+  };
+  const fail = () => {
     const done = host.__tb_fetchCbs[id];
     if (done) done({ status: 0, statusText: '', body: __tbBodyBytes(new __tbUint8Array(0)), url: '', contentType: '', headers: [], responseType: 'error' });
-  });
+  };
+  if (cors.upload !== undefined && cors.upload !== null) {
+    send({ bytes: new __tbUint8Array(0), type: null });
+    return id;
+  }
+  if (__tbIsReadableStream(body)) {
+    __tbReadAllBytes(body).then(result => send({ bytes: result.bytes, type: null })).catch(fail);
+    return id;
+  }
+  // https://w3c.github.io/beacon/#sec-sendBeacon-method — the request is queued before the call returns, so it outlives a frame removed right after it
+  try {
+    send(__tbPageRequestPayload(body));
+  } catch {
+    Promise.resolve().then(fail);
+  }
   return id;
 };
 // https://fetch.spec.whatwg.org/#fetch-controller
-const __tbCancelPageRequest = id => {
+export const __tbCancelPageRequest = id => {
   if (id === null) return;
   delete host.__tb_fetchCbs[id];
   host.__cancelFetch(id);
@@ -1133,29 +1194,30 @@ globalThis.fetch = function(input, init) {
   // https://fetch.spec.whatwg.org/#concept-request-referrer
   const referrer = data.referrer;
   const signal = data.signal;
+  const signalState = host.__tbAbort.stateOf(signal);
   const keepalive = data.keepalive;
   return new Promise(function(resolve, reject) {
-    if (signal.aborted) {
-      if (body !== null) body.cancel(signal.reason);
-      reject(signal.reason);
+    if (signalState.aborted) {
+      if (body !== null) body.cancel(signalState.reason);
+      reject(signalState.reason);
       return;
     }
     let requestID = null;
-    let streamID = null;
+    let transmission = null;
     let settled = false;
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      if (body !== null) body.cancel(signal.reason);
-      if (streamID !== null) host.__tbFetchCancel(streamID);
+      if (transmission !== null) transmission.cancel(signalState.reason);
+      else if (body !== null) body.cancel(signalState.reason);
       if (requestID !== null) __tbCancelPageRequest(requestID);
-      reject(signal.reason);
+      reject(signalState.reason);
     };
-    signal.addEventListener('abort', onAbort);
+    host.__tbAbort.addAlgorithm(signal, onAbort);
     const finish = (callback, value) => {
       if (settled) return;
       settled = true;
-      signal.removeEventListener('abort', onAbort);
+      host.__tbAbort.removeAlgorithm(signal, onAbort);
       callback(value);
     };
     if (url.indexOf('blob:') === 0) {
@@ -1230,12 +1292,19 @@ globalThis.fetch = function(input, init) {
     // https://fetch.spec.whatwg.org/#concept-request-url
     const hash = url.indexOf('#');
     const networkUrl = hash === -1 ? url : url.slice(0, hash);
+    if (data.bodySourceIsStream) {
+      transmission = __tbTransmitBody(body, () => {
+        __tbCancelPageRequest(requestID);
+        finish(reject, new TypeError('Failed to fetch'));
+      });
+    }
     requestID = __tbQueuePageRequest(networkUrl, method, body, headers, {
       mode,
       credentials,
       redirect,
       keepalive,
       bodySize: data.bodySize,
+      upload: transmission === null ? null : transmission.id,
       integrity: data.integrity,
       cache: data.cache,
       delivery: method !== 'HEAD' && data.integrity === '' ? 'stream' : 'buffer',
@@ -1257,13 +1326,11 @@ globalThis.fetch = function(input, init) {
           return;
         }
         if (status === 204 || status === 205 || status === 304) {
-          if (outcomeBody.kind === 'stream') host.__tbFetchCancel(outcomeBody.id);
+          if (outcomeBody.kind === 'stream') host.__tbCancelBody(outcomeBody.id);
           finish(resolve, __tbWithSignal(__tbMakeResponse(outcomeBody, status, statusText, finalUrl, type, fields, responseType, outcome.redirectCount > 0), signal));
           return;
         }
         if (outcomeBody.kind === 'stream') {
-          streamID = outcomeBody.id;
-          signal.addEventListener('abort', () => host.__tbFetchCancel(streamID), { once: true });
           finish(resolve, __tbMakeStreamingResponse(outcome, signal));
           return;
         }
@@ -1272,6 +1339,7 @@ globalThis.fetch = function(input, init) {
         if (method === 'HEAD') __tbBrand(response, __tbResponseData).stream = null;
         finish(resolve, response);
       } else {
+        if (transmission !== null) transmission.cancel(new TypeError('Failed to fetch'));
         finish(reject, new TypeError('Failed to fetch'));
       }
     });

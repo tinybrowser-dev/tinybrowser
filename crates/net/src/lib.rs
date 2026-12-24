@@ -1,5 +1,6 @@
 // https://fetch.spec.whatwg.org/
 
+mod cache;
 mod client;
 mod config;
 pub mod cors;
@@ -12,11 +13,13 @@ pub mod mime;
 pub mod orb;
 mod protocol;
 pub mod referrer;
+mod request_body;
 mod transport;
 pub mod websocket;
 mod wildcard;
 pub mod wire_bytes;
 
+pub use cache::HttpCache;
 pub use client::{
     Agent, AgentOptions, BasicCredentials, Body, RedirectDecision, Request, RequestOverrides,
     Response,
@@ -55,6 +58,9 @@ pub use referrer::{Referrer, ReferrerClient, ReferrerPolicy, determine_referrer}
 #[cfg(feature = "native")]
 pub use transport::native::{NativeOptions, native_transport};
 
+pub use request_body::{
+    RequestAborted, RequestBody, RequestChunk, RequestStream, RequestStreamBody, request_stream,
+};
 pub use transport::{
     HopBudget, InvalidCa, Transport, TrustedCa, WireBody, WireRequest, WireResponse, buffered_body,
 };

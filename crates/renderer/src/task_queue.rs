@@ -54,7 +54,9 @@ impl TaskSource {
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop
 pub(crate) enum RealmTask {
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range
-    SelectionChanged(NodeId),
+    TextControlSelect(NodeId),
+    // https://w3c.github.io/selection-api/#dfn-schedule-a-selectionchange-event
+    SelectionChange(NodeId),
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-dialog-toggle-event-task
     ToggleEvent {
@@ -68,6 +70,8 @@ pub(crate) enum RealmTask {
     FilePickerCancel(NodeId),
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
     RejectionTasks(RealmId),
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    SchedulerTurn,
 }
 
 struct TaskQueueInner<T> {

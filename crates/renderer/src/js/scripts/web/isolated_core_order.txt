@@ -1,15 +1,21 @@
+constructors.js
 timers.js
 animation_frames.js
+file_data.js
+stream_data.js
 url.js
-url_pattern.js
+defer url_pattern.js
 dom.js
 style_declaration.js
 cssom.js
 svg.js
+event_handlers.js
 tree_walker.js
 observers.js
 ui_events.js
 errors.js
+event_views.js
+multipart.js
 forms.js
 geometry.js
 cssom_geometry.js

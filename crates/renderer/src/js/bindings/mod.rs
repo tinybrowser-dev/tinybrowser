@@ -9,10 +9,11 @@ pub(crate) use bindings_strings::{INTERFACE_COUNT, STRINGS};
 const _: () = assert!(INTERFACE_COUNT > 0);
 
 mod attributes;
-pub(crate) use attributes::install_parsed_handlers;
+pub(crate) use attributes::{HandlerUpdate, install_parsed_handlers};
 mod clone;
 mod collections;
 mod cssom_host;
+pub(crate) mod custom_elements;
 mod document;
 mod element_internals;
 mod element_reference;
@@ -29,11 +30,9 @@ mod node;
 mod origin;
 mod performance;
 pub(crate) use node::document::{prepare_classic_script, prepare_parked_classic_script};
-pub(crate) use node::{
-    construct_parsed_element, finish_parsed_element, has_custom_element, notify_parsed_connected,
-};
 mod parsing;
 mod range;
+mod scheduler;
 mod selection;
 mod service_worker;
 mod webidl;
@@ -84,9 +83,11 @@ pub(super) use node::JsNode;
 use node::{compare_node_position, create_node};
 pub(super) use parsing::{JsDomParser, JsImplementation, JsXmlSerializer};
 pub(crate) use performance::{
-    ResourceTiming, queue_navigation_timing_entry, queue_resource_timing,
+    PendingTimings, ResourceTiming, install as install_timings, queue_navigation_timing_entry,
+    queue_resource_timing,
 };
 pub(super) use range::{JsRange, JsStaticRange};
+pub(crate) use scheduler::install as install_scheduler;
 pub(crate) use webidl::selector_matching_elements;
 pub(super) use webidl::{
     LegacyNullString, NodeOrString, OptString, Optional, WebIdlCodeUnits, WebIdlString,
@@ -97,14 +98,16 @@ pub(super) use webidl::{
 pub(super) use window::{
     fire_animation_event, fire_csp_violations, fire_dialog_close, fire_dom_content_loaded,
     fire_file_picker_cancel, fire_node_error, fire_node_load, fire_ready_state_change,
-    fire_scroll_event, fire_selection_changed, fire_toggle_task, fire_window_load,
-    font_face_recheck, font_face_settled, install_location, window_add_event_listener,
-    window_dispatch_event, window_dispatch_trusted_event, window_remove_event_listener,
+    fire_scroll_event, fire_selectionchange, fire_text_control_select, fire_toggle_task,
+    fire_window_load, font_face_recheck, font_face_settled, install_location,
+    window_add_event_listener, window_dispatch_event, window_dispatch_trusted_event,
+    window_remove_event_listener,
 };
 pub(super) use xpath::{JsXPathEvaluator, JsXPathExpression, JsXPathResult};
 
 use std::cell::RefCell;
 
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 
 use std::rc::{Rc, Weak};
@@ -125,13 +128,13 @@ use node::element::{get_html_host, insert_html_unsafe_host, set_html_unsafe_host
 use super::events::{self, JsEvent, JsEventTarget};
 use super::node_wrappers::{NodeWrappers, WrapperSlot};
 
-use super::world::{BorrowedPrototype, Handle, RealmRegistry, WeakReferences, World};
+use super::world::{Handle, RealmRegistry, WeakReferences, World};
 
 thread_local! {
-    static REALM_WORLDS: RefCell<HashMap<usize, Weak<RefCell<World>>>> =
-        RefCell::new(HashMap::new());
-    static REALM_REGISTRIES: RefCell<HashMap<usize, Weak<RefCell<RealmRegistry>>>> =
-        RefCell::new(HashMap::new());
+    static REALM_WORLDS: RefCell<FxHashMap<usize, Weak<RefCell<World>>>> =
+        RefCell::new(FxHashMap::default());
+    static REALM_REGISTRIES: RefCell<FxHashMap<usize, Weak<RefCell<RealmRegistry>>>> =
+        RefCell::new(FxHashMap::default());
 }
 
 pub(super) fn attr_class<'js>(value: &Value<'js>) -> Option<Class<'js, JsAttr<'js>>> {
@@ -842,7 +845,7 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
         .borrow_mut()
         .set_window(Persistent::save(ctx, globals.clone()));
     Class::<JsEvent>::define(&globals)?;
-    crate::js::bridge::evaluate_shim(ctx, &events::EVENT_CTOR_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::EVENTS_EVENT_CTOR)?;
     let bridge = crate::js::bridge::object(ctx)?;
     crate::js::host_fn::register_host_fns!(
         bridge,
@@ -852,7 +855,7 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
             ("__tb_init_custom_event", 0, wrap_init_custom_event),
         ],
     );
-    crate::js::bridge::evaluate_shim(ctx, &events::CUSTOM_EVENT_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::EVENTS_CUSTOM_EVENT)?;
     crate::js::host_fn::register_host_fns!(
         bridge,
         ctx,
@@ -862,12 +865,15 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
             wrap_construct_security_policy_violation_event
         )]
     );
-    crate::js::bridge::evaluate_shim(ctx, &events::SECURITY_POLICY_VIOLATION_EVENT_SHIM)?;
+    crate::js::bridge::evaluate_shim(
+        ctx,
+        &crate::js::shims::EVENTS_SECURITY_POLICY_VIOLATION_EVENT,
+    )?;
     Class::<JsEventTarget>::define(&globals)?;
     events::install_event_target_bridge(ctx)?;
-    crate::js::bridge::evaluate_shim(ctx, &events::EVENT_TARGET_CTOR_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::EVENTS_EVENT_TARGET_CTOR)?;
     Class::<JsDomException>::define(&globals)?;
-    crate::js::bridge::evaluate_shim(ctx, &events::ABORT_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::EVENTS_ABORT)?;
     install_host_functions(ctx)?;
     capture_host_primitives(ctx, &globals, world)?;
     crate::js::host_fn::register_host_fns!(
@@ -902,7 +908,7 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     forms::install(ctx, &crate::js::bridge::object(ctx)?)?;
     element_internals::install(&crate::js::bridge::object(ctx)?)?;
     Class::<JsDomParser>::define(&globals)?;
-    crate::js::bridge::evaluate_shim(ctx, &parsing::DOMPARSER_CTOR_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::PARSING_DOM_PARSER_CTOR)?;
     Class::<JsXmlSerializer>::define(&globals)?;
     Class::<JsMutationObserver>::define(&globals)?;
     Class::<JsRange>::define(&globals)?;
@@ -911,7 +917,7 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     Class::<JsXPathResult>::define(&globals)?;
     Class::<JsXPathExpression>::define(&globals)?;
     Class::<JsXPathEvaluator>::define(&globals)?;
-    node::install_custom_construction(ctx)?;
+    custom_elements::install(ctx)?;
     crate::js::bridge::object(ctx)?.set("__tb_handlerNames", HANDLER_ATTRIBUTES.to_vec())?;
     crate::js::bridge::object(ctx)?
         .set("__tb_windowHandlerNames", WINDOW_HANDLER_NAMES.to_vec())?;
@@ -940,7 +946,6 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
         ],
     );
     install_brands(ctx)?;
-    return_borrowed_prototypes(ctx)?;
     node::install(ctx)?;
     range::install(ctx)?;
     Class::<JsAttr>::define(&globals)?;
@@ -953,7 +958,7 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     if let Some(id) = document_id {
         globals.set("document", wrap_node(ctx, id)?)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
-        attributes::install_parsed_handlers(ctx, id)?;
+        attributes::install_parsed_handlers(ctx, id, HandlerUpdate::IfAbsent)?;
     }
 
     install_location(ctx, &globals, world)?;
@@ -1587,15 +1592,76 @@ fn retarget_cached_wrapper(
 }
 
 pub(crate) fn wrap_node<'js>(ctx: &Ctx<'js>, id: NodeId) -> Result<Value<'js>> {
-    let wrappers = Rc::clone(&world(ctx)?.borrow().wrappers);
+    let world = world(ctx)?;
+    let wrappers = Rc::clone(&world.borrow().wrappers);
     if let Some(saved) = wrappers.get(id) {
         return saved.restore(ctx);
+    }
+    // https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface — building the realm of the document wraps its nodes, so it comes before the wrapper is made.
+    if let Some(creator) = node_creator(&world, id) {
+        build_realm(ctx, &creator)?;
+        if let Some(saved) = wrappers.get(id) {
+            return saved.restore(ctx);
+        }
     }
     let slot = wrappers.issue_slot();
     let serial = slot.serial();
     let value = instantiate_node(ctx, id, slot)?;
     wrappers.insert(id, serial, Persistent::save(ctx, value.clone()));
     Ok(value)
+}
+
+// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface — an object of a document belongs to the realm of its window, so making one is a use of that window.
+pub(crate) fn build_realm(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
+    World::realm(world)
+        .map(drop)
+        .map_err(|error| Exception::throw_internal(ctx, &error.to_string()))
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-removing-steps
+// https://github.com/whatwg/html/issues/10194
+pub(crate) fn destroy_child_navigables(ctx: &Ctx<'_>, containers: &[NodeId]) -> Result<()> {
+    if containers.is_empty() {
+        return Ok(());
+    }
+    let world = world(ctx)?;
+    for container in containers {
+        let Some(frame) = world.borrow().frame_for_container(*container) else {
+            continue;
+        };
+        let child = world.borrow().frame_world(frame);
+        if let Some(child) = child {
+            fire_frame_unload(&child);
+        }
+        let shared = world.borrow().shared();
+        let mut shared = shared.lock();
+        if shared.tree.frame_for_container(*container) == Some(frame) {
+            shared.remove_child_navigable(frame, *container);
+        }
+    }
+    Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload
+fn fire_frame_unload(world: &Rc<RefCell<World>>) {
+    let Some(context) = world.borrow().realm_context.clone() else {
+        return;
+    };
+    context.with(|realm_ctx| {
+        if let Err(error) = crate::js::events::fire_document_unload(&realm_ctx) {
+            host::report_callback_error(&realm_ctx, &error);
+        }
+    });
+}
+
+// https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
+pub(crate) fn realm_window<'js>(
+    ctx: &Ctx<'js>,
+    world: &Rc<RefCell<World>>,
+) -> Result<Option<Object<'js>>> {
+    build_realm(ctx, world)?;
+    let window = world.borrow().window_object();
+    window.map(|window| window.restore(ctx)).transpose()
 }
 
 pub(super) fn wrap_new_document<'js>(ctx: &Ctx<'js>, parsed: crate::Parsed) -> Result<Value<'js>> {
@@ -1664,77 +1730,33 @@ fn wrap_with_brand<'js>(
 // https://dom.spec.whatwg.org/#concept-node-adopt
 // https://github.com/whatwg/dom/issues/977
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
+fn node_creator(world: &Rc<RefCell<World>>, id: NodeId) -> Option<Rc<RefCell<World>>> {
+    if world.borrow().is_isolated() {
+        return None;
+    }
+    let owner = world.borrow().owner_world(id);
+    let registry = world.borrow().registry();
+    if let Some(owner) = owner.as_ref() {
+        registry.borrow_mut().stamp_creation_realm(id, owner);
+    }
+    let creator = registry.borrow().creation_realm(id);
+    creator
+        .or(owner)
+        .filter(|creator| !Rc::ptr_eq(creator, world))
+}
+
 fn node_wrapper_prototype<'js>(
     ctx: &Ctx<'js>,
     id: NodeId,
     brand: &str,
 ) -> Result<Option<Object<'js>>> {
-    let world_rc = world(ctx)?;
-    if world_rc.borrow().is_isolated() {
-        return world_rc
-            .borrow()
-            .brand(brand)
-            .map(|proto| proto.restore(ctx))
-            .transpose();
-    }
-    let owner = world_rc.borrow().owner_world(id);
-    if let Some(owner) = owner.as_ref() {
-        world_rc
-            .borrow()
-            .registry()
-            .borrow_mut()
-            .stamp_creation_realm(id, owner);
-    }
-    let creator = world_rc.borrow().registry().borrow().creation_realm(id);
-    let creator = creator.or(owner);
-    if let Some(proto) = creator
-        .as_ref()
+    let world = world(ctx)?;
+    let prototype = node_creator(&world, id)
         .and_then(|creator| creator.borrow().brand(brand))
-    {
-        return proto.restore(ctx).map(Some);
-    }
-    let Some(prototype) = world_rc.borrow().brand(brand) else {
-        return Ok(None);
-    };
-    if let Some(creator) = creator {
-        creator
-            .borrow_mut()
-            .handles
-            .borrowed_prototypes
-            .push(BorrowedPrototype {
-                node: id,
-                brand: brand.to_owned(),
-                prototype: prototype.clone(),
-            });
-    }
-    prototype.restore(ctx).map(Some)
-}
-
-// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
-fn return_borrowed_prototypes(ctx: &Ctx<'_>) -> Result<()> {
-    let world_rc = world(ctx)?;
-    let borrowed = std::mem::take(&mut world_rc.borrow_mut().handles.borrowed_prototypes);
-    let wrappers = Rc::clone(&world_rc.borrow().wrappers);
-    for BorrowedPrototype {
-        node,
-        brand,
-        prototype,
-    } in borrowed
-    {
-        let node = world_rc.borrow().registry().borrow_mut().live_node_id(node);
-        let Some(saved) = wrappers.get(node) else {
-            continue;
-        };
-        let wrapper = Object::from_js(ctx, saved.restore(ctx)?)?;
-        if wrapper.get_prototype() != Some(prototype.restore(ctx)?) {
-            continue;
-        }
-        let own = world_rc.borrow().brand(&brand);
-        if let Some(own) = own {
-            wrapper.set_prototype(Some(&own.restore(ctx)?))?;
-        }
-    }
-    Ok(())
+        .or_else(|| world.borrow().brand(brand));
+    prototype
+        .map(|prototype| prototype.restore(ctx))
+        .transpose()
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#elements-in-the-dom:html-element
@@ -1938,13 +1960,8 @@ pub(super) fn deref_weak<'js>(
     }
 }
 
-static BRANDS_SHIM: super::blob::ShimBlob = super::blob::ShimBlob::new(include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/js_blobs/brands.deflate"
-)));
-
 fn install_brands(ctx: &Ctx<'_>) -> Result<()> {
-    crate::js::bridge::evaluate_shim(ctx, &BRANDS_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::BRANDS)?;
     let table: Object = crate::js::bridge::object(ctx)?.get("__tb_brandTable")?;
     let entries = table
         .props::<String, Object>()
@@ -1969,10 +1986,6 @@ fn install_brands(ctx: &Ctx<'_>) -> Result<()> {
     crate::js::bridge::object(ctx)?.remove("__tb_brandTable")?;
     Ok(())
 }
-
-pub(super) static COLLECTIONS_SHIM: super::blob::ShimBlob = super::blob::ShimBlob::new(
-    include_bytes!(concat!(env!("OUT_DIR"), "/js_blobs/collections.deflate")),
-);
 
 pub(crate) fn try_world(ctx: &Ctx<'_>) -> Option<Rc<RefCell<World>>> {
     REALM_WORLDS.with(|worlds| {
@@ -2299,9 +2312,11 @@ pub(crate) fn refresh_document_global(ctx: &Ctx<'_>) -> Result<()> {
     if let Some(id) = document_id {
         ctx.globals().set("document", wrap_node(ctx, id)?)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
-        attributes::install_parsed_handlers(ctx, id)?;
+        attributes::install_parsed_handlers(ctx, id, HandlerUpdate::IfAbsent)?;
     }
-    Ok(())
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+    crate::js::deferred::evaluated_host_function(ctx, "__tbServiceWorkerAdoptClient")?
+        .map_or(Ok(()), |adopt_client| adopt_client.call(()))
 }
 
 pub(crate) fn dom_string<'js>(
@@ -2569,6 +2584,7 @@ mod realm_tests {
             wrappers: Rc::clone(wrappers),
             pending_windows: std::rc::Weak::new(),
             pending_storage: Rc::new(RefCell::new(Vec::new())),
+            scheduler_tasks: Rc::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,
@@ -2582,13 +2598,16 @@ mod realm_tests {
             Rc::new(RefCell::new(Vec::new())),
             Rc::new(RefCell::new(Vec::new())),
         );
-        let id = world.replace_document(crate::parse_html(
-            html,
-            blitz_dom::DocumentConfig {
-                font_ctx: Some(crate::Fonts::system().into_font_context()),
-                ..blitz_dom::DocumentConfig::default()
-            },
-        ));
+        let id = world.replace_document(
+            crate::parse_html(
+                html,
+                blitz_dom::DocumentConfig {
+                    font_ctx: Some(crate::Fonts::system().into_font_context()),
+                    ..blitz_dom::DocumentConfig::default()
+                },
+            ),
+            crate::js::world::WindowObject::New,
+        );
         let world = Rc::new(RefCell::new(world));
         registry.borrow_mut().insert_document(id, &world);
         registry.borrow_mut().insert_frame(0, FrameId::MAIN, &world);
@@ -3183,10 +3202,13 @@ mod realm_tests {
                     realm: crate::task_queue::RealmId(1),
                 },
             ));
-        world.borrow_mut().replace_document(crate::parse_html(
-            "<!doctype html><p>new</p>",
-            blitz_dom::DocumentConfig::default(),
-        ));
+        world.borrow_mut().replace_document(
+            crate::parse_html(
+                "<!doctype html><p>new</p>",
+                blitz_dom::DocumentConfig::default(),
+            ),
+            crate::js::world::WindowObject::New,
+        );
         assert!(matches!(
             world.borrow().pop_outbox(),
             Some(crate::js::RealmRequest::ClearTimer(

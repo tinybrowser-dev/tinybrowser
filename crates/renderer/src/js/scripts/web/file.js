@@ -1,3 +1,18 @@
+import { __tbBrand, __tbIDLString } from '../bindings.js';
+import {
+  ArrayBuffer, Boolean, Date, Number, Object, Promise, String, Symbol, TypeError, __tbApply,
+  __tbArray, __tbAsciiLower, __tbBytesCopy, __tbDefineProperty, __tbFreeze, __tbObjectCreate,
+  __tbPrivateMap, __tbStringCtor, __tbToDOMString, __tbUint8Array,
+} from '../primordials.js';
+import {
+  __tbBase64Encode, __tbClampRound, __tbDecodeBytes, __tbEncoding, __tbIsArrayBuffer,
+  __tbNativeEndings, __tbToLatin1, __tbUtf8Encode,
+} from './encoding.js';
+import {
+  __tbBlobData, __tbFileData, __tbFileListData, __tbProgressData, __tbReaderData,
+} from './file_data.js';
+import defer * as streams from './streams.js';
+
 // https://xhr.spec.whatwg.org/#interface-progressevent
 globalThis.ProgressEvent = class ProgressEvent extends Event {
   constructor(type, init) {
@@ -26,7 +41,7 @@ const __tbConvertBlobParts = blobParts => {
     const fromBlob = part !== null && typeof part === 'object' ? __tbBlobData.get(part) : undefined;
     if (fromBlob !== undefined) {
       __tbArray.push(converted, fromBlob.bytes);
-    } else if (part instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && part instanceof SharedArrayBuffer)) {
+    } else if (__tbIsArrayBuffer(part) || (typeof SharedArrayBuffer !== 'undefined' && part instanceof SharedArrayBuffer)) {
       __tbArray.push(converted, __tbBytesCopy(new __tbUint8Array(part)));
     } else if (ArrayBuffer.isView(part)) {
       __tbArray.push(converted, __tbBytesCopy(new __tbUint8Array(part.buffer, part.byteOffset, part.byteLength)));
@@ -142,7 +157,7 @@ globalThis.Blob = class Blob {
   // https://w3c.github.io/FileAPI/#dom-blob-stream
   stream() {
     const bytes = __tbBytesCopy(__tbBrand(this, __tbBlobData).bytes);
-    return new ReadableStream({
+    return new streams.ReadableStream({
       start(controller) {
         if (bytes.length > 0) controller.enqueue(bytes);
         controller.close();
@@ -152,7 +167,7 @@ globalThis.Blob = class Blob {
   // https://w3c.github.io/FileAPI/#dom-blob-textstream
   textStream() {
     const text = __tbDecodeBytes(__tbBrand(this, __tbBlobData).bytes, 'utf-8', false, false);
-    return new ReadableStream({
+    return new streams.ReadableStream({
       start(controller) {
         if (text.length > 0) controller.enqueue(text);
         controller.close();
@@ -163,7 +178,7 @@ globalThis.Blob = class Blob {
 Object.defineProperty(globalThis.Blob.prototype, Symbol.toStringTag, { value: 'Blob', writable: false, enumerable: false, configurable: true });
 // https://fetch.spec.whatwg.org/#dom-body-blob
 const __tbBlobPrototype = globalThis.Blob.prototype;
-const __tbMakeBlob = (bytes, type) => {
+export const __tbMakeBlob = (bytes, type) => {
   const blob = Object.create(__tbBlobPrototype);
   __tbBlobData.set(blob, { bytes, type });
   return blob;
@@ -372,7 +387,7 @@ const __tbFirstUri = value => {
   }
   return '';
 };
-globalThis.DataTransfer = class DataTransfer {
+export const __tbDataTransferConstructor = globalThis.DataTransfer = class DataTransfer {
   constructor() {
     __tbDataTransferFiles.set(this, []);
     __tbDataTransferData.set(this, new __tbPrivateMap());

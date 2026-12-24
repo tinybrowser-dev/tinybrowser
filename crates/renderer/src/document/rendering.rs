@@ -24,7 +24,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
     fn animation_frames_pending(&self) -> bool {
         self.js
-            .as_ref()
+            .get()
             .is_some_and(crate::js::JsRealm::has_pending_animation_frames)
             || self
                 .isolated_js

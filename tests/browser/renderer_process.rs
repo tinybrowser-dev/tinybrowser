@@ -1,6 +1,9 @@
 use std::time::{Duration, Instant};
 
-use crate::fixture::{Fixture, TestServer, attach_target, ok, pid_alive, renderer_children};
+use crate::fixture::{
+    Fixture, TestServer, attach, attach_target, create_target, evaluate, ok, pid_alive,
+    renderer_children, start_daemon,
+};
 use serde_json::{Value, json};
 
 fn create(client: &mut cdp::Client) -> String {
@@ -646,4 +649,33 @@ fn same_site_assignments_share_only_within_a_browsing_context_group() {
     );
     assert_eq!(eval(&mut client, &second, "2+2").unwrap(), "4");
     wait_for_renderer_count(daemon, 1, Duration::from_secs(5));
+}
+
+// https://tc39.es/ecma262/#sec-agents
+#[test]
+fn the_js_heap_limit_stops_a_page_and_the_default_leaves_room() {
+    const ALLOCATE: &str = "(() => { try { return new ArrayBuffer(200 * 1024 * 1024).byteLength > 0; } \
+                            catch (error) { return error.name; } })()";
+    for (name, arguments, expected) in [
+        (
+            "tinybrowser-heap-small",
+            &["--js-heap-limit", "64"][..],
+            false,
+        ),
+        ("tinybrowser-heap-default", &[][..], true),
+    ] {
+        let (_fixture, mut client) = start_daemon(name, arguments);
+        let target = create_target(&mut client, "about:blank");
+        let session = attach(&mut client, &target);
+        assert_eq!(
+            evaluate(&mut client, &session, ALLOCATE) == json!(true),
+            expected,
+            "{name}"
+        );
+        assert_eq!(
+            evaluate(&mut client, &session, "1 + 1"),
+            json!(2),
+            "{name}: the page goes on"
+        );
+    }
 }

@@ -339,9 +339,12 @@ fn included_module(mac: &syn::Macro) -> Option<String> {
     if !mac.path.is_ident("include") {
         return None;
     }
-    let literal = module_path(&mac.tokens)?;
-    std::path::Path::new(&literal.value())
-        .file_stem()
+    let value = module_path(&mac.tokens)?.value();
+    let path = std::path::Path::new(&value);
+    if path.parent() != Some(std::path::Path::new("/")) {
+        return None;
+    }
+    path.file_stem()
         .and_then(|stem| stem.to_str())
         .map(str::to_owned)
 }

@@ -105,7 +105,6 @@ pub(in crate::document) fn complete(
         req,
         started,
         ancestors,
-        integrity,
     } = dial;
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -123,6 +122,5 @@ pub(in crate::document) fn complete(
         req,
         started,
         ancestors,
-        integrity,
     })
 }

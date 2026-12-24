@@ -1,4 +1,5 @@
 pub mod color;
+pub mod font;
 pub mod supports;
 
 use style::context::QuirksMode;
@@ -13,11 +14,11 @@ pub fn url_data() -> UrlExtraData {
 }
 
 #[must_use]
-pub fn parser_context(url_data: &UrlExtraData) -> ParserContext<'_> {
+pub fn parser_context(url_data: &UrlExtraData, rule_type: CssRuleType) -> ParserContext<'_> {
     ParserContext::new(
         Origin::Author,
         url_data,
-        Some(CssRuleType::Style),
+        Some(rule_type),
         ParsingMode::DEFAULT,
         QuirksMode::NoQuirks,
         std::borrow::Cow::Owned(Namespaces::default()),

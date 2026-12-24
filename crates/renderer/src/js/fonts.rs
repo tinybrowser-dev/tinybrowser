@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
+use blitz_dom::text::FontFaceOverrides;
+use dom::css::font;
 use parley::fontique::{Blob, Collection, CollectionOptions};
-use rquickjs::{Ctx, Result, TypedArray, prelude::Opt};
+use rquickjs::{Array, Ctx, Object, Result, TypedArray, Value};
 
 use crate::js::bindings::world;
 use crate::js::world::{FontFamilyEntry, FontRegistration};
@@ -14,11 +16,17 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
         bridge,
         bridge.ctx(),
         [
-            ("__tbRegisterFont", 2, wrap_register_font),
+            ("__tbRegisterFont", 6, wrap_register_font),
+            ("__tbFontDescriptor", 2, wrap_font_descriptor),
+            ("__tbFontSources", 2, wrap_font_sources),
+            ("__tbFontScriptFamily", 1, wrap_font_script_family),
+            ("__tbFontRuleFamily", 1, wrap_font_rule_family),
+            ("__tbFontRequestedFamilies", 1, wrap_font_requested_families),
             ("__tbUnregisterFont", 1, wrap_unregister_font),
             ("__tbValidateFont", 1, wrap_validate_font),
             ("__tbFontFamilyAvailable", 1, wrap_family_available),
             ("__tbFontFaceStatus", 1, wrap_font_face_status),
+            ("__tbFontFaceLoad", 1, wrap_font_face_load),
             ("__tbFontFaceRuleId", 2, wrap_font_face_rule_id),
             ("__tbFontFaceLayout", 0, wrap_font_face_layout),
             ("__tbFontFacePending", 0, wrap_font_face_pending),
@@ -85,6 +93,73 @@ fn font_face_status(ctx: Ctx<'_>, id: u64) -> Result<&'static str> {
         blitz_dom::font_face_events::FontFaceRuleStatus::Error => "error",
     };
     Ok(status)
+}
+
+// https://drafts.csswg.org/css-font-loading/#dom-fontface-load
+fn font_face_load(ctx: Ctx<'_>, id: u64) -> Result<bool> {
+    let world = world(&ctx)?;
+    let world = world.borrow();
+    let Some(mut parsed) = world.main_document_mut() else {
+        return Ok(false);
+    };
+    Ok(parsed
+        .document
+        .base
+        .load_font_face(blitz_dom::font_face_events::FontFaceId(id)))
+}
+
+// https://drafts.csswg.org/css-font-loading/#font-face-constructor
+fn font_descriptor(name: String, value: String) -> Option<String> {
+    font::descriptor(&name, &value)
+}
+
+// https://drafts.csswg.org/css-font-loading/#dom-fontface-family
+fn font_script_family(value: String) -> Vec<String> {
+    let family = font::script_family(&value);
+    vec![family.name, family.css]
+}
+
+// https://drafts.csswg.org/css-font-loading/#font-face-css-connection
+fn font_rule_family(value: String) -> Option<Vec<String>> {
+    font::rule_family(&value).map(|family| vec![family.name, family.css])
+}
+
+// https://drafts.csswg.org/css-fonts-4/#src-desc
+fn font_sources(ctx: Ctx<'_>, value: String, base: Option<String>) -> Result<Value<'_>> {
+    let base = match base {
+        Some(base) => url::Url::parse(&base).ok(),
+        None => world(&ctx)?.borrow().resolve_relative(""),
+    };
+    let Some(sources) = base.and_then(|base| font::sources(&value, &base)) else {
+        return Ok(Value::new_null(ctx));
+    };
+    let list = Array::new(ctx.clone())?;
+    for (index, source) in sources.into_iter().enumerate() {
+        let entry = Object::new(ctx.clone())?;
+        let (local, value) = match source {
+            font::FaceSource::Local(family) => (true, family),
+            font::FaceSource::Url(url) => (false, url),
+        };
+        entry.set("local", local)?;
+        entry.set("value", value)?;
+        list.set(index, entry)?;
+    }
+    Ok(list.into_value())
+}
+
+// https://drafts.csswg.org/css-font-loading/#find-the-matching-font-faces
+fn font_requested_families(ctx: Ctx<'_>, font: String) -> Result<Value<'_>> {
+    let Some(families) = font::requested_families(&font) else {
+        return Ok(Value::new_null(ctx));
+    };
+    let list = Array::new(ctx.clone())?;
+    for (index, family) in families.into_iter().enumerate() {
+        let entry = Object::new(ctx.clone())?;
+        entry.set("name", family.name)?;
+        entry.set("generic", family.generic)?;
+        list.set(index, entry)?;
+    }
+    Ok(list.into_value())
 }
 
 const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
@@ -160,9 +235,10 @@ fn register_font(
     ctx: Ctx<'_>,
     family: String,
     data: TypedArray<'_, u8>,
-    weight: Opt<String>,
-    style: Opt<String>,
-    stretch: Opt<String>,
+    weight: String,
+    style: String,
+    width: String,
+    unicode_range: String,
 ) -> Result<u32> {
     let data = decode_font(crate::js::bindings::buffer_source_copy(&data));
     if data.is_empty() {
@@ -170,20 +246,25 @@ fn register_font(
     }
     let world = world(&ctx)?;
     let mut world = world.borrow_mut();
+    let FontFaceOverrides {
+        family_name,
+        descriptors: face,
+    } = font::registration(&font::FaceRegistration {
+        family: &family,
+        weight: &weight,
+        style: &style,
+        width: &width,
+        unicode_range: &unicode_range,
+    });
+    let unicode_range = face
+        .unicode_range
+        .map(parley::fontique::UnicodeRangeSet::new);
     let override_font = parley::fontique::FontInfoOverride {
-        family_name: Some(&family),
-        weight: weight
-            .0
-            .as_deref()
-            .and_then(parley::fontique::FontWeight::parse_css),
-        style: style
-            .0
-            .as_deref()
-            .and_then(parley::fontique::FontStyle::parse_css),
-        width: stretch
-            .0
-            .as_deref()
-            .and_then(parley::fontique::FontWidth::parse_css),
+        family_name: family_name.as_deref(),
+        weight: face.weight.map(|(min, _)| min),
+        style: face.style.map(|(min, _)| min),
+        width: face.width.map(|(min, _)| min),
+        unicode_range: unicode_range.as_ref(),
         ..Default::default()
     };
     let mut document_fonts = Registered::new();
@@ -248,11 +329,17 @@ fn unregister(collection: &mut parley::fontique::Collection, fonts: &[FontFamily
     }
 }
 
-crate::js::host_fn::host_fn!(wrap_register_font = register_font(ctx, family: String, data: TypedArray<'_, u8>, weight: Opt<String>, style: Opt<String>, stretch: Opt<String>) -> try u32);
+crate::js::host_fn::host_fn!(wrap_register_font = register_font(ctx, family: String, data: TypedArray<'_, u8>, weight: String, style: String, width: String, unicode_range: String) -> try u32);
+crate::js::host_fn::host_fn!(wrap_font_descriptor = font_descriptor(name: String, value: String) -> Option<String>);
+crate::js::host_fn::host_fn!(wrap_font_sources = font_sources(ctx, value: String, base: Option<String>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_font_script_family = font_script_family(value: String) -> Vec<String>);
+crate::js::host_fn::host_fn!(wrap_font_rule_family = font_rule_family(value: String) -> Option<Vec<String>>);
+crate::js::host_fn::host_fn!(wrap_font_requested_families = font_requested_families(ctx, font: String) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_unregister_font = unregister_font(ctx, token: u32) -> try ());
 crate::js::host_fn::host_fn!(wrap_validate_font = validate_font(data: TypedArray<'_, u8>) -> bool);
 crate::js::host_fn::host_fn!(wrap_family_available = family_available(ctx, family: String) -> try bool);
 crate::js::host_fn::host_fn!(wrap_font_face_status = font_face_status(ctx, id: u64) -> try &'static str);
+crate::js::host_fn::host_fn!(wrap_font_face_load = font_face_load(ctx, id: u64) -> try bool);
 crate::js::host_fn::host_fn!(wrap_font_face_rule_id = font_face_rule_id(ctx, sheet: u64, path: Vec<usize>) -> try u64);
 crate::js::host_fn::host_fn!(wrap_font_face_layout = font_face_layout(ctx) -> try ());
 crate::js::host_fn::host_fn!(wrap_font_face_pending = font_face_pending(ctx) -> try bool);

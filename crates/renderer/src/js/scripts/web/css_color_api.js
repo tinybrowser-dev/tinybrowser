@@ -1,3 +1,5 @@
+import { Number, Object } from '../primordials.js';
+
 // https://drafts.csswg.org/css-color-5/#color-function
 (function () {
   var CSS = globalThis.CSS;

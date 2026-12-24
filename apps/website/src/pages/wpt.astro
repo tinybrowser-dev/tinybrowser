@@ -4,7 +4,6 @@ import HistoryChart from "@/components/HistoryChart.astro"
 import Regressions from "@/components/Regressions.astro"
 import Base from "@/layouts/Base.astro"
 import {
-  counter,
   formatCount,
   formatPercent,
   formatShortDate,
@@ -22,7 +21,8 @@ const score = latest ? subtestPercent(latest.totals) : null
 const files = latest ? testPercent(latest.totals) : null
 
 // The newest index entry repeats `latest`. The delta is against the one before.
-const previousScore = index.length > 1 ? subtestPercent(index[1].totals) : null
+const previous = index[1]
+const previousScore = previous ? subtestPercent(previous.totals) : null
 const delta = score !== null && previousScore !== null ? score - previousScore : null
 
 const commitHref = latest?.product_revision
@@ -34,8 +34,8 @@ const wptCommitHref = latest?.wpt_revision
 
 // The denominator moves with the run: a file that fails before it reports any
 // subtests adds tests but no subtests, so the delta is raw passing count.
-const passNow = latest ? counter(latest.totals, "subtest_pass") : null
-const passPrevious = index.length > 1 ? counter(index[1].totals, "subtest_pass") : null
+const passNow = latest ? latest.totals.subtest_pass : null
+const passPrevious = previous ? previous.totals.subtest_pass : null
 const passDelta = passNow !== null && passPrevious !== null ? passNow - passPrevious : null
 
 const raw = [
@@ -79,8 +79,8 @@ const raw = [
           <p class="stat-label">Subtests passing</p>
           <p class="stat-value">{formatPercent(score)}</p>
           <p class="stat-detail">
-            {formatCount(counter(latest.totals, "subtest_pass"))} of{" "}
-            {formatCount(counter(latest.totals, "subtests"))}
+            {formatCount(latest.totals.subtest_pass)} of{" "}
+            {formatCount(latest.totals.subtests)}
             {delta !== null && Math.abs(delta) >= 0.05 && <span class="delta">
               {delta >= 0 ? "+" : ""}
               {delta.toFixed(1)} pts
@@ -91,22 +91,21 @@ const raw = [
           <p class="stat-label">Files passing</p>
           <p class="stat-value">{formatPercent(files)}</p>
           <p class="stat-detail">
-            {formatCount(counter(latest.totals, "pass"))} of{" "}
-            {formatCount(counter(latest.totals, "tests"))}
+            {formatCount(latest.totals.pass)} of{" "}
+            {formatCount(latest.totals.tests)}
           </p>
         </div>
         <div class="stat">
           <p class="stat-label">Not run</p>
-          <p class="stat-value">{formatCount(counter(latest.totals, "subtest_unreported"))}</p>
+          <p class="stat-value">{formatCount(latest.totals.subtest_unreported)}</p>
           <p class="stat-detail">unreported subtests</p>
         </div>
         <div class="stat">
           <p class="stat-label">Unexpected failures</p>
-          <p class="stat-value">{formatCount(counter(latest.totals, "unexpected"))}</p>
+          <p class="stat-value">{formatCount(latest.totals.unexpected)}</p>
           <p class="stat-detail">
-            {formatCount(counter(latest.totals, "timeout"))} timeouts ·{" "}
-            {formatCount(counter(latest.totals, "error"))} errors ·{" "}
-            {formatCount(counter(latest.totals, "crash"))} crashes
+            {formatCount(latest.totals.timeout)} timeouts ·{" "} {formatCount(latest.totals.error)}
+            errors ·{" "} {formatCount(latest.totals.crash)} crashes
           </p>
         </div>
       </div>

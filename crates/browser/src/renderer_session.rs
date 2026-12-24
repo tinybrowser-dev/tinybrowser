@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use renderer::{
-    BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine, EngineGroup,
-    ExecutionTarget, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply, ExtensionContext,
-    ExtensionHost, FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost, ServiceWorkerHost,
-    ServiceWorkerOutcome, Stop, StorageChange, StorageError, StorageHost, StorageKind,
-    TURN_SCRIPT_BUDGET, TabError,
+    BodyReadCompletion, BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine,
+    EngineGroup, ExecutionTarget, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
+    ExtensionContext, ExtensionHost, FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost,
+    ServiceWorkerHost, ServiceWorkerOutcome, Stop, StorageChange, StorageError, StorageHost,
+    StorageKind, TURN_SCRIPT_BUDGET, TabError,
 };
 use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 use tokio::sync::Notify;
@@ -57,6 +57,8 @@ pub(crate) struct Pump {
     pub(crate) failed: bool,
 }
 
+pub(crate) type ServiceCompletion = Box<dyn FnOnce(Option<ServicePayload>) + Send + 'static>;
+
 pub(crate) trait HostClient: Send + Sync + 'static {
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServicePayload>;
 
@@ -75,6 +77,14 @@ pub(crate) trait HostClient: Send + Sync + 'static {
         request: DialRequest,
         completion: DialCompletion,
     ) -> DialCancellation;
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a call whose answer waits on the network must not block the event loop; None means that the browser is gone.
+    fn call_with(
+        &self,
+        assignment: RendererAssignmentId,
+        call: ServiceCall,
+        completion: ServiceCompletion,
+    );
 
     fn dial_blocking(
         &self,
@@ -184,15 +194,34 @@ impl NetworkHost for HostServices {
         self.client.dial_blocking(self.assignment, request, timeout)
     }
 
-    fn dial_read(
+    fn read_body(&self, stream: renderer::StreamId, completion: BodyReadCompletion) {
+        self.client.call_with(
+            self.assignment,
+            network::ReadBody { id: stream }.into(),
+            Box::new(move |reply| {
+                let read =
+                    or_unavailable(service_reply::<network::ReadBody>(reply), dial_unavailable);
+                completion(read.map(|chunk| chunk.map(BodyChunk::into_bytes)));
+            }),
+        );
+    }
+
+    fn send_upload(
         &self,
-        stream: renderer::StreamId,
-    ) -> Result<Option<Vec<u8>>, renderer::DialFailure> {
-        or_unavailable(
-            self.request(network::DialRead { id: stream }),
-            dial_unavailable,
-        )
-        .map(|chunk| chunk.map(BodyChunk::into_bytes))
+        upload: renderer::UploadId,
+        part: renderer::UploadPart,
+        completion: renderer::UploadCompletion,
+    ) {
+        self.client.call_with(
+            self.assignment,
+            network::SendUpload { id: upload, part }.into(),
+            Box::new(move |reply| {
+                completion(or_unavailable(
+                    service_reply::<network::SendUpload>(reply),
+                    || false,
+                ));
+            }),
+        );
     }
 
     fn cancel_stream(&self, stream: renderer::StreamId) {
@@ -471,10 +500,6 @@ impl BrowsingContextHost for HostServices {
         )))
     }
 
-    fn opens_window_as_tab(&self) -> bool {
-        renderer::protocol::NoBrowsingContextHost.opens_window_as_tab()
-    }
-
     fn navigate_named(
         &self,
         name: &renderer::ContextName,
@@ -495,17 +520,10 @@ impl BrowsingContextHost for HostServices {
         )
     }
 
-    fn frame_created(
-        &self,
-        frame: FrameId,
-        parent: FrameId,
-        kind: renderer::FrameKind,
-        sandbox: renderer::SandboxFlags,
-    ) {
+    fn frame_created(&self, frame: FrameId, parent: FrameId, sandbox: renderer::SandboxFlags) {
         self.send(browsing::FrameCreated {
             frame,
             parent,
-            kind,
             sandbox,
         });
     }
@@ -857,6 +875,7 @@ pub(crate) struct Session {
     engines: BTreeMap<RendererAssignmentId, Engine>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a slice that ran out of time continues with the page it did not reach, so a busy page cannot starve the pages after it.
     resume_at: Option<RendererAssignmentId>,
+    quiet_since: Option<Instant>,
     responses: ResponseStreams,
     identity: net::ValidIdentity,
     generations: HashMap<RendererAssignmentId, u64>,
@@ -880,6 +899,7 @@ impl Session {
             fonts,
             engines: BTreeMap::new(),
             resume_at: None,
+            quiet_since: None,
             responses: ResponseStreams::default(),
             identity: net::ValidIdentity::default(),
             generations: HashMap::new(),
@@ -902,6 +922,7 @@ impl Session {
     ) -> bool {
         // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context — a local popup's engine is queued from the opener's script, and the browser may address its first response before the next page turn.
         self.drain_pending_windows();
+        self.quiet_since = None;
         match input {
             Some(Frame::Notify(notice)) => self.handle_notice(notice),
             Some(Frame::Call {
@@ -950,8 +971,12 @@ impl Session {
 
     fn handle_notice(&mut self, notice: HostNotice) -> bool {
         match notice {
-            HostNotice::Hello { identity } => {
+            HostNotice::Hello {
+                identity,
+                js_heap_limit,
+            } => {
                 self.identity = *identity;
+                self.group.set_js_heap_limit(js_heap_limit);
                 true
             }
             HostNotice::Release { assignment } => {
@@ -1100,16 +1125,35 @@ impl Session {
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a window this page just opened starts its navigation in the same pump.
             self.drain_pending_windows();
         }
+        let collection = self.collect_when_quiet(now, ran);
         let next_deadline = self
             .engines
             .values()
             .filter_map(Engine::next_deadline)
+            .chain(collection)
             .min();
         Pump {
             ran,
             next_deadline,
             failed,
         }
+    }
+
+    fn collect_when_quiet(&mut self, now: Instant, ran: bool) -> Option<Instant> {
+        if ran
+            || !self.group.has_released_realms()
+            || self.engines.values().any(Engine::has_pending_dials)
+        {
+            self.quiet_since = None;
+            return None;
+        }
+        let due = *self.quiet_since.get_or_insert(now) + QUIET_BEFORE_COLLECTION;
+        if now < due {
+            return Some(due);
+        }
+        self.quiet_since = None;
+        self.group.collect_released_realms();
+        None
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -1287,6 +1331,8 @@ fn reply_result(
 }
 
 const DRAIN_SLICE: Duration = Duration::from_millis(50);
+
+const QUIET_BEFORE_COLLECTION: Duration = Duration::from_millis(100);
 
 struct ActiveResponse {
     assignment: RendererAssignmentId,
@@ -1746,7 +1792,7 @@ impl Apply for command::HistoryTraverseFrame {
             &self.url,
             &self.history,
             self.same_document,
-            self.reload,
+            self.cache,
         )
     }
 }

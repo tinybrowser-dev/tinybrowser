@@ -270,12 +270,25 @@ impl NetworkHost for NullServices {
         }
     }
 
-    fn dial_read(&self, stream: crate::protocol::StreamId) -> Result<Option<Vec<u8>>, DialFailure> {
-        crate::protocol::NoNetwork.dial_read(stream)
+    fn read_body(
+        &self,
+        stream: crate::protocol::StreamId,
+        completion: crate::protocol::BodyReadCompletion,
+    ) {
+        crate::protocol::NoNetwork.read_body(stream, completion);
     }
 
     fn cancel_stream(&self, stream: crate::protocol::StreamId) {
         crate::protocol::NoNetwork.cancel_stream(stream);
+    }
+
+    fn send_upload(
+        &self,
+        upload: crate::protocol::UploadId,
+        part: crate::protocol::UploadPart,
+        completion: crate::protocol::UploadCompletion,
+    ) {
+        crate::protocol::NoNetwork.send_upload(upload, part, completion);
     }
 
     fn dial_sync(&self, request: DialRequest) -> Result<crate::protocol::DialOutcome, DialFailure> {
@@ -479,18 +492,13 @@ impl BrowsingContextHost for NullServices {
         Some(std::sync::Arc::new(Self::default()))
     }
 
-    fn opens_window_as_tab(&self) -> bool {
-        crate::protocol::NoBrowsingContextHost.opens_window_as_tab()
-    }
-
     fn frame_created(
         &self,
         frame: FrameId,
         parent: FrameId,
-        kind: crate::protocol::FrameKind,
         sandbox: crate::protocol::SandboxFlags,
     ) {
-        crate::protocol::NoBrowsingContextHost.frame_created(frame, parent, kind, sandbox);
+        crate::protocol::NoBrowsingContextHost.frame_created(frame, parent, sandbox);
     }
 
     fn frame_destroyed(&self, frame: FrameId) {

@@ -1,5 +1,5 @@
 use enumerated::Enumerated;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use url::Url;
 
 use crate::Parsed;
 use crate::ReadyState;
+use crate::js::world::WindowObject;
 use crate::js::{
     FrameNavigation, FrameRuntime, JsFetchId, JsRuntimeHandle, PageTimerId, PolicyContainer, World,
 };
@@ -23,9 +24,11 @@ use crate::protocol::{
 };
 
 use self::dials::DialLedger;
-use self::load::{LoadDelay, LoadDelayGuard};
+use self::load::{FrameLoads, LoadDelay, LoadDelayGuard};
 use self::modules::{ModuleContinuation, ModuleFetches, ModuleJobId, ModuleRoot};
-use self::state::{CspState, RefreshState, ResponseStage};
+use self::state::{CspState, InitialBlank, RefreshState, ResponseStage};
+use crate::body_streams::{BodyEvent, DocumentBodies};
+use crate::render::TinyNetProvider;
 
 mod csp;
 pub(crate) mod dial;
@@ -42,17 +45,11 @@ mod state;
 
 pub(crate) use crate::js::ScriptValue;
 
-// https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-pub(crate) enum CreatedFrame {
-    Child {
-        frame: FrameId,
-        container: crate::dom::tree::NodeId,
-        document: Document,
-    },
-    Auxiliary {
-        frame: FrameId,
-        document: Document,
-    },
+// https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
+pub(crate) struct CreatedFrame {
+    pub(crate) frame: FrameId,
+    pub(crate) container: crate::dom::tree::NodeId,
+    pub(crate) document: Document,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +188,14 @@ impl DialId {
     }
 }
 
+// https://w3c.github.io/resource-timing/#resources-included-in-the-performanceresourcetiming-interface — the document of a frame's container reports the frame's load.
+pub(crate) struct ContainerTiming {
+    request_url: Url,
+    outcome: DialOutcome,
+    started: std::time::Instant,
+    ended: std::time::Instant,
+}
+
 #[derive(Clone, Copy)]
 struct DialTiming {
     start: f64,
@@ -208,8 +213,12 @@ impl DialTiming {
 
 enum Task {
     Timer(TimerId),
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    SchedulerTurn,
+    DeferredSchedulerTurn,
     DialFinished(DialId, Box<CompletedDial>),
     DialFailed(DialId, Box<FailedDial>),
+    Body(crate::task_queue::RealmId, BodyEvent),
     WindowMessage(WindowMessage),
     StorageEvent(crate::storage::PendingStorageEvent),
     RemoteMessage(crate::protocol::WindowId, crate::protocol::PostedMessage),
@@ -242,11 +251,15 @@ enum Task {
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
     // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
     NodeLoad(crate::dom::tree::NodeId),
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps — the guard delays the load event of the container's document until the task has run.
+    FrameLoad(crate::dom::tree::NodeId, LoadDelayGuard),
     NodeError(crate::dom::tree::NodeId),
     // https://w3c.github.io/webappsec-csp/#report-violation
     CspViolation(Vec<net::csp::Violation>),
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range
-    SelectionChanged(crate::dom::tree::NodeId),
+    TextControlSelect(crate::dom::tree::NodeId),
+    // https://w3c.github.io/selection-api/#dfn-schedule-a-selectionchange-event
+    SelectionChange(crate::dom::tree::NodeId),
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-dialog-toggle-event-task
     ToggleEvent(crate::dom::tree::NodeId),
@@ -305,6 +318,8 @@ pub(crate) enum DialContext {
         embedder: Option<FrameId>,
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#determine-navigation-params
         sandbox: crate::protocol::SandboxFlags,
+        // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
+        from_container: bool,
     },
     BlitzResource {
         id: u64,
@@ -320,7 +335,6 @@ pub(crate) struct QueuedDial {
     pub(crate) started: std::time::Instant,
     // https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response
     pub(crate) ancestors: Vec<Url>,
-    pub(crate) integrity: Option<String>,
 }
 
 impl QueuedDial {
@@ -335,7 +349,6 @@ impl QueuedDial {
             context,
             started: std::time::Instant::now(),
             ancestors: Vec::new(),
-            integrity: None,
         }
     }
 }
@@ -368,7 +381,6 @@ pub(crate) struct CompletedDial {
     pub(crate) req: DialRequest,
     pub(crate) started: std::time::Instant,
     pub(crate) ancestors: Vec<Url>,
-    pub(crate) integrity: Option<String>,
 }
 
 struct ActiveParse {
@@ -422,20 +434,35 @@ fn subresource_request(
     }
 }
 
-fn frame_host(new_frames: &Rc<RefCell<Vec<CreatedFrame>>>) -> crate::js::world::FrameHost {
-    crate::js::world::FrameHost {
-        child: Rc::new({
-            let new_frames = Rc::clone(new_frames);
-            move |world_rc: &Rc<RefCell<World>>, frame, container| {
-                materialize_iframe_document(world_rc, frame, container, &new_frames);
-            }
-        }),
-        auxiliary: Rc::new({
-            let new_frames = Rc::clone(new_frames);
-            move |world_rc: &Rc<RefCell<World>>, frame, opener: crate::protocol::OpenerPolicy| {
-                materialize_auxiliary_document(world_rc, frame, opener, &new_frames);
-            }
-        }),
+fn frame_host(new_frames: &Rc<RefCell<Vec<CreatedFrame>>>) -> crate::js::world::ChildFrameHost {
+    let new_frames = Rc::clone(new_frames);
+    Rc::new(move |world_rc: &Rc<RefCell<World>>, frame, container| {
+        materialize_iframe_document(world_rc, frame, container, &new_frames);
+    })
+}
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document — a script can still use the document of an iframe it just removed, so the latest ones stay until its task ends.
+const REMOVED_FRAMES_KEPT: usize = 16;
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+fn destroy_removed_frames(
+    shared: &crate::messaging::SharedHandle,
+    new_frames: &Rc<RefCell<Vec<CreatedFrame>>>,
+) {
+    let destroyed: Vec<CreatedFrame> = {
+        let mut new_frames = new_frames.borrow_mut();
+        let shared = shared.lock();
+        let removed = new_frames
+            .iter()
+            .filter(|created| !shared.tree.is_alive(created.frame))
+            .count();
+        new_frames
+            .extract_if(.., |created| !shared.tree.is_alive(created.frame))
+            .take(removed.saturating_sub(REMOVED_FRAMES_KEPT))
+            .collect()
+    };
+    for mut created in destroyed {
+        created.document.flush_keepalive_fetches();
     }
 }
 
@@ -446,6 +473,7 @@ fn materialize_iframe_document(
     container: crate::dom::tree::NodeId,
     new_frames: &Rc<RefCell<Vec<CreatedFrame>>>,
 ) {
+    destroy_removed_frames(&world_rc.borrow().shared(), new_frames);
     // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-browsing-contexts
     let base_url = world_rc.borrow().main_base_url();
     let (runtime, referrer_url, init_scripts, bindings, viewport) = {
@@ -497,63 +525,11 @@ fn materialize_iframe_document(
             .borrow_mut()
             .set_frame_document(container, root);
     }
-    new_frames.borrow_mut().push(CreatedFrame::Child {
+    new_frames.borrow_mut().push(CreatedFrame {
         frame,
         container,
         document,
     });
-}
-
-// https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-fn materialize_auxiliary_document(
-    world_rc: &Rc<RefCell<World>>,
-    frame: FrameId,
-    opener: crate::protocol::OpenerPolicy,
-    new_frames: &Rc<RefCell<Vec<CreatedFrame>>>,
-) {
-    let (runtime, url, origin, policy, sandbox, init_scripts, bindings, viewport) = {
-        let world = world_rc.borrow();
-        let doc = world.doc();
-        let win = world.win();
-        (
-            world.runtime.clone(),
-            doc.document_url.clone(),
-            doc.origin.clone(),
-            doc.policy.clone(),
-            doc.sandbox.auxiliary_flags(),
-            Rc::clone(&win.init_scripts),
-            Rc::clone(&win.bindings),
-            win.viewport.get(),
-        )
-    };
-    let mut document = Document::with_shared(frame, &runtime, &init_scripts, &bindings);
-    document.set_viewport_without_relayout(viewport);
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-    {
-        let world_handle = document.world();
-        let mut world = world_handle.borrow_mut();
-        world.doc_mut().policy = policy;
-        world.install_sandbox(sandbox);
-    }
-    let origin = if sandbox.origin_is_opaque() {
-        url::Origin::new_opaque()
-    } else {
-        origin
-    };
-    document.load_about_blank_tree(
-        Some(&url),
-        &world_rc.borrow().cookie_url(),
-        Some(InheritedOrigin {
-            origin,
-            domain: Rc::clone(&world_rc.borrow().doc().domain),
-        }),
-    );
-    if opener == crate::protocol::OpenerPolicy::NoReferrer {
-        document.set_document_referrer(None);
-    }
-    new_frames
-        .borrow_mut()
-        .push(CreatedFrame::Auxiliary { frame, document });
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
@@ -641,6 +617,7 @@ impl SubresourceBytes {
 
 // https://fetch.spec.whatwg.org/#concept-request-client
 struct BlitzRequest {
+    id: u64,
     handler: crate::render::BlitzHandler,
     key: blitz_dom::ImageKey,
     referrer_policy: Option<blitz_traits::net::ReferrerPolicy>,
@@ -659,7 +636,7 @@ pub(crate) struct Document {
     world: Rc<RefCell<World>>,
     js_runtime: JsRuntimeHandle,
     wake: Arc<Notify>,
-    net_provider: std::sync::Arc<crate::render::TinyNetProvider>,
+    net_provider: std::sync::Arc<TinyNetProvider>,
     blitz_shell: std::sync::Arc<crate::render::TinyShell>,
     #[cfg(test)]
     blitz_resolve_passes: u64,
@@ -703,6 +680,8 @@ pub(crate) struct Document {
     observations_pending: Rc<Cell<bool>>,
     timers: crate::timers::TimerQueue<Option<(crate::task_queue::RealmId, PageTimerId)>>,
     dials: DialLedger,
+    // https://fetch.spec.whatwg.org/#concept-body-stream
+    bodies: DocumentBodies,
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
     deferred_image_events: VecDeque<(crate::task_queue::TaskSource, Task)>,
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
@@ -710,19 +689,20 @@ pub(crate) struct Document {
     image_load_delays: HashMap<crate::dom::tree::NodeId, LoadDelayGuard>,
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
     connected_images: HashSet<crate::dom::tree::NodeId>,
-    // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
-    linked_sheets: HashMap<crate::dom::tree::NodeId, String>,
+    // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+    link_sheet_requests: HashMap<crate::dom::tree::NodeId, u64>,
+    // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+    fetched_link_sheets: Vec<crate::dom::tree::NodeId>,
     // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
     modulepreload_links: HashMap<crate::dom::tree::NodeId, String>,
     modulepreload_candidates: HashSet<crate::dom::tree::NodeId>,
     modulepreload_pending_roots: Vec<crate::dom::tree::NodeId>,
-    stylesheet_generation: u64,
     modulepreload_generation: u64,
     modulepreload_mutation_generation: u64,
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
-    initial_blank: bool,
+    initial_blank: InitialBlank,
     // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
-    pending_frame_loads: HashMap<crate::dom::tree::NodeId, LoadDelayGuard>,
+    frame_loads: FrameLoads,
     frame_traversals: Vec<i32>,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigable
     new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
@@ -737,7 +717,7 @@ pub(crate) struct Document {
     event_seq: Rc<std::cell::Cell<u64>>,
     events: VecDeque<(u64, RendererEvent)>,
     events_dropped: usize,
-    js: Option<crate::js::JsRealm>,
+    js: Rc<OnceCell<crate::js::JsRealm>>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     isolated_js: HashMap<crate::task_queue::RealmId, (Rc<RefCell<World>>, crate::js::JsRealm)>,
     isolated_names: HashMap<String, crate::task_queue::RealmId>,
@@ -1025,8 +1005,11 @@ fn document_task_sink(
     toggles: crate::task_queue::ToggleCoalescer,
 ) -> crate::task_queue::TaskSink {
     crate::task_queue::TaskSink::new(move |source, task| match task {
-        crate::task_queue::RealmTask::SelectionChanged(id) => {
-            tasks.push(source, Task::SelectionChanged(id));
+        crate::task_queue::RealmTask::TextControlSelect(id) => {
+            tasks.push(source, Task::TextControlSelect(id));
+        }
+        crate::task_queue::RealmTask::SelectionChange(id) => {
+            tasks.push(source, Task::SelectionChange(id));
         }
         crate::task_queue::RealmTask::ToggleEvent {
             id,
@@ -1046,11 +1029,15 @@ fn document_task_sink(
         crate::task_queue::RealmTask::RejectionTasks(realm) => {
             tasks.push(source, Task::RejectionTasks(realm));
         }
+        crate::task_queue::RealmTask::SchedulerTurn => {
+            tasks.push(source, Task::SchedulerTurn);
+        }
     })
 }
 
 struct NewWorld {
     world: Rc<RefCell<World>>,
+    js: Rc<OnceCell<crate::js::JsRealm>>,
     new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
     tasks: crate::task_queue::TaskQueue<Task>,
     toggles: crate::task_queue::ToggleCoalescer,
@@ -1080,8 +1067,11 @@ fn new_world(
         .set_task_sink(document_task_sink(tasks.clone(), toggles.clone()));
     let new_frames: Rc<RefCell<Vec<CreatedFrame>>> = Rc::new(RefCell::new(Vec::new()));
     world.borrow_mut().set_frame_host(frame_host(&new_frames));
+    let js = Rc::new(OnceCell::new());
+    world.borrow_mut().set_realm_slot(&js);
     NewWorld {
         world,
+        js,
         new_frames,
         tasks,
         toggles,
@@ -1098,14 +1088,14 @@ impl Document {
         runtime.shared.lock().begin_document(frame);
         let NewWorld {
             world,
+            js,
             new_frames,
             tasks,
             toggles,
         } = new_world(frame, runtime, init_scripts, bindings);
         let (blitz_tx, blitz_rx) = tokio::sync::mpsc::unbounded_channel();
         let (settle_tx, settle_rx) = std::sync::mpsc::channel();
-        let net_provider =
-            std::sync::Arc::new(crate::render::TinyNetProvider::new(blitz_tx, settle_tx));
+        let net_provider = Arc::new(TinyNetProvider::new(blitz_tx, settle_tx));
         let observations_pending = Rc::clone(&world.borrow().observations_pending);
         Self {
             world,
@@ -1139,18 +1129,19 @@ impl Document {
             observations_pending,
             timers: crate::timers::TimerQueue::default(),
             dials: DialLedger::new(Arc::clone(&runtime.stop), Arc::clone(&runtime.wake)),
+            bodies: DocumentBodies::new(),
             deferred_image_events: VecDeque::new(),
             image_load_delays: HashMap::new(),
             connected_images: HashSet::new(),
-            linked_sheets: HashMap::new(),
+            link_sheet_requests: HashMap::new(),
+            fetched_link_sheets: Vec::new(),
             modulepreload_links: HashMap::new(),
             modulepreload_candidates: HashSet::new(),
             modulepreload_pending_roots: Vec::new(),
-            stylesheet_generation: 0,
             modulepreload_generation: 0,
             modulepreload_mutation_generation: 0,
-            initial_blank: true,
-            pending_frame_loads: HashMap::new(),
+            initial_blank: InitialBlank::new(),
+            frame_loads: FrameLoads::default(),
             frame_traversals: Vec::new(),
             new_frames,
             load_fired: false,
@@ -1161,7 +1152,7 @@ impl Document {
             event_seq: Rc::clone(&runtime.event_seq),
             events: VecDeque::new(),
             events_dropped: 0,
-            js: None,
+            js,
             isolated_js: HashMap::new(),
             isolated_names: HashMap::new(),
             extension_worlds: HashMap::new(),
@@ -1366,49 +1357,13 @@ impl Document {
                     .borrow_mut()
                     .set_frame_document(container, root);
             }
-            loaded.push(CreatedFrame::Child {
+            loaded.push(CreatedFrame {
                 frame,
                 container,
                 document,
             });
         }
         self.new_frames.borrow_mut().extend(loaded);
-    }
-
-    pub(crate) fn flush_frame_proxy_sets(&mut self, child: FrameId) {
-        self.fire_js(|js| js.flush_frame_sets(child.get()));
-        self.adopt_js_work();
-    }
-
-    #[must_use]
-    pub(crate) const fn has_realm(&self) -> bool {
-        self.js.is_some()
-    }
-
-    #[must_use]
-    pub(crate) fn needs_proxy_sets_replay(&self) -> bool {
-        self.world.borrow().needs_proxy_sets_replay()
-    }
-
-    // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-    #[must_use]
-    pub(crate) fn awaits_proxy_replay(&self) -> bool {
-        self.frame.get() != FrameId::MAIN.get() && self.needs_proxy_sets_replay()
-    }
-
-    // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-    #[must_use]
-    pub(crate) fn flushable_proxy_replay(&self) -> bool {
-        self.needs_proxy_sets_replay() && self.has_realm() && !self.has_pending_frame_load()
-    }
-
-    #[must_use]
-    pub(crate) fn has_pending_frame_load(&self) -> bool {
-        self.dials.has_pending_frame_load() || self.pending_frame_install.is_some()
-    }
-
-    pub(crate) fn mark_proxy_sets_replayed(&mut self) {
-        self.world.borrow_mut().mark_proxy_sets_replayed();
     }
 
     #[must_use]
@@ -1452,7 +1407,7 @@ impl Document {
         state: &LocalDocumentState,
         srcdoc: Option<&str>,
     ) {
-        self.initial_blank = false;
+        self.initial_blank.active = false;
         self.world.borrow_mut().install_sandbox(state.sandbox);
         if let Some(markup) = srcdoc {
             let base = state.base_url.as_ref().unwrap_or(&state.url);
@@ -1657,19 +1612,25 @@ impl Document {
         embedder: Option<FrameId>,
         mut req: crate::protocol::DialRequest,
         ancestors: Vec<Url>,
-        sandbox: crate::protocol::SandboxFlags,
+        navigation: &FrameNavigation,
     ) {
         // https://w3c.github.io/hr-time/#dfn-time-origin
         self.begin_navigation();
         req.delivery = crate::protocol::BodyDelivery::Buffer;
         self.dials.cancel_frame_loads();
-        self.initial_blank = false;
+        self.initial_blank.active = false;
         self.queue_dial(QueuedDial {
-            context: DialContext::FrameLoad { embedder, sandbox },
+            context: DialContext::FrameLoad {
+                embedder,
+                sandbox: navigation.sandbox,
+                from_container: matches!(
+                    navigation.target,
+                    crate::js::world::NavigationTarget::Container(_)
+                ),
+            },
             req,
             started: std::time::Instant::now(),
             ancestors,
-            integrity: None,
         });
     }
 
@@ -1734,7 +1695,9 @@ impl Document {
         self.world.borrow().doc_mut().document_referrer = inherited_url.cloned();
         self.csp.http_status = 0;
         self.load_html("", ContentScriptSource::Match);
-        self.ensure_js_ok();
+        if !self.builds_realm_on_demand() {
+            self.ensure_js_ok();
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document — a failed or blocked navigation shows an inline document of an opaque origin, so the embedder's contentDocument is null.
@@ -1783,7 +1746,7 @@ impl Document {
             doc.document_referrer = Some(referrer_url.clone());
         }
         self.response.inherited_policy = Some(policy.clone());
-        self.initial_blank = false;
+        self.initial_blank.active = false;
         self.load_html(markup, ContentScriptSource::Match);
     }
 
@@ -1800,17 +1763,23 @@ impl Document {
         self.defer_js = true;
         self.load_html("", ContentScriptSource::Keep);
         self.defer_js = false;
-        self.initial_blank = true;
+        self.initial_blank.active = true;
+        let world = self.world.borrow();
+        let doc = world.doc();
+        self.initial_blank.origin = Some(InheritedOrigin {
+            origin: doc.origin.clone(),
+            domain: Rc::clone(&doc.domain),
+        });
     }
 
     #[must_use]
     pub(crate) fn is_initial_blank(&self) -> bool {
-        self.initial_blank
+        self.initial_blank.active
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
     pub(crate) fn load_javascript_frame(&mut self, script: &str, blocked: bool) {
-        if self.js.is_none() {
+        if self.js.get().is_none() {
             self.ensure_js_ok();
         }
         self.eval_frame_script(script, blocked);
@@ -1949,7 +1918,7 @@ impl Document {
             return;
         }
         self.set_history(history);
-        if let Some(js) = self.js.as_ref() {
+        if let Some(js) = self.js.get() {
             let _ = js.restore_history(history.state.as_deref(), history.length);
         }
     }
@@ -1972,7 +1941,7 @@ impl Document {
         self.world.borrow().doc_mut().history = history.clone();
         let restored_state = self
             .js
-            .as_ref()
+            .get()
             .map(|js| js.restore_history(history.state.as_deref(), history.length))
             .transpose();
         match restored_state {
@@ -2161,7 +2130,7 @@ impl Document {
         }
         let delivered = self.with_message_buffers(message, || {
             self.js
-                .as_ref()
+                .get()
                 .map(|js| js.deliver_broadcast_message(origin, name, &message.data, source))
         });
         if matches!(delivered, Some(Err(_))) {
@@ -2195,7 +2164,7 @@ impl Document {
         if page_context
             && self
                 .js
-                .as_ref()
+                .get()
                 .is_some_and(|js| js.deliver_extension_event(event).is_err())
         {
             self.record_event(RendererEvent::ScriptFailed);
@@ -2225,7 +2194,7 @@ impl Document {
             return;
         }
         let delivered = self.with_message_buffers(&message.message, || {
-            self.js.as_ref().map(|js| {
+            self.js.get().map(|js| {
                 js.deliver_window_message(
                     message.source.get(),
                     &message.origin,
@@ -2262,7 +2231,7 @@ impl Document {
         }
         let delivered = self.with_message_buffers(&message, || {
             self.js
-                .as_ref()
+                .get()
                 .map(|js| js.deliver_port_message(endpoint, &message.data, &message.ports))
         });
         match delivered {
@@ -2313,7 +2282,7 @@ impl Document {
             self.adopt_pending_frames();
         }
         self.ensure_js()?;
-        let Some(js) = self.js.as_ref() else {
+        let Some(js) = self.js.get() else {
             return Err(TabError::Script(ScriptFailure::HostMissing));
         };
         let out = js.eval(source).map_err(TabError::from);
@@ -2568,7 +2537,7 @@ impl Document {
                     return;
                 }
                 for source in &injection.js {
-                    if self.js.as_ref().is_none_or(|js| js.eval(source).is_err()) {
+                    if self.js.get().is_none_or(|js| js.eval(source).is_err()) {
                         self.record_event(RendererEvent::ScriptFailed);
                     }
                 }
@@ -2659,7 +2628,7 @@ impl Document {
             | crate::ScriptSource::DriverEval(_)
             | crate::ScriptSource::BrowserStrict(_) => {}
         }
-        let Some(js) = self.js.as_ref() else {
+        let Some(js) = self.js.get() else {
             return Err(TabError::Script(ScriptFailure::HostMissing));
         };
         let out = js
@@ -2797,7 +2766,8 @@ impl Document {
         if let Some(header) = self.response.content_type.as_deref() {
             parsed.content_type = crate::xml::document_content_type(header);
         }
-        let document = self.world.borrow_mut().replace_document(parsed);
+        let window = std::mem::replace(&mut self.initial_blank.window, WindowObject::New);
+        let document = self.world.borrow_mut().replace_document(parsed, window);
         self.register_document(document);
         self.apply_viewport();
         self.install_policy();
@@ -2806,8 +2776,10 @@ impl Document {
         self.stream_guard = Some(self.load_delay.guard());
         // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — CSS lands before document_start scripts.
         self.inject_content_script_styles();
-        // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — parser-inserted scripts need the realm before the first token.
-        self.ensure_js_ok();
+        self.register_service_worker_client();
+        if !self.enter_reused_window() && !self.builds_realm_on_demand() {
+            self.ensure_js_ok();
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
@@ -2860,6 +2832,14 @@ impl Document {
             .take()
             .unwrap_or_else(|| self.world.borrow().runtime.clock.monotonic());
         self.world.borrow_mut().set_time_origin(time_origin);
+        let policy = head.source.policy();
+        // https://w3c.github.io/webappsec-csp/#sandbox
+        if !policy.sandbox.is_empty() {
+            let world = self.world.borrow();
+            let mut doc = world.doc_mut();
+            doc.sandbox = doc.sandbox.union(policy.sandbox);
+        }
+        self.install_response_url(head, origin);
         self.reset_js_realm();
         // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the injections are fixed at document commit.
         self.load_content_scripts(&head.url);
@@ -2869,14 +2849,6 @@ impl Document {
         if let Some(viewport) = head.viewport {
             self.viewport = viewport;
         }
-        let policy = head.source.policy();
-        // https://w3c.github.io/webappsec-csp/#sandbox
-        if !policy.sandbox.is_empty() {
-            let world = self.world.borrow();
-            let mut doc = world.doc_mut();
-            doc.sandbox = doc.sandbox.union(policy.sandbox);
-        }
-        self.install_response_url(head, origin);
         {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
@@ -2911,7 +2883,7 @@ impl Document {
     // https://w3c.github.io/FileAPI/#blob-url-entry
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     fn install_response_url(&mut self, head: &ResponseHead, origin: Option<url::Origin>) {
-        self.initial_blank = false;
+        self.initial_blank.active = false;
         let origin = self.sandboxed_origin(origin);
         self.commit_document_url(head.url.clone(), origin);
     }
@@ -2944,7 +2916,7 @@ impl Document {
     ) {
         self.install_response(head, body, origin);
         // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
-        if self.js.is_none() && self.shared.lock().tree.parent(self.frame).is_none() {
+        if self.js.get().is_none() && self.shared.lock().tree.parent(self.frame).is_none() {
             self.ensure_js_ok();
         }
     }
@@ -3016,12 +2988,22 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     fn drive_parser_in_turn(&self, document: u32, drive: ParserDrive) -> self::parser::Drive {
         let world = &self.world;
-        let start_pending = !self.content_scripts_started;
-        let run = || match drive {
-            ParserDrive::Continue => self::parser::drive(world, document, start_pending),
-            ParserDrive::FinishInput => self::parser::close_input(world, document, start_pending),
+        let stops = self::parser::ParserStops {
+            document_element: !self.content_scripts_started,
+            script: self.js.get().is_none(),
         };
-        match self.js.as_ref() {
+        let calling_script = if crate::js::is_execution_context_stack_empty() {
+            self::parser::CallingScript::None
+        } else {
+            self::parser::CallingScript::Running
+        };
+        let run = || match drive {
+            ParserDrive::Continue => self::parser::drive(world, document, stops, calling_script),
+            ParserDrive::FinishInput => {
+                self::parser::close_input(world, document, stops, calling_script)
+            }
+        };
+        match self.js.get() {
             Some(js) => js.with_parser_turn(run),
             None => run(),
         }
@@ -3035,6 +3017,12 @@ impl Document {
                 && self.run_document_start_content_scripts()
             {
                 continue;
+            }
+            if outcome == self::parser::Drive::Script {
+                if self.ensure_js_ok() {
+                    continue;
+                }
+                return;
             }
             if outcome == self::parser::Drive::Finished {
                 // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the input can end without the parser reporting the document element, and document_start still runs before document_end.
@@ -3051,9 +3039,6 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     fn drive_streaming_parser(&mut self, document: u32) {
-        if self.js.is_none() && !self.ensure_js_ok() {
-            return;
-        }
         self.drive_parser(document, ParserDrive::Continue);
     }
 
@@ -3155,7 +3140,7 @@ impl Document {
         &mut self,
         operation: impl FnOnce(&crate::js::JsRealm) -> Result<(), crate::js::JsError>,
     ) {
-        let failed = self.js.as_ref().is_some_and(|js| operation(js).is_err());
+        let failed = self.js.get().is_some_and(|js| operation(js).is_err());
         if failed {
             self.record_event(RendererEvent::ScriptFailed);
         }
@@ -3166,7 +3151,7 @@ impl Document {
         &mut self,
         operation: impl FnOnce(&crate::js::JsRealm) -> Result<bool, crate::js::JsError>,
     ) -> bool {
-        match self.js.as_ref().map(operation) {
+        match self.js.get().map(operation) {
             Some(Ok(delivered)) => delivered,
             Some(Err(_)) => {
                 self.record_event(RendererEvent::ScriptFailed);
@@ -3184,7 +3169,7 @@ impl Document {
     ) {
         let main_realm = self.world.borrow().realm_id();
         let failed = if main_realm == realm {
-            self.js.as_ref().is_some_and(|js| operation(js).is_err())
+            self.js.get().is_some_and(|js| operation(js).is_err())
         } else {
             self.isolated_js
                 .get(&realm)
@@ -3203,59 +3188,9 @@ impl Document {
         true
     }
 
-    pub(crate) fn run_deferred_scripts(&mut self) -> bool {
-        let scripts = self.world.borrow_mut().take_deferred_scripts();
-        if scripts.is_empty() {
-            return false;
-        }
-        if !self.ensure_js_ok() {
-            return true;
-        }
-        for id in scripts {
-            let failed = self
-                .js
-                .as_ref()
-                .is_none_or(|js| js.run_deferred_inline_script(id).is_err());
-            if failed {
-                self.record_event(RendererEvent::ScriptFailed);
-            }
-        }
-        self.adopt_js_work();
-        true
-    }
-
-    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script-created parser met an inline script before this document had a realm, so the script and the rest of the input wait for the realm.
-    pub(crate) fn resume_parser_awaiting_realm(&mut self) -> bool {
-        if self.js.is_some() {
-            return false;
-        }
-        let Some(document) = self.streaming_document() else {
-            return false;
-        };
-        let parked = self
-            .world
-            .borrow()
-            .doc()
-            .state
-            .pending_parser_script
-            .is_some_and(|(pending, _, _)| pending == document);
-        if !parked {
-            return false;
-        }
-        self.drive_streaming_parser(document);
-        true
-    }
-
     fn ensure_js(&mut self) -> Result<(), TabError> {
-        if self.js.is_none() {
-            self.js = Some(
-                crate::js::JsRealm::new(
-                    &self.js_runtime,
-                    self.world.clone(),
-                    Arc::clone(&self.stop),
-                )
-                .map_err(TabError::from)?,
-            );
+        if self.js.get().is_none() {
+            World::realm(&self.world).map_err(TabError::from)?;
             if self.decoder.is_some() && self.active_parse.is_some() {
                 self.init_scripts_deferred = true;
             } else {
@@ -3266,7 +3201,7 @@ impl Document {
     }
 
     fn run_init_scripts(&mut self) {
-        let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
+        let _turn = self.js.get().map(crate::js::JsRealm::enter_turn);
         let scripts: Vec<std::sync::Arc<crate::ScriptSource>> = self
             .world
             .borrow()
@@ -3277,7 +3212,7 @@ impl Document {
             .map(|(_, source)| std::sync::Arc::clone(source))
             .collect();
         for source in scripts {
-            if self.js.is_none() {
+            if self.js.get().is_none() {
                 return;
             }
             if !self.eval_init_script(&source) {
@@ -3292,7 +3227,7 @@ impl Document {
     fn eval_init_script(&mut self, source: &crate::ScriptSource) -> bool {
         match source {
             crate::ScriptSource::Page(source) => {
-                self.js.as_ref().is_some_and(|js| js.eval(source).is_ok())
+                self.js.get().is_some_and(|js| js.eval(source).is_ok())
             }
             source => self.execute_script_deadline(source.as_ref(), None).is_ok(),
         }
@@ -3312,7 +3247,7 @@ impl Document {
         if !self.ensure_js_ok() {
             return;
         }
-        let failed = match self.js.as_ref() {
+        let failed = match self.js.get() {
             Some(js) => js.add_binding(name).is_err(),
             None => true,
         };
@@ -3333,7 +3268,7 @@ impl Document {
         self.parser_end_waiting = false;
         self.load_delay = LoadDelay::default();
         self.stream_guard = Some(self.load_delay.guard());
-        self.pending_frame_loads.clear();
+        self.frame_loads = FrameLoads::default();
         if let Some(id) = self.refresh.reset() {
             self.timers.remove(id);
         }
@@ -3350,7 +3285,12 @@ impl Document {
     }
 
     fn close_js_realms(&mut self) {
-        self.js = None;
+        self.js = Rc::new(OnceCell::new());
+        self.world.borrow_mut().set_realm_slot(&self.js);
+        self.close_isolated_realms();
+    }
+
+    fn close_isolated_realms(&mut self) {
         self.isolated_js.clear();
         self.isolated_names.clear();
         self.extension_worlds.clear();
@@ -3367,6 +3307,34 @@ impl Document {
         self.modulepreload_pending_roots.clear();
         self.modulepreload_generation = 0;
         self.modulepreload_mutation_generation = 0;
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+    fn next_window_object(&mut self) -> WindowObject {
+        let world = self.world.borrow();
+        let doc = world.doc();
+        let reused = self.initial_blank.origin.take().is_some_and(|blank| {
+            blank.origin == doc.origin && *blank.domain.borrow() == *doc.domain.borrow()
+        });
+        if reused {
+            WindowObject::Reused
+        } else {
+            WindowObject::New
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#abort-a-document
+    fn end_network_activity(&mut self) {
+        let old = std::mem::replace(
+            &mut self.dials,
+            DialLedger::new(Arc::clone(&self.stop), Arc::clone(&self.wake)),
+        );
+        old.terminate();
+        self.bodies.streams.cancel_all(&*self.services);
+        // https://websockets.spec.whatwg.org/#close-the-websocket
+        for id in std::mem::take(&mut self.websockets) {
+            self.services.websocket_cancel(id);
+        }
     }
 
     fn reset_js_realm(&mut self) {
@@ -3390,15 +3358,7 @@ impl Document {
             .evaluation_replies
             .borrow_mut()
             .retain(|_, slot| matches!(slot, crate::js::world::EvaluationSlot::Complete(_)));
-        let old = std::mem::replace(
-            &mut self.dials,
-            DialLedger::new(Arc::clone(&self.stop), Arc::clone(&self.wake)),
-        );
-        old.terminate();
-        // https://websockets.spec.whatwg.org/#close-the-websocket
-        for id in std::mem::take(&mut self.websockets) {
-            self.services.websocket_cancel(id);
-        }
+        self.end_network_activity();
         self.load_delay = LoadDelay::default();
         self.events.retain(|(_, event)| {
             !matches!(
@@ -3423,7 +3383,7 @@ impl Document {
         if let Some(id) = self.refresh.reset() {
             self.timers.remove(id);
         }
-        self.pending_frame_loads.clear();
+        self.frame_loads = FrameLoads::default();
         for (_, request) in self.blitz_requests.drain() {
             request
                 .handler
@@ -3444,9 +3404,11 @@ impl Document {
         self.timers.retain(|_, handle| handle.is_none());
         self.js_timers.clear();
         self.toggles.clear();
-        self.close_js_realms();
-        // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-        self.world.borrow_mut().await_proxy_sets_replay();
+        self.initial_blank.window = self.next_window_object();
+        match self.initial_blank.window {
+            WindowObject::New => self.close_js_realms(),
+            WindowObject::Reused => self.close_isolated_realms(),
+        }
         self.init_scripts_deferred = false;
         self.active_parse = None;
         self.stream_guard = None;
@@ -3569,6 +3531,8 @@ impl Document {
             font_ctx: Some(self.shared_font_ctx()),
             image_settle: Some(std::sync::Arc::clone(&self.net_provider)
                 as std::sync::Arc<dyn blitz_dom::ImageSettleObserver>),
+            // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes — the engine navigates every frame; at this depth Blitz loads none itself.
+            subdocument_depth: usize::MAX,
             ..blitz_dom::DocumentConfig::default()
         }
     }
@@ -3579,9 +3543,11 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
     fn skip_nested_html_realm(&self, parsed: &crate::Parsed) -> bool {
-        if parsed.xml_document || html_needs_realm(parsed) {
-            return false;
-        }
+        !parsed.xml_document && !html_needs_realm(parsed) && self.builds_realm_on_demand()
+    }
+
+    // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object — the browser reads the realm of a top-level document, so only a child frame waits for its first use.
+    fn builds_realm_on_demand(&self) -> bool {
         if !self.world.borrow().win().init_scripts.borrow().is_empty() {
             return false;
         }
@@ -3596,19 +3562,46 @@ impl Document {
         self.shared.lock().tree.parent(self.frame).is_some()
     }
 
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — only a document of a fetched URL can match a registration.
+    fn register_service_worker_client(&self) {
+        let fetched = {
+            let world = self.world.borrow();
+            world.is_secure_context()
+                && matches!(world.doc().document_url.scheme(), "http" | "https")
+        };
+        if fetched {
+            World::service_worker_client(&self.world);
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object — init scripts run once per document, also when the window stays.
+    fn enter_reused_window(&mut self) -> bool {
+        if self.js.get().is_none() {
+            return false;
+        }
+        self.init_scripts_deferred = true;
+        self.bind_realm_document();
+        true
+    }
+
     fn install_parsed(&mut self, parsed: Parsed) -> bool {
-        if self.js.is_none() {
+        let window = std::mem::replace(&mut self.initial_blank.window, WindowObject::New);
+        if self.js.get().is_none() || window == WindowObject::Reused {
             // https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts — init scripts take the realm even for an iframe's initial about:blank.
             let has_init_scripts = !self.world.borrow().win().init_scripts.borrow().is_empty();
             let skip_js =
                 (self.defer_js && !has_init_scripts) || self.skip_nested_html_realm(&parsed);
-            let document = self.world.borrow_mut().replace_document(parsed);
+            let document = self.world.borrow_mut().replace_document(parsed, window);
             self.register_document(document);
             self.apply_viewport();
             self.install_policy();
             self.mark_parser_scripts();
             // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — CSS lands before document_start scripts.
             self.inject_content_script_styles();
+            self.register_service_worker_client();
+            if self.enter_reused_window() {
+                return true;
+            }
             if skip_js {
                 return true;
             }
@@ -3677,7 +3670,7 @@ impl Document {
     }
 
     fn bind_realm_document(&mut self) {
-        if let Some(js) = self.js.as_ref()
+        if let Some(js) = self.js.get()
             && js.refresh_document().is_err()
         {
             self.record_event(RendererEvent::ScriptFailed);
@@ -3951,7 +3944,7 @@ impl Document {
     }
 
     fn resume_scripts(&mut self) {
-        let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
+        let _turn = self.js.get().map(crate::js::JsRealm::enter_turn);
         if self.run_scripts() {
             return;
         }
@@ -4177,7 +4170,7 @@ impl Document {
     fn run_scripts_inner(&mut self) -> bool {
         let mut parse_base = self.fallback_base_url();
         let mut base_seen = false;
-        let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
+        let _turn = self.js.get().map(crate::js::JsRealm::enter_turn);
         while let Some(step) = self.next_parse_step() {
             let id = match step {
                 ParseStep::Base(id) => {
@@ -4339,7 +4332,7 @@ impl Document {
             .or(self.world.borrow().doc().policy.referrer_policy)
             .unwrap_or_default();
         dial.req.csp = Some(Box::new(self.redirect_gate(net::csp::Destination::Script)));
-        dial.integrity = self.script_integrity(id);
+        dial.req.integrity = self.script_integrity(id);
         self.queue_dial(dial);
         blocking
     }
@@ -4420,31 +4413,77 @@ impl Document {
     // https://w3c.github.io/resource-timing/#dfn-add-a-performanceresourcetiming-entry
     fn queue_resource_timing(
         &mut self,
+        request_url: &Url,
         outcome: &crate::protocol::DialOutcome,
         initiator_type: &str,
         timing: DialTiming,
         encoded_body_size: u64,
     ) {
-        let name = outcome.final_url.to_string();
-        let response_status = outcome.status;
-        let tao_passed = self.timing_allow_origin_passed(outcome);
-        self.fire_js(|js| {
-            js.queue_resource_timing(crate::js::ResourceTiming {
-                name: &name,
-                initiator_type,
-                start_time: timing.start,
-                end_time: timing.end,
-                response_status,
-                encoded_body_size,
-                decoded_body_size: encoded_body_size,
-                tao_passed,
+        let entry = crate::js::ResourceTiming {
+            name: request_url.to_string(),
+            initiator_type: initiator_type.to_owned(),
+            start_time: timing.start,
+            end_time: timing.end,
+            response_status: outcome.status,
+            encoded_body_size,
+            decoded_body_size: encoded_body_size,
+            tao_passed: self.timing_allow_origin_passed(outcome),
+        };
+        if self.js.get().is_some() {
+            self.fire_js(|js| js.queue_resource_timing(entry));
+        } else {
+            self.world.borrow_mut().handles.pending_timings.add(entry);
+        }
+    }
+
+    pub(crate) fn take_container_timing(&mut self) -> Option<Box<ContainerTiming>> {
+        self.response.container_timing.take()
+    }
+
+    // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-initiatortype
+    pub(crate) fn queue_frame_timing(
+        &mut self,
+        container: crate::dom::tree::NodeId,
+        timing: &ContainerTiming,
+    ) {
+        let initiator_type = self
+            .world
+            .borrow()
+            .with_document(container, |parsed| {
+                parsed
+                    .document
+                    .base
+                    .get_node(container.node)
+                    .and_then(|node| node.element_data())
+                    .map(|element| element.name.local.to_string())
             })
-        });
+            .flatten();
+        let Some(initiator_type) = initiator_type else {
+            return;
+        };
+        let encoded = match &timing.outcome.body {
+            crate::protocol::ResponseBody::Bytes(body) => body.len() as u64,
+            crate::protocol::ResponseBody::Undecodable
+            | crate::protocol::ResponseBody::Streamed(_) => 0,
+        };
+        let end = self.performance_now() - timing.ended.elapsed().as_secs_f64() * 1000.0;
+        let dial = DialTiming {
+            start: end - (timing.ended - timing.started).as_secs_f64() * 1000.0,
+            end,
+        };
+        self.queue_resource_timing(
+            &timing.request_url,
+            &timing.outcome,
+            &initiator_type,
+            dial,
+            encoded,
+        );
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-initiatortype
     fn queue_classic_script_timing(
         &mut self,
+        request_url: &Url,
         outcome: &crate::protocol::DialOutcome,
         timing: DialTiming,
     ) {
@@ -4453,7 +4492,7 @@ impl Document {
             crate::protocol::ResponseBody::Undecodable
             | crate::protocol::ResponseBody::Streamed(_) => 0,
         };
-        self.queue_resource_timing(outcome, "script", timing, encoded);
+        self.queue_resource_timing(request_url, outcome, "script", timing, encoded);
     }
 
     // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-initiatortype
@@ -4541,7 +4580,6 @@ impl Document {
             req,
             started,
             ancestors,
-            integrity,
         } = done;
         // https://w3c.github.io/resource-timing/#sec-resource-timing
         let timing = DialTiming::new(started, self.performance_now());
@@ -4557,19 +4595,16 @@ impl Document {
                 self.finish_js_fetch_dial(id, realm, redirected, &req.url, outcome);
             }
             DialContext::ModuleScript { job, key, .. } => {
-                self.finish_module_fetch(job, &key, outcome, integrity.as_deref());
+                self.finish_module_fetch(job, &key, outcome);
             }
             DialContext::ClassicScript { element, run } => {
-                self.finish_classic_script_dial(
-                    element,
-                    run,
-                    &req.url,
-                    &outcome,
-                    timing,
-                    integrity.as_deref(),
-                );
+                self.finish_classic_script_dial(element, run, &req.url, &outcome, timing);
             }
-            DialContext::FrameLoad { embedder, sandbox } => {
+            DialContext::FrameLoad {
+                embedder,
+                sandbox,
+                from_container,
+            } => {
                 // https://w3c.github.io/webappsec-csp/#should-block-response
                 if redirected
                     && let Some(embedder) = embedder
@@ -4587,6 +4622,20 @@ impl Document {
                         req.required_csp.as_deref(),
                         &request_origin,
                     );
+                }
+                if from_container && matches!(req.url.scheme(), "http" | "https") {
+                    // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-responsestatus — a navigation to another origin hides its status, whatever `Timing-Allow-Origin` says.
+                    let status = if outcome.crossed_origin {
+                        0
+                    } else {
+                        outcome.status
+                    };
+                    self.response.container_timing = Some(Box::new(ContainerTiming {
+                        request_url: req.url,
+                        outcome: DialOutcome { status, ..outcome },
+                        started,
+                        ended: std::time::Instant::now(),
+                    }));
                 }
             }
             DialContext::BlitzResource { id, .. } => {
@@ -4612,7 +4661,6 @@ impl Document {
         request_url: &Url,
         outcome: &DialOutcome,
         timing: DialTiming,
-        integrity: Option<&str>,
     ) {
         self.record_event(RendererEvent::Fetch {
             status: outcome.status,
@@ -4634,23 +4682,18 @@ impl Document {
                 net::csp::Destination::Script,
                 Some(element),
             );
-        // https://www.w3.org/TR/SRI/#verify-integrity
         let body = match &outcome.body {
             crate::protocol::ResponseBody::Bytes(body) => Some(body.as_slice()),
             crate::protocol::ResponseBody::Undecodable
             | crate::protocol::ResponseBody::Streamed(_) => None,
         };
-        let integrity_ok = integrity.is_none_or(|metadata| {
-            body.is_some_and(|body| net::csp::integrity_verifies(metadata, body))
-        });
         // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
         let mime_ok = crate::js::classic_script_mime(outcome.content_type.as_deref());
         // https://w3c.github.io/resource-timing/#resources-included-in-the-performanceresourcetiming-interface
         if !blocked {
-            self.queue_classic_script_timing(outcome, timing);
+            self.queue_classic_script_timing(request_url, outcome, timing);
         }
         let ready = if !blocked
-            && integrity_ok
             && mime_ok
             && let Some(body) = body
             && (200..300).contains(&outcome.status)
@@ -4882,6 +4925,38 @@ impl Document {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+    fn start_link_sheet_request(&mut self, link: crate::dom::tree::NodeId, request: u64) {
+        self.link_sheet_requests.insert(link, request);
+        self.fetched_link_sheets.retain(|fetched| *fetched != link);
+    }
+
+    // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+    fn link_sheet_request_superseded(&self, request: &BlitzRequest) -> bool {
+        request.destination == Some(net::csp::Destination::StyleSheet)
+            && request
+                .node
+                .is_some_and(|link| self.link_sheet_requests.get(&link) != Some(&request.id))
+    }
+
+    fn stylesheet_delivered(&mut self, url: &str, link: Option<crate::dom::tree::NodeId>) {
+        // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+        if let Some(link) = link {
+            self.link_sheet_requests.remove(&link);
+            self.fetched_link_sheets.push(link);
+        }
+        self.stylesheet_settled(url, link);
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-deferred-scripts
+    fn stylesheet_settled(&mut self, url: &str, link: Option<crate::dom::tree::NodeId>) {
+        self.untrack_pending_stylesheet(url, link);
+        self.tasks.push(
+            crate::task_queue::TaskSource::Networking,
+            Task::StylesheetSettled,
+        );
+    }
+
     fn deliver_blitz_resource(
         &mut self,
         outcome: &DialOutcome,
@@ -4906,6 +4981,7 @@ impl Document {
         // https://w3c.github.io/resource-timing/#resources-included-in-the-performanceresourcetiming-interface
         if !blocked {
             self.queue_resource_timing(
+                &request.key.url,
                 outcome,
                 Self::subresource_initiator(destination),
                 timing,
@@ -4943,7 +5019,7 @@ impl Document {
                     .insert(request.key.url.to_string(), policy);
             }
         }
-        if !succeeded {
+        if !succeeded || self.link_sheet_request_superseded(&request) {
             self.fail_blitz_request(request);
             return;
         }
@@ -4960,13 +5036,8 @@ impl Document {
             shared,
             blitz_traits::net::ResponseInfo { origin_clean },
         );
-        // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-deferred-scripts
         if destination == Some(net::csp::Destination::StyleSheet) {
-            self.untrack_pending_stylesheet(request.key.url.as_str(), request.node);
-            self.tasks.push(
-                crate::task_queue::TaskSource::Networking,
-                Task::StylesheetSettled,
-            );
+            self.stylesheet_delivered(request.key.url.as_str(), request.node);
         }
     }
 
@@ -5285,59 +5356,31 @@ impl Document {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
     fn note_linked_stylesheets(&mut self) {
-        let (generation, arrivals, stale) = {
+        if self.fetched_link_sheets.is_empty() {
+            return;
+        }
+        let (installed, waiting) = {
             let world = self.world.borrow();
             let Some(parsed) = world.main_document() else {
                 return;
             };
             let base = &parsed.document.base;
-            let generation = base.stylesheet_generation();
-            if generation == self.stylesheet_generation {
-                return;
-            }
-            let document = parsed.id;
-            let linked = |id: blitz_dom::NodeId| {
-                crate::dom::tree::is_stylesheet_link(base, id)
-                    && base.node_has_stylesheet(id)
-                    && crate::dom::tree::is_connected(base, id)
-            };
-            let arrivals: Vec<(crate::dom::tree::NodeId, String)> = base
-                .stylesheet_owner_nodes()
-                .filter(|id| linked(*id))
-                .filter_map(|id| {
-                    crate::dom::tree::attr(base, id, "href")
-                        .and_then(|href| base.resolve_url(href))
-                        .map(|url| {
-                            (
-                                crate::dom::tree::NodeId { document, node: id },
-                                url.as_str().to_owned(),
-                            )
-                        })
+            std::mem::take(&mut self.fetched_link_sheets)
+                .into_iter()
+                .filter(|link| {
+                    link.document == parsed.id
+                        && crate::dom::tree::is_stylesheet_link(base, link.node)
+                        && crate::dom::tree::is_connected(base, link.node)
                 })
-                .collect();
-            let stale: Vec<crate::dom::tree::NodeId> = self
-                .linked_sheets
-                .keys()
-                .copied()
-                .filter(|node| node.document != document || !linked(node.node))
-                .collect();
-            (generation, arrivals, stale)
+                .partition::<Vec<_>, _>(|link| base.node_has_stylesheet(link.node))
         };
-        self.stylesheet_generation = generation;
-        for node in stale {
-            self.linked_sheets.remove(&node);
-        }
-        for (element, url) in arrivals {
-            if self.linked_sheets.get(&element) == Some(&url) {
-                continue;
-            }
-            self.linked_sheets.insert(element, url);
+        self.fetched_link_sheets = waiting;
+        for link in installed {
             self.tasks.push(
                 crate::task_queue::TaskSource::Networking,
-                Task::NodeLoad(element),
+                Task::NodeLoad(link),
             );
         }
     }
@@ -6029,17 +6072,13 @@ impl Document {
         if self.world.borrow().main_ready_state() == ReadyState::Loading {
             return false;
         }
-        if self.load_delay.is_pending() {
+        if self.load_delay.is_pending() || self.frame_load_unstarted() {
             return false;
         }
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — UA task-queue choice: timers already due run before the queued load event.
         if self.timers.has_due(self.world.borrow().runtime.now())
             || self.tasks.has_source(crate::task_queue::TaskSource::Timer)
         {
-            return false;
-        }
-        // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-        if self.awaits_proxy_replay() {
             return false;
         }
         self.complete_ready_state();
@@ -6050,7 +6089,13 @@ impl Document {
         }));
         self.fire_js(crate::js::JsRealm::fire_load);
         // https://w3c.github.io/navigation-timing/#marking-navigation-timing
-        self.fire_js(crate::js::JsRealm::fire_navigation_timing_entry);
+        if self.js.get().is_some() {
+            self.fire_js(crate::js::JsRealm::fire_navigation_timing_entry);
+        } else {
+            let mut world = self.world.borrow_mut();
+            let now = world.hr_now();
+            world.handles.pending_timings.end_load_event(now);
+        }
         self.adopt_js_work();
         true
     }
@@ -6067,6 +6112,24 @@ impl Document {
         self.set_ready_state(ReadyState::Complete);
     }
 
+    fn held_subresource(
+        &self,
+        url: &url::Url,
+        crossorigin: Option<blitz_traits::net::CorsSetting>,
+        destination: Option<net::csp::Destination>,
+    ) -> Option<blitz_traits::net::Bytes> {
+        // https://w3c.github.io/FileAPI/#blob-url-entry — a blob URL names bytes the document already holds, so it never reaches the network.
+        if url.scheme() == "blob"
+            && let Some(bytes) = self.world.borrow().object_url_bytes(url.as_str())
+        {
+            return Some(blitz_traits::net::Bytes::from(bytes));
+        }
+        if destination.is_some_and(net::csp::Destination::is_image) {
+            return None;
+        }
+        self.subresource_bytes.get(&(url.clone(), crossorigin))
+    }
+
     fn drain_blitz_fetches(&mut self) {
         while let Ok((fetch, handler)) = self.blitz_fetch_rx.try_recv() {
             let incoming = fetch.request;
@@ -6075,21 +6138,19 @@ impl Document {
                 incoming.kind,
                 crate::protocol::cross_origin(incoming.crossorigin),
             );
-            // https://w3c.github.io/FileAPI/#blob-url-entry — a blob URL names bytes the document already holds, so it never reaches the network.
-            if incoming.url.scheme() == "blob"
-                && let Some(bytes) = self.world.borrow().object_url_bytes(incoming.url.as_str())
+            // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+            if destination == Some(net::csp::Destination::StyleSheet)
+                && let Some(link) = element
+            {
+                self.start_link_sheet_request(link, fetch.id);
+            }
+            if let Some(bytes) =
+                self.held_subresource(&incoming.url, incoming.crossorigin, destination)
             {
                 self.blitz_response_pending = true;
-                handler.bytes(
-                    incoming.url.to_string(),
-                    blitz_traits::net::Bytes::from(bytes),
-                );
+                handler.bytes(incoming.url.to_string(), bytes);
                 if destination == Some(net::csp::Destination::StyleSheet) {
-                    self.untrack_pending_stylesheet(incoming.url.as_str(), element);
-                    self.tasks.push(
-                        crate::task_queue::TaskSource::Networking,
-                        Task::StylesheetSettled,
-                    );
+                    self.stylesheet_delivered(incoming.url.as_str(), element);
                 }
                 continue;
             }
@@ -6098,23 +6159,8 @@ impl Document {
                 crossorigin: incoming.crossorigin,
             };
             let image_initiator = self.image_initiator(element);
-            if !destination.is_some_and(net::csp::Destination::is_image)
-                && let Some(cached) = self
-                    .subresource_bytes
-                    .get(&(incoming.url.clone(), incoming.crossorigin))
-            {
-                self.blitz_response_pending = true;
-                handler.bytes(incoming.url.to_string(), cached);
-                if destination == Some(net::csp::Destination::StyleSheet) {
-                    self.untrack_pending_stylesheet(incoming.url.as_str(), element);
-                    self.tasks.push(
-                        crate::task_queue::TaskSource::Networking,
-                        Task::StylesheetSettled,
-                    );
-                }
-                continue;
-            }
             let request = BlitzRequest {
+                id: fetch.id,
                 handler,
                 key,
                 referrer_policy: incoming.referrer_policy,
@@ -6217,28 +6263,32 @@ impl Document {
     }
 
     fn fail_blitz_request(&mut self, request: BlitzRequest) {
-        // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
-        if request.destination == Some(net::csp::Destination::StyleSheet) {
-            self.untrack_pending_stylesheet(request.key.url.as_str(), request.node);
-        }
+        let superseded = self.link_sheet_request_superseded(&request);
         let BlitzRequest {
             handler,
+            key,
             node,
             destination,
             ..
         } = request;
         self.blitz_response_pending = true;
-        handler.bytes(String::new(), blitz_traits::net::Bytes::new());
-        // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-deferred-scripts
-        if destination == Some(net::csp::Destination::StyleSheet) {
-            self.tasks.push(
-                crate::task_queue::TaskSource::Networking,
-                Task::StylesheetSettled,
-            );
+        if superseded {
+            handler.error(key.url.to_string(), "superseded".to_owned());
+        } else {
+            // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet — Chromium and WPT keep an empty sheet for a link that failed; the spec gives it none.
+            handler.bytes(String::new(), blitz_traits::net::Bytes::new());
         }
-        if !destination.is_some_and(net::csp::Destination::is_image)
-            && let Some(node) = node
-        {
+        // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+        if destination == Some(net::csp::Destination::StyleSheet) {
+            self.stylesheet_settled(key.url.as_str(), node);
+        }
+        if superseded || destination.is_some_and(net::csp::Destination::is_image) {
+            return;
+        }
+        if let Some(node) = node {
+            if destination == Some(net::csp::Destination::StyleSheet) {
+                self.link_sheet_requests.remove(&node);
+            }
             self.tasks.push(
                 crate::task_queue::TaskSource::Networking,
                 Task::NodeError(node),
@@ -6433,23 +6483,18 @@ impl Document {
     }
 
     pub(crate) fn mark_frame_load_pending(&mut self, container: crate::dom::tree::NodeId) {
-        self.pending_frame_loads
-            .insert(container, self.load_delay.guard());
+        self.frame_loads.start(container, self.load_delay.guard());
     }
 
     pub(crate) fn pending_frame_loads(&self) -> Vec<crate::dom::tree::NodeId> {
-        self.pending_frame_loads.keys().copied().collect()
+        self.frame_loads.pending()
     }
 
-    #[must_use]
-    pub(crate) fn pending_frame_load_count(&self) -> usize {
-        self.pending_frame_loads.len()
-    }
-
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — "If container is an iframe element, then queue an element task on the DOM manipulation task source given container to run the iframe load event steps given container."
     pub(crate) fn finish_frame_load(&mut self, container: crate::dom::tree::NodeId) -> bool {
-        if self.pending_frame_loads.remove(&container).is_none() {
+        let Some(delay) = self.frame_loads.take_pending(container) else {
             return false;
-        }
+        };
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
         let already_fired = self
             .world
@@ -6458,9 +6503,16 @@ impl Document {
             .insertion_load_fired
             .remove(&container);
         if !already_fired {
-            self.fire_node_load(container);
+            self.frame_loads.queue_event(container, delay);
         }
         true
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps
+    fn run_frame_load(&mut self, container: crate::dom::tree::NodeId) {
+        if self.world.borrow().frame_for_container(container).is_some() {
+            self.fire_node_load(container);
+        }
     }
 
     pub(crate) fn cancel_frame_load(&mut self, container: crate::dom::tree::NodeId) {
@@ -6470,7 +6522,7 @@ impl Document {
             .doc_mut()
             .insertion_load_fired
             .remove(&container);
-        self.pending_frame_loads.remove(&container);
+        let _ = self.frame_loads.take_pending(container);
     }
 
     pub(in crate::document) fn record_event(&mut self, event: RendererEvent) {

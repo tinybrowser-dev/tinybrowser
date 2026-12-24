@@ -2,7 +2,6 @@
 // https://fetch.spec.whatwg.org/#concept-response
 
 pub mod body;
-pub mod cache;
 pub mod dialer;
 
 pub use dialer::{
@@ -47,8 +46,6 @@ pub fn watch_redirects(request: &DialRequest, initiator: &url::Origin, outbound:
     }));
 }
 
-pub use cache::{CacheDecision, HttpCache, Validators};
-
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::Arc;
@@ -56,7 +53,7 @@ use std::time::{Duration, Instant};
 
 use net::{
     Destination, DialFailure, DialKind, DialOutcome, DialRequest, Navigation, ReferrerRequest,
-    Request, RequestCache, ResponseBody, integrity_verifies, isomorphic_decode, isomorphic_encode,
+    Request, ResponseBody, isomorphic_decode, isomorphic_encode,
 };
 use url::Url;
 
@@ -311,8 +308,7 @@ pub fn outbound_request<S: BuildHasher>(
             .append(name, encoded)
             .map_err(|_| DialFailure::Connect)?;
     }
-    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
-    cache_mode_headers(request, &mut outbound);
+    outbound.cache = request.cache;
     let destination = request.destination;
     if kind == DialKind::FrameLoad {
         // https://fetch.spec.whatwg.org/#concept-main-fetch
@@ -336,7 +332,7 @@ pub fn outbound_request<S: BuildHasher>(
     );
     static_header(&mut outbound, "Sec-Fetch-Mode", cors.mode.as_str());
     if !request.body.is_empty() {
-        outbound.body = Some(request.body.clone());
+        outbound.body = Some(request.body.clone().into());
     }
     outbound.destination = destination;
     outbound.initiator_space = initiator.space;
@@ -417,23 +413,6 @@ pub fn referrer_authorized<S: BuildHasher>(
     loaded.contains(&stripped)
 }
 
-// https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
-fn cache_mode_headers(request: &DialRequest, outbound: &mut Request) {
-    let add = |outbound: &mut Request, name: &str, value: &str| {
-        if net::combined_header_in(&request.headers, name).is_none() {
-            static_header(outbound, name, value);
-        }
-    };
-    match request.cache {
-        RequestCache::NoCache => add(outbound, "Cache-Control", "max-age=0"),
-        RequestCache::NoStore | RequestCache::Reload => {
-            add(outbound, "Pragma", "no-cache");
-            add(outbound, "Cache-Control", "no-cache");
-        }
-        RequestCache::Default | RequestCache::ForceCache | RequestCache::OnlyIfCached => {}
-    }
-}
-
 // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-dest-header
 fn sec_fetch_dest(destination: Destination, kind: DialKind) -> &'static str {
     match destination {
@@ -505,32 +484,6 @@ pub fn navigation_request(
     }
     color_scheme_hint(&mut request);
     request
-}
-
-// https://fetch.spec.whatwg.org/#concept-main-fetch
-#[must_use]
-pub fn integrity_ok(request: &DialRequest, outcome: &DialOutcome) -> bool {
-    let Some(integrity) = request.integrity.as_deref() else {
-        return true;
-    };
-    match &outcome.body {
-        ResponseBody::Bytes(body) => {
-            !outcome.response_type.is_opaque() && integrity_verifies(integrity, body)
-        }
-        ResponseBody::Undecodable | ResponseBody::Streamed(_) => false,
-    }
-}
-
-// https://www.rfc-editor.org/rfc/rfc9111#section-4.1
-pub fn sent_headers(request: &Request) -> Result<Vec<(String, String)>, DialFailure> {
-    let mut headers = request.headers.clone();
-    headers
-        .apply_modifications(&request.header_modifications)
-        .map_err(|_| DialFailure::Connect)?;
-    Ok(headers
-        .iter()
-        .map(|(name, value)| (name.to_owned(), isomorphic_decode(value)))
-        .collect())
 }
 
 fn static_header(request: &mut Request, name: &str, value: &str) {

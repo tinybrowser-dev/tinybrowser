@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use url::Url;
 
+use crate::body_streams::{BodyEvent, BodyStreams};
 use crate::js::world::World;
 use crate::js::{
     FrameRuntime, JsError, JsFetchId, JsFetchRequest, JsRealm, JsRuntimeHandle, PageTimerId,
@@ -26,6 +27,7 @@ use crate::protocol::{
     DialCancellation, DialOutcome, DialRequest, ExecutionTarget, PolicyContainer, ReferrerRequest,
     RequestPolicy, SandboxFlags, ScriptFailure, TabError, TimerId,
 };
+use crate::scheduler::Urgency;
 use crate::time_zone::TimeZoneCell;
 use crate::timers::TimerQueue;
 
@@ -68,6 +70,7 @@ impl WorkerCreator {
 pub(crate) struct ServiceWorkerContext {
     pub(crate) worker: u64,
     pub(crate) scope: String,
+    pub(crate) script_fetch: service_workers::ScriptFetch,
 }
 
 // https://privacycg.github.io/saa-non-cookie-storage/#shared-worker
@@ -134,10 +137,9 @@ impl CreatedWorker {
     // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a service worker has no creator document, so the browser starts it from its script URL alone.
     pub(crate) fn service_worker(
         id: WorkerId,
-        worker: u64,
         url: &Url,
-        scope: String,
         module: bool,
+        context: ServiceWorkerContext,
     ) -> Self {
         let origin = if matches!(url.scheme(), "data" | "blob") {
             url::Origin::new_opaque()
@@ -172,7 +174,7 @@ impl CreatedWorker {
             local_script: None,
             creator: WorkerCreator::ServiceWorker,
             csp: CspEnforcement::Enforced,
-            service_worker: Some(ServiceWorkerContext { worker, scope }),
+            service_worker: Some(context),
         }
     }
 
@@ -231,7 +233,7 @@ impl CreatedWorker {
 
 // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworker
 // https://storage.spec.whatwg.org/#obtain-a-storage-key-for-non-storage-purposes
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct SharedWorkerKey {
     pub(crate) origin: url::Origin,
     pub(crate) top_level_site: Option<String>,
@@ -407,6 +409,8 @@ pub(crate) enum WorkerCommand {
         js_id: JsFetchId,
         outcome: Option<Box<DialOutcome>>,
     },
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch
+    Body(BodyEvent),
     NestedMessage {
         worker: u64,
         message: crate::messaging::SerializedMessage,
@@ -569,6 +573,7 @@ impl WorkerDirectory {
             registry: Rc::new(RefCell::new(crate::js::RealmRegistry::default())),
             pending_windows: std::rc::Weak::new(),
             pending_storage: Rc::new(RefCell::new(Vec::new())),
+            scheduler_tasks: Rc::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir: Arc::clone(self),
@@ -911,6 +916,7 @@ impl InlineWorker {
                 worker.script.is_some()
                     || !self.deferred.is_empty()
                     || !worker.tasks.is_empty()
+                    || worker.has_scheduler_tasks()
                     || self.state.active.load(Ordering::Acquire) > 0
                     || worker.timers.next_deadline().is_some_and(|due| due <= now)
             }
@@ -1199,6 +1205,8 @@ enum WorkerTask {
     Timer(TimerId),
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
     RejectionTasks,
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    SchedulerTurn,
     // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
     WebSocketEvent {
         id: crate::protocol::WebSocketId,
@@ -1236,6 +1244,8 @@ struct Worker {
     wake: Arc<tokio::sync::Notify>,
     pending_fetches: Arc<AtomicUsize>,
     fetches: HashMap<JsFetchId, (DialCancellation, PendingFetchGuard)>,
+    // https://fetch.spec.whatwg.org/#concept-body-stream
+    bodies: BodyStreams,
     // https://websockets.spec.whatwg.org/#concept-websocket-connection — terminating the worker closes the sockets it opened.
     websockets: Vec<crate::protocol::WebSocketId>,
     waiters: Vec<(u64, crate::protocol::ScriptSource)>,
@@ -1285,7 +1295,11 @@ fn worker_task_sink(
         crate::task_queue::RealmTask::RejectionTasks(_) => {
             tasks.push(source, WorkerTask::RejectionTasks);
         }
-        crate::task_queue::RealmTask::SelectionChanged(_)
+        crate::task_queue::RealmTask::SchedulerTurn => {
+            tasks.push(source, WorkerTask::SchedulerTurn);
+        }
+        crate::task_queue::RealmTask::TextControlSelect(_)
+        | crate::task_queue::RealmTask::SelectionChange(_)
         | crate::task_queue::RealmTask::ToggleEvent { .. }
         | crate::task_queue::RealmTask::DialogClose(_)
         | crate::task_queue::RealmTask::FilePickerCancel(_) => {}
@@ -1369,6 +1383,7 @@ impl Worker {
             wake: Arc::clone(&state.wake),
             pending_fetches: Arc::clone(&state.pending_fetches),
             fetches: HashMap::new(),
+            bodies: BodyStreams::default(),
             websockets: Vec::new(),
             waiters: Vec::new(),
             closed: false,
@@ -1512,6 +1527,7 @@ impl Worker {
             WorkerCommand::FetchDone { js_id, outcome } => {
                 self.finish_fetch(js_id, outcome.map(|outcome| *outcome));
             }
+            WorkerCommand::Body(event) => self.deliver_body_event(event),
             WorkerCommand::NestedMessage { worker, message } => {
                 let _ = self.deliver_message(WorkerId::new(worker), &message);
             }
@@ -1642,10 +1658,13 @@ impl Worker {
             self.tasks
                 .push(crate::task_queue::TaskSource::Timer, WorkerTask::Timer(id));
         }
-        let Some(task) = self.tasks.pop_front() else {
-            return false;
-        };
         let _turn = self.js.enter_turn();
+        if self.run_scheduler_task(Urgency::Urgent) {
+            return !self.closed;
+        }
+        let Some(task) = self.tasks.pop_front() else {
+            return self.run_scheduler_task(Urgency::Deferred) && !self.closed;
+        };
         match task {
             WorkerTask::Message { message } => {
                 let delivered = with_message_buffers(&self.world, &message, || {
@@ -1693,6 +1712,9 @@ impl Worker {
             WorkerTask::RejectionTasks => {
                 self.js.fire_rejection_tasks();
             }
+            WorkerTask::SchedulerTurn => {
+                self.run_scheduler_task(Urgency::Normal);
+            }
             WorkerTask::WebSocketEvent { id, event } => {
                 if let Err(error) = self.js.fire_websocket_event(id, &event) {
                     self.report_error(&error);
@@ -1719,6 +1741,26 @@ impl Worker {
         !self.closed
     }
 
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    fn run_scheduler_task(&mut self, least: Urgency) -> bool {
+        let tasks = Rc::clone(&self.world.borrow().runtime.scheduler_tasks);
+        let next = tasks.borrow().next();
+        let Some((id, ..)) = next.filter(|(.., urgency)| *urgency >= least) else {
+            return false;
+        };
+        tasks.borrow_mut().remove(id);
+        if let Err(error) = self.js.run_scheduler_task(id) {
+            self.report_error(&error);
+        }
+        true
+    }
+
+    fn has_scheduler_tasks(&self) -> bool {
+        let world = self.world.borrow();
+        let next = world.runtime.scheduler_tasks.borrow().next();
+        next.is_some()
+    }
+
     const fn is_closed(&self) -> bool {
         self.closed
     }
@@ -1730,6 +1772,8 @@ impl Worker {
         for id in std::mem::take(&mut self.websockets) {
             self.world.borrow().runtime.services.websocket_cancel(id);
         }
+        let services = Arc::clone(&self.world.borrow().runtime.services);
+        self.bodies.cancel_all(&*services);
         self.timers.clear();
         self.js_timers.clear();
         // https://fetch.spec.whatwg.org/#keepalive-flag
@@ -1773,6 +1817,7 @@ impl Worker {
                 | WorkerTask::Extension(_)
                 | WorkerTask::Timer(_)
                 | WorkerTask::RejectionTasks
+                | WorkerTask::SchedulerTurn
                 | WorkerTask::WebSocketEvent { .. } => {}
             }
         }
@@ -1911,6 +1956,12 @@ impl Worker {
                     cancel();
                 }
             }
+            RealmRequest::ReadBody { stream, .. } => self.start_body_read(stream),
+            RealmRequest::CancelBody(stream) => {
+                let services = Arc::clone(&self.world.borrow().runtime.services);
+                self.bodies.cancel(&*services, stream);
+            }
+            RealmRequest::SendUpload { upload, part, .. } => self.send_upload(upload, part),
             // https://websockets.spec.whatwg.org/#the-websocket-interface
             RealmRequest::WebSocketOpen(request) => {
                 let id = request.id;
@@ -2029,6 +2080,7 @@ impl Worker {
         dial.initiator_type = fetch.options.initiator_type;
         dial.keepalive = fetch.options.keepalive;
         dial.body_len = fetch.options.has_body.then_some(fetch.options.body_len);
+        dial.upload = fetch.options.upload;
         dial.integrity = fetch.options.integrity;
         dial.cache = fetch.options.cache;
         dial.delivery = fetch.options.delivery;
@@ -2037,6 +2089,7 @@ impl Worker {
         let active = Arc::clone(&self.active);
         let wake = Arc::clone(&self.wake);
         let pending = PendingFetchGuard::acquire(&self.pending_fetches);
+        let upload = dial.upload;
         let cancel = self.world.borrow().runtime.services.start_dial(
             dial,
             Box::new(move |outcome| {
@@ -2052,6 +2105,66 @@ impl Worker {
             }),
         );
         self.fetches.insert(js_id, (cancel, pending));
+        // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+        if let Some(upload) = upload {
+            let _ = self.commands.send(QueuedCommand {
+                command: WorkerCommand::Body(BodyEvent::Upload {
+                    upload,
+                    wants_more: true,
+                }),
+                guard: BusyGuard::acquire(&self.active, &self.wake),
+            });
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch
+    fn start_body_read(&mut self, stream: crate::protocol::StreamId) {
+        let commands = self.commands.clone();
+        let active = Arc::clone(&self.active);
+        let wake = Arc::clone(&self.wake);
+        let pending = PendingFetchGuard::acquire(&self.pending_fetches);
+        let services = Arc::clone(&self.world.borrow().runtime.services);
+        self.bodies.read(
+            &*services,
+            stream,
+            Box::new(move |read| {
+                let _ = commands.send(QueuedCommand {
+                    command: WorkerCommand::Body(BodyEvent::Read { stream, read }),
+                    guard: BusyGuard::acquire(&active, &wake),
+                });
+                drop(pending);
+            }),
+        );
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+    fn send_upload(&self, upload: crate::protocol::UploadId, part: crate::protocol::UploadPart) {
+        let commands = self.commands.clone();
+        let active = Arc::clone(&self.active);
+        let wake = Arc::clone(&self.wake);
+        let services = Arc::clone(&self.world.borrow().runtime.services);
+        services.send_upload(
+            upload,
+            part,
+            Box::new(move |wants_more| {
+                let _ = commands.send(QueuedCommand {
+                    command: WorkerCommand::Body(BodyEvent::Upload { upload, wants_more }),
+                    guard: BusyGuard::acquire(&active, &wake),
+                });
+            }),
+        );
+    }
+
+    fn deliver_body_event(&mut self, event: BodyEvent) {
+        self.bodies.observe(&event);
+        if self.closed {
+            return;
+        }
+        let _turn = self.js.enter_turn();
+        if let Err(error) = self.js.deliver_body_event(event) {
+            self.report_error(&error);
+        }
+        self.adopt_js_work();
     }
 
     fn finish_fetch(&mut self, js_id: JsFetchId, outcome: Option<DialOutcome>) {
@@ -2152,6 +2265,14 @@ fn script_dial_request(created: &CreatedWorker, policy: RequestPolicy) -> DialRe
     dial.cookie_policy = created.same_site_cookies;
     dial.partition_key.clone_from(&created.partition_key);
     dial.timeout = net::RequestTimeout::At(Duration::from_secs(30));
+    // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8.6
+    if created
+        .service_worker
+        .as_ref()
+        .is_some_and(|service_worker| service_worker.script_fetch.revalidates_script())
+    {
+        dial.cache = net::RequestCache::NoCache;
+    }
     dial
 }
 

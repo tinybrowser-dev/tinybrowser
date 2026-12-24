@@ -13,8 +13,8 @@ use crate::browser::TabRegistry;
 use crate::carrier::RendererCarrier;
 use crate::context::{PartitionServices, UserContextId};
 use crate::link::{
-    RendererCallPolicy, RendererHandle, RendererLock, RendererServices, RendererSlot,
-    spawn_process, wake_slot_waiters,
+    RendererCallPolicy, RendererHandle, RendererLock, RendererServices, RendererSetup,
+    RendererSlot, spawn_process, wake_slot_waiters,
 };
 use crate::network::TabNetworkHandle;
 use crate::site::Site;
@@ -140,7 +140,7 @@ impl RegisteredFonts {
 }
 
 struct ManagerInner {
-    identity: net::ValidIdentity,
+    setup: RendererSetup,
     clock: rt::Clock,
     sessions: Arc<SessionStorage>,
     browser: crate::browser::BrowserServices,
@@ -186,7 +186,7 @@ impl RendererProcessManager {
         sessions: Arc<SessionStorage>,
         browser: crate::browser::BrowserServices,
         tabs: TabRegistry,
-        identity: net::ValidIdentity,
+        setup: RendererSetup,
         clock: rt::Clock,
         carrier: Arc<dyn RendererCarrier>,
         policy: RendererCallPolicy,
@@ -195,7 +195,7 @@ impl RendererProcessManager {
         let (spare_gen, _spare_gen_rx) = watch::channel(0);
         let (slot_released, _slot_released_rx) = watch::channel(0);
         let inner = Arc::new(ManagerInner {
-            identity,
+            setup,
             clock,
             sessions,
             browser,
@@ -686,7 +686,7 @@ async fn spawn_slot(
             id,
             bound,
             RendererServices {
-                identity: inner.identity.clone(),
+                setup: inner.setup.clone(),
                 clock: inner.clock.clone(),
                 sessions: Arc::clone(&inner.sessions),
                 browser: inner.browser.clone(),

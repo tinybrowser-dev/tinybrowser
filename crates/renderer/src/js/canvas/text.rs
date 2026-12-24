@@ -1,8 +1,8 @@
 // https://html.spec.whatwg.org/multipage/canvas.html#text-styles
 
 use parley::{
-    FontContext, FontFamily, FontStyle, FontWeight, FontWidth, Language, LayoutContext,
-    PositionedLayoutItem, StyleProperty,
+    FontContext, FontFamily, FontWidth, Language, LayoutContext, PositionedLayoutItem,
+    StyleProperty,
 };
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
@@ -95,7 +95,7 @@ pub(crate) struct ShapedText {
 // https://html.spec.whatwg.org/multipage/canvas.html#text-styles
 #[derive(Clone, Copy)]
 pub(crate) struct TextStyle<'a> {
-    pub(crate) font: &'a str,
+    pub(crate) font: &'a CanvasFont,
     pub(crate) letter_spacing: f32,
     pub(crate) word_spacing: f32,
     pub(crate) language: Option<&'a str>,
@@ -135,7 +135,7 @@ pub(crate) fn shape(
             }
         })
         .collect();
-    let parsed = parse_font(style.font);
+    let font = style.font;
     // https://html.spec.whatwg.org/multipage/canvas.html#text-preparation-algorithm
     let mut prepared = String::with_capacity(text.len());
     let mut byte_map = (shaping == Shaping::Clusters).then(|| Vec::with_capacity(text.len() + 1));
@@ -159,32 +159,28 @@ pub(crate) fn shape(
         return ShapedText {
             path: None,
             width: 0.0,
-            ascent: parsed.size,
-            descent: parsed.size * 0.25,
+            ascent: font.size,
+            descent: font.size * 0.25,
             scale_x: 1.0,
             clusters: Vec::new(),
             ink: None,
-            em_ascent: parsed.size,
+            em_ascent: font.size,
             em_descent: 0.0,
-            font_ascent: parsed.size,
+            font_ascent: font.size,
             font_descent: 0.0,
-            hanging_baseline: parsed.size * 0.8,
-            ideographic_baseline: -parsed.size * 0.2,
+            hanging_baseline: font.size * 0.8,
+            ideographic_baseline: -font.size * 0.2,
         };
     }
     let shaped_text = prepared.as_str();
     let mut layout_ctx = LayoutContext::<[u8; 4]>::new();
     let mut builder = layout_ctx.ranged_builder(font_ctx, shaped_text, 1.0, true);
-    builder.push_default(StyleProperty::FontSize(parsed.size));
-    if let Some(family) = parsed.family {
-        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(family.into())));
-    }
-    if parsed.weight >= 600.0 {
-        builder.push_default(StyleProperty::FontWeight(FontWeight::new(parsed.weight)));
-    }
-    if parsed.italic {
-        builder.push_default(StyleProperty::FontStyle(FontStyle::Italic));
-    }
+    builder.push_default(StyleProperty::FontSize(font.size));
+    builder.push_default(StyleProperty::FontFamily(FontFamily::List(
+        font.families.as_slice().into(),
+    )));
+    builder.push_default(StyleProperty::FontWeight(font.weight));
+    builder.push_default(StyleProperty::FontStyle(font.style));
     builder.push_default(StyleProperty::FontWidth(style.font_width()));
     if style.letter_spacing != 0.0 {
         builder.push_default(StyleProperty::LetterSpacing(style.letter_spacing));
@@ -199,7 +195,7 @@ pub(crate) fn shape(
         builder.push_default(StyleProperty::Locale(Some(language)));
     }
     let mut features = Vec::new();
-    if parsed.small_caps {
+    if font.small_caps {
         features.push("\"smcp\" 1");
     }
     if style.kerning == "none" {
@@ -213,7 +209,7 @@ pub(crate) fn shape(
     let mut layout = builder.build(shaped_text);
     layout.break_all_lines(None);
     let metrics = layout.root_span_metrics();
-    let (ascent, descent) = metrics.map_or((parsed.size, parsed.size * 0.25), |metrics| {
+    let (ascent, descent) = metrics.map_or((font.size, font.size * 0.25), |metrics| {
         (metrics.ascent, metrics.descent)
     });
     let width = layout.full_width();
@@ -251,7 +247,7 @@ pub(crate) fn shape(
             }
         }
     }
-    let font_metrics = layout_font_metrics(&layout, parsed.size);
+    let font_metrics = layout_font_metrics(&layout, font.size);
     let path = match shaping {
         Shaping::Glyphs => glyph_path(&layout, None),
         Shaping::Clusters => {
@@ -484,7 +480,6 @@ fn glyph_path(
     placed_any.then(|| builder.finish()).flatten()
 }
 
-// https://drafts.csswg.org/css-fonts/#font-prop
 // https://drafts.csswg.org/css-values-4/#lengths
 pub(crate) fn length_px(value: &str, font_size: f32) -> f32 {
     let split = value
@@ -506,242 +501,6 @@ pub(crate) fn length_px(value: &str, font_size: f32) -> f32 {
         _ => 1.0,
     };
     number * scale
-}
-
-// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font
-pub(crate) fn canonical_font(value: &str, base_size: f32, line_height: f32) -> Option<CanvasFont> {
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
-    if matches!(
-        value.to_ascii_lowercase().as_str(),
-        "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "default"
-    ) || value.contains(['{', '}', ';', '('])
-    {
-        return None;
-    }
-    if matches!(
-        value,
-        "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
-    ) {
-        return Some(CanvasFont::new(
-            "10px sans-serif".to_owned(),
-            FontStretch::Normal,
-        ));
-    }
-
-    let mut style = None;
-    let mut variant = None;
-    let mut weight = None;
-    let mut stretch = None;
-    let mut size = None;
-    let mut family = None;
-    let tokens: Vec<&str> = value.split_whitespace().collect();
-    for (index, token) in tokens.iter().enumerate() {
-        if let Some(px) = length_from_token(token, base_size, line_height) {
-            size = Some(px);
-            family = Some(tokens[index + 1..].join(" "));
-            break;
-        }
-        let lower = token.to_ascii_lowercase();
-        match lower.as_str() {
-            "italic" | "oblique" => style = Some("italic"),
-            "small-caps" => variant = Some("small-caps"),
-            "bold" | "bolder" => weight = Some(700.0),
-            "lighter" => weight = Some(300.0),
-            "normal" => {}
-            _ => match FontStretch::parse(&lower) {
-                Some(parsed) => stretch = Some(parsed),
-                None => weight = Some(lower.parse::<f32>().ok()?),
-            },
-        }
-    }
-    let size = size?;
-    let family = family?;
-    if family.is_empty() {
-        return None;
-    }
-    let families = canonical_families(&family)?;
-    let mut parts = Vec::new();
-    if let Some(style) = style {
-        parts.push(style.to_owned());
-    }
-    if let Some(variant) = variant {
-        parts.push(variant.to_owned());
-    }
-    let stretch = stretch.unwrap_or(FontStretch::Normal);
-    if stretch != FontStretch::Normal {
-        parts.push(stretch.as_str().to_owned());
-    }
-    if let Some(weight) = weight.filter(|weight| (weight - 400.0).abs() > f32::EPSILON) {
-        parts.push(format_number(weight));
-    }
-    parts.push(format!("{}px", format_number(size)));
-    parts.push(families);
-    Some(CanvasFont::new(parts.join(" "), stretch))
-}
-
-fn length_from_token(token: &str, base_size: f32, line_height: f32) -> Option<f32> {
-    let token = token.split('/').next().unwrap_or(token);
-    let split = token.find(|ch: char| !(ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+')))?;
-    let (number, unit) = token.split_at(split);
-    let number = number.parse::<f32>().ok()?;
-    if !number.is_finite() {
-        return None;
-    }
-    let scale = match unit.to_ascii_lowercase().as_str() {
-        "px" => 1.0,
-        "%" => base_size / 100.0,
-        "em" | "ic" => base_size,
-        "rem" | "pc" => 16.0,
-        "ex" | "ch" => base_size * 0.5,
-        "lh" => line_height,
-        "in" => 96.0,
-        "cm" => 96.0 / 2.54,
-        "mm" => 96.0 / 25.4,
-        "pt" => 96.0 / 72.0,
-        "q" => 96.0 / 101.6,
-        _ => return None,
-    };
-    Some(number * scale)
-}
-
-fn canonical_families(value: &str) -> Option<String> {
-    let mut families = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut escaped = false;
-    for ch in value.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if quoted => {
-                current.push(ch);
-                escaped = true;
-            }
-            '"' if quoted => {
-                quoted = false;
-                current.push(ch);
-            }
-            '"' => {
-                quoted = true;
-                current.push(ch);
-            }
-            ',' if !quoted => {
-                families.push(std::mem::take(&mut current));
-            }
-            _ => current.push(ch),
-        }
-    }
-    families.push(current);
-    let mut output = Vec::new();
-    for family in families {
-        let family = family.trim();
-        if family.is_empty() || family.contains(['{', '}', ';', '(', ')']) {
-            return None;
-        }
-        if matches!(
-            family.to_ascii_lowercase().as_str(),
-            "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "default"
-        ) {
-            return None;
-        }
-        let lower = family.to_ascii_lowercase();
-        if is_generic_family(&lower) {
-            output.push(lower);
-        } else if family.starts_with('"') {
-            output.push(family.to_owned());
-        } else if family.contains(' ') {
-            output.push(format!("\"{family}\""));
-        } else {
-            output.push(family.to_owned());
-        }
-    }
-    Some(output.join(", "))
-}
-
-fn is_generic_family(value: &str) -> bool {
-    matches!(
-        value,
-        "serif"
-            | "sans-serif"
-            | "monospace"
-            | "cursive"
-            | "fantasy"
-            | "system-ui"
-            | "ui-serif"
-            | "ui-sans-serif"
-            | "ui-monospace"
-            | "ui-rounded"
-            | "math"
-            | "emoji"
-            | "fangsong"
-    )
-}
-
-fn format_number(value: f32) -> String {
-    if (value.fract()).abs() < 0.0001 {
-        format!("{}", value.round())
-    } else {
-        format!("{value}")
-    }
-}
-
-pub(crate) fn font_size(font: &str) -> f32 {
-    parse_font(font).size
-}
-
-struct ParsedFont {
-    size: f32,
-    weight: f32,
-    italic: bool,
-    small_caps: bool,
-    family: Option<String>,
-}
-
-fn parse_font(font: &str) -> ParsedFont {
-    let mut size = 10.0;
-    let mut weight = 400.0;
-    let mut italic = false;
-    let mut small_caps = false;
-    let tokens: Vec<&str> = font.split_whitespace().collect();
-    let mut family_start = None;
-    for (index, token) in tokens.iter().enumerate() {
-        let lower = token.to_ascii_lowercase();
-        if lower == "italic" || lower == "oblique" {
-            italic = true;
-        } else if lower == "small-caps" {
-            small_caps = true;
-        } else if lower == "bold" || lower == "bolder" {
-            weight = 700.0;
-        } else if let Some(px) = lower.strip_suffix("px") {
-            let px = px.split('/').next().unwrap_or(px);
-            if let Ok(value) = px.parse::<f32>() {
-                size = value;
-                family_start = Some(index + 1);
-                break;
-            }
-        } else if let Ok(value) = lower.parse::<f32>()
-            && (1.0..=1000.0).contains(&value)
-            && lower.len() <= 3
-        {
-            weight = value;
-        }
-    }
-    let family = family_start
-        .filter(|start| *start < tokens.len())
-        .map(|start| tokens[start..].join(" "));
-    ParsedFont {
-        size: size.max(0.0),
-        weight,
-        italic,
-        small_caps,
-        family,
-    }
 }
 
 struct GlyphPen {
