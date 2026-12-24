@@ -71,6 +71,10 @@ impl TabHistory {
         self.pending_commits.insert(frame, handling);
     }
 
+    pub(crate) fn is_commit_pending(&self, frame: FrameId) -> bool {
+        self.pending_commits.contains_key(&frame)
+    }
+
     pub(crate) fn cancel_commit(&mut self, frame: FrameId) {
         self.pending_commits.remove(&frame);
     }

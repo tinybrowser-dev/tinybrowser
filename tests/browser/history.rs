@@ -432,6 +432,13 @@ fn open_history_pages() -> (TestServer, cdp::Client, String, crate::fixture::Fix
                 ),
             ),
             (
+                "/redirect",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script>location.replace('/done');</script>",
+                ),
+            ),
+            (
                 "/done",
                 ok(
                     "text/html",
@@ -509,7 +516,12 @@ fn a_navigation_before_the_load_event_ends_replaces_its_entry() {
                   frame.contentWindow.location.pathname === '/done'";
     wait_for_value(&mut client, &session, marker, &serde_json::json!(true));
     assert_eq!(evaluate(&mut client, &session, "history.length"), 4);
-    for (page, length) in [("/submit", 5), ("/assign", 6), ("/replace", 7)] {
+    for (page, length) in [
+        ("/submit", 5),
+        ("/assign", 6),
+        ("/replace", 7),
+        ("/redirect", 8),
+    ] {
         evaluate(
             &mut client,
             &session,

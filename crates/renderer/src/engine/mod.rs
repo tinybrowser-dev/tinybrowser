@@ -152,6 +152,8 @@ pub struct Engine {
     pending_unloads: Vec<ChosenNavigation>,
     next_history_entry: u64,
     pending_events: Vec<(FrameId, BrowserEvent)>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — numbered like the document events, so a navigation is reported after the commit of the one before it.
+    navigation_events: Vec<(u64, FrameId, BrowserEvent)>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
     deferred_events: Vec<(FrameId, BrowserEvent)>,
     js_waiters: Vec<FrameJsWaiter>,
@@ -240,6 +242,7 @@ impl Engine {
             pending_unloads: Vec::new(),
             next_history_entry: 1,
             pending_events: Vec::new(),
+            navigation_events: Vec::new(),
             deferred_events: Vec::new(),
             js_waiters: Vec::new(),
             worker_js_waiters: HashMap::new(),
@@ -966,8 +969,9 @@ impl Engine {
                     let navigation =
                         FrameNavigation::srcdoc(NavigationTarget::Container(container), markup)
                             .with_sandbox(sandbox);
+                    let sequence = self.next_event_sequence();
                     self.navigate_frame(frame, parent, &navigation);
-                    self.record_navigation(frame, parent, &navigation, true);
+                    self.record_navigation(frame, parent, &navigation, true, sequence);
                 } else {
                     let src = self
                         .frames
@@ -980,8 +984,9 @@ impl Engine {
                                     |document| document.frame_referrer_policy(container),
                                 ))
                                 .with_sandbox(sandbox);
+                        let sequence = self.next_event_sequence();
                         self.navigate_frame(frame, parent, &navigation);
-                        self.record_navigation(frame, parent, &navigation, true);
+                        self.record_navigation(frame, parent, &navigation, true, sequence);
                     }
                 }
                 if let Some(document) = self.frames.get_mut(&parent) {
@@ -1179,6 +1184,7 @@ impl Engine {
         initiator: FrameId,
         navigation: &FrameNavigation,
         replace: bool,
+        sequence: u64,
     ) {
         if navigation.srcdoc.is_none()
             && navigation.spec.is_empty()
@@ -1206,7 +1212,8 @@ impl Engine {
             } else {
                 MainNavigationHistory::Auto
             };
-            self.pending_events.push((
+            self.navigation_events.push((
+                sequence,
                 frame,
                 BrowserEvent::MainNavigationStarted {
                     url: url.to_string(),
@@ -1221,7 +1228,7 @@ impl Engine {
             Some(navigation.clone()),
             snapshot,
             replace,
-            Some(url),
+            Some((url, sequence)),
         );
     }
 
@@ -1243,18 +1250,23 @@ impl Engine {
         navigation: Option<FrameNavigation>,
         snapshot: bool,
         replace: bool,
-        url: Option<Url>,
+        started: Option<(Url, u64)>,
     ) {
         if frame == FrameId::MAIN {
             return;
+        }
+        if !self.runtime.shared.lock().history.is_commit_pending(frame)
+            && let Some((entry_id, entry)) = self.pending_entries.remove(&frame)
+        {
+            self.entry_cache.insert(entry_id, entry);
         }
         let state = snapshot
             .then(|| self.frames.get(&frame).map(Document::local_document_state))
             .flatten();
         let entry = FrameHistoryEntry { navigation, state };
-        let pending = url
+        let pending = started
             .as_ref()
-            .is_some_and(|url| matches!(url.scheme(), "http" | "https"));
+            .is_some_and(|(url, _)| matches!(url.scheme(), "http" | "https"));
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
         {
             let handling = if replace {
@@ -1263,7 +1275,7 @@ impl Engine {
                 crate::protocol::HistoryHandling::Push
             };
             let history = &mut self.runtime.shared.lock().history;
-            match &url {
+            match &started {
                 Some(_) if pending => history.expect_commit(frame, handling),
                 Some(_) => history.navigate(frame, handling),
                 None => history.add_frame(frame),
@@ -1276,22 +1288,34 @@ impl Engine {
             self.pending_entries.remove(&frame);
             self.entry_cache.insert(entry_id, entry);
         }
-        let event = match url {
-            Some(url) => BrowserEvent::NavigationStarted {
-                url: url.to_string(),
-                replace,
-                entry: entry_id,
-                pending,
-            },
-            None => BrowserEvent::FrameAdded {
-                url: self.frames.get(&frame).map_or_else(
-                    || about_blank().to_string(),
-                    |document| document.url().to_string(),
-                ),
-                entry: entry_id,
-            },
-        };
-        self.pending_events.push((frame, event));
+        match started {
+            Some((url, sequence)) => self.navigation_events.push((
+                sequence,
+                frame,
+                BrowserEvent::NavigationStarted {
+                    url: url.to_string(),
+                    replace,
+                    entry: entry_id,
+                    pending,
+                },
+            )),
+            None => self.pending_events.push((
+                frame,
+                BrowserEvent::FrameAdded {
+                    url: self.frames.get(&frame).map_or_else(
+                        || about_blank().to_string(),
+                        |document| document.url().to_string(),
+                    ),
+                    entry: entry_id,
+                },
+            )),
+        }
+    }
+
+    fn next_event_sequence(&self) -> u64 {
+        let sequence = self.runtime.event_seq.get();
+        self.runtime.event_seq.set(sequence.wrapping_add(1));
+        sequence
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — a snapshot that misses a change this renderer made is stale, and the browser sends another after it sees the change.
@@ -1301,6 +1325,10 @@ impl Engine {
                 .pending_events
                 .iter()
                 .any(|(_, event)| event.changes_history())
+            || self
+                .navigation_events
+                .iter()
+                .any(|(_, _, event)| event.changes_history())
             || self.frames.values().any(Document::has_unpublished_history);
         !unpublished && self.runtime.shared.lock().history.adopt(snapshot)
     }
@@ -1985,6 +2013,11 @@ impl Engine {
             let pending = document.take_events()?;
             events.extend(pending.into_iter().map(|(seq, event)| (seq, frame, event)));
         }
+        events.extend(
+            std::mem::take(&mut self.navigation_events)
+                .into_iter()
+                .map(|(seq, frame, event)| (seq, frame, RendererEvent::Browser(event))),
+        );
         events.sort_by_key(|(seq, _, _)| *seq);
         Ok(events
             .into_iter()
@@ -3738,14 +3771,18 @@ impl Engine {
             .lock()
             .history
             .set_replacing(replace.then_some(*frame));
+        let sequence = self.next_event_sequence();
         let outcome = self.navigate_frame(*frame, *initiator, navigation);
         self.runtime.shared.lock().history.set_replacing(None);
         if outcome == NavOutcome::Loaded {
             if let Some(scroll) = leaving {
-                self.pending_events
-                    .push((*frame, BrowserEvent::ScrollPositionChanged { scroll }));
+                self.navigation_events.push((
+                    sequence,
+                    *frame,
+                    BrowserEvent::ScrollPositionChanged { scroll },
+                ));
             }
-            self.record_navigation(*frame, *initiator, navigation, *replace);
+            self.record_navigation(*frame, *initiator, navigation, *replace, sequence);
             self.leave_initial_blank(*frame, *initiator, navigation);
         }
         if let Some(container) = container {
