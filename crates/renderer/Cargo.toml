@@ -80,6 +80,7 @@ writeable = "0.6"
 # The engine waits on nothing itself: `sync` for the wake handle. A carrier
 # brings its own runtime.
 tokio = { version = "1.53", default-features = false, features = ["sync"] }
+rustc-hash = "2"
 url = { version = "2", features = ["serde"] }
 # QuickJS-ng via rquickjs; `std` uses shipped linux bindings (no bindgen).
 rquickjs = { version = "0.15.0", default-features = false, features = ["std", "loader", "macro", "disable-assertions"] }

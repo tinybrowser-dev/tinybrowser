@@ -3412,6 +3412,7 @@ dependencies = [
  "png",
  "rquickjs",
  "rt",
+ "rustc-hash",
  "secure-context",
  "serde",
  "serde_json",

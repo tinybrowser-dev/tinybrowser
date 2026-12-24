@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use blitz_traits::node_id::NodeId as BlitzNodeId;
 use net::ReferrerPolicy;
 use rquickjs::{Constructor, Object, Persistent, Value, class::Trace, function::Function};
+use rustc_hash::FxHashMap;
 use url::Url;
 
 use crate::documents::DocumentStore;
@@ -43,7 +44,7 @@ pub(crate) struct RealmRegistry {
     pub(crate) observers: super::observers::MutationObservers,
     pub(crate) reactions: super::reactions::CustomElementReactions,
     pub(crate) private_slots: Option<PrivateSlots>,
-    documents: HashMap<u32, Weak<RefCell<World>>>,
+    documents: FxHashMap<u32, Weak<RefCell<World>>>,
     frames: HashMap<(u64, FrameId), Weak<RefCell<World>>>,
     windows: HashMap<crate::protocol::WindowId, Weak<RefCell<World>>>,
     next_engine: u64,

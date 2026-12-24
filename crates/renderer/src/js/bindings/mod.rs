@@ -109,6 +109,7 @@ pub(super) use xpath::{JsXPathEvaluator, JsXPathExpression, JsXPathResult};
 
 use std::cell::RefCell;
 
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 
 use std::rc::{Rc, Weak};
@@ -132,10 +133,10 @@ use super::node_wrappers::{NodeWrappers, WrapperSlot};
 use super::world::{Handle, RealmRegistry, WeakReferences, World};
 
 thread_local! {
-    static REALM_WORLDS: RefCell<HashMap<usize, Weak<RefCell<World>>>> =
-        RefCell::new(HashMap::new());
-    static REALM_REGISTRIES: RefCell<HashMap<usize, Weak<RefCell<RealmRegistry>>>> =
-        RefCell::new(HashMap::new());
+    static REALM_WORLDS: RefCell<FxHashMap<usize, Weak<RefCell<World>>>> =
+        RefCell::new(FxHashMap::default());
+    static REALM_REGISTRIES: RefCell<FxHashMap<usize, Weak<RefCell<RealmRegistry>>>> =
+        RefCell::new(FxHashMap::default());
 }
 
 pub(super) fn attr_class<'js>(value: &Value<'js>) -> Option<Class<'js, JsAttr<'js>>> {
