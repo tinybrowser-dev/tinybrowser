@@ -229,3 +229,8 @@ export async function listenOnRandomPort(server) {
   if (address === null || typeof address === "string") throw new Error("server has no port");
   return address.port;
 }
+
+// https://websockets.spec.whatwg.org/#feedback-from-the-protocol — every message is a task of its own, but Node runs the listeners for all frames of one read in one go, so code that waits for a reply would miss the event right after it.
+export function inOwnTask(listener) {
+  return (event) => { setImmediate(listener, event); };
+}

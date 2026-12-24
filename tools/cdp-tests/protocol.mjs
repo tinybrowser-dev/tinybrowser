@@ -1,3 +1,5 @@
+import { inOwnTask } from "../lib/test-runner.mjs";
+
 export class ConnectionClosed extends Error {}
 
 export function untilDeadline(deadline) {
@@ -26,8 +28,8 @@ export class ProtocolConnection {
     this.closed = new Promise((resolveClosed) => {
       this.resolveClosed = resolveClosed;
     });
-    socket.addEventListener("message", (event) => this.dispatch(JSON.parse(String(event.data))));
-    socket.addEventListener("close", () => {
+    socket.addEventListener("message", inOwnTask((event) => this.dispatch(JSON.parse(String(event.data)))));
+    socket.addEventListener("close", inOwnTask(() => {
       const error = new ConnectionClosed("CDP connection closed");
       for (const pending of this.pending.values()) {
         clearTimeout(pending.timer);
@@ -40,7 +42,7 @@ export class ProtocolConnection {
       }
       this.pending.clear();
       this.resolveClosed(error);
-    });
+    }));
   }
 
   send(method, params = {}, sessionId = "") {
