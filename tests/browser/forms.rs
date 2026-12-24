@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::fixture::{TestServer, evaluate, ok, open_page, server};
+use crate::fixture::{Page, TestServer, evaluate, ok, open_page, server};
 
 const PAGE: &[u8] = b"<!doctype html><meta charset=utf-8><body></body>";
 
@@ -183,4 +183,48 @@ fn a_task_queued_before_a_submit_runs_before_the_navigation() {
         json!("after")
     );
     assert_eq!(server.history("/submitted"), Vec::<String>::new());
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#interactively-validate-the-constraints
+const REPORT: &[u8] = b"<!doctype html>\
+    <form id=form><input id=hidden required style='display: none'><input id=first required>\
+    <input id=second required><button id=submit>x</button></form>\
+    <input id=lone required><x-field id=custom tabindex=0></x-field>\
+    <script>\
+    customElements.define('x-field', class extends HTMLElement {\
+      static formAssociated = true;\
+      constructor() {\
+        super();\
+        this.internals = this.attachInternals();\
+        this.internals.setValidity({ customError: true }, 'bad');\
+      }\
+    });\
+    </script>";
+
+#[test]
+fn interactive_validation_focuses_the_first_unhandled_invalid_control() {
+    let mut page = Page::open("tinybrowser-report-validity", REPORT);
+    let mut focused = |action: &str| {
+        page.evaluate(&format!(
+            "document.activeElement.blur(); {action}; document.activeElement.id"
+        ))
+    };
+    assert_eq!(focused("form.requestSubmit()"), json!("first"));
+    assert_eq!(focused("submit.focus(); submit.click()"), json!("first"));
+    assert_eq!(focused("form.reportValidity()"), json!("first"));
+    assert_eq!(focused("lone.reportValidity()"), json!("lone"));
+    assert_eq!(
+        focused("custom.internals.reportValidity()"),
+        json!("custom")
+    );
+    assert_eq!(focused("form.checkValidity()"), json!(""));
+    assert_eq!(focused("lone.checkValidity()"), json!(""));
+    assert_eq!(
+        focused("first.oninvalid = event => event.preventDefault(); form.requestSubmit()"),
+        json!("second")
+    );
+    assert_eq!(
+        focused("second.oninvalid = first.oninvalid; form.reportValidity()"),
+        json!("")
+    );
 }

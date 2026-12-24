@@ -528,6 +528,18 @@ fn mouse_focus<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
+fn focus_if_focusable<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<bool> {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return Ok(false);
+    };
+    if focusable_area_of(&ctx, node)?.is_none() {
+        return Ok(false);
+    }
+    focus_node(&ctx, node)?;
+    Ok(true)
+}
+
 // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
 fn focused_element<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Value<'js>> {
     let Some(document) = host_node_id(&ctx, &document) else {
@@ -1307,6 +1319,7 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
                 wrap_webdriver_set_active_element
             ),
             ("__tbFocusNext", 1, wrap_focus_next),
+            ("__tbFocusIfFocusable", 1, wrap_focus_if_focusable),
         ],
     );
     Ok(())
@@ -1666,6 +1679,7 @@ crate::js::host_fn::host_fn!(wrap_arm_key_press = arm_key_press(ctx, element: Va
 crate::js::host_fn::host_fn!(wrap_take_key_press = take_key_press(ctx, element: Value<'js>) -> try bool);
 crate::js::host_fn::host_fn!(wrap_webdriver_set_active_element = webdriver_set_active_element(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_focus_next = focus_next(ctx, backward: bool) -> try ());
+crate::js::host_fn::host_fn!(wrap_focus_if_focusable = focus_if_focusable(ctx, element: Value<'js>) -> try bool);
 crate::js::host_fn::host_fn!(wrap_webdriver_element = webdriver_element(ctx, remote_id: f64) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_webdriver_node_reference = webdriver_node_reference(ctx, value: Value<'js>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_webdriver_node = webdriver_node(ctx, remote_id: f64) -> try Value<'js>);

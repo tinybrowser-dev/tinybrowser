@@ -652,7 +652,11 @@ fn a_focused_select_changes_its_selection_from_the_keyboard() {
     assert_eq!(page.press("menu", "ArrowUp"), both("banana"));
     assert_eq!(page.press("menu", "Enter"), json!("submit"));
     page.press("menu", "Home");
-    assert_eq!(page.press("menu", "ArrowUp"), json!(""), "at the first option");
+    assert_eq!(
+        page.press("menu", "ArrowUp"),
+        json!(""),
+        "at the first option"
+    );
 
     page.evaluate("document.getElementById('list').focus(); 0");
     let mut key = |name: &str, modifiers: u32| {
@@ -726,12 +730,21 @@ fn number_and_range_inputs_step_by_keyboard_and_drag() {
         let center = page.center(&element);
         let at = |offset: f64| json!([center[0].as_f64().expect("x") + offset, center[1]]);
         page.mouse_at("mousePressed", &at(-50.0), 1);
-        assert_eq!(page.evaluate("log.splice(0).join(' ')"), json!(format!("input:{start}")));
+        assert_eq!(
+            page.evaluate("log.splice(0).join(' ')"),
+            json!(format!("input:{start}"))
+        );
         page.mouse_at("mouseMoved", &at(50.0), 1);
         page.mouse_at("mouseMoved", &at(50.0), 1);
-        assert_eq!(page.evaluate("log.splice(0).join(' ')"), json!(format!("input:{end}")));
+        assert_eq!(
+            page.evaluate("log.splice(0).join(' ')"),
+            json!(format!("input:{end}"))
+        );
         page.mouse_at("mouseReleased", &at(50.0), 1);
-        assert_eq!(page.evaluate("log.splice(0).join(' ')"), json!(format!("change:{end}")));
+        assert_eq!(
+            page.evaluate("log.splice(0).join(' ')"),
+            json!(format!("change:{end}"))
+        );
     }
 }
 
