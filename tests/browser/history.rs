@@ -483,7 +483,11 @@ fn a_navigation_before_the_load_event_ends_replaces_its_entry() {
     let (_server, mut client, session, _fixture) = open_history_pages();
     let arrived = "location.pathname === '/done' && window.__marker === 'done'";
     for (page, length) in [("/submit", 2), ("/assign", 3)] {
-        evaluate(&mut client, &session, &format!("location.href = '{page}'"));
+        evaluate(
+            &mut client,
+            &session,
+            &format!("delete window.__marker; location.href = '{page}'"),
+        );
         wait_for_value(&mut client, &session, arrived, &serde_json::json!(true));
         assert_eq!(evaluate(&mut client, &session, "history.length"), length);
     }
