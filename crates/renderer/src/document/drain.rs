@@ -152,8 +152,8 @@ impl Document {
         !self.timers.has_due(now) && !self.tasks.has_source(TaskSource::Timer)
     }
 
-    pub(crate) fn has_pending_dials(&self) -> bool {
-        self.dials.has_pending() || self.bodies.streams.is_reading()
+    pub(crate) fn pending_dials(&self) -> usize {
+        self.dials.pending_count() + self.bodies.streams.reading_count()
     }
 
     fn adopt_dial_completions(&mut self) {

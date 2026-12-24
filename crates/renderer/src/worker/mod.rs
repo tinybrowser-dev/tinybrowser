@@ -768,8 +768,11 @@ impl WorkerHandle {
         decode_deadline(self.next_deadline_nanos.load(Ordering::Acquire), epoch)
     }
 
-    pub(crate) fn has_pending_dials(&self) -> bool {
-        !self.is_closed() && self.pending_fetches.load(Ordering::Acquire) > 0
+    pub(crate) fn pending_dials(&self) -> usize {
+        if self.is_closed() {
+            return 0;
+        }
+        self.pending_fetches.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_closed(&self) -> bool {
