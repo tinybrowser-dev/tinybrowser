@@ -1212,3 +1212,25 @@ fn focusing_an_editing_host_without_the_pointer_puts_the_caret_at_its_start() {
     press(&mut page, "v");
     assert_eq!(page.evaluate("plain.textContent"), json!("wxabvc"));
 }
+
+// https://w3c.github.io/selection-api/#user-interactions
+#[test]
+fn a_frame_takes_the_selection_and_capture_of_its_own_pointer_input() {
+    let mut page = Page::open(
+        "tinybrowser-frame-selection",
+        b"<!doctype html><style>body { margin: 0 } iframe { border: 0; width: 300px; height: 100px }</style>\
+          <iframe srcdoc=\"<style>body { margin: 0; font: 20px/30px monospace }</style><p style='margin:0'>framed</p>\
+          <script>document.addEventListener('pointerdown', e => e.target.setPointerCapture(e.pointerId));\
+          globalThis.log = []; document.addEventListener('pointermove', e => log.push(e.target.localName));</script>\"></iframe>",
+    );
+    let word = json!([20, 15]);
+    multi_click(&mut page, &word, 2);
+    assert_eq!(
+        page.evaluate("String(frames[0].getSelection())"),
+        json!("framed")
+    );
+    page.mouse_at("mousePressed", &word, 1);
+    page.mouse_at("mouseMoved", &json!([20, 300]), 1);
+    page.mouse_at("mouseReleased", &json!([20, 300]), 1);
+    assert_eq!(page.evaluate("frames[0].log.at(-1)"), json!("p"));
+}
