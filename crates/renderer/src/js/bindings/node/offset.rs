@@ -82,13 +82,14 @@ fn offset_rect(ctx: &Ctx<'_>, id: NodeId) -> Option<blitz_dom::BoundingRect> {
     })
 }
 
-// https://drafts.csswg.org/css-viewport/#zoom-dom-cssom
+// https://drafts.csswg.org/css-viewport/#zoom-dom-cssom — `node` has boxes.
 fn unscaled(node: &blitz_dom::Node, rect: blitz_dom::BoundingRect) -> blitz_dom::BoundingRect {
+    let zoom = super::zoom::rendered_zoom(node);
     blitz_dom::BoundingRect {
-        x: super::zoom::unscaled(node, rect.x),
-        y: super::zoom::unscaled(node, rect.y),
-        width: super::zoom::unscaled(node, rect.width),
-        height: super::zoom::unscaled(node, rect.height),
+        x: rect.x / zoom,
+        y: rect.y / zoom,
+        width: rect.width / zoom,
+        height: rect.height / zoom,
     }
 }
 

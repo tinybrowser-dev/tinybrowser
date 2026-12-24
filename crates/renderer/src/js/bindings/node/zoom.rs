@@ -7,6 +7,11 @@ pub(super) fn effective_zoom(node: &Node) -> f64 {
     if !node.has_boxes() {
         return 1.0;
     }
+    rendered_zoom(node)
+}
+
+// https://drafts.csswg.org/css-viewport/#effective-zoom — `node` has boxes.
+pub(super) fn rendered_zoom(node: &Node) -> f64 {
     node.primary_styles()
         .map_or(1.0, |style| f64::from(style.effective_zoom.value()))
 }
