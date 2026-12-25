@@ -932,6 +932,29 @@ fn only_an_html_input_is_a_control() {
     assert_eq!(children, json!([0, 0]));
 }
 
+const LIST_BOX_COLORS: &[u8] = b"<!doctype html><style>body { margin: 0 } option { background-color: rgb(0, 128, 0); color: rgb(0, 0, 255) }\
+    select { display: block; width: 100px }</style>\
+    <select multiple id=list><option selected>a</select>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+#[test]
+fn a_focused_list_box_shows_its_selection_over_author_colors() {
+    let mut page = Page::open("tinybrowser-list-box-colors", LIST_BOX_COLORS);
+    let style = "(() => { const s = getComputedStyle(document.getElementById('list').options[0]); \
+                 return [s.backgroundColor, s.color]; })()";
+    let authored = json!(["rgb(0, 128, 0)", "rgb(0, 0, 255)"]);
+    assert_eq!(page.evaluate(style), authored);
+    page.evaluate("document.getElementById('list').focus()");
+    let focused = page.evaluate(style);
+    assert_ne!(focused[0], authored[0]);
+    assert_ne!(focused[1], authored[1]);
+    let system = "(() => { const probe = document.createElement('div'); \
+                  probe.style.cssText = 'background: SelectedItem; color: SelectedItemText'; \
+                  document.body.append(probe); const s = getComputedStyle(probe); \
+                  return [s.backgroundColor, s.color]; })()";
+    assert_eq!(focused, page.evaluate(system));
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 #[test]
 fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
