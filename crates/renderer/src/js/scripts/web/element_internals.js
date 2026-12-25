@@ -168,7 +168,7 @@ import {
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#report-validity-steps
     reportValidity() {
       this.#control();
-      return controls.checkValidity(this.#element);
+      return controls.reportValidity(this.#element);
     }
 
     get labels() {

@@ -477,7 +477,9 @@ fn websocket_tls_connector(
 }
 
 #[cfg(test)]
-static TLS_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static TLS_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn build_tls_connector(
     cas: &[TrustedCa],
@@ -485,7 +487,7 @@ fn build_tls_connector(
     alpns: &[&str],
 ) -> tokio_native_tls::TlsConnector {
     #[cfg(test)]
-    TLS_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TLS_BUILDS.set(TLS_BUILDS.get() + 1);
     let mut tls = native_tls::TlsConnector::builder();
     for ca in cas {
         tls.add_root_certificate(ca.native());
@@ -1011,13 +1013,11 @@ mod tests {
 
     #[test]
     fn the_default_tls_connector_is_built_once_per_process() {
-        use std::sync::atomic::Ordering;
-
-        let before = super::TLS_BUILDS.load(Ordering::Relaxed);
+        let before = super::TLS_BUILDS.get();
         super::tls_connector(&[], false);
         super::tls_connector(&[], false);
         assert!(
-            super::TLS_BUILDS.load(Ordering::Relaxed) - before <= 1,
+            super::TLS_BUILDS.get() - before <= 1,
             "two default connectors share one SSL_CTX"
         );
     }

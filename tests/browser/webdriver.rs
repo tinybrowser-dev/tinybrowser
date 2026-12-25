@@ -84,7 +84,7 @@ fn send(addr: &str, method: &str, path: &str, body: Option<&str>) -> HttpRespons
     )
 }
 
-fn request(addr: &str, method: &str, path: &str, body: Option<&str>) -> Value {
+pub(crate) fn request(addr: &str, method: &str, path: &str, body: Option<&str>) -> Value {
     serde_json::from_slice(&send(addr, method, path, body).body).expect("json")
 }
 
@@ -635,7 +635,7 @@ fn spawn_page(html: &'static str) -> TestServer {
     )
 }
 
-fn create_session(addr: &str) -> String {
+pub(crate) fn create_session(addr: &str) -> String {
     let created = request(addr, "POST", "/session", Some("{}"));
     created["value"]["sessionId"]
         .as_str()
@@ -643,7 +643,7 @@ fn create_session(addr: &str) -> String {
         .to_owned()
 }
 
-fn navigate(addr: &str, id: &str, url: &str) {
+pub(crate) fn navigate(addr: &str, id: &str, url: &str) {
     let navigated = request(
         addr,
         "POST",
@@ -660,6 +660,38 @@ fn find(addr: &str, id: &str, selector: &str) -> String {
         .as_str()
         .expect("element id")
         .to_owned()
+}
+
+// https://w3c.github.io/webdriver/#element-send-keys
+#[test]
+fn send_keys_types_at_the_selection_a_page_left_in_an_unfocused_editing_host() {
+    let page = spawn_page("<!doctype html><div id=host contenteditable>abcd</div>");
+    let page_port = page.address().port();
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    navigate(&addr, &id, &format!("http://127.0.0.1:{page_port}/"));
+    let execute = |script: &str| {
+        request(
+            &addr,
+            "POST",
+            &format!("/session/{id}/execute/sync"),
+            Some(&json!({"script": script, "args": []}).to_string()),
+        )["value"]
+            .clone()
+    };
+    execute("getSelection().collapse(document.getElementById('host').firstChild, 2)");
+    let host = find(&addr, &id, "#host");
+    let sent = request(
+        &addr,
+        "POST",
+        &format!("/session/{id}/element/{host}/value"),
+        Some(r#"{"text":"XY"}"#),
+    );
+    assert_eq!(sent["value"], Value::Null);
+    assert_eq!(
+        execute("return document.getElementById('host').textContent"),
+        json!("abXYcd")
+    );
 }
 
 #[test]
@@ -761,6 +793,43 @@ fn element_roundtrip() {
             .as_f64()
             .is_some_and(|width| width > 0.0)
     );
+}
+
+// https://w3c.github.io/webdriver/#element-click
+#[test]
+fn an_element_click_in_a_frame_leaves_the_tab_pointer_there() {
+    let page = spawn_page(
+        "<!doctype html><body style=\"margin:0\">\
+         <iframe id=child style=\"display:block;border:0;width:300px;height:100px\" \
+         srcdoc=\"<button id=b onclick='parent.log.push(&quot;click&quot;)' \
+         onmouseout='parent.log.push(&quot;mouseout&quot;)'>B</button>\"></iframe>\
+         <script>globalThis.log = [];</script>",
+    );
+    let page_port = page.address().port();
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    navigate(&addr, &id, &format!("http://127.0.0.1:{page_port}/"));
+    let post = |command: &str, body: &str| {
+        request(
+            &addr,
+            "POST",
+            &format!("/session/{id}/{command}"),
+            Some(body),
+        )
+    };
+
+    post("frame", r#"{"id":0}"#);
+    let button = find(&addr, &id, "#b");
+    let clicked = post(&format!("element/{button}/click"), "{}");
+    assert_eq!(clicked["value"], Value::Null);
+    post("frame/parent", "{}");
+    post(
+        "actions",
+        r#"{"actions":[{"type":"pointer","id":"mouse","actions":[{"type":"pointerMove","x":200,"y":200}]}]}"#,
+    );
+
+    let log = post("execute/sync", r#"{"script":"return log","args":[]}"#);
+    assert_eq!(log["value"], json!(["click", "mouseout"]));
 }
 
 #[test]
@@ -4116,6 +4185,90 @@ fn a_session_can_leave_a_window_that_shows_a_prompt() {
         &json!({"script": "return document.visibilityState", "args": []}),
     );
     assert_eq!(visibility["value"], "visible");
+}
+
+// https://w3c.github.io/webdriver/#find-element
+// https://w3c.github.io/webdriver/#add-cookie
+#[test]
+fn invalid_arguments_are_rejected_before_an_open_prompt_is_handled() {
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    let post = |path: &str, body: &Value| {
+        request(
+            &addr,
+            "POST",
+            &format!("/session/{id}/{path}"),
+            Some(&body.to_string()),
+        )
+    };
+    post(
+        "execute/sync",
+        &json!({"script": "window.alert('Hello')", "args": []}),
+    );
+    for (path, body) in [
+        ("element", json!({"using": "id", "value": "a"})),
+        ("elements", json!({"using": "css selector"})),
+        ("cookie", json!({"cookie": {"name": "a"}})),
+        ("frame", json!({"id": "a"})),
+    ] {
+        let reply = post(path, &body);
+        assert_eq!(
+            reply["value"]["error"], "invalid argument",
+            "{path}: {reply}"
+        );
+        let text = request(&addr, "GET", &format!("/session/{id}/alert/text"), None);
+        assert_eq!(text["value"], "Hello", "{path}: {text}");
+    }
+    let found = post("element", &json!({"using": "css selector", "value": "a"}));
+    assert_eq!(found["value"]["error"], "unexpected alert open", "{found}");
+}
+
+// https://w3c.github.io/webdriver/#dfn-process-a-pointer-up-or-pointer-down-action
+#[test]
+fn classic_perform_actions_checks_the_range_of_each_pointer_property() {
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    let press = |name: &str, value: f64| {
+        let mut down = json!({"type": "pointerDown", "button": 0});
+        down[name] = json!(value);
+        let actions = json!({"actions": [{
+            "type": "pointer",
+            "id": "mouse",
+            "actions": [down, {"type": "pointerUp", "button": 0}],
+        }]});
+        request(
+            &addr,
+            "POST",
+            &format!("/session/{id}/actions"),
+            Some(&actions.to_string()),
+        )["value"]
+            .clone()
+    };
+    for (name, value) in [
+        ("button", 5.0),
+        ("pressure", 1.0),
+        ("tangentialPressure", -1.0),
+        ("altitudeAngle", std::f64::consts::FRAC_PI_2),
+        ("azimuthAngle", std::f64::consts::TAU),
+        ("width", 0.5),
+    ] {
+        assert_eq!(press(name, value), Value::Null, "{name}: {value}");
+    }
+    for (name, value) in [
+        ("button", -1.0),
+        ("pressure", 1.5),
+        ("tangentialPressure", -1.5),
+        ("altitudeAngle", 1.6),
+        ("azimuthAngle", 6.3),
+        ("width", -1.0),
+        ("twist", 360.0),
+    ] {
+        assert_eq!(
+            press(name, value)["error"],
+            "invalid argument",
+            "{name}: {value}"
+        );
+    }
 }
 
 // https://w3c.github.io/webdriver-bidi/#type-browser-ClientWindowInfo

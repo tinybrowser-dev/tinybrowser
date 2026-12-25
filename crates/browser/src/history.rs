@@ -1,12 +1,15 @@
 // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#session-history-entry
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 pub use renderer::EntryId;
 use renderer::HistorySnapshot as RendererHistorySnapshot;
-use renderer::{FrameId, HistoryHandling, MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES};
+use renderer::{
+    FrameId, HistoryHandling, JointHistory, JointHistorySnapshot, MAX_HISTORY_STATE_BYTES,
+    MAX_HISTORY_URL_BYTES, MAX_SCROLL_REGIONS,
+};
 use url::Url;
 
 use crate::navigable::NavigableUrl;
@@ -34,6 +37,27 @@ pub(crate) enum HistoryStep {
     Delta(i32),
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigateToHistoryEntry
     Entry(EntryId),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TraversalMove {
+    pub(crate) entry: EntryId,
+    pub(crate) same_document: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TraversalMoves {
+    pub(crate) main: Option<TraversalMove>,
+    pub(crate) children: Vec<(FrameId, TraversalMove)>,
+}
+
+impl TraversalMoves {
+    pub(crate) fn loads_documents(&self) -> bool {
+        self.main
+            .iter()
+            .chain(self.children.iter().map(|(_, change)| change))
+            .any(|change| !change.same_document)
+    }
 }
 
 pub(crate) enum Commit {
@@ -161,6 +185,8 @@ struct Entry {
     local_html: Option<String>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state
     document: u64,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-position-data
+    persisted: renderer::PersistedState,
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
@@ -181,6 +207,8 @@ enum PendingChange {
 pub(crate) struct SessionHistory {
     entries: Vec<Entry>,
     frames: HashMap<FrameId, Vec<EntryId>>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps — the navigables nested in an unloaded document, each with the navigable that showed that document.
+    retained: BTreeMap<FrameId, FrameId>,
     pending: HashMap<FrameId, PendingChange>,
     evicted: Vec<EntryId>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-current-session-history-step
@@ -192,6 +220,8 @@ pub(crate) struct SessionHistory {
     names: HashMap<u64, renderer::ContextName>,
     // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
     initial_document: Option<u64>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue
+    renderer_revision: u64,
 }
 
 impl SessionHistory {
@@ -199,6 +229,7 @@ impl SessionHistory {
         let mut history = Self {
             entries: Vec::new(),
             frames: HashMap::new(),
+            retained: BTreeMap::new(),
             pending: HashMap::new(),
             evicted: Vec::new(),
             current_step: 0,
@@ -206,6 +237,7 @@ impl SessionHistory {
             next_entry: 1,
             names: name.map_or_default(|name| HashMap::from([(0, name)])),
             initial_document: Some(0),
+            renderer_revision: 0,
         };
         history.entries.push(Entry {
             id: EntryId::new(0),
@@ -215,6 +247,7 @@ impl SessionHistory {
             state: None,
             local_html: None,
             document: 0,
+            persisted: renderer::PersistedState::default(),
         });
         history.frames.insert(FrameId::MAIN, vec![EntryId::new(0)]);
         history
@@ -224,43 +257,84 @@ impl SessionHistory {
         std::mem::take(&mut self.evicted)
     }
 
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-the-history-object-length-and-index
-    pub(crate) fn renderer_snapshot_for(&self, frame: FrameId) -> Option<RendererHistorySnapshot> {
-        self.frames.get(&frame)?;
-        Some(self.build_snapshot(self.active_entry(frame), None))
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue
+    pub(crate) fn acknowledge(&mut self, renderer_revision: u64) {
+        self.renderer_revision = renderer_revision;
     }
 
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-the-history-object-length-and-index
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+    pub(crate) fn joint_snapshot(&self) -> JointHistorySnapshot {
+        self.joint_snapshot_at(self.current_step, self.frames.keys().copied())
+    }
+
+    fn joint_snapshot_at(
+        &self,
+        current_step: u64,
+        frames: impl Iterator<Item = FrameId>,
+    ) -> JointHistorySnapshot {
+        let frames: BTreeMap<FrameId, Vec<u64>> = frames
+            .map(|frame| {
+                let steps = self
+                    .frames
+                    .get(&frame)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| self.locate(*id).map(|entry| entry.step))
+                    .collect();
+                (frame, steps)
+            })
+            .collect();
+        let retained = self
+            .retained
+            .iter()
+            .filter(|(frame, _)| frames.contains_key(frame))
+            .map(|(frame, owner)| (*frame, *owner))
+            .collect();
+        JointHistorySnapshot {
+            revision: self.renderer_revision,
+            history: JointHistory {
+                current_step,
+                frames,
+                retained,
+            },
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+    pub(crate) fn frame_states(&self) -> Vec<(FrameId, Option<String>)> {
+        self.frames
+            .keys()
+            .map(|frame| (*frame, self.state_of(self.active_entry(*frame))))
+            .collect()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-traverse-history-step
     pub(crate) fn renderer_snapshot_for_entry(
         &self,
         entry: EntryId,
+        target_step: u64,
     ) -> Option<RendererHistorySnapshot> {
-        let found = self.locate(entry)?;
-        let steps = self.used_steps();
-        let index = steps.iter().position(|step| *step == found.step)?;
-        Some(self.build_snapshot(Some(entry), Some((steps.len(), index))))
+        self.locate(entry)?;
+        Some(RendererHistorySnapshot {
+            joint: self.joint_snapshot_at(target_step, self.frames.keys().copied()),
+            state: self.state_of(Some(entry)),
+            persisted: self.persisted_of(Some(entry)),
+        })
     }
 
-    pub(crate) fn renderer_snapshot(&self) -> RendererHistorySnapshot {
-        self.build_snapshot(self.active_entry(FrameId::MAIN), None)
-    }
-
-    fn build_snapshot(
-        &self,
-        entry: Option<EntryId>,
-        joint: Option<(usize, usize)>,
-    ) -> RendererHistorySnapshot {
-        let (length, index) = joint.unwrap_or_else(|| {
-            let steps = self.used_steps();
-            (steps.len(), self.current_step_index(&steps))
-        });
-        let located = entry.and_then(|id| self.locate(id));
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object — a new top-level document has no child navigables yet.
+    pub(crate) fn mount_snapshot(&self) -> RendererHistorySnapshot {
         RendererHistorySnapshot {
-            length,
-            index,
-            state: located.and_then(|found| found.state.clone()),
+            joint: self.joint_snapshot_at(self.current_step, std::iter::once(FrameId::MAIN)),
+            state: self.state_of(self.active_entry(FrameId::MAIN)),
+            persisted: self.persisted_of(self.active_entry(FrameId::MAIN)),
         }
+    }
+
+    fn state_of(&self, entry: Option<EntryId>) -> Option<String> {
+        entry
+            .and_then(|id| self.locate(id))
+            .and_then(|found| found.state.clone())
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps
@@ -272,11 +346,8 @@ impl SessionHistory {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-the-used-step
-    fn current_step_index(&self, steps: &[u64]) -> usize {
-        steps
-            .iter()
-            .rposition(|step| *step <= self.current_step)
-            .unwrap_or(0)
+    fn used_step_index(steps: &[u64], at_step: u64) -> usize {
+        steps.iter().rposition(|step| *step <= at_step).unwrap_or(0)
     }
 
     pub(crate) fn frames(&self) -> Vec<FrameId> {
@@ -346,6 +417,7 @@ impl SessionHistory {
             state: None,
             local_html: None,
             document,
+            persisted: renderer::PersistedState::default(),
         });
         self.frames.insert(frame, vec![id]);
         self.evict_excess_entries(id);
@@ -459,6 +531,35 @@ impl SessionHistory {
             .and_then(|entry| self.names.get(&entry.document).cloned())
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scroll-restoration
+    pub(crate) fn persist(&mut self, frame: FrameId, event: &renderer::BrowserEvent) {
+        let Some(entry) = self.active_entry_mut(frame) else {
+            return;
+        };
+        match event {
+            renderer::BrowserEvent::ScrollPositionChanged { scroll } => {
+                let mut scroll = scroll.clone();
+                scroll.elements.truncate(MAX_SCROLL_REGIONS);
+                entry.persisted.scroll = Some(scroll);
+            }
+            renderer::BrowserEvent::ScrollRestorationChanged { restoration } => {
+                entry.persisted.restoration = *restoration;
+            }
+            _ => {}
+        }
+    }
+
+    fn active_entry_mut(&mut self, frame: FrameId) -> Option<&mut Entry> {
+        let active = self.active_entry(frame)?;
+        self.entries.iter_mut().find(|entry| entry.id == active)
+    }
+
+    fn persisted_of(&self, id: Option<EntryId>) -> renderer::PersistedState {
+        id.and_then(|id| self.locate(id))
+            .map_or_default(|entry| entry.persisted.clone())
+    }
+
     pub(crate) fn update(
         &mut self,
         frame: FrameId,
@@ -494,6 +595,8 @@ impl SessionHistory {
                 let local_html = self
                     .locate(active)
                     .and_then(|entry| entry.local_html.clone());
+                // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+                let persisted = self.persisted_of(Some(active));
                 self.truncate_forward();
                 let step = self.current_step.saturating_add(1);
                 let id = self.insert_entry(frame, step, None, url, None, state);
@@ -501,6 +604,7 @@ impl SessionHistory {
                     entry.document = document;
                     entry.title = title;
                     entry.local_html = local_html;
+                    entry.persisted = persisted;
                 }
                 self.current_step = step;
             }
@@ -528,6 +632,7 @@ impl SessionHistory {
             self.entries[index].local_html = Some(html);
             self.entries[index].title = String::new();
             self.entries[index].state = None;
+            self.entries[index].persisted = renderer::PersistedState::default();
             self.entries[index].document = document;
             if let Some(name) = name {
                 self.names.insert(document, name);
@@ -630,6 +735,7 @@ impl SessionHistory {
                 state: None,
                 local_html,
                 document,
+                persisted: renderer::PersistedState::default(),
             });
         }
         let previous: Vec<EntryId> = self.entries.iter().map(|entry| entry.id).collect();
@@ -657,6 +763,16 @@ impl SessionHistory {
                 let step = self.entries[index].step;
                 let next = self.take_document();
                 let name = self.names.get(&document).cloned();
+                // https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state — the entries that share the repopulated document state get the new document with it, unless a redirect moved it elsewhere.
+                if self.entries[index].url.as_url()[..url::Position::AfterQuery]
+                    == url.as_url()[..url::Position::AfterQuery]
+                {
+                    for entry in &mut self.entries {
+                        if entry.document == document {
+                            entry.document = next;
+                        }
+                    }
+                }
                 self.entries[index].url = url;
                 self.entries[index].document = next;
                 if let Some(name) = name {
@@ -690,16 +806,44 @@ impl SessionHistory {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
-    pub(crate) fn target_step(&self, step: HistoryStep, _caller: FrameId) -> Option<u64> {
+    pub(crate) fn target_step(&self, step: HistoryStep) -> Option<u64> {
         match step {
             HistoryStep::Entry(entry) => self.locate(entry).map(|entry| entry.step),
-            HistoryStep::Delta(delta) => {
-                let steps = self.used_steps();
-                let current = self.current_step_index(&steps);
-                let target = current.checked_add_signed(delta as isize)?;
-                steps.get(target).copied()
+            HistoryStep::Delta(delta) => self.step_from(self.current_step, delta),
+        }
+    }
+
+    pub(crate) fn step_from(&self, from: u64, delta: i32) -> Option<u64> {
+        let steps = self.used_steps();
+        let target = Self::used_step_index(&steps, from).checked_add_signed(delta as isize)?;
+        steps.get(target).copied()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#get-all-navigables-whose-current-session-history-entry-will-change-or-reload
+    pub(crate) fn moves_to(&self, target_step: u64) -> TraversalMoves {
+        let mut moves = TraversalMoves::default();
+        for frame in self.frames() {
+            if self.retained.contains_key(&frame) {
+                continue;
+            }
+            let Some(entry) = self.active_entry_at(frame, target_step) else {
+                continue;
+            };
+            let current = self.active_entry(frame);
+            if current == Some(entry) {
+                continue;
+            }
+            let change = TraversalMove {
+                entry,
+                same_document: current.is_some_and(|current| self.same_document(current, entry)),
+            };
+            if frame == FrameId::MAIN {
+                moves.main = Some(change);
+            } else {
+                moves.children.push((frame, change));
             }
         }
+        moves
     }
 
     pub(crate) fn active_entry_at(&self, frame: FrameId, at_step: u64) -> Option<EntryId> {
@@ -751,10 +895,28 @@ impl SessionHistory {
         true
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-all-used-history-steps
+    pub(crate) fn retain_frame(&mut self, frame: FrameId, owner: FrameId) {
+        if self.frames.contains_key(&frame) {
+            self.pending.remove(&frame);
+            self.retained.insert(frame, owner);
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
     pub(crate) fn remove_frame(&mut self, frame: FrameId) {
         if frame == FrameId::MAIN {
             return;
+        }
+        self.retained.remove(&frame);
+        let nested: Vec<FrameId> = self
+            .retained
+            .iter()
+            .filter(|(_, owner)| **owner == frame)
+            .map(|(nested, _)| *nested)
+            .collect();
+        for nested in nested {
+            self.remove_frame(nested);
         }
         let Some(ids) = self.frames.remove(&frame) else {
             return;
@@ -873,6 +1035,7 @@ impl SessionHistory {
             state,
             local_html: None,
             document,
+            persisted: renderer::PersistedState::default(),
         });
         self.frames.entry(frame).or_default().push(id);
         self.evict_excess_entries(id);

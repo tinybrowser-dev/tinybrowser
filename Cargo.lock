@@ -202,7 +202,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bidi-protocol"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "serde",
  "serde_json",
@@ -278,6 +278,7 @@ version = "0.3.0-beta.8"
 dependencies = [
  "anyrender",
  "anyrender_svg",
+ "anyrender_tiny_skia",
  "blitz-dom",
  "blitz-traits",
  "bytemuck",
@@ -358,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "browser"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "base64",
  "bytes",
@@ -479,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "cdp"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "base64",
  "browser",
@@ -501,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "cdp-protocol"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "serde_json",
 ]
@@ -615,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "cookies"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "brotli",
  "brotli-decompressor",
@@ -880,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "dial"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "net",
  "rt",
@@ -923,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "dnr"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "cookies",
  "extensions",
@@ -933,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "dom"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "blitz-dom",
  "blitz-html",
@@ -941,6 +942,7 @@ dependencies = [
  "encoding_rs",
  "extensions",
  "html5ever",
+ "icu_segmenter",
  "jiff",
  "markup5ever",
  "net",
@@ -1045,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "enumerated"
-version = "0.0.26"
+version = "0.0.27"
 
 [[package]]
 name = "enumflags2"
@@ -1095,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "extensions"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "base64",
  "crc32fast",
@@ -2274,7 +2276,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logging"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "rt",
 ]
@@ -2403,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "async-compression",
  "base64",
@@ -3354,7 +3356,7 @@ dependencies = [
 
 [[package]]
 name = "renderer"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3513,7 +3515,7 @@ dependencies = [
 
 [[package]]
 name = "rt"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "tokio",
 ]
@@ -3620,7 +3622,7 @@ dependencies = [
 
 [[package]]
 name = "secure-context"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "url",
 ]
@@ -3750,7 +3752,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "base64",
  "bytes",
@@ -3769,7 +3771,7 @@ dependencies = [
 
 [[package]]
 name = "service-workers"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "serde",
  "serde_json",
@@ -4257,7 +4259,7 @@ dependencies = [
 
 [[package]]
 name = "test-support"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "tokio",
 ]
@@ -4330,7 +4332,7 @@ dependencies = [
 
 [[package]]
 name = "tinybrowser"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "base64",
  "browser",
@@ -4357,7 +4359,7 @@ dependencies = [
 
 [[package]]
 name = "tinybrowser-wasm"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "base64",
  "browser",
@@ -4848,7 +4850,7 @@ dependencies = [
 
 [[package]]
 name = "web-origin"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "url",
 ]
@@ -4865,7 +4867,7 @@ dependencies = [
 
 [[package]]
 name = "webdriver"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "base64",
  "bidi-protocol",
@@ -4887,7 +4889,7 @@ dependencies = [
 
 [[package]]
 name = "webidl-bindgen"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -4905,7 +4907,7 @@ dependencies = [
 
 [[package]]
 name = "webstorage"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "getrandom",
  "indexmap",
@@ -5171,7 +5173,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-fast"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "rquickjs",
  "wpt-report",
@@ -5179,7 +5181,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-harness"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "browser",
  "bytes",
@@ -5199,7 +5201,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-report"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "flate2",
  "serde",

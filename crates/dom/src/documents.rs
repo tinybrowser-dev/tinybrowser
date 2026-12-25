@@ -55,6 +55,8 @@ pub struct SideTables {
     template_host: Option<(u32, blitz_traits::node_id::NodeId)>,
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     active_element: Option<blitz_traits::node_id::NodeId>,
+    // https://html.spec.whatwg.org/multipage/interaction.html#activation
+    key_press: Option<blitz_traits::node_id::NodeId>,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
     text_selections: HashMap<blitz_traits::node_id::NodeId, TextSelection>,
     // https://w3c.github.io/selection-api/#selection-interface
@@ -64,6 +66,15 @@ pub struct SideTables {
     selectionchange_targets: Vec<blitz_traits::node_id::NodeId>,
     // https://dom.spec.whatwg.org/#shadow-tree-slots
     pub(crate) slots: crate::dom::slots::SlotTable,
+    // https://w3c.github.io/pointerevents/#dfn-active-pointer
+    pub pointers: HashMap<i32, ActivePointer>,
+}
+
+// https://w3c.github.io/pointerevents/#dfn-pending-pointer-capture-target-override
+#[derive(Clone, Copy, Debug)]
+pub struct ActivePointer {
+    pub buttons_down: bool,
+    pub pending_capture: Option<blitz_traits::node_id::NodeId>,
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
@@ -548,10 +559,24 @@ impl BlitzDocument {
         self.side.active_element
     }
 
+    // https://html.spec.whatwg.org/multipage/interaction.html#activation
+    pub fn arm_key_press(&mut self, node: blitz_traits::node_id::NodeId) {
+        self.side.key_press = Some(node);
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#activation
+    pub fn take_key_press(&mut self) -> Option<blitz_traits::node_id::NodeId> {
+        self.side.key_press.take()
+    }
+
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     // https://drafts.csswg.org/selectors-4/#the-focus-pseudo
     pub fn set_active_element(&mut self, node: Option<blitz_traits::node_id::NodeId>) {
         self.side.active_element = node;
+        if self.side.key_press.is_some() && self.side.key_press != node {
+            self.side.key_press = None;
+            self.base.unactive_node();
+        }
         match node {
             Some(focused) => {
                 self.base.set_focus_to(focused);
@@ -568,6 +593,15 @@ impl BlitzDocument {
             .get(&id)
             .copied()
             .unwrap_or_default()
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
+    #[must_use]
+    pub fn recorded_text_selection(
+        &self,
+        id: blitz_traits::node_id::NodeId,
+    ) -> Option<TextSelection> {
+        self.side.text_selections.get(&id).copied()
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
@@ -795,6 +829,15 @@ pub struct DocumentStore {
 }
 
 impl DocumentStore {
+    // https://w3c.github.io/pointerevents/#dfn-active-pointer
+    #[must_use]
+    pub fn has_active_pointer(&self, pointer_id: i32) -> bool {
+        self.documents
+            .iter()
+            .flatten()
+            .any(|parsed| parsed.document.side.pointers.contains_key(&pointer_id))
+    }
+
     // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
     pub fn claim_selectedcontent_microtask(&mut self) -> bool {
         let needed = !self.selectedcontent_microtask && self.selectedcontent_queued.get();

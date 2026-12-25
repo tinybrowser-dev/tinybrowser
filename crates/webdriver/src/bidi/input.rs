@@ -6,15 +6,22 @@ use std::time::Duration;
 
 use bidi_protocol::EventMethod as _;
 use bidi_protocol::input::{
-    FileDialogInfo, KeySourceAction, Origin, PerformActionsParameters, ReleaseActionsParameters,
-    SetFilesParameters, SourceActions, WheelSourceAction,
+    ElementOrigin, FileDialogInfo, KeySourceAction, Origin, PauseAction, PerformActionsParameters,
+    PointerDownActionAltitudeAngle, PointerDownActionAzimuthAngle, PointerDownActionPressure,
+    PointerDownActionTangentialPressure, PointerMoveActionAltitudeAngle,
+    PointerMoveActionAzimuthAngle, PointerMoveActionPressure, PointerMoveActionTangentialPressure,
+    PointerSourceAction, ReleaseActionsParameters, SetFilesParameters, SourceActions,
+    WheelSourceAction,
 };
 use bidi_protocol::{EmptyResult, ErrorCode};
-use browser::{ActionElementRef, ActionOriginError, RemoteValue};
+use browser::{ActionElementRef, ActionOriginError, PointerActionProps, RemoteValue};
 use serde_json::{Map, Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::actions::{self, ActionError};
+use crate::actions::{
+    self, ActionError, InputSource, KeyAction, PointerAction, PointerOrigin, ScrollAction, Tick,
+    WheelOrigin,
+};
 use crate::bidi::BidiState;
 use crate::bidi::browsing_context::resolve_context;
 use crate::bidi::protocol::{
@@ -41,67 +48,146 @@ pub(crate) async fn dispatch(
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
-// https://w3c.github.io/webdriver/#processing-actions
-fn normalize_action_sources(
-    actions: &[SourceActions],
+// https://w3c.github.io/webdriver/#dfn-process-an-input-source-action-sequence
+fn input_source(
+    source: SourceActions,
     context: &str,
-) -> Result<Vec<Value>, BidiError> {
-    for source in actions {
-        match source {
-            SourceActions::KeySourceActions(key) => {
-                for action in &key.actions {
-                    let value = match action {
-                        KeySourceAction::PauseAction(_) => continue,
-                        KeySourceAction::KeyDownAction(action) => &action.value,
-                        KeySourceAction::KeyUpAction(action) => &action.value,
-                    };
-                    if value.graphemes(true).count() != 1 {
-                        return Err(BidiError::invalid_argument(
-                            "key action value must be a single character",
-                        ));
-                    }
-                }
-            }
-            SourceActions::WheelSourceActions(wheel) => {
-                for action in &wheel.actions {
-                    if let WheelSourceAction::WheelScrollAction(scroll) = action
-                        && matches!(scroll.origin, Some(Origin::Pointer))
-                    {
-                        return Err(BidiError::invalid_argument("invalid origin: pointer"));
-                    }
-                }
-            }
-            SourceActions::NoneSourceActions(_) | SourceActions::PointerSourceActions(_) => {}
-        }
-    }
-    let mut normalized = Vec::with_capacity(actions.len());
-    for source in actions {
-        let mut value = bidi_protocol::ToValue::to_value(source);
-        if let Some(items) = value.get_mut("actions").and_then(Value::as_array_mut) {
-            for item in items {
-                rewrite_element_origin(item, context);
-            }
-        }
-        normalized.push(value);
-    }
-    Ok(normalized)
+) -> Result<InputSource<ActionElementRef>, BidiError> {
+    Ok(match source {
+        SourceActions::NoneSourceActions(none) => InputSource::None(
+            none.actions
+                .into_iter()
+                .map(|pause| Tick::Pause(pause.duration.map(actions::duration)))
+                .collect(),
+        ),
+        SourceActions::KeySourceActions(key) => InputSource::Key {
+            id: key.id,
+            ticks: key
+                .actions
+                .into_iter()
+                .map(key_tick)
+                .collect::<Result<_, _>>()?,
+        },
+        SourceActions::PointerSourceActions(pointer) => InputSource::Pointer {
+            id: pointer.id,
+            pointer_type: pointer
+                .parameters
+                .and_then(|parameters| parameters.pointer_type),
+            ticks: pointer
+                .actions
+                .into_iter()
+                .map(|action| pointer_tick(action, context))
+                .collect(),
+        },
+        SourceActions::WheelSourceActions(wheel) => InputSource::Wheel(
+            wheel
+                .actions
+                .into_iter()
+                .map(|action| wheel_tick(action, context))
+                .collect::<Result<_, _>>()?,
+        ),
+    })
 }
 
-fn rewrite_element_origin(item: &mut Value, context: &str) {
-    let Some(shared_id) = item
-        .get("origin")
-        .and_then(|origin| origin.get("element"))
-        .and_then(|element| element.get("sharedId"))
-        .and_then(Value::as_str)
-    else {
-        return;
+fn pause<Action>(pause: &PauseAction) -> Tick<Action> {
+    Tick::Pause(pause.duration.map(actions::duration))
+}
+
+fn key_tick(action: KeySourceAction) -> Result<Tick<KeyAction>, BidiError> {
+    let (action, value): (fn(String) -> KeyAction, String) = match action {
+        KeySourceAction::PauseAction(action) => return Ok(pause(&action)),
+        KeySourceAction::KeyDownAction(action) => (KeyAction::Down, action.value),
+        KeySourceAction::KeyUpAction(action) => (KeyAction::Up, action.value),
     };
-    let element = ActionElementRef::BidiShared {
-        shared_id: shared_id.to_owned(),
+    if value.graphemes(true).count() != 1 {
+        return Err(BidiError::invalid_argument(
+            "key action value must be a single character",
+        ));
+    }
+    Ok(Tick::Action(action(value)))
+}
+
+fn pointer_tick(
+    action: PointerSourceAction,
+    context: &str,
+) -> Tick<PointerAction<ActionElementRef>> {
+    Tick::Action(match action {
+        PointerSourceAction::PauseAction(action) => return pause(&action),
+        PointerSourceAction::PointerDownAction(down) => PointerAction::Down {
+            button: actions::button(down.button),
+            props: PointerActionProps {
+                width: down.width.map(|width| actions::number(width.get())),
+                height: down.height.map(|height| actions::number(height.get())),
+                pressure: down.pressure.map(PointerDownActionPressure::get),
+                tangential_pressure: down
+                    .tangential_pressure
+                    .map(PointerDownActionTangentialPressure::get),
+                twist: down.twist.map(|twist| actions::number(twist.get())),
+                altitude_angle: down.altitude_angle.map(PointerDownActionAltitudeAngle::get),
+                azimuth_angle: down.azimuth_angle.map(PointerDownActionAzimuthAngle::get),
+                modifiers: None,
+            },
+        },
+        PointerSourceAction::PointerUpAction(up) => PointerAction::Up {
+            button: actions::button(up.button),
+            props: PointerActionProps::default(),
+        },
+        PointerSourceAction::PointerMoveAction(moved) => PointerAction::Move {
+            origin: match moved.origin {
+                None | Some(Origin::Viewport) => PointerOrigin::Viewport,
+                Some(Origin::Pointer) => PointerOrigin::Pointer,
+                Some(Origin::ElementOrigin(origin)) => {
+                    PointerOrigin::Element(element_ref(origin, context))
+                }
+            },
+            offset: [moved.x, moved.y],
+            duration: moved.duration.map(actions::duration),
+            props: PointerActionProps {
+                width: moved.width.map(|width| actions::number(width.get())),
+                height: moved.height.map(|height| actions::number(height.get())),
+                pressure: moved.pressure.map(PointerMoveActionPressure::get),
+                tangential_pressure: moved
+                    .tangential_pressure
+                    .map(PointerMoveActionTangentialPressure::get),
+                twist: moved.twist.map(|twist| actions::number(twist.get())),
+                altitude_angle: moved
+                    .altitude_angle
+                    .map(PointerMoveActionAltitudeAngle::get),
+                azimuth_angle: moved.azimuth_angle.map(PointerMoveActionAzimuthAngle::get),
+                modifiers: None,
+            },
+        },
+    })
+}
+
+fn wheel_tick(
+    action: WheelSourceAction,
+    context: &str,
+) -> Result<Tick<ScrollAction<ActionElementRef>>, BidiError> {
+    let scroll = match action {
+        WheelSourceAction::PauseAction(action) => return Ok(pause(&action)),
+        WheelSourceAction::WheelScrollAction(scroll) => scroll,
+    };
+    Ok(Tick::Action(ScrollAction {
+        origin: match scroll.origin {
+            None | Some(Origin::Viewport) => WheelOrigin::Viewport,
+            Some(Origin::Pointer) => {
+                return Err(BidiError::invalid_argument("invalid origin: pointer"));
+            }
+            Some(Origin::ElementOrigin(origin)) => {
+                WheelOrigin::Element(element_ref(origin, context))
+            }
+        },
+        offset: [scroll.x, scroll.y].map(|value| actions::number(value.get())),
+        delta: [scroll.delta_x, scroll.delta_y].map(|value| actions::number(value.get())),
+        duration: scroll.duration.map(actions::duration),
+    }))
+}
+
+fn element_ref(origin: ElementOrigin, context: &str) -> ActionElementRef {
+    ActionElementRef::BidiShared {
+        shared_id: origin.element.shared_id.0,
         context: context.to_owned(),
-    };
-    if let Ok(value) = serde_json::to_value(element) {
-        item["origin"] = value;
     }
 }
 
@@ -112,14 +198,18 @@ pub(crate) async fn perform_actions(
 ) -> BidiResult<EmptyResult> {
     let (tab, frame) = resolve_context(state, &params.context.0).await?;
     let context = format_context_id(tab.id(), frame);
-    let normalized = normalize_action_sources(&params.actions, &context)?;
+    let sources = params
+        .actions
+        .into_iter()
+        .map(|source| input_source(source, &context))
+        .collect::<Result<Vec<_>, _>>()?;
     let queues = Arc::clone(&state.sessions.lock().await.action_queues);
     let target = actions::Target {
         tab: &tab,
         frame,
         timeout: Some(SCRIPT_TIMEOUT),
     };
-    match actions::perform(&target, &normalized, &queues).await {
+    match actions::perform(&target, &sources, &queues).await {
         Ok(()) => Ok(EmptyResult::default()),
         Err(err) => Err(action_error(state, &params.context.0, err).await),
     }

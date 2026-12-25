@@ -128,6 +128,40 @@ pub(crate) fn base64_decode(input: &str) -> Vec<u8> {
     out
 }
 
+pub(crate) struct Screenshot {
+    width: u32,
+    pixels: Vec<u8>,
+}
+
+impl Screenshot {
+    pub(crate) fn decode(data: &str) -> Self {
+        let png = base64_decode(data);
+        let decoder = png::Decoder::new(std::io::Cursor::new(png));
+        let mut reader = decoder.read_info().expect("png header");
+        let mut pixels = vec![0; reader.output_buffer_size().expect("png buffer size")];
+        let info = reader.next_frame(&mut pixels).expect("png frame");
+        pixels.truncate(info.buffer_size());
+        Self {
+            width: info.width,
+            pixels,
+        }
+    }
+
+    pub(crate) fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y * self.width + x) * 4) as usize;
+        self.pixels[offset..offset + 4]
+            .try_into()
+            .expect("one pixel")
+    }
+
+    pub(crate) fn region(&self, x: u32, y: u32, width: u32, height: u32) -> Vec<[u8; 4]> {
+        (y..y + height)
+            .flat_map(|row| (x..x + width).map(move |column| (column, row)))
+            .map(|(column, row)| self.pixel(column, row))
+            .collect()
+    }
+}
+
 pub(crate) fn web_store_reachable() -> bool {
     use std::net::{TcpStream, ToSocketAddrs};
     let Ok(addresses) = "clients2.google.com:443".to_socket_addrs() else {
@@ -662,6 +696,92 @@ pub(crate) fn evaluate(
         )
         .expect("evaluate")["result"]["value"]
         .clone()
+}
+
+pub(crate) struct Page {
+    _server: TestServer,
+    _fixture: Fixture,
+    client: cdp::Client,
+    session: String,
+}
+
+impl Page {
+    pub(crate) fn open(prefix: &str, html: &'static [u8]) -> Self {
+        Self::serve(prefix, vec![("/", ok("text/html", html))])
+    }
+
+    pub(crate) fn serve(prefix: &str, routes: Vec<(&'static str, Response)>) -> Self {
+        let server = TestServer::start(routes, None);
+        let (fixture, client, session) =
+            open_page(prefix, &format!("http://{}/", server.address()));
+        Self {
+            _server: server,
+            _fixture: fixture,
+            client,
+            session,
+        }
+    }
+
+    pub(crate) fn screenshot(&mut self) -> Screenshot {
+        let shot = self.call("Page.captureScreenshot", &json!({}));
+        Screenshot::decode(shot["data"].as_str().expect("base64 png"))
+    }
+
+    pub(crate) fn evaluate(&mut self, expression: &str) -> Value {
+        evaluate(&mut self.client, &self.session, expression)
+    }
+
+    pub(crate) fn call(&mut self, method: &str, params: &Value) -> Value {
+        self.client
+            .call(method, params, Some(&self.session))
+            .expect("protocol command")
+    }
+
+    pub(crate) fn input(&mut self, method: &str, params: &Value) {
+        self.call(method, params);
+    }
+
+    pub(crate) fn press(&mut self, id: &str, key: &str) -> Value {
+        self.evaluate(&format!(
+            "document.getElementById('{id}').focus(); globalThis.log = []; 0"
+        ));
+        for kind in ["keyDown", "keyUp"] {
+            self.input("Input.dispatchKeyEvent", &json!({"type": kind, "key": key}));
+        }
+        self.evaluate("log.join(' ')")
+    }
+
+    pub(crate) fn move_to(&mut self, selector: &str) {
+        self.mouse("mouseMoved", selector);
+    }
+
+    pub(crate) fn click(&mut self, selector: &str) {
+        self.mouse("mousePressed", selector);
+        self.mouse("mouseReleased", selector);
+    }
+
+    pub(crate) fn mouse(&mut self, kind: &str, selector: &str) {
+        self.mouse_on(kind, &format!("document.querySelector('{selector}')"));
+    }
+
+    pub(crate) fn mouse_on(&mut self, kind: &str, element: &str) {
+        let point = self.center(element);
+        self.mouse_at(kind, &point, 1);
+    }
+
+    pub(crate) fn center(&mut self, element: &str) -> Value {
+        self.evaluate(&format!(
+            "(() => {{ const r = ({element}).getBoundingClientRect(); \
+             return [r.x + r.width / 2, r.y + r.height / 2]; }})()"
+        ))
+    }
+
+    pub(crate) fn mouse_at(&mut self, kind: &str, point: &Value, click_count: u32) {
+        self.input(
+            "Input.dispatchMouseEvent",
+            &json!({"type": kind, "x": point[0], "y": point[1], "button": "left", "clickCount": click_count}),
+        );
+    }
 }
 
 pub(crate) fn start_daemon(prefix: &str, arguments: &[&str]) -> (Fixture, cdp::Client) {

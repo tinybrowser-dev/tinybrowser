@@ -276,22 +276,33 @@ impl Document {
 
     pub(in crate::document) fn launch_queued_dials(&mut self) {
         for _ in 0..8 {
-            let mut completed_data = false;
+            let mut completed_locally = false;
             while let Some(entry) = self.dials.pop_queued() {
                 let super::dials::QueuedEntry { dial, delay } = entry;
-                if dial.req.url.scheme() == "data" {
-                    completed_data = true;
-                    if let Some((content_type, body)) =
-                        crate::engine::decode_data_url_bounded(dial.req.url.as_str()).filter(
-                            // https://www.w3.org/TR/SRI/#verify-integrity
-                            |(_, body)| {
-                                dial.req
-                                    .integrity
-                                    .as_deref()
-                                    .is_none_or(|metadata| net::integrity_verifies(metadata, body))
-                            },
-                        )
-                    {
+                // https://fetch.spec.whatwg.org/#concept-scheme-fetch — a data: or blob: URL is answered without the network.
+                let local = match dial.req.url.scheme() {
+                    "data" => Some(crate::engine::decode_data_url_bounded(
+                        dial.req.url.as_str(),
+                    )),
+                    "blob" => Some(match &dial.context {
+                        DialContext::ClassicScript { blob, .. } => blob
+                            .clone()
+                            .map(|record| (record.content_type, record.contents)),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                if let Some(response) = local {
+                    completed_locally = true;
+                    if let Some((content_type, body)) = response.filter(
+                        // https://www.w3.org/TR/SRI/#verify-integrity
+                        |(_, body)| {
+                            dial.req
+                                .integrity
+                                .as_deref()
+                                .is_none_or(|metadata| net::integrity_verifies(metadata, body))
+                        },
+                    ) {
                         drop(delay);
                         let final_url = dial.req.url.clone();
                         self.finish_dial(super::CompletedDial {
@@ -347,7 +358,7 @@ impl Document {
                     services.start_dial(request, completion)
                 });
             }
-            if !completed_data {
+            if !completed_locally {
                 break;
             }
             self.drain_blitz_fetches();
@@ -603,7 +614,8 @@ impl Document {
                 old_url,
                 url,
                 handling,
-            } => self.apply_fragment_navigation(old_url, &url, handling),
+            } => self.apply_fragment_navigation(&old_url, &url, handling),
+            RealmRequest::Record(event) => self.record_event(RendererEvent::Browser(*event)),
             RealmRequest::HistoryTraverse { delta } => {
                 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
                 self.frame_traversals.push(delta);
@@ -746,7 +758,7 @@ impl Document {
 
     fn apply_fragment_navigation(
         &mut self,
-        old_url: String,
+        old_url: &url::Url,
         url: &url::Url,
         handling: crate::protocol::HistoryHandling,
     ) {
@@ -754,7 +766,7 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
-    fn reject_script(&mut self, element: NodeId, run: crate::js::world::ScriptRunMode) {
+    pub(super) fn reject_script(&mut self, element: NodeId, run: crate::js::world::ScriptRunMode) {
         match run {
             crate::js::world::ScriptRunMode::WhenDocumentFinishedParsing => {
                 self.world
@@ -768,8 +780,15 @@ impl Document {
                 self.settle_in_order_script(element, crate::js::world::ClassicScriptResult::Failed);
             }
             crate::js::world::ScriptRunMode::WhenReady => {
-                self.tasks
-                    .push(TaskSource::DomManipulation, Task::NodeError(element));
+                // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-pending-parsing-blocking-scripts
+                if self.world.borrow().doc().state.pending_blocking_script == Some(element) {
+                    self.world.borrow().doc_mut().state.pending_blocking_script = None;
+                    self.fire_js(|js| js.fire_node_error(element));
+                    self.resume_unblocked_parser();
+                } else {
+                    self.tasks
+                        .push(TaskSource::DomManipulation, Task::NodeError(element));
+                }
             }
         }
     }
@@ -827,7 +846,8 @@ impl Document {
             self.start_dynamic_module(element, source);
             return;
         }
-        let crate::js::Script::Classic(crate::js::ScriptElementSource::Src(src)) = script else {
+        let crate::js::Script::Classic(crate::js::ScriptElementSource::Src(src, blob)) = script
+        else {
             return;
         };
         if run == crate::js::world::ScriptRunMode::InOrder {
@@ -838,7 +858,7 @@ impl Document {
                 .classic_script_results
                 .insert(element, crate::js::world::ClassicScriptResult::Pending);
         }
-        let Ok(url) = self.resolve_dial_url(&src) else {
+        let Ok(url) = Self::resolve_script_url(&self.base_url(), &src) else {
             self.reject_script(element, run);
             return;
         };
@@ -852,7 +872,7 @@ impl Document {
         }
         let options = self.world.borrow().subresource_options(element);
         let mut dial = QueuedDial::new(
-            DialContext::ClassicScript { element, run },
+            DialContext::ClassicScript { element, run, blob },
             crate::protocol::RequestPolicy::ClassicScript {
                 crossorigin: crate::protocol::cross_origin(options.crossorigin),
             },
@@ -898,7 +918,7 @@ impl Document {
                     }
                 }
             }
-            crate::js::ScriptElementSource::Src(_) => {
+            crate::js::ScriptElementSource::Src(..) => {
                 self.tasks
                     .push(TaskSource::DomManipulation, Task::NodeError(element));
             }
@@ -959,36 +979,44 @@ impl Document {
                     true,
                 );
             }
-            crate::js::ScriptElementSource::Src(src) => match self.resolve_dial_url(&src) {
-                Ok(url) => {
-                    let violations = self.script_url_violations(&url, element);
-                    if !violations.is_empty() {
-                        self.fire_csp_violations(element, &violations);
+            crate::js::ScriptElementSource::Src(src, blob) => {
+                match Self::resolve_script_url(&self.base_url(), &src) {
+                    Ok(url) => {
+                        let violations = self.script_url_violations(&url, element);
+                        if !violations.is_empty() {
+                            self.fire_csp_violations(element, &violations);
+                        }
+                        if net::csp::blocks(&violations) {
+                            self.tasks
+                                .push(TaskSource::DomManipulation, Task::NodeError(element));
+                            return;
+                        }
+                        let inputs = self.with_module_root(Some(element), |this| {
+                            crate::js::modules::module_fetch_inputs(
+                                &this.world.borrow(),
+                                url.as_str(),
+                            )
+                        });
+                        self.start_module_job(
+                            realm,
+                            inputs,
+                            ModuleContinuation::DynamicScript { element },
+                            Some(element),
+                            ModuleRoot::External(
+                                crate::js::modules::ModuleKey::new(
+                                    url,
+                                    crate::js::modules::ModuleType::JavaScript,
+                                ),
+                                blob,
+                            ),
+                            true,
+                        );
                     }
-                    if net::csp::blocks(&violations) {
-                        self.tasks
-                            .push(TaskSource::DomManipulation, Task::NodeError(element));
-                        return;
-                    }
-                    let inputs = self.with_module_root(Some(element), |this| {
-                        crate::js::modules::module_fetch_inputs(&this.world.borrow(), url.as_str())
-                    });
-                    self.start_module_job(
-                        realm,
-                        inputs,
-                        ModuleContinuation::DynamicScript { element },
-                        Some(element),
-                        ModuleRoot::External(crate::js::modules::ModuleKey::new(
-                            url,
-                            crate::js::modules::ModuleType::JavaScript,
-                        )),
-                        true,
-                    );
+                    Err(_) => self
+                        .tasks
+                        .push(TaskSource::DomManipulation, Task::NodeError(element)),
                 }
-                Err(_) => self
-                    .tasks
-                    .push(TaskSource::DomManipulation, Task::NodeError(element)),
-            },
+            }
         }
     }
 

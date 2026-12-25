@@ -35,10 +35,6 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "page-click.spec.ts::ensure events are dispatched in the individual tasks": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
   "page-click.spec.ts::should click button inside frameset": {
     "expected": "FAIL",
     "reason": "TypeError: Cannot read properties of null (reading 'click')"
@@ -63,10 +59,6 @@
     "expected": "FAIL",
     "reason": "TimeoutError: locator.click: Timeout 1500ms exceeded."
   },
-  "page-click.spec.ts::should click on checkbox input and toggle": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
   "page-click.spec.ts::should click svg": {
     "expected": "FAIL",
     "reason": "TimeoutError: page.click: Timeout 1500ms exceeded."
@@ -83,10 +75,6 @@
     "expected": "FAIL",
     "reason": "Error: frame.goto: Frame was detached"
   },
-  "page-click.spec.ts::should not wait with noAutoWaiting 2": {
-    "expected": "FAIL",
-    "reason": "TypeError: Cannot read properties of undefined (reading 'message')"
-  },
   "page-click.spec.ts::should report nice error when element is detached and force-clicked": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toContain(expected) // indexOf"
@@ -98,10 +86,6 @@
   "page-click.spec.ts::should scroll and click the button with smooth scroll behavior": {
     "expected": "FAIL",
     "reason": "Test timeout of 3000ms exceeded."
-  },
-  "page-click.spec.ts::should select the text by triple clicking": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-click.spec.ts::should wait for stable position": {
     "expected": "FAIL",

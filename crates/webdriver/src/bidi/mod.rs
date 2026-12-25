@@ -712,6 +712,15 @@ impl BidiState {
         self.session.lock().await.id().map(str::to_owned)
     }
 
+    pub(crate) async fn with_session<R>(
+        &self,
+        action: impl FnOnce(&mut crate::session::Session) -> R,
+    ) -> Option<R> {
+        let id = self.session_id().await?;
+        let mut guard = self.sessions.lock().await;
+        guard.open.get_mut(&id).map(action)
+    }
+
     pub(crate) async fn has_session(&self) -> bool {
         matches!(*self.session.lock().await, SessionState::Attached(_))
     }
@@ -1583,15 +1592,17 @@ async fn registered_preload_sandbox(
     payload: &Value,
 ) -> Option<String> {
     let claimed = payload.get("preloadSandbox").and_then(Value::as_str);
-    let sid = state.session_id().await?;
-    let guard = state.sessions.lock().await;
-    let session = guard.open.get(&sid)?;
-    script::registered_sandbox(
-        &session.preload_scripts,
-        claimed,
-        tab.id(),
-        tab.user_context(),
-    )
+    state
+        .with_session(|session| {
+            script::registered_sandbox(
+                &session.preload_scripts,
+                claimed,
+                tab.id(),
+                tab.user_context(),
+            )
+        })
+        .await
+        .flatten()
 }
 
 struct FrameLifecycle<'a> {

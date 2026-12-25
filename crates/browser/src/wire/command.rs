@@ -138,8 +138,8 @@ pub struct HistoryEvicted {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SetHistory {
-    pub frame: FrameId,
-    pub history: renderer::HistorySnapshot,
+    pub history: renderer::JointHistorySnapshot,
+    pub states: Vec<(FrameId, Option<String>)>,
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
