@@ -209,7 +209,75 @@ impl<'js> html_base_element_generated::HTMLBaseElement<'js> for JsNode {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-a-element
+impl<'js> html_anchor_element_generated::HTMLAnchorElement<'js> for JsNode {
+    // https://html.spec.whatwg.org/multipage/text-level-semantics.html#dom-a-rellist
+    fn get_rel_list(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        self.token_list(ctx, SameObject::RelList, markup5ever::local_name!("rel"))
+    }
+
+    // https://html.spec.whatwg.org/multipage/text-level-semantics.html#dom-a-text
+    fn get_text(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
+        match self.text_content(ctx)? {
+            Some(text) => Ok(text),
+            None => rquickjs::String::from_str(ctx.clone(), ""),
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/text-level-semantics.html#dom-a-text
+    fn set_text(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
+        self.set_text_content(ctx, Some(value))
+    }
+}
+
+impl<'js> html_area_element_generated::HTMLAreaElement<'js> for JsNode {
+    // https://html.spec.whatwg.org/multipage/image-maps.html#dom-area-rellist
+    fn get_rel_list(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        self.token_list(ctx, SameObject::RelList, markup5ever::local_name!("rel"))
+    }
+}
+
+impl<'js> html_source_element_generated::HTMLSourceElement<'js> for JsNode {
+    // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-source-width
+    fn get_width(&self, ctx: &Ctx<'js>) -> Result<usize> {
+        Ok(usize::try_from(reflect_ulong(
+            content_attr(ctx, self.handle.get().0, "width").as_deref(),
+            0,
+        ))
+        .unwrap_or(usize::MAX))
+    }
+
+    // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-source-width
+    fn set_width(&self, ctx: &Ctx<'js>, value: u32) -> Result<()> {
+        host::reflect_set_ulong_defaulting(ctx, self.handle.get().0, "width", value, 0)
+    }
+
+    // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-source-height
+    fn get_height(&self, ctx: &Ctx<'js>) -> Result<usize> {
+        Ok(usize::try_from(reflect_ulong(
+            content_attr(ctx, self.handle.get().0, "height").as_deref(),
+            0,
+        ))
+        .unwrap_or(usize::MAX))
+    }
+
+    // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-source-height
+    fn set_height(&self, ctx: &Ctx<'js>, value: u32) -> Result<()> {
+        host::reflect_set_ulong_defaulting(ctx, self.handle.get().0, "height", value, 0)
+    }
+}
+
 impl<'js> html_link_element_generated::HTMLLinkElement<'js> for JsNode {
+    // https://html.spec.whatwg.org/multipage/semantics.html#dom-link-rellist
+    fn get_rel_list(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        self.token_list(ctx, SameObject::RelList, markup5ever::local_name!("rel"))
+    }
+
+    // https://html.spec.whatwg.org/multipage/semantics.html#dom-link-sizes
+    fn get_sizes(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        self.token_list(ctx, SameObject::Sizes, markup5ever::local_name!("sizes"))
+    }
+
     // https://html.spec.whatwg.org/multipage/semantics.html#dom-link-crossorigin
     fn get_cross_origin(&self, ctx: &Ctx<'js>) -> Result<Option<rquickjs::String<'js>>> {
         reflect_cross_origin(ctx, self.handle.get().0)

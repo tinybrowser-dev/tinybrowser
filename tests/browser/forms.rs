@@ -687,3 +687,56 @@ fn a_disabled_form_control_gets_no_mouse_events_and_passes_none_on() {
         json!("click@form click@outer")
     );
 }
+
+// https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-a-element
+// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
+#[test]
+fn anchors_and_their_neighbours_reflect_their_attributes() {
+    let server = TestServer::start(vec![("/", ok("text/html", PAGE))], None);
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-reflected-members",
+        &format!("http://{}/", server.address()),
+    );
+    let script = "(() => {
+      document.body.innerHTML = '<a id=a href=/x rel=\"next opener\">De<b>u</b>tsch<!--c--></a>';
+      const a = document.getElementById('a');
+      const before = a.text;
+      a.text = '<i>x</i>';
+      const after = [a.text, a.childNodes.length, a.firstChild.nodeType];
+      const rel = a.relList;
+      const same = rel === a.relList;
+      a.relList = 'noopener';
+      const link = document.createElement('link');
+      link.sizes = '16x16 32x32';
+      const output = document.createElement('output');
+      output.htmlFor = 'one two';
+      const source = document.createElement('source');
+      source.width = 12;
+      source.setAttribute('height', 'x');
+      return [before, after, same, a.getAttribute('rel'), rel.supports('NoReferrer'),
+        rel.supports('stylesheet'), link.relList.supports('stylesheet'),
+        document.createElement('area').relList.value, document.createElement('form').relList.length,
+        link.getAttribute('sizes'), link.sizes.length, output.htmlFor.contains('two'),
+        source.getAttribute('width'), source.width, source.height];
+    })()";
+    assert_eq!(
+        evaluate(&mut client, &session, script),
+        json!([
+            "Deutsch",
+            ["<i>x</i>", 1, 3],
+            true,
+            "noopener",
+            true,
+            false,
+            true,
+            "",
+            0,
+            "16x16 32x32",
+            2,
+            true,
+            "12",
+            12,
+            0
+        ])
+    );
+}

@@ -14,6 +14,7 @@ pub mod microsyntaxes;
 pub mod namespaces;
 pub mod parse;
 pub mod range;
+pub mod range_geometry;
 pub mod serialization;
 pub mod slots;
 pub mod text;

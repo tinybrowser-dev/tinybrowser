@@ -1507,13 +1507,7 @@ fn visible_line(layout: &TextLayout, line: usize) -> Option<Range<usize>> {
     if text[range.start..end].ends_with('\n') {
         end -= 1;
     }
-    while end > range.start
-        && text.as_bytes()[end - 1] == b' '
-        && layout.offset_map.is_collapsible_space(end - 1, ' ')
-    {
-        end -= 1;
-    }
-    Some(range.start..end)
+    Some(range.start..layout.end_without_hanging_spaces(range.start..end))
 }
 
 fn is_hidden(layout: &TextLayout, index: usize) -> bool {

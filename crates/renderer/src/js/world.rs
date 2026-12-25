@@ -121,6 +121,9 @@ pub(crate) enum SameObject {
     ClassList,
     Blocking,
     Sandbox,
+    RelList,
+    Sizes,
+    HtmlFor,
     Attributes,
     Style,
     Dataset,
@@ -136,10 +139,13 @@ pub(crate) enum SameObject {
 }
 
 impl SameObject {
-    pub(crate) const ALL: [SameObject; 15] = [
+    pub(crate) const ALL: [SameObject; 18] = [
         SameObject::ClassList,
         SameObject::Blocking,
         SameObject::Sandbox,
+        SameObject::RelList,
+        SameObject::Sizes,
+        SameObject::HtmlFor,
         SameObject::Attributes,
         SameObject::Style,
         SameObject::Dataset,
