@@ -273,6 +273,35 @@ fn protocol_clicks_and_quads_follow_transforms() {
     );
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getBoxModel
+#[test]
+fn a_box_model_quad_equals_the_client_rect_exactly() {
+    let mut page = Page::open(
+        "tinybrowser-quad-precision",
+        br#"<!doctype html><style>i { position: absolute; top: -1000px; } body { margin: 0; font-size: 12px; }</style>
+<span id="inline"><i>woof</i><b>doggo</b></span>
+<div id="block" style="width: 33.337px; height: 10.013px; margin: 1.111px">x</div>"#,
+    );
+    let document = page.call("DOM.getDocument", &json!({}));
+    for id in ["inline", "block"] {
+        let node = page.call(
+            "DOM.querySelector",
+            &json!({"nodeId": document["root"]["nodeId"], "selector": format!("#{id}")}),
+        );
+        let model = page.call("DOM.getBoxModel", &json!({"nodeId": node["nodeId"]}));
+        let rect = run(
+            &mut page,
+            &format!(
+                "const r = byId('{id}').getBoundingClientRect(); \
+                 return [r.left, r.top, r.right, r.top, r.right, r.bottom, r.left, r.bottom]"
+            ),
+        );
+        let numbers =
+            |value: &Value| serde_json::from_value::<[f64; 8]>(value.clone()).expect("a quad");
+        assert_eq!(numbers(&model["model"]["border"]), numbers(&rect), "{id}");
+    }
+}
+
 fn rounded(numbers: &Value) -> Vec<f64> {
     let numbers: Vec<f64> = serde_json::from_value(numbers.clone()).expect("numbers");
     numbers.into_iter().map(f64::round).collect()
