@@ -167,10 +167,6 @@ impl RangeTable {
     }
 }
 
-fn utf16_length(text: &str) -> u32 {
-    u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX)
-}
-
 // https://dom.spec.whatwg.org/#concept-node-length
 pub fn node_length(base: &blitz_dom::BaseDocument, id: NodeId) -> u32 {
     let Some(node) = base.get_node(id.node) else {
@@ -182,10 +178,10 @@ pub fn node_length(base: &blitz_dom::BaseDocument, id: NodeId) -> u32 {
         | NodeData::AnonymousBlock(_)
         | NodeData::Fragment { .. }
         | NodeData::ShadowRoot { .. } => u32::try_from(node.children.len()).unwrap_or(u32::MAX),
-        NodeData::Text(text) => utf16_length(&text.content),
+        NodeData::Text(text) => u32::try_from(text.content.len()).unwrap_or(u32::MAX),
         NodeData::Comment { contents }
         | NodeData::ProcessingInstruction { contents, .. }
-        | NodeData::CDataSection { contents } => utf16_length(contents),
+        | NodeData::CDataSection { contents } => u32::try_from(contents.len()).unwrap_or(u32::MAX),
         NodeData::Doctype { .. } => 0,
     }
 }

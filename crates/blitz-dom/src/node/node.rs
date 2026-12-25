@@ -609,7 +609,11 @@ impl Node {
 
     pub fn is_whitespace_node(&self) -> bool {
         match &self.data {
-            NodeData::Text(data) => data.content.chars().all(|c| c.is_ascii_whitespace()),
+            NodeData::Text(data) => data
+                .content
+                .as_lossy_str()
+                .chars()
+                .all(|c| c.is_ascii_whitespace()),
             _ => false,
         }
     }
@@ -620,10 +624,11 @@ impl Node {
         let NodeData::Text(data) = &self.data else {
             return false;
         };
-        if data.content.is_empty() {
+        let content = data.content.as_lossy_str();
+        if content.is_empty() {
             return true;
         }
-        if !data.content.chars().all(|c| c.is_ascii_whitespace()) {
+        if !content.chars().all(|c| c.is_ascii_whitespace()) {
             return false;
         }
         let white_space_collapse = self
@@ -636,7 +641,7 @@ impl Node {
                 | WhiteSpaceCollapse::BreakSpaces
                 | WhiteSpaceCollapse::PreserveSpaces,
             ) => false,
-            Some(WhiteSpaceCollapse::PreserveBreaks) => !data.content.contains('\n'),
+            Some(WhiteSpaceCollapse::PreserveBreaks) => !content.contains('\n'),
             Some(WhiteSpaceCollapse::Collapse) | None => true,
         }
     }
@@ -1096,7 +1101,7 @@ pub enum NodeData {
     /// A comment.
     Comment {
         /// The textual content of the comment
-        contents: String,
+        contents: blitz_traits::dom_string::DomString,
     },
     /// A `DOCTYPE` with name, public id, and system id. See
     /// [document type declaration on wikipedia][https://en.wikipedia.org/wiki/Document_type_declaration]
@@ -1114,7 +1119,7 @@ pub enum NodeData {
         /// The PI target.
         target: String,
         /// The PI data (contents).
-        contents: String,
+        contents: blitz_traits::dom_string::DomString,
         /// The pseudo-attributes parsed from `contents`. A DOM attribute
         /// mutation keeps them and rewrites `contents`; a data write
         /// re-derives them, so the style-sheet loader and the attribute
@@ -1128,7 +1133,7 @@ pub enum NodeData {
     /// (<https://dom.spec.whatwg.org/#interface-cdatasection>).
     CDataSection {
         /// The textual content of the section.
-        contents: String,
+        contents: blitz_traits::dom_string::DomString,
     },
 
     /// A document fragment: a container whose children are its content.
@@ -1235,12 +1240,14 @@ impl NodeData {
 #[derive(Debug, Clone)]
 pub struct TextNodeData {
     /// The textual content of the text node
-    pub content: String,
+    pub content: blitz_traits::dom_string::DomString,
 }
 
 impl TextNodeData {
-    pub fn new(content: String) -> Self {
-        Self { content }
+    pub fn new(content: impl Into<blitz_traits::dom_string::DomString>) -> Self {
+        Self {
+            content: content.into(),
+        }
     }
 }
 
@@ -1490,7 +1497,7 @@ impl Node {
             NodeData::Fragment { .. } => write!(s, "FRAGMENT"),
             NodeData::ShadowRoot { .. } => write!(s, "SHADOW-ROOT"),
             NodeData::Text(data) => {
-                let bytes = data.content.as_bytes();
+                let bytes = data.content.as_lossy_str().as_bytes();
                 write!(
                     s,
                     "TEXT {}",
@@ -1529,7 +1536,7 @@ impl Node {
 
     pub fn attr(&self, name: LocalName) -> Option<&str> {
         let attr = self.attrs()?.iter().find(|id| id.name.local == name)?;
-        Some(&attr.value)
+        Some(attr.value.as_lossy_str())
     }
 
     /// The element's `crossorigin` CORS settings state, or `None` for a
@@ -1697,12 +1704,12 @@ impl Node {
     fn write_text_content(&self, out: &mut String) {
         match &self.data {
             NodeData::Text(data) => {
-                out.push_str(&data.content);
+                out.push_str(data.content.as_lossy_str());
             }
             // A CDATA section is character data: it contributes to the
             // text content of its ancestors exactly like text.
             NodeData::CDataSection { contents } => {
-                out.push_str(contents);
+                out.push_str(contents.as_lossy_str());
             }
             // A fragment contributes its children's text.
             NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => {

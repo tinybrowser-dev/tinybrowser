@@ -486,7 +486,9 @@ fn first_caret_container(base: &blitz_dom::BaseDocument, host: BlitzId) -> Blitz
             node.children.iter().copied().find(|child| {
                 base.get_node(*child)
                     .is_some_and(|child| match &child.data {
-                        blitz_dom::NodeData::Text(text) => !text.content.trim_ascii().is_empty(),
+                        blitz_dom::NodeData::Text(text) => {
+                            !text.content.as_lossy_str().trim_ascii().is_empty()
+                        }
                         blitz_dom::NodeData::Element(_) => true,
                         _ => false,
                     })

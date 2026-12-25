@@ -807,7 +807,7 @@ fn class_attribute(base: &blitz_dom::BaseDocument, id: BlitzId) -> Option<&str> 
         .find(|attribute| {
             attribute.name.ns.as_str().is_empty() && attribute.name.local.as_str() == "class"
         })
-        .map(|attribute| attribute.value.as_str())
+        .map(|attribute| attribute.value.as_lossy_str())
 }
 
 fn html_named(base: &blitz_dom::BaseDocument, id: BlitzId, local: &str) -> bool {

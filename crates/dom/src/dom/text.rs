@@ -581,7 +581,7 @@ fn collect_node(
             if inherited_visibility == Visibility::Hidden {
                 return;
             }
-            let processed = process_text(&text.content, inherited_mode);
+            let processed = process_text(text.content.as_lossy_str(), inherited_mode);
             let transformed =
                 apply_transform(&processed, inherited_transform, &mut collector.word_open);
             collector.push_text(&transformed, inherited_mode == WhiteSpace::Pre);
@@ -1151,7 +1151,7 @@ fn text_content(base: &BaseDocument, id: BlitzId) -> String {
             continue;
         };
         match &node.data {
-            NodeData::Text(data) => text.push_str(&data.content),
+            NodeData::Text(data) => text.push_str(data.content.as_lossy_str()),
             NodeData::Element(_) | NodeData::Fragment { .. } | NodeData::AnonymousBlock(_) => {
                 stack.extend(node.children.iter().rev());
             }
@@ -1215,8 +1215,8 @@ pub fn child_text_content(base: &blitz_dom::BaseDocument, id: BlitzId) -> String
     };
     for child in &target.children {
         match base.get_node(*child).map(|child| &child.data) {
-            Some(NodeData::Text(data)) => text.push_str(&data.content),
-            Some(NodeData::CDataSection { contents }) => text.push_str(contents),
+            Some(NodeData::Text(data)) => text.push_str(data.content.as_lossy_str()),
+            Some(NodeData::CDataSection { contents }) => text.push_str(contents.as_lossy_str()),
             _ => {}
         }
     }

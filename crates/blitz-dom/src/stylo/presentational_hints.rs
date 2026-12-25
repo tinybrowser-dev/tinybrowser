@@ -334,7 +334,8 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
     // case-insensitively, as attribute keywords always are.
     let is_image_input = *tag == local_name!("input")
         && elem.attrs().iter().any(|attr| {
-            attr.name.local == local_name!("type") && attr.value.eq_ignore_ascii_case("image")
+            attr.name.local == local_name!("type")
+                && attr.value.as_lossy_str().eq_ignore_ascii_case("image")
         });
 
     // An `hr` with `color` or `noshade` takes its `size` as border widths
@@ -356,7 +357,7 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
 
     for attr in elem.attrs() {
         let name = &attr.name.local;
-        let value = attr.value.as_str();
+        let value = attr.value.as_lossy_str();
 
         match attr.name.expanded() {
             nsname!(xml:"lang") => lang = Some(value),

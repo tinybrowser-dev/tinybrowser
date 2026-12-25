@@ -155,9 +155,11 @@ impl DocumentMutator<'_> {
     // Node creation methods
 
     pub fn create_comment_node(&mut self, contents: &str) -> NodeId {
-        self.doc.create_node(NodeData::Comment {
-            contents: contents.to_string(),
-        })
+        self.create_comment_node_dom(crate::DomString::from(contents))
+    }
+
+    pub fn create_comment_node_dom(&mut self, contents: crate::DomString) -> NodeId {
+        self.doc.create_node(NodeData::Comment { contents })
     }
 
     pub fn create_doctype_node(&mut self, name: &str, public_id: &str, system_id: &str) -> NodeId {
@@ -185,16 +187,16 @@ impl DocumentMutator<'_> {
     ) -> NodeId {
         self.doc.create_node(NodeData::ProcessingInstruction {
             target: target.to_string(),
-            contents: contents.to_string(),
+            contents: crate::DomString::from(contents),
             attributes,
         })
     }
 
-    /// Replaces a processing instruction's data and re-derives its
-    /// pseudo-attributes. A parse error leaves the accessors an empty map, and
-    /// the loader parses the same data itself and loads nothing
-    /// (<https://www.w3.org/TR/xml-stylesheet/#dt-parsing>).
     pub fn set_processing_instruction_data(&mut self, node_id: NodeId, data: &str) {
+        self.set_processing_instruction_data_dom(node_id, crate::DomString::from(data));
+    }
+
+    pub fn set_processing_instruction_data_dom(&mut self, node_id: NodeId, data: crate::DomString) {
         let Some(node) = self.doc.nodes.get_mut(node_id) else {
             return;
         };
@@ -206,9 +208,8 @@ impl DocumentMutator<'_> {
         else {
             return;
         };
-        contents.clear();
-        contents.push_str(data);
-        *attributes = crate::pseudo_attributes::parse(data).unwrap_or_default();
+        *attributes = crate::pseudo_attributes::parse(data.as_lossy_str()).unwrap_or_default();
+        *contents = data;
         self.refresh_pi_stylesheet(node_id);
     }
 
@@ -272,7 +273,7 @@ impl DocumentMutator<'_> {
 
     pub fn create_cdata_section_node(&mut self, contents: &str) -> NodeId {
         self.doc.create_node(NodeData::CDataSection {
-            contents: contents.to_string(),
+            contents: crate::DomString::from(contents),
         })
     }
 
@@ -293,7 +294,12 @@ impl DocumentMutator<'_> {
     }
 
     pub fn create_text_node(&mut self, text: &str) -> NodeId {
-        self.doc.create_text_node(text)
+        self.create_text_node_dom(crate::DomString::from(text))
+    }
+
+    pub fn create_text_node_dom(&mut self, text: crate::DomString) -> NodeId {
+        self.doc
+            .create_node(NodeData::Text(crate::TextNodeData::new(text)))
     }
 
     pub fn create_element(&mut self, name: QualName, attrs: Vec<Attribute>) -> NodeId {
@@ -387,6 +393,10 @@ impl DocumentMutator<'_> {
 
     /// Set the text of a text or comment node
     pub fn set_node_text(&mut self, node_id: NodeId, value: &str) {
+        self.set_node_text_dom(node_id, crate::DomString::from(value));
+    }
+
+    pub fn set_node_text_dom(&mut self, node_id: NodeId, value: crate::DomString) {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         let node = &mut self.doc.nodes[node_id];
 
@@ -395,39 +405,21 @@ impl DocumentMutator<'_> {
             // Comments are not rendered, so changing one doesn't damage anything
             NodeData::Comment { ref mut contents } => {
                 if *contents != value {
-                    *contents = value.to_string();
-                    if node_is_in_document {
-                        devtools!(
-                            self,
-                            MutationRecord::CharacterDataChanged(CharacterDataChanged { node_id })
-                        );
-                    }
+                    *contents = value;
                 }
                 return;
             }
-            // TODO: otherwise this is basically element.textContent which is a bit different - need to parse as html
             _ => return,
         };
 
         let changed = text.content != value;
         if changed {
             self.mutations_occurred |= node_is_in_document;
-            text.content.clear();
-            text.content.push_str(value);
+            text.content = value;
             node.insert_damage(ALL_DAMAGE);
-            if node_is_in_document {
-                devtools!(
-                    self,
-                    MutationRecord::CharacterDataChanged(CharacterDataChanged { node_id })
-                );
-            }
-            // Mark ancestors dirty so the style traversal visits this subtree.
-            // Without this, the traversal may skip nodes with pending damage.
             node.mark_ancestors_dirty();
             let parent_id = node.parent;
 
-            // Also insert damage on the parent element, since text content changes
-            // affect the parent's layout (text may wrap differently, change size, etc.)
             if let Some(parent_id) = parent_id {
                 let parent = &mut self.doc.nodes[parent_id];
                 parent.insert_damage(ALL_DAMAGE);
@@ -452,7 +444,7 @@ impl DocumentMutator<'_> {
         let parent_id = node.parent;
         match node.text_data_mut() {
             Some(data) => {
-                data.content += text;
+                data.content.push_str(text);
                 self.mutations_occurred |= node_is_in_document;
                 if node_is_in_document {
                     devtools!(
@@ -523,11 +515,15 @@ impl DocumentMutator<'_> {
             .into_iter()
             .filter(|attr| !existing_names.contains(&attr.name))
         {
-            self.set_attribute(node_id, attr.name, &attr.value);
+            self.set_attribute_dom(node_id, attr.name, attr.value);
         }
     }
 
     pub fn set_attribute(&mut self, node_id: NodeId, name: QualName, value: &str) {
+        self.set_attribute_dom(node_id, name, crate::DomString::from(value));
+    }
+
+    pub fn set_attribute_dom(&mut self, node_id: NodeId, name: QualName, value: crate::DomString) {
         let quirks = self.doc.quirks_mode();
         let no_namespace = name.ns == markup5ever::ns!();
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
@@ -546,7 +542,7 @@ impl DocumentMutator<'_> {
             if let Some(old_id) = old_id {
                 self.doc.remove_from_id_map(&old_id, node_id);
             }
-            self.doc.add_to_id_map(value, node_id);
+            self.doc.add_to_id_map(value.as_lossy_str(), node_id);
         }
 
         let refresh_placeholder = no_namespace
@@ -575,7 +571,12 @@ impl DocumentMutator<'_> {
             .attrs
             .get(&name)
             .is_none_or(|existing| existing.value != value);
-        element.attrs.set(name.clone(), value);
+        let lossy_owned = if no_namespace {
+            Some(value.as_lossy_str().to_owned())
+        } else {
+            None
+        };
+        element.attrs.set_dom(name.clone(), value);
         if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
             element.flush_required_state();
         }
@@ -583,9 +584,6 @@ impl DocumentMutator<'_> {
         if no_namespace && refresh_placeholder && name.local != local_name!("value") {
             element.sync_placeholder_shown(textarea_text_empty);
         }
-        // `:required`, `:optional`, `:read-write`, and `:read-only` come from
-        // these attributes
-        // (<https://html.spec.whatwg.org/multipage/semantics-other.html#selector-required>).
         if no_namespace
             && matches!(
                 name.local,
@@ -599,24 +597,10 @@ impl DocumentMutator<'_> {
             element.sync_form_selector_state();
         }
 
-        if node_is_in_document {
-            devtools!(
-                self,
-                MutationRecord::AttributeChanged(AttributeChanged {
-                    node_id,
-                    name: blitz_traits::SmolStr::new(&*name.local),
-                })
-            );
-        }
-
-        // A namespaced attribute is stored under its own name but never
-        // triggers the HTML behavior of the no-namespace attribute with the
-        // same local name: a namespaced `style` is not the inline style, a
-        // namespaced `href` is not a link, and so on
-        // (<https://dom.spec.whatwg.org/#concept-attribute-list>).
         if !no_namespace {
             return;
         }
+        let value = lossy_owned.as_deref().unwrap_or("");
 
         // Focusability is cached on the element and comes from these
         // attributes, so it has to follow a change to one of them: a widget
@@ -2346,7 +2330,7 @@ impl<'doc> DocumentMutator<'doc> {
         // the DOM's attribute map may hold a name the XML grammar rejects, and
         // a data that does not parse must load nothing
         // (<https://www.w3.org/TR/xml-stylesheet/#dt-parsing>).
-        let Some(attributes) = crate::pseudo_attributes::parse(&contents) else {
+        let Some(attributes) = crate::pseudo_attributes::parse(contents.as_lossy_str()) else {
             return;
         };
         let value = |name: &str| {
@@ -3000,11 +2984,11 @@ impl<'doc> DocumentMutator<'doc> {
                 vec![
                     Attribute {
                         name: qual_name!("type", html),
-                        value: "button".to_string(),
+                        value: crate::DomString::from("button"),
                     },
                     Attribute {
                         name: qual_name!("tabindex", html),
-                        value: "-1".to_string(),
+                        value: crate::DomString::from("-1"),
                     },
                 ],
             );
@@ -3087,7 +3071,7 @@ mod test {
         let root_id = document.root_node().id;
         let attr = |name, value: &str| Attribute {
             name,
-            value: value.to_string(),
+            value: value.into(),
         };
 
         let mut mutator = document.mutate();
@@ -3119,7 +3103,7 @@ mod test {
         let root_id = document.root_node().id;
         let attr = |name, value: &str| Attribute {
             name,
-            value: value.to_string(),
+            value: value.into(),
         };
 
         let mut mutator = document.mutate();
@@ -3656,7 +3640,7 @@ mod test {
     fn attr(name: &str, value: &str) -> Attribute {
         Attribute {
             name: qual_name(name),
-            value: value.to_string(),
+            value: value.into(),
         }
     }
 

@@ -1519,10 +1519,10 @@ fn is_hidden(layout: &TextLayout, index: usize) -> bool {
 
 pub(crate) fn character_data(node: &Node) -> Option<&str> {
     match &node.data {
-        NodeData::Text(text) => Some(&text.content),
+        NodeData::Text(text) => Some(text.content.as_lossy_str()),
         NodeData::CDataSection { contents }
         | NodeData::Comment { contents }
-        | NodeData::ProcessingInstruction { contents, .. } => Some(contents),
+        | NodeData::ProcessingInstruction { contents, .. } => Some(contents.as_lossy_str()),
         _ => None,
     }
 }

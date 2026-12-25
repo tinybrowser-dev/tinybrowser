@@ -977,7 +977,9 @@ fn is_node_rendered(
                     && (tree.final_layout().size.width != 0.0
                         || tree.final_layout().size.height != 0.0)
             }
-            NodeData::Text(text) => tree.has_boxes() && !text.content.trim().is_empty(),
+            NodeData::Text(text) => {
+                tree.has_boxes() && !text.content.as_lossy_str().trim().is_empty()
+            }
             NodeData::Document(_) => true,
             NodeData::Comment { .. }
             | NodeData::ProcessingInstruction { .. }
@@ -1051,7 +1053,7 @@ fn element_attributes(element: &blitz_dom::ElementData) -> Vec<String> {
     let mut attributes = Vec::with_capacity(element.attrs().len() * 2);
     for attribute in element.attrs() {
         attributes.push(qualified_name(&attribute.name));
-        attributes.push(attribute.value.clone());
+        attributes.push(attribute.value.as_lossy_str().to_owned());
     }
     attributes
 }

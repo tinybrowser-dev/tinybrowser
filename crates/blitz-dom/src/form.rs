@@ -732,7 +732,7 @@ mod tests {
     fn attribute(name: markup5ever::QualName, value: &str) -> Attribute {
         Attribute {
             name,
-            value: value.to_owned(),
+            value: value.into(),
         }
     }
 

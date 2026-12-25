@@ -51,7 +51,7 @@ pub fn element_nonce(
     let mut nonceable = !nonce.is_empty();
     for attribute in element.attrs.iter() {
         let name = attribute.name.local.as_str();
-        let value = attribute.value.as_str();
+        let value = attribute.value.as_lossy_str();
         if name.eq_ignore_ascii_case("nonce") && nonce.is_empty() {
             value.clone_into(&mut nonce);
             nonceable = true;

@@ -28,7 +28,7 @@ use xml5ever::tree_builder::XmlTreeSink;
 fn html5ever_to_blitz_attr(attr: html5ever::Attribute) -> Attribute {
     Attribute {
         name: attr.name,
-        value: attr.value.to_string(),
+        value: attr.value.as_ref().into(),
     }
 }
 

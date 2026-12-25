@@ -4013,11 +4013,11 @@ impl Document {
                         || !typ.chars().all(|character| {
                             character.is_ascii_lowercase() || character.is_ascii_digit()
                         })
-                        || attribute.value.trim().is_empty()
+                        || attribute.value.as_lossy_str().trim().is_empty()
                     {
                         continue;
                     }
-                    handlers.push((id, attribute.value.clone()));
+                    handlers.push((id, attribute.value.as_lossy_str().to_owned()));
                 }
             }
             handlers

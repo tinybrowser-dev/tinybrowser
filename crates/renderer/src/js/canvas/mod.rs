@@ -2916,7 +2916,7 @@ fn source_element(
     if data.name.ns == crate::dom::tree::svg_namespace() && data.name.local.as_str() == "image" {
         let has_source = data.attrs().iter().any(|attribute| {
             matches!(attribute.name.local.as_str(), "href" | "src")
-                && !attribute.value.trim().is_empty()
+                && !attribute.value.as_lossy_str().trim().is_empty()
         });
         let connected = crate::dom::tree::is_connected(&parsed.document.base, id.node);
         return Some(match data.raster_image_data() {
@@ -2958,7 +2958,7 @@ fn source_element(
         }));
     }
     let has_source = data.attrs().iter().any(|attribute| {
-        attribute.name.local.as_str() == "src" && !attribute.value.trim().is_empty()
+        attribute.name.local.as_str() == "src" && !attribute.value.as_lossy_str().trim().is_empty()
     });
     let connected = crate::dom::tree::is_connected(&parsed.document.base, id.node);
     match data.raster_image_data() {

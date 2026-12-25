@@ -21,7 +21,6 @@ mod query_selector;
 mod resolve;
 mod resolved_style;
 mod scrolling;
-mod selection;
 mod shadow_host;
 mod sheet_images;
 pub mod srcset;
@@ -49,6 +48,7 @@ pub use crate::layout::paint_tree::{HoistedPaintChild, StackingContext, hoisted_
 pub use crate::layout::replaced::IntrinsicSizes;
 pub use parley_web::{full_size_kana, full_width};
 
+pub use blitz_traits::dom_string::DomString;
 pub use blitz_traits::node_id::NodeId;
 pub use config::{DocumentConfig, StyleThreading};
 pub use document::{

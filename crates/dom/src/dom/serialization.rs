@@ -22,6 +22,10 @@ impl HtmlOutput {
         self.0.extend_from_slice(units);
     }
 
+    fn push_dom(&mut self, text: &DomString) {
+        self.push_units(&text.units());
+    }
+
     #[must_use]
     pub fn finish(self) -> DomString {
         DomString::from_utf16(self.0)
@@ -104,8 +108,8 @@ fn push_html_attribute_name(output: &mut HtmlOutput, name: &QualName) {
     }
 }
 
-fn push_escaped_html_text(output: &mut HtmlOutput, text: &str) {
-    for unit in text.encode_utf16() {
+fn push_escaped_html_text(output: &mut HtmlOutput, text: &DomString) {
+    for &unit in text.units().iter() {
         match unit {
             0x26 => output.push_str("&amp;"),
             0x00a0 => output.push_str("&nbsp;"),
@@ -116,8 +120,8 @@ fn push_escaped_html_text(output: &mut HtmlOutput, text: &str) {
     }
 }
 
-fn push_escaped_html_attribute(output: &mut HtmlOutput, value: &str) {
-    for unit in value.encode_utf16() {
+fn push_escaped_html_attribute(output: &mut HtmlOutput, value: &DomString) {
+    for &unit in value.units().iter() {
         match unit {
             0x26 => output.push_str("&amp;"),
             0x00a0 => output.push_str("&nbsp;"),
@@ -292,20 +296,20 @@ fn serialize_html_node(
         }
         NodeData::Text(data) => {
             if parent.is_some_and(|name| serializes_as_raw_text(name, base.scripting_enabled())) {
-                output.push_str(&data.content);
+                output.push_dom(&data.content);
             } else {
                 push_escaped_html_text(output, &data.content);
             }
         }
         NodeData::Comment { contents } => {
             output.push_str("<!--");
-            output.push_str(contents);
+            output.push_dom(contents);
             output.push_str("-->");
         }
         // https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
         NodeData::CDataSection { contents } => {
             if parent.is_some_and(|name| serializes_as_raw_text(name, base.scripting_enabled())) {
-                output.push_str(contents);
+                output.push_dom(contents);
             } else {
                 push_escaped_html_text(output, contents);
             }
@@ -321,7 +325,7 @@ fn serialize_html_node(
             output.push_str("<?");
             output.push_str(target);
             output.push_str(" ");
-            output.push_str(contents);
+            output.push_dom(contents);
             output.push_str("?>");
         }
         NodeData::Document(_) => {}
@@ -376,8 +380,8 @@ pub fn splice_before_close_tag(shell: DomString, children: &DomString) -> DomStr
     DomString::from_utf16(merged)
 }
 
-fn push_escaped_xml_text(output: &mut HtmlOutput, text: &str) {
-    for unit in text.encode_utf16() {
+fn push_escaped_xml_text(output: &mut HtmlOutput, text: &DomString) {
+    for &unit in text.units().iter() {
         match unit {
             0x26 => output.push_str("&amp;"),
             0x3c => output.push_str("&lt;"),
@@ -387,8 +391,8 @@ fn push_escaped_xml_text(output: &mut HtmlOutput, text: &str) {
     }
 }
 
-fn push_escaped_xml_attribute(output: &mut HtmlOutput, value: &str) {
-    for unit in value.encode_utf16() {
+fn push_escaped_xml_attribute(output: &mut HtmlOutput, value: &DomString) {
+    for &unit in value.units().iter() {
         match unit {
             0x26 => output.push_str("&amp;"),
             0x22 => output.push_str("&quot;"),
@@ -464,7 +468,7 @@ pub fn serialize_xml_node(doc: &BlitzDocument, id: BlitzId, output: &mut HtmlOut
         NodeData::Text(data) => push_escaped_xml_text(output, &data.content),
         NodeData::Comment { contents } => {
             output.push_str("<!--");
-            output.push_str(contents);
+            output.push_dom(contents);
             output.push_str("-->");
         }
         // https://w3c.github.io/DOM-Parsing/#xml-serializing-a-documenttype-node
@@ -499,12 +503,12 @@ pub fn serialize_xml_node(doc: &BlitzDocument, id: BlitzId, output: &mut HtmlOut
             output.push_str("<?");
             output.push_str(target);
             output.push_str(" ");
-            output.push_str(contents);
+            output.push_dom(contents);
             output.push_str("?>");
         }
         NodeData::CDataSection { contents } => {
             output.push_str("<![CDATA[");
-            output.push_str(contents);
+            output.push_dom(contents);
             output.push_str("]]>");
         }
         NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => {

@@ -319,9 +319,13 @@ pub(crate) fn build_inline_layout_into(
                     }
                 };
             }
-            NodeData::Text(data) => builder.push_text(node_id.as_u64(), &data.content),
+            NodeData::Text(data) => {
+                builder.push_text(node_id.as_u64(), data.content.as_lossy_str())
+            }
             // A CDATA section renders as its character data, exactly like text.
-            NodeData::CDataSection { contents } => builder.push_text(node_id.as_u64(), contents),
+            NodeData::CDataSection { contents } => {
+                builder.push_text(node_id.as_u64(), contents.as_lossy_str())
+            }
             NodeData::Comment { .. }
             | NodeData::Doctype { .. }
             | NodeData::ProcessingInstruction { .. }
@@ -474,7 +478,7 @@ fn collect_option_text(node: &crate::node::Node, out: &mut String) {
     for &child_id in &node.children {
         let child = node.with(child_id);
         match &child.data {
-            NodeData::Text(text) => out.push_str(&text.content),
+            NodeData::Text(text) => out.push_str(text.content.as_lossy_str()),
             NodeData::Element(el) if el.name.local != local_name!("script") => {
                 collect_option_text(child, out);
             }

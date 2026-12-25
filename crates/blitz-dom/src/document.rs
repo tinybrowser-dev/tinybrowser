@@ -11,7 +11,6 @@ use crate::node::{
     TextBrush,
 };
 use crate::scrolling::{ScrollAnimations, ScrollTarget};
-use crate::selection::TextSelection;
 use crate::stylo::{BlitzNode, UserAgentStylesheet, init_stylo_prefs};
 use crate::stylo::{DeviceChanges, make_device, make_media_data};
 use crate::traversal::TreeTraverser;
@@ -141,7 +140,6 @@ pub struct BaseDocument {
     pub(crate) font_invalidation_deferred: bool,
     pub(crate) font_invalidation_pending: bool,
     pub(crate) animation_time_ms: f64,
-    pub(crate) text_selection: TextSelection,
     pub(crate) highlights: Option<crate::Highlights>,
 
     pub(crate) has_active_animations: bool,
@@ -594,7 +592,6 @@ impl BaseDocument {
             font_invalidation_deferred: false,
             font_invalidation_pending: false,
             animation_time_ms: 0.0,
-            text_selection: TextSelection::default(),
             highlights: None,
             scratch: DocumentScratch::default(),
         };
@@ -735,7 +732,6 @@ impl BaseDocument {
 
     pub fn get_focussed_node_id(&self) -> Option<NodeId> {
         self.focus_node_id
-            .or(self.try_root_element().map(|el| el.id))
     }
 
     pub fn mutate<'doc>(&'doc mut self) -> DocumentMutator<'doc> {
@@ -1220,11 +1216,6 @@ impl BaseDocument {
         }
         if self.hover_override == Some(node_id) {
             self.hover_override = None;
-        }
-        if self.text_selection.anchor.node_or_parent == Some(node_id)
-            || self.text_selection.focus.node_or_parent == Some(node_id)
-        {
-            self.clear_text_selection();
         }
     }
 
@@ -1819,7 +1810,7 @@ impl BaseDocument {
                 .iter()
                 .find(|attr| attr.name.expanded() == nsname!("media"))
         }) {
-            self.set_stylesheet_media(&stylesheet, &media.value);
+            self.set_stylesheet_media(&stylesheet, media.value.as_lossy_str());
         }
         if let Some(shadow_id) = self.containing_shadow_root(node_id) {
             let cssom_sheet = self.retain_cssom_sheet(stylesheet.clone(), node_id, true);
@@ -2272,7 +2263,7 @@ impl BaseDocument {
                     let Some(parent) = node.parent else {
                         continue;
                     };
-                    (parent, text.content.as_str())
+                    (parent, text.content.as_lossy_str())
                 }
                 NodeData::Element(element) => {
                     if element.text_input_data().is_none() {
@@ -2867,17 +2858,15 @@ impl BaseDocument {
                             prefix: None,
                         };
 
+                        let value_str = attr.value.as_lossy_str();
                         let value = if attr.name.local == local_name!("id") {
-                            AttrValue::Atom(Atom::from(&*attr.value))
+                            AttrValue::Atom(Atom::from(value_str))
                         } else if attr.name.local == local_name!("class") {
-                            let classes = attr
-                                .value
-                                .split_ascii_whitespace()
-                                .map(Atom::from)
-                                .collect();
-                            AttrValue::TokenList(OnceLock::from(attr.value.clone()), classes)
+                            let classes =
+                                value_str.split_ascii_whitespace().map(Atom::from).collect();
+                            AttrValue::TokenList(OnceLock::from(value_str.to_owned()), classes)
                         } else {
-                            AttrValue::String(attr.value.clone())
+                            AttrValue::String(value_str.to_owned())
                         };
 
                         (ident, value)
@@ -3187,20 +3176,6 @@ impl BaseDocument {
         }
     }
 
-    pub fn focus_next_node(&mut self) -> Option<NodeId> {
-        let focussed_node_id = self.get_focussed_node_id()?;
-        let id = self.next_node(&self.nodes[focussed_node_id], |node| node.is_focussable())?;
-        self.set_focus_to_with_source(id, FocusSource::Keyboard);
-        Some(id)
-    }
-
-    pub fn focus_prev_node(&mut self) -> Option<NodeId> {
-        let focussed_node_id = self.get_focussed_node_id()?;
-        let id = self.prev_node(&self.nodes[focussed_node_id], |node| node.is_focussable())?;
-        self.set_focus_to_with_source(id, FocusSource::Keyboard);
-        Some(id)
-    }
-
     pub fn clear_focus(&mut self) {
         if let Some(id) = self.focus_node_id {
             let shell_provider = self.shell_provider.clone();
@@ -3287,31 +3262,6 @@ impl BaseDocument {
         self.has_changes = true;
         self.request_redraw();
         true
-    }
-
-    pub fn focus_nearest_focussable_ancestor(&mut self, target: NodeId) {
-        let mut maybe_node_id = Some(target);
-        let focus_target = loop {
-            let Some(node_id) = maybe_node_id else {
-                break None;
-            };
-            let node = &self.nodes[node_id];
-            if let Some(el) = node.element_data() {
-                if self.actually_disabled(node_id) {
-                    return;
-                }
-                if el.is_focussable || el.attr_parsed::<i32>(local_name!("tabindex")).is_some() {
-                    break Some(node_id);
-                }
-            }
-            maybe_node_id = node.parent;
-        };
-
-        if let Some(node_id) = focus_target {
-            self.set_focus_to_with_source(node_id, FocusSource::Pointer);
-        } else {
-            self.clear_focus();
-        }
     }
 
     /// Move an element state from the chain that has it to `new_chain`, both
@@ -4040,280 +3990,6 @@ impl BaseDocument {
         self.request_redraw();
         Some(selection)
     }
-
-    /// Find the text position (inline_root_id, byte_offset) at a viewport-relative
-    /// point in CSS pixels.
-    pub fn find_text_position(&self, x: f32, y: f32) -> Option<(NodeId, usize)> {
-        let hit = self.hit(x, y)?;
-        let hit_node = self.get_node(hit.node_id)?;
-        let inline_root = hit_node.inline_root_ancestor()?;
-        let byte_offset = inline_root.text_offset_at_point(hit.x, hit.y)?;
-        Some((inline_root.id, byte_offset))
-    }
-
-    /// Set the text selection range (creates a new selection from anchor to focus)
-    pub fn set_text_selection(
-        &mut self,
-        anchor_node: NodeId,
-        anchor_offset: usize,
-        focus_node: NodeId,
-        focus_offset: usize,
-    ) {
-        let mut selection =
-            TextSelection::new(anchor_node, anchor_offset, focus_node, focus_offset);
-
-        // For anonymous blocks, switch to storing parent+sibling_index (stable reference)
-        if let (Some(parent), Some(idx)) = self.anonymous_block_location(anchor_node) {
-            selection.anchor.set_anonymous(parent, idx, anchor_offset);
-        }
-        if let (Some(parent), Some(idx)) = self.anonymous_block_location(focus_node) {
-            selection.focus.set_anonymous(parent, idx, focus_offset);
-        }
-        if selection != self.text_selection {
-            self.text_selection = selection;
-        }
-    }
-
-    /// Get the parent ID and sibling index for a node if it's an anonymous block.
-    /// Returns (None, None) for non-anonymous blocks.
-    fn anonymous_block_location(&self, node_id: NodeId) -> (Option<NodeId>, Option<usize>) {
-        let Some(node) = self.get_node(node_id) else {
-            return (None, None);
-        };
-
-        if !node.is_anonymous() {
-            return (None, None);
-        }
-
-        let Some(parent_id) = node.parent else {
-            return (None, None);
-        };
-
-        let Some(parent) = self.get_node(parent_id) else {
-            return (Some(parent_id), None);
-        };
-
-        let layout_children = parent.layout_children.borrow();
-        let Some(children) = layout_children.as_ref() else {
-            return (Some(parent_id), None);
-        };
-
-        // Find the index of this anonymous block among siblings
-        let mut anon_index = 0;
-        for &child_id in children.iter() {
-            if child_id == node_id {
-                return (Some(parent_id), Some(anon_index));
-            }
-            if self.get_node(child_id).is_some_and(|n| n.is_anonymous()) {
-                anon_index += 1;
-            }
-        }
-
-        (Some(parent_id), None)
-    }
-
-    pub fn clear_text_selection(&mut self) {
-        if self.text_selection != TextSelection::default() {
-            self.text_selection.clear();
-        }
-    }
-
-    pub fn update_selection_focus(&mut self, focus_node: NodeId, focus_offset: usize) {
-        if let (Some(parent), Some(idx)) = self.anonymous_block_location(focus_node) {
-            self.text_selection
-                .focus
-                .set_anonymous(parent, idx, focus_offset);
-        } else {
-            self.text_selection.set_focus(focus_node, focus_offset);
-        }
-    }
-
-    /// Extend text selection to a viewport-relative point in CSS pixels.
-    /// Returns true if selection was updated.
-    /// This is a convenience method that combines find_text_position and update_selection_focus.
-    pub fn extend_text_selection_to_point(&mut self, x: f32, y: f32) -> bool {
-        if !self.text_selection.anchor.is_some() {
-            return false;
-        }
-
-        if let Some((node, offset)) = self.find_text_position(x, y) {
-            self.update_selection_focus(node, offset);
-            self.request_redraw();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Find the Nth anonymous block under a parent.
-    fn find_anonymous_block_by_index(
-        &self,
-        parent_id: NodeId,
-        target_index: usize,
-    ) -> Option<NodeId> {
-        let parent = self.get_node(parent_id)?;
-        let layout_children = parent.layout_children.borrow();
-        let children = layout_children.as_ref()?;
-
-        children
-            .iter()
-            .filter(|&&child_id| self.get_node(child_id).is_some_and(|n| n.is_anonymous()))
-            .nth(target_index)
-            .copied()
-    }
-
-    /// Check if there is an active (non-empty) text selection
-    pub fn has_text_selection(&self) -> bool {
-        self.text_selection.is_active()
-    }
-
-    /// Get the selected text content, supporting selection across multiple inline roots.
-    pub fn get_selected_text(&self) -> Option<String> {
-        let ranges = self.get_text_selection_ranges();
-        if ranges.is_empty() {
-            return None;
-        }
-
-        let mut result = String::new();
-        for (node_id, start, end) in &ranges {
-            let node = self.get_node(*node_id)?;
-            let element_data = node.element_data()?;
-            let inline_layout = element_data.inline_layout_data.as_ref()?;
-
-            let Some(text) = inline_layout.text.get(*start..*end) else {
-                continue;
-            };
-            let mut chars = text
-                .char_indices()
-                .filter(|&(i, _)| !inline_layout.is_inline_box_char(start + i))
-                .map(|(_, c)| c)
-                .peekable();
-            if chars.peek().is_none() {
-                continue;
-            }
-
-            if !result.is_empty() {
-                result.push(' ');
-            }
-            result.extend(chars);
-        }
-
-        if result.is_empty() {
-            None
-        } else {
-            Some(result)
-        }
-    }
-
-    /// Get all selection ranges as Vec<(node_id, start_offset, end_offset)>.
-    /// Returns empty vec if no selection.
-    pub fn get_text_selection_ranges(&self) -> Vec<(NodeId, usize, usize)> {
-        let lookup = |parent_id, idx| self.find_anonymous_block_by_index(parent_id, idx);
-
-        let anchor_node = match self.text_selection.anchor.resolve_node_id(lookup) {
-            Some(id) => id,
-            None => return Vec::new(),
-        };
-        let focus_node = match self.text_selection.focus.resolve_node_id(lookup) {
-            Some(id) => id,
-            None => return Vec::new(),
-        };
-
-        // Guard against stale selection endpoints: nodes may have been removed from
-        // the document (e.g. by script) since the selection was made.
-        let node_is_in_doc = |node_id: NodeId| {
-            self.nodes
-                .get(node_id)
-                .is_some_and(|node| node.flags.is_in_document())
-        };
-        if !node_is_in_doc(anchor_node) || !node_is_in_doc(focus_node) {
-            return Vec::new();
-        }
-
-        // Single node selection
-        if anchor_node == focus_node {
-            let start = self
-                .text_selection
-                .anchor
-                .offset
-                .min(self.text_selection.focus.offset);
-            let end = self
-                .text_selection
-                .anchor
-                .offset
-                .max(self.text_selection.focus.offset);
-
-            if start == end {
-                return Vec::new();
-            }
-            return vec![(anchor_node, start, end)];
-        }
-
-        // Multi-node selection: collect all inline roots between anchor and focus
-        let inline_roots = self.collect_inline_roots_in_range(anchor_node, focus_node);
-        if inline_roots.is_empty() {
-            return Vec::new();
-        }
-
-        // Determine document order using the collected inline_roots order
-        // (inline_roots is already in document order from first to last)
-        let first_in_roots = inline_roots[0];
-
-        let (first_node, first_offset, last_node, last_offset) =
-            if first_in_roots == anchor_node || (first_in_roots != focus_node) {
-                // anchor is first (or neither endpoint is in roots, which shouldn't happen)
-                (
-                    anchor_node,
-                    self.text_selection.anchor.offset,
-                    focus_node,
-                    self.text_selection.focus.offset,
-                )
-            } else {
-                // focus is first
-                (
-                    focus_node,
-                    self.text_selection.focus.offset,
-                    anchor_node,
-                    self.text_selection.anchor.offset,
-                )
-            };
-
-        let mut ranges = Vec::with_capacity(inline_roots.len());
-
-        for &node_id in &inline_roots {
-            let Some(node) = self.get_node(node_id) else {
-                continue;
-            };
-            let Some(element_data) = node.element_data() else {
-                continue;
-            };
-            let Some(inline_layout) = element_data.inline_layout_data.as_ref() else {
-                continue;
-            };
-
-            let text_len = inline_layout.text.len();
-
-            if node_id == first_node && node_id == last_node {
-                let start = first_offset.min(last_offset);
-                let end = first_offset.max(last_offset);
-                if start < end && end <= text_len {
-                    ranges.push((node_id, start, end));
-                }
-            } else if node_id == first_node {
-                if first_offset < text_len {
-                    ranges.push((node_id, first_offset, text_len));
-                }
-            } else if node_id == last_node {
-                if last_offset > 0 && last_offset <= text_len {
-                    ranges.push((node_id, 0, last_offset));
-                }
-            } else if text_len > 0 {
-                ranges.push((node_id, 0, text_len));
-            }
-        }
-
-        ranges
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -4413,7 +4089,7 @@ mod hover_state_tests {
         let root_id = doc.root_node().id;
         let style = |value: &str| Attribute {
             name: qual_name!("style"),
-            value: value.to_string(),
+            value: value.into(),
         };
 
         let mut mutator = doc.mutate();
@@ -4506,7 +4182,7 @@ mod hover_invalidation_tests {
         let root_id = doc.root_node().id;
         let style = |value: &str| Attribute {
             name: qual_name!("style"),
-            value: value.to_string(),
+            value: value.into(),
         };
 
         let mut mutator = doc.mutate();
@@ -4600,7 +4276,7 @@ mod hover_invalidation_tests {
         let root_id = doc.root_node().id;
         let attr = |name: QualName, value: &str| Attribute {
             name,
-            value: value.to_string(),
+            value: value.into(),
         };
 
         let mut mutator = doc.mutate();
@@ -4670,7 +4346,7 @@ mod hover_invalidation_tests {
         let root_id = doc.root_node().id;
         let attr = |name: QualName, value: &str| Attribute {
             name,
-            value: value.to_string(),
+            value: value.into(),
         };
 
         let mut mutator = doc.mutate();
@@ -4751,7 +4427,7 @@ mod hover_invalidation_tests {
         let root_id = doc.root_node().id;
         let style = |value: &str| Attribute {
             name: qual_name!("style"),
-            value: value.to_string(),
+            value: value.into(),
         };
 
         let mut mutator = doc.mutate();
@@ -4808,7 +4484,7 @@ mod hover_invalidation_tests {
         let root_id = doc.root_node().id;
         let style = |value: &str| Attribute {
             name: qual_name!("style"),
-            value: value.to_string(),
+            value: value.into(),
         };
 
         let mut mutator = doc.mutate();
@@ -5489,14 +5165,14 @@ mod lazy_loading_tests {
             qual_name!("html"),
             vec![Attribute {
                 name: qual_name!("style"),
-                value: String::from("display: block"),
+                value: "display: block".into(),
             }],
         );
         let body = doc.mutate().create_element(
             qual_name!("body"),
             vec![Attribute {
                 name: qual_name!("style"),
-                value: format!("display: block; {body_style}"),
+                value: format!("display: block; {body_style}").into(),
             }],
         );
         if !text.is_empty() {
@@ -5572,7 +5248,7 @@ mod lazy_loading_tests {
                     qual_name!("div"),
                     vec![Attribute {
                         name: qual_name!("style"),
-                        value: String::from("font-family: Icons"),
+                        value: "font-family: Icons".into(),
                     }],
                 );
                 doc.mutate().append_children(body, &[icon]);
@@ -5656,7 +5332,7 @@ mod lazy_loading_tests {
                     qual_name!("div"),
                     vec![Attribute {
                         name: qual_name!("class"),
-                        value: String::from("icon"),
+                        value: "icon".into(),
                     }],
                 );
                 doc.mutate().append_children(body, &[icon]);
@@ -5679,7 +5355,7 @@ mod lazy_loading_tests {
                     qual_name!("div"),
                     vec![Attribute {
                         name: qual_name!("style"),
-                        value: String::from("display: none; font-family: HiddenFace"),
+                        value: "display: none; font-family: HiddenFace".into(),
                     }],
                 );
                 let text = doc.mutate().create_text_node("hidden text");
@@ -5706,7 +5382,7 @@ mod lazy_loading_tests {
                     qual_name!("input"),
                     vec![Attribute {
                         name: qual_name!("value"),
-                        value: String::from("hello"),
+                        value: "hello".into(),
                     }],
                 );
                 doc.mutate().append_children(body, &[input]);
@@ -5721,17 +5397,17 @@ mod lazy_loading_tests {
         let mut attributes = vec![
             Attribute {
                 name: qual_name!("id"),
-                value: id.to_string(),
+                value: id.into(),
             },
             Attribute {
                 name: qual_name!("src"),
-                value: src.to_string(),
+                value: src.into(),
             },
         ];
         if lazy {
             attributes.push(Attribute {
                 name: qual_name!("loading"),
-                value: String::from("lazy"),
+                value: "lazy".into(),
             });
         }
         attributes
@@ -5740,7 +5416,7 @@ mod lazy_loading_tests {
     fn spacer(height: &str) -> Attribute {
         Attribute {
             name: qual_name!("style"),
-            value: format!("display: block; height: {height}"),
+            value: format!("display: block; height: {height}").into(),
         }
     }
 
@@ -5813,14 +5489,14 @@ mod lazy_loading_tests {
             qual_name!("html"),
             vec![Attribute {
                 name: qual_name!("style"),
-                value: String::from("display: block"),
+                value: "display: block".into(),
             }],
         );
         let body = doc.mutate().create_element(
             qual_name!("body"),
             vec![Attribute {
                 name: qual_name!("style"),
-                value: String::from("display: block; margin: 0"),
+                value: "display: block; margin: 0".into(),
             }],
         );
         let far = doc

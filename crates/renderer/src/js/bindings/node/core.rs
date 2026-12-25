@@ -1445,10 +1445,10 @@ impl JsNode {
                             _ => None,
                         })
                         .unwrap_or_default();
-                    let mut joined = DomString::from(previous_content.clone());
+                    let mut joined = previous_content.clone();
                     // https://dom.spec.whatwg.org/#dom-node-normalize
                     let length = u32::try_from(joined.units().len()).unwrap_or(u32::MAX);
-                    joined.push_str(&content);
+                    joined.push_dom(&content);
                     let target = NodeId {
                         document,
                         node: previous,
@@ -1482,10 +1482,10 @@ impl JsNode {
                         .document
                         .base
                         .mutate()
-                        .set_node_text(previous, &joined.to_string_lossy());
+                        .set_node_text_dom(previous, joined);
                     parsed.document.record(JournalEntry::CharacterData {
                         target,
-                        old_value: DomString::from(previous_content),
+                        old_value: previous_content,
                     });
                     unlink_journaled(&mut parsed, dying);
                 } else {

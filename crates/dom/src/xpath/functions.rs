@@ -103,10 +103,12 @@ pub(crate) fn node_string_value(base: &BaseDocument, node: &XPathNode) -> String
                 return String::new();
             };
             match &n.data {
-                NodeData::Text(text) => text.content.clone(),
+                NodeData::Text(text) => text.content.as_lossy_str().to_owned(),
                 NodeData::CDataSection { contents }
                 | NodeData::Comment { contents }
-                | NodeData::ProcessingInstruction { contents, .. } => contents.clone(),
+                | NodeData::ProcessingInstruction { contents, .. } => {
+                    contents.as_lossy_str().to_owned()
+                }
                 NodeData::Document(_)
                 | NodeData::Element(_)
                 | NodeData::Fragment { .. }
@@ -134,8 +136,8 @@ fn collect_descendant_text(
             continue;
         };
         match &child.data {
-            NodeData::Text(text) => out.push_str(&text.content),
-            NodeData::CDataSection { contents } => out.push_str(contents),
+            NodeData::Text(text) => out.push_str(text.content.as_lossy_str()),
+            NodeData::CDataSection { contents } => out.push_str(contents.as_lossy_str()),
             NodeData::Element(_) => collect_descendant_text(base, child_id, out),
             _ => {}
         }
@@ -265,7 +267,7 @@ fn collect_elements_by_ids(
     };
     if let NodeData::Element(el) = &node.data
         && let Some(val) = el.attrs.iter().find_map(|a| {
-            (a.name.ns == ns!() && &*a.name.local == "id").then_some(a.value.as_str())
+            (a.name.ns == ns!() && &*a.name.local == "id").then_some(a.value.as_lossy_str())
         })
         && ids.iter().any(|wanted| wanted == val)
         && seen.insert(val.to_owned())
@@ -490,7 +492,7 @@ fn fn_lang(ctx: &EvalContext<'_>, args: &[Expr]) -> Result<XPathValue, XPathErro
             && let Some(lang) = el.attrs.iter().find_map(|a| {
                 ((a.name.ns == ns!(xml) && &*a.name.local == "lang")
                     || (a.name.ns == ns!() && &*a.name.local == "xml:lang"))
-                    .then_some(a.value.as_str())
+                    .then_some(a.value.as_lossy_str())
             })
         {
             let matches = lang.eq_ignore_ascii_case(&target)

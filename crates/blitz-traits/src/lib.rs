@@ -1,8 +1,10 @@
+pub mod dom_string;
 pub mod net;
 pub mod node_id;
 pub mod shell;
 pub mod time;
 
+pub use dom_string::DomString;
 pub use node_id::NodeId;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

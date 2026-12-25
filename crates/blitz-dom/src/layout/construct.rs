@@ -857,7 +857,7 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                 (Some(text_node_id), Some(new_text)) => {
                     let text_data = doc.nodes[text_node_id].text_data_mut().unwrap();
                     if text_data.content != new_text {
-                        text_data.content = new_text;
+                        text_data.content = crate::DomString::from(new_text);
                         doc.nodes[node_id].insert_damage(ALL_DAMAGE);
                     }
                 }

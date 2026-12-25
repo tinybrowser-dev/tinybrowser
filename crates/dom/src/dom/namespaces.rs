@@ -87,7 +87,8 @@ pub fn locate_element_namespace(
             None => attribute.name.prefix.is_none() && attribute.name.local.as_str() == "xmlns",
         };
         if declaration {
-            return (!attribute.value.is_empty()).then(|| attribute.value.clone());
+            return (!attribute.value.is_empty())
+                .then(|| attribute.value.as_lossy_str().to_owned());
         }
     }
     parent_element_of(doc, id).and_then(|parent| locate_namespace(doc, parent, prefix))
