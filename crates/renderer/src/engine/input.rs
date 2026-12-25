@@ -1,3 +1,4 @@
+use kurbo::{Affine, Point};
 use std::time::{Duration, Instant};
 
 use crate::dom::tree::NodeId;
@@ -51,24 +52,19 @@ struct Position {
 
 #[derive(Clone, Copy)]
 struct FrameBox {
-    origin: [f64; 2],
-    scale: f64,
+    to_parent: Affine,
     size: [f64; 2],
 }
 
 impl FrameBox {
     fn to_local(self, point: [f64; 2]) -> [f64; 2] {
-        [
-            (point[0] - self.origin[0]) / self.scale,
-            (point[1] - self.origin[1]) / self.scale,
-        ]
+        let local = self.to_parent.inverse() * Point::new(point[0], point[1]);
+        [local.x, local.y]
     }
 
     fn to_parent(self, point: [f64; 2]) -> [f64; 2] {
-        [
-            point[0] * self.scale + self.origin[0],
-            point[1] * self.scale + self.origin[1],
-        ]
+        let parent = self.to_parent * Point::new(point[0], point[1]);
+        [parent.x, parent.y]
     }
 
     fn contains_local(self, point: [f64; 2]) -> bool {
@@ -439,31 +435,19 @@ impl Engine {
         let zoom = f64::from(self.frame_container_zoom(parent, container));
         let world = self.frames.get(&parent)?.world();
         let world = world.borrow();
-        let rects = crate::js::element_client_rects(&world, container);
-        let (left, top, width, height) = crate::js::bounding_rect(&rects)?;
-        let parsed = world.document(container)?;
-        let layout = parsed
-            .document
-            .base
-            .get_node(container.node)?
-            .final_layout();
-        let transform = if layout.size.width > 0.0 {
-            width / f64::from(layout.size.width)
-        } else {
-            1.0
-        };
-        let inset_left = f64::from(layout.border.left + layout.padding.left);
-        let inset_top = f64::from(layout.border.top + layout.padding.top);
-        let inset_width = inset_left + f64::from(layout.border.right + layout.padding.right);
-        let inset_height = inset_top + f64::from(layout.border.bottom + layout.padding.bottom);
-        let scale = transform * zoom;
-        Some(FrameBox {
-            origin: [left + inset_left * transform, top + inset_top * transform],
-            scale,
-            size: [
-                (width - inset_width * transform).max(0.0) / scale,
-                (height - inset_height * transform).max(0.0) / scale,
-            ],
+        let (matrix, layout) = crate::js::with_boxes(&world, container, |base| {
+            let layout = *base.get_node(container.node)?.final_layout();
+            Some((base.node_client_matrix(container.node)?, layout))
+        })
+        .flatten()?;
+        let left = f64::from(layout.border.left + layout.padding.left);
+        let top = f64::from(layout.border.top + layout.padding.top);
+        let width = f64::from(layout.content_box_width());
+        let height = f64::from(layout.content_box_height());
+        let to_parent = matrix * Affine::translate((left, top)) * Affine::scale(zoom);
+        to_parent.inverse().is_finite().then_some(FrameBox {
+            to_parent,
+            size: [width.max(0.0) / zoom, height.max(0.0) / zoom],
         })
     }
 

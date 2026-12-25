@@ -12,6 +12,7 @@ use crate::dom::tree::NodeId;
 use crate::js::node_wrappers::WrapperSlot;
 use crate::js::world::Handle;
 
+mod boxes;
 pub(super) mod core;
 pub(crate) mod dialog;
 pub(super) mod document;
@@ -37,6 +38,7 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     forms::install(ctx)?;
     media::install(ctx)?;
     super::geometry::install(ctx)?;
+    boxes::install(ctx)?;
     html_elements::install(ctx)?;
     tables::install(ctx)?;
     Ok(())

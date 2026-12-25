@@ -1,3 +1,4 @@
+use blitz_dom::BoxArea;
 use std::time::{Duration, Instant};
 
 use crate::protocol::FrameId;
@@ -112,29 +113,8 @@ impl Engine {
         let parent_doc = self.frames.get(&parent_id)?;
         let parent_world = parent_doc.world();
         let parent_world = parent_world.borrow();
-        let rects = crate::js::element_client_rects(&parent_world, container);
-        let (b_left, b_top, b_width, b_height) = crate::js::bounding_rect(&rects)?;
-        let (inset_left, inset_top, inset_right, inset_bottom) = parent_world
-            .document(container)
-            .and_then(|parsed| {
-                let layout = parsed
-                    .document
-                    .base
-                    .get_node(container.node)?
-                    .final_layout();
-                Some((
-                    f64::from(layout.border.left + layout.padding.left),
-                    f64::from(layout.border.top + layout.padding.top),
-                    f64::from(layout.border.right + layout.padding.right),
-                    f64::from(layout.border.bottom + layout.padding.bottom),
-                ))
-            })
-            .unwrap_or((0.0, 0.0, 0.0, 0.0));
-        let c_left = b_left + inset_left;
-        let c_top = b_top + inset_top;
-        let c_right = (b_left + b_width - inset_right).max(c_left);
-        let c_bottom = (b_top + b_height - inset_bottom).max(c_top);
-        Some([c_left, c_top, c_right, c_bottom])
+        let quads = crate::js::element_client_quads(&parent_world, container, BoxArea::Content);
+        crate::js::quads_bounds(&quads)
     }
 
     fn intersect_in_child(outer: [f64; 4], child: [f64; 4]) -> Option<[f64; 4]> {
