@@ -662,6 +662,38 @@ fn find(addr: &str, id: &str, selector: &str) -> String {
         .to_owned()
 }
 
+// https://w3c.github.io/webdriver/#element-send-keys
+#[test]
+fn send_keys_types_at_the_selection_a_page_left_in_an_unfocused_editing_host() {
+    let page = spawn_page("<!doctype html><div id=host contenteditable>abcd</div>");
+    let page_port = page.address().port();
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    navigate(&addr, &id, &format!("http://127.0.0.1:{page_port}/"));
+    let execute = |script: &str| {
+        request(
+            &addr,
+            "POST",
+            &format!("/session/{id}/execute/sync"),
+            Some(&json!({"script": script, "args": []}).to_string()),
+        )["value"]
+            .clone()
+    };
+    execute("getSelection().collapse(document.getElementById('host').firstChild, 2)");
+    let host = find(&addr, &id, "#host");
+    let sent = request(
+        &addr,
+        "POST",
+        &format!("/session/{id}/element/{host}/value"),
+        Some(r#"{"text":"XY"}"#),
+    );
+    assert_eq!(sent["value"], Value::Null);
+    assert_eq!(
+        execute("return document.getElementById('host').textContent"),
+        json!("abXYcd")
+    );
+}
+
 #[test]
 fn element_roundtrip() {
     let page = spawn_page("<!doctype html><button id=b>B</button><input id=i>");

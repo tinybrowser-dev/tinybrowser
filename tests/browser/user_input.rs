@@ -1310,3 +1310,33 @@ fn a_script_click_leaves_the_focus_where_it_is() {
         assert_eq!(page.evaluate("document.activeElement.id"), json!(focused));
     }
 }
+
+// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+#[test]
+fn a_display_contents_element_takes_focus_and_one_under_display_none_does_not() {
+    let mut page = Page::open(
+        "tinybrowser-contents-focus",
+        b"<!doctype html><div id=shown tabindex=0 style='display: contents'>shown</div>\
+          <div style='display: none'><div id=hidden tabindex=0 style='display: contents'></div></div>",
+    );
+    assert_eq!(
+        page.evaluate("shown.focus(); hidden.focus(); document.activeElement.id"),
+        json!("shown")
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#dom-window-focus
+#[test]
+fn focusing_the_window_of_a_removed_frame_leaves_focus_where_it_is() {
+    let mut page = Page::open(
+        "tinybrowser-removed-frame-focus",
+        b"<!doctype html><input id=field>",
+    );
+    assert_eq!(
+        page.evaluate(
+            "field.focus(); const frame = document.body.appendChild(document.createElement('iframe'));\
+             const removed = frame.contentWindow; frame.remove(); removed.focus(); document.activeElement.id"
+        ),
+        json!("field")
+    );
+}
