@@ -374,6 +374,11 @@ struct Placement {
     line: Option<(BlitzId, usize)>,
 }
 
+pub(crate) fn containing_root(base: &BaseDocument, node: BlitzId) -> Option<BlitzId> {
+    let parent = base.get_node(node)?.layout_parent.get()?;
+    Some(base.get_node(parent)?.inline_root_ancestor()?.id)
+}
+
 struct Scope<'a> {
     base: &'a BaseDocument,
     document: u32,
@@ -410,11 +415,6 @@ impl<'a> Scope<'a> {
         Some(range.start..range.end)
     }
 
-    fn containing_root(&self, node: BlitzId) -> Option<BlitzId> {
-        let parent = self.node(node)?.layout_parent.get()?;
-        Some(self.node(parent)?.inline_root_ancestor()?.id)
-    }
-
     fn leaf(&self, id: BlitzId) -> Option<Leaf> {
         let node = self.node(id)?;
         match &node.data {
@@ -422,7 +422,7 @@ impl<'a> Scope<'a> {
                 if root_of(self.base, id) != self.tree_root {
                     return None;
                 }
-                let root = self.containing_root(id)?;
+                let root = containing_root(self.base, id)?;
                 let range = self.layout_range(root, id)?;
                 (!range.is_empty()).then_some(Leaf {
                     node: id,
@@ -439,7 +439,7 @@ impl<'a> Scope<'a> {
                 if root_of(self.base, id) != self.tree_root {
                     return None;
                 }
-                let root = self.containing_root(id);
+                let root = containing_root(self.base, id);
                 let range = root.and_then(|root| self.object_range(root, id));
                 if is_break {
                     return Some(Leaf {
@@ -1523,7 +1523,7 @@ fn is_hidden(layout: &TextLayout, index: usize) -> bool {
         && visible_line(layout, line).is_some_and(|visible| index >= visible.end)
 }
 
-fn character_data(node: &Node) -> Option<&str> {
+pub(crate) fn character_data(node: &Node) -> Option<&str> {
     match &node.data {
         NodeData::Text(text) => Some(&text.content),
         NodeData::CDataSection { contents }
@@ -1533,7 +1533,7 @@ fn character_data(node: &Node) -> Option<&str> {
     }
 }
 
-fn byte_offset(text: &str, utf16_offset: u32) -> usize {
+pub(crate) fn byte_offset(text: &str, utf16_offset: u32) -> usize {
     let mut remaining = utf16_offset as usize;
     for (index, character) in text.char_indices() {
         if remaining < character.len_utf16() {
