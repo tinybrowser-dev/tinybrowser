@@ -13,7 +13,6 @@ export interface SceneScreen {
 export interface Scene {
   screens: ReadonlyArray<SceneScreen>
   loops: boolean
-  browser: "shared" | "own"
   run: (stage: Stage) => Promise<void>
 }
 
@@ -143,7 +142,6 @@ export const SCENES: Readonly<Record<SceneId, Scene>> = {
       { name: "en.wikipedia.org", label: "Wikipedia, rendered by tinybrowser.wasm", ...LARGE },
     ],
     loops: false,
-    browser: "shared",
     run: runWasm,
   },
   snapshots: {
@@ -154,7 +152,6 @@ export const SCENES: Readonly<Record<SceneId, Scene>> = {
       { name: "fork 3", label: "The third fork of the game", ...SMALL },
     ],
     loops: true,
-    browser: "shared",
     run: runSnapshots,
   },
   automation: {
@@ -166,7 +163,6 @@ export const SCENES: Readonly<Record<SceneId, Scene>> = {
       },
     ],
     loops: true,
-    browser: "shared",
     run: runAutomation,
   },
   extensions: {
@@ -180,7 +176,6 @@ export const SCENES: Readonly<Record<SceneId, Scene>> = {
       },
     ],
     loops: false,
-    browser: "own",
     run: runExtensions,
   },
 }

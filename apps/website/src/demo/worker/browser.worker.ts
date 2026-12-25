@@ -231,13 +231,7 @@ function loadUbolFiles(): Promise<Record<string, Uint8Array>> {
   return ubolPromise
 }
 
-async function loadFont(url: string): Promise<Uint8Array> {
-  const response = await fetch(url)
-  if (!response.ok) throw new Error(`font fetch failed: ${response.status}`)
-  return new Uint8Array(await response.arrayBuffer())
-}
-
-async function ensureBrowser(fontUrls: ReadonlyArray<string> = []): Promise<TinyBrowserInstance> {
+async function ensureBrowser(fonts: ReadonlyArray<Uint8Array> = []): Promise<TinyBrowserInstance> {
   if (browser !== undefined) return browser
   const instance = await initialRuntime.runPromise(
     Effect.gen(function* () {
@@ -245,7 +239,7 @@ async function ensureBrowser(fontUrls: ReadonlyArray<string> = []): Promise<Tiny
     }),
   )
   browser = instance
-  for (const font of await Promise.all(fontUrls.map(loadFont))) instance.registerFont(font)
+  for (const font of fonts) instance.registerFont(font)
   return instance
 }
 
@@ -367,7 +361,7 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
     switch (request.method) {
       case "init": {
         engineModules.resolve(request.modules)
-        await ensureBrowser(request.fontUrls)
+        await ensureBrowser(request.fonts)
         respond(request, undefined)
         return
       }
@@ -916,7 +910,6 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         automation = null
         fork.markMain()
         await oldRuntime.dispose()
-        post({ kind: "browser-replaced" })
         respond(request, {
           contextId: newContextId,
           tabId: fork.tabId,

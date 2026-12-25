@@ -113,7 +113,6 @@ export class WorkerBrowser {
 
   private readonly worker: Worker
   private readonly pending = new Map<number, PendingRequest>()
-  private readonly replacedListeners = new Set<() => void>()
   private readonly tabListeners = new Map<number, Set<TabEventListener>>()
   private nextRequestId = 1
   private extension: WorkerExtension | null = null
@@ -181,10 +180,6 @@ export class WorkerBrowser {
         this.handlers.onTabEvent?.(message.tabId, message.entry)
         return
       }
-      case "browser-replaced": {
-        for (const listener of Array.from(this.replacedListeners)) listener()
-        return
-      }
       default: {
         const _exhaustive: never = message
         throw new Error(`unhandled worker message: ${String(_exhaustive)}`)
@@ -232,17 +227,12 @@ export class WorkerBrowser {
     this.tabListeners.set(tabId, listeners)
   }
 
-  onReplaced(listener: () => void): () => void {
-    this.replacedListeners.add(listener)
-    return () => this.replacedListeners.delete(listener)
-  }
-
   async automate(step: AutomationStep): Promise<Uint8Array> {
     return this.request("automate", { step })
   }
 
-  async init(modules: EngineModules, fontUrls: ReadonlyArray<string>): Promise<void> {
-    await this.request("init", { modules, fontUrls })
+  async init(modules: EngineModules, fonts: ReadonlyArray<Uint8Array>): Promise<void> {
+    await this.request("init", { modules, fonts })
   }
 
   async setUbolEnabled(enabled: boolean): Promise<WorkerExtension | null> {

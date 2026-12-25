@@ -1,7 +1,4 @@
-import { For, Show, createSignal, onSettled, untrack, useContext } from "solid-js"
-import { RegistryContext } from "@effect/atom-solid"
-import * as Effect from "effect/Effect"
-import * as AtomRegistry from "effect/reactivity/AtomRegistry"
+import { For, Show, createSignal, onSettled, untrack } from "solid-js"
 
 import { formatError } from "../engine"
 import type { WorkerBrowser } from "../worker/client"
@@ -11,7 +8,6 @@ import { Stage, type Screen } from "./stage"
 export function LiveScene(props: { scene: SceneId }) {
   const id = untrack(() => props.scene)
   const scene = SCENES[id]
-  const registry = useContext(RegistryContext)
 
   const [status, setStatus] = createSignal<"loading" | "running" | "done" | "failed">("loading")
   const [error, setError] = createSignal("")
@@ -48,23 +44,11 @@ export function LiveScene(props: { scene: SceneId }) {
   }
 
   async function openBrowser(signal: AbortSignal): Promise<WorkerBrowser> {
-    const { browserAtom, startBrowser } = await import("../browser-runtime")
-    if (scene.browser === "own") {
-      const browser = await startBrowser()
-      if (signal.aborted) browser.terminate()
-      signal.throwIfAborted()
-      signal.addEventListener("abort", () => browser.terminate(), { once: true })
-      return browser
-    }
-    const browser = await Effect.runPromise(
-      AtomRegistry.getResult(registry, browserAtom, { suspendOnWaiting: true }),
-    )
+    const { startBrowser } = await import("../browser-runtime")
+    const browser = await startBrowser()
+    if (signal.aborted) browser.terminate()
     signal.throwIfAborted()
-    signal.addEventListener(
-      "abort",
-      browser.onReplaced(() => void run()),
-      { once: true },
-    )
+    signal.addEventListener("abort", () => browser.terminate(), { once: true })
     return browser
   }
 
@@ -93,7 +77,7 @@ export function LiveScene(props: { scene: SceneId }) {
       await scene.run(stage)
       if (controller.signal.aborted) return
       setStatus("done")
-      if (scene.browser === "own") controller.abort()
+      if (!scene.loops) controller.abort()
     } catch (cause: unknown) {
       if (controller.signal.aborted) return
       controller.abort()

@@ -14,10 +14,29 @@ import {
   type WorkerPushHandlers,
 } from "./worker/client"
 
+const FONT_URLS: ReadonlyArray<string> = [sans, symbols]
+
+let engineFonts: Promise<ReadonlyArray<Uint8Array>> | undefined
+
+async function fetchFont(url: string): Promise<Uint8Array> {
+  const response = await fetch(url)
+  if (!response.ok) throw new Error(`font fetch failed: ${response.status}`)
+  return new Uint8Array(await response.arrayBuffer())
+}
+
+function loadEngineFonts(): Promise<ReadonlyArray<Uint8Array>> {
+  engineFonts ??= Promise.all(FONT_URLS.map(fetchFont)).catch((cause: unknown) => {
+    engineFonts = undefined
+    throw cause
+  })
+  return engineFonts
+}
+
 export async function startBrowser(handlers: WorkerPushHandlers = {}): Promise<WorkerBrowser> {
   const browser = createWorkerBrowser(handlers)
   try {
-    await browser.init(await loadEngineModules(), [sans, symbols])
+    const [modules, fonts] = await Promise.all([loadEngineModules(), loadEngineFonts()])
+    await browser.init(modules, fonts)
   } catch (cause: unknown) {
     browser.terminate()
     throw cause

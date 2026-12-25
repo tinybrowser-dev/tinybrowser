@@ -130,7 +130,7 @@ export type WorkerRequest =
       requestId: number
       method: "init"
       modules: EngineModules
-      fontUrls: ReadonlyArray<string>
+      fonts: ReadonlyArray<Uint8Array>
     }
   | { kind: "request"; requestId: number; method: "setUbolEnabled"; enabled: boolean }
   | { kind: "request"; requestId: number; method: "createUserContext" }
@@ -447,6 +447,5 @@ export type WorkerPushEvent =
   | { kind: "hop-start"; info: HopStartInfo }
   | { kind: "hop-settled"; record: WireHopRecord }
   | { kind: "tab-event"; tabId: number; entry: FrameEvent }
-  | { kind: "browser-replaced" }
 
 export type WorkerOutboundMessage = WorkerResponseMessage | WorkerPushEvent
