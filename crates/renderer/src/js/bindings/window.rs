@@ -92,9 +92,7 @@ impl Component {
                     return Err(());
                 };
                 let _ = url.set_scheme(&scheme);
-                if !matches!(url.scheme(), "http" | "https") {
-                    return Ok(false);
-                }
+                return Ok(matches!(url.scheme(), "http" | "https"));
             }
             Self::Host => {
                 let _ = url::quirks::set_host(url, value);

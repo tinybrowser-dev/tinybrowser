@@ -3578,17 +3578,28 @@ impl Tab {
         self.traversal = None;
     }
 
-    async fn commit_navigation(
-        &mut self,
-        mut outcome: NavOutcome,
-        replaces: bool,
-    ) -> Option<Vec<u8>> {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
+    fn prepare_navigation_commit(&self, outcome: &mut NavOutcome) -> Option<(Url, NavigableUrl)> {
         // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
         if self.emulation().bypass_csp {
             outcome.head.bypass_csp();
         }
         let final_url = outcome.head.url.clone();
-        let Some(navigable) = NavigableUrl::from_url(final_url.clone()).ok() else {
+        let navigable = NavigableUrl::from_url(final_url.clone()).ok()?;
+        let policy = outcome.head.source.policy();
+        let blocked_coop = (!self.popup_sandbox.is_empty() || !policy.sandbox.is_empty())
+            && policy.cross_origin_opener_policy
+                != renderer::protocol::CrossOriginOpenerPolicy::UnsafeNone
+            && secure_context::is_potentially_trustworthy(&final_url);
+        (!blocked_coop).then_some((final_url, navigable))
+    }
+
+    async fn commit_navigation(
+        &mut self,
+        mut outcome: NavOutcome,
+        replaces: bool,
+    ) -> Option<Vec<u8>> {
+        let Some((final_url, navigable)) = self.prepare_navigation_commit(&mut outcome) else {
             self.navigation = Navigation::Failed;
             return None;
         };
