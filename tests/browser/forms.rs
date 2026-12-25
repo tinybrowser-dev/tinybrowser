@@ -692,6 +692,33 @@ fn a_range_control_paints_a_track_and_a_thumb_at_its_value() {
     assert_eq!(shot.pixel(54, 4), white, "and leaves its old place");
 }
 
+const SELECT_ARROW: &[u8] =
+    b"<!doctype html><style>body { margin: 0; font: 16px/20px sans-serif } div { height: 40px }\
+    select { width: 100px; height: 30px; color: rgb(255, 0, 0); margin: 0 }</style>\
+    <div><select id=plain><option></select></div>\
+    <div><select id=rtl dir=rtl><option></select></div>\
+    <div><select id=none style='appearance: none'><option></select></div>\
+    <div><select id=list size=2><option></select></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+#[test]
+fn a_drop_down_box_paints_an_arrow_at_its_inline_end() {
+    let mut page = Page::open("tinybrowser-select-arrow", SELECT_ARROW);
+    let shot = page.screenshot();
+    let inked = |x: u32, y: u32| {
+        shot.region(x, y, 14, 20)
+            .iter()
+            .filter(|pixel| pixel[0] > 200 && pixel[1] < 128)
+            .count()
+    };
+    assert!(inked(84, 5) > 8, "an arrow at the right");
+    assert_eq!(inked(2, 5), 0, "nothing at the left");
+    assert!(inked(2, 45) > 8, "an arrow at the left when right-to-left");
+    assert_eq!(inked(84, 45), 0, "nothing at the right when right-to-left");
+    assert_eq!(inked(84, 85), 0, "no arrow without an appearance");
+    assert_eq!(inked(84, 125), 0, "no arrow on a list box");
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 #[test]
 fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
