@@ -35,7 +35,8 @@ pub(crate) use bindings::ResourceTiming;
 pub(crate) use bindings::selector_matching_elements;
 pub(crate) use bindings::{HandlerUpdate, install_parsed_handlers};
 pub(crate) use bindings::{
-    bounding_rect, element_at_point, element_client_quads, element_client_rects, with_boxes,
+    bounding_rect, element_at_point, element_client_quads, element_client_rects, quads_bounds,
+    with_boxes,
 };
 pub(crate) use bindings::{custom_elements, host};
 

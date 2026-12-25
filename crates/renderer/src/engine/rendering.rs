@@ -114,18 +114,7 @@ impl Engine {
         let parent_world = parent_doc.world();
         let parent_world = parent_world.borrow();
         let quads = crate::js::element_client_quads(&parent_world, container, BoxArea::Content);
-        let xs = quads
-            .iter()
-            .flat_map(|quad| quad.iter().step_by(2).copied());
-        let ys = quads
-            .iter()
-            .flat_map(|quad| quad.iter().skip(1).step_by(2).copied());
-        Some([
-            xs.clone().reduce(f64::min)?,
-            ys.clone().reduce(f64::min)?,
-            xs.reduce(f64::max)?,
-            ys.reduce(f64::max)?,
-        ])
+        crate::js::quads_bounds(&quads)
     }
 
     fn intersect_in_child(outer: [f64; 4], child: [f64; 4]) -> Option<[f64; 4]> {

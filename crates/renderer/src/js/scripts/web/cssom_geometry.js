@@ -244,15 +244,10 @@ import { Number, Object, String, Symbol, TypeError } from '../primordials.js';
   const __tbMatrixOf = node => {
     const offset = __tbViewportOffset(__tbDocumentOf(node));
     if (node.nodeType === 9) return [1, 0, 0, 1, offset.x, offset.y];
-    if (node.nodeType === 1) {
-      const matrix = __tbDisplayed(node) ? host.__tbClientMatrix(node) : null;
-      if (matrix === null) return null;
-      const [a, b, c, d, e, f] = matrix;
-      return [a, b, c, d, e + offset.x, f + offset.y];
-    }
-    const rects = __tbRectsFor(node);
-    if (rects.length === 0) return null;
-    return [1, 0, 0, 1, offset.x + rects[0].left, offset.y + rects[0].top];
+    const matrix = __tbDisplayed(node) ? host.__tbClientMatrix(node) : null;
+    if (matrix === null) return null;
+    const [a, b, c, d, e, f] = matrix;
+    return [a, b, c, d, e + offset.x, f + offset.y];
   };
   const __tbMap = ([a, b, c, d, e, f], x, y) => ({ x: a * x + c * y + e, y: b * x + d * y + f });
   const __tbInvert = ([a, b, c, d, e, f]) => {
@@ -310,11 +305,11 @@ import { Number, Object, String, Symbol, TypeError } from '../primordials.js';
     const relativeTo = dictionary.relativeTo === undefined ? document : dictionary.relativeTo;
     const box = __tbBoxType(dictionary.box, 'box');
     const offset = __tbViewportOffset(document);
-    const corners = node.nodeType === 1
-      ? host.__tbBoxQuads(node, box)
-      : __tbRectsFor(node).map(rect => [
+    const corners = node.nodeType === 9
+      ? __tbRectsFor(node).map(rect => [
         rect.left, rect.top, rect.right, rect.top, rect.right, rect.bottom, rect.left, rect.bottom,
-      ]);
+      ])
+      : host.__tbBoxQuads(node, box);
     if (corners.length === 0 || !__tbDisplayed(node)) return [];
     const { toThis } = __tbMatrices(relativeTo, node);
     return corners.map(quad => new DOMQuad(...[0, 2, 4, 6].map(

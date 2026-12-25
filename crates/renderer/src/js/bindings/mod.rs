@@ -1475,7 +1475,7 @@ pub(super) fn webdriver_node(ctx: Ctx<'_>, remote_id: f64) -> Result<Value<'_>> 
 }
 
 pub(crate) use node::element::{
-    bounding_rect, element_client_quads, element_client_rects, with_boxes,
+    bounding_rect, element_client_quads, element_client_rects, quads_bounds, with_boxes,
 };
 
 // https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint

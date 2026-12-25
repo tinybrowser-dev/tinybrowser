@@ -128,6 +128,65 @@ fn geometry_utils_convert_through_transforms() {
 }
 
 #[test]
+fn text_and_inline_quads_follow_transforms() {
+    let mut page = Page::open(
+        "tinybrowser-transform-text",
+        br#"<!doctype html>
+<div id="turned" style="position: absolute; left: 100px; top: 100px; width: 80px; font: 16px/20px monospace; rotate: 180deg">
+<span id="words" style="border: 2px solid">alpha bravo charlie delta</span></div>
+<div id="plain" style="position: absolute; left: 300px; top: 100px; font: 16px/20px monospace">echo</div>"#,
+    );
+    let measure = "const text = byId('plain').firstChild; \
+         const range = document.createRange(); range.selectNodeContents(text); \
+         const q = text.getBoxQuads()[0].getBounds(); \
+         return [list(range.getBoundingClientRect()), list(q)]";
+    let flat: [[f64; 4]; 2] = serde_json::from_value(run(&mut page, measure)).expect("flat");
+    run(
+        &mut page,
+        "byId('plain').style.transformOrigin = '0 0'; \
+         byId('plain').style.transform = 'scale(2)'; return 0",
+    );
+    let [x, y, width, height] = flat[0];
+    let scaled = [
+        300.0 + 2.0 * (x - 300.0),
+        100.0 + 2.0 * (y - 100.0),
+        2.0 * width,
+        2.0 * height,
+    ];
+    let moved: [[f64; 4]; 2] = serde_json::from_value(run(&mut page, measure)).expect("scaled");
+    for rect in moved {
+        assert!(
+            rect.iter().zip(scaled).all(|(a, b)| (a - b).abs() < 0.05),
+            "{rect:?} {scaled:?}"
+        );
+    }
+    assert_eq!(
+        run(
+            &mut page,
+            "const text = byId('plain').firstChild; \
+             const p = document.body.convertPointFromNode({x: 1, y: 1}, text); \
+             const q = text.getBoxQuads()[0]; \
+             return [p.x + 8 - q.p1.x, p.y + 8 - q.p1.y].map(Math.round)"
+        ),
+        json!([2, 2])
+    );
+
+    let document = page.call("DOM.getDocument", &json!({}));
+    let words = page.call(
+        "DOM.querySelector",
+        &json!({"nodeId": document["root"]["nodeId"], "selector": "#words"}),
+    );
+    let model = page.call("DOM.getBoxModel", &json!({"nodeId": words["nodeId"]}));
+    let [left, top, width, height]: [f64; 4] =
+        serde_json::from_value(run(&mut page, "return rect('words')")).expect("union");
+    let (right, bottom) = (left + width, top + height);
+    assert_eq!(
+        rounded(&model["model"]["border"]),
+        [left, top, right, top, right, bottom, left, bottom].map(f64::round)
+    );
+}
+
+#[test]
 fn inline_fragments_apply_the_transforms_of_their_ancestors() {
     let mut page = Page::open(
         "tinybrowser-transform-inline",

@@ -3579,6 +3579,22 @@ pub(crate) fn element_client_quads(
     .unwrap_or_default()
 }
 
+// https://drafts.fxtf.org/geometry/#dom-domquad-getbounds — as `[left, top, right, bottom]` over all the quads
+pub(crate) fn quads_bounds(quads: &[[f64; 8]]) -> Option<[f64; 4]> {
+    let rects: Vec<_> = quads
+        .iter()
+        .map(|&[ax, ay, bx, by, cx, cy, dx, dy]| {
+            let left = ax.min(bx).min(cx).min(dx);
+            let top = ay.min(by).min(cy).min(dy);
+            let right = ax.max(bx).max(cx).max(dx);
+            let bottom = ay.max(by).max(cy).max(dy);
+            (left, top, right - left, bottom - top)
+        })
+        .collect();
+    let (left, top, width, height) = bounding_rect(&rects)?;
+    Some([left, top, left + width, top + height])
+}
+
 pub(crate) fn with_boxes<T>(
     world: &World,
     id: NodeId,

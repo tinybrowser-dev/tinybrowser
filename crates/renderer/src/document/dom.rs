@@ -1182,11 +1182,6 @@ fn enclosing_quad(quads: &[[f64; 8]]) -> Option<[f64; 8]> {
     if let [quad] = quads {
         return Some(*quad);
     }
-    let rects: Vec<_> = quads
-        .iter()
-        .map(|quad| (quad[0], quad[1], quad[4] - quad[0], quad[5] - quad[1]))
-        .collect();
-    let (left, top, width, height) = crate::js::bounding_rect(&rects)?;
-    let (right, bottom) = (left + width, top + height);
+    let [left, top, right, bottom] = crate::js::quads_bounds(quads)?;
     Some([left, top, right, top, right, bottom, left, bottom])
 }
