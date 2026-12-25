@@ -956,7 +956,7 @@ fn number_and_range_inputs_step_by_keyboard_and_drag() {
         assert_eq!(page.press(id, key), expected, "{key} on #{id}");
     }
 
-    for (id, start, end) in [("range", "25", "75"), ("rtl", "75", "25")] {
+    for (id, start, end) in [("range", "23", "77"), ("rtl", "77", "23")] {
         page.evaluate("log = []; 0");
         let element = format!("document.getElementById('{id}')");
         let center = page.center(&element);

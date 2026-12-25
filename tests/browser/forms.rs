@@ -653,6 +653,45 @@ fn checkboxes_and_radio_buttons_are_thirteen_pixel_widgets() {
     assert_eq!(page.evaluate(checked), json!([true, true]), "on the widget");
 }
 
+const RANGE_PAINT: &[u8] = b"<!doctype html><style>body { margin: 0 } div { height: 30px }\
+    input { width: 200px; height: 20px; margin: 0; color: rgb(255, 0, 0) }</style>\
+    <div><input type=range id=low value=25></div>\
+    <div><input type=range id=rtl value=25 dir=rtl></div>\
+    <div><input type=range id=scaled min=-10 max=10 value=10></div>\
+    <div><input type=range id=bare style='appearance: none'></div>\
+    <div style='height: 210px'><input type=range id=vertical value=25 style='writing-mode: vertical-lr; width: 20px; height: 200px'></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-range-control
+#[test]
+fn a_range_control_paints_a_track_and_a_thumb_at_its_value() {
+    let mut page = Page::open("tinybrowser-range-paint", RANGE_PAINT);
+    let red = [255, 0, 0, 255];
+    let white = [255, 255, 255, 255];
+    let track = [209, 209, 209, 255];
+    let shot = page.screenshot();
+    assert_eq!(shot.pixel(54, 4), red, "the thumb, a quarter of the way");
+    assert_eq!(shot.pixel(150, 4), white, "beside the thumb");
+    assert_eq!(shot.pixel(20, 10), red, "the track up to the value");
+    assert_eq!(shot.pixel(150, 10), track, "the track past the value");
+    assert_eq!(shot.pixel(146, 34), red, "the thumb, from the right");
+    assert_eq!(shot.pixel(180, 40), red, "the filled track, from the right");
+    assert_eq!(shot.pixel(50, 40), track, "the track past the value");
+    assert_eq!(shot.pixel(192, 64), red, "the thumb at the maximum");
+    assert!(
+        shot.region(0, 90, 200, 20)
+            .iter()
+            .all(|pixel| *pixel == white),
+        "no widget is painted without an appearance"
+    );
+    assert_eq!(shot.pixel(4, 174), red, "a vertical thumb");
+    assert_eq!(shot.pixel(10, 300), track, "a vertical track");
+
+    page.evaluate("document.getElementById('low').value = 75");
+    let shot = page.screenshot();
+    assert_eq!(shot.pixel(146, 4), red, "the thumb follows the value");
+    assert_eq!(shot.pixel(54, 4), white, "and leaves its old place");
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 #[test]
 fn a_value_set_before_the_first_layout_is_the_text_that_paints() {

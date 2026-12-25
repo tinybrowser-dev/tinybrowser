@@ -267,9 +267,16 @@ import {
     const [startSide, endSide] = vertical ? ['Top', 'Bottom'] : ['Left', 'Right'];
     const inset = side => __tbNumberParseFloat(style['border' + side + 'Width'])
       + __tbNumberParseFloat(style['padding' + side]);
-    const length = (vertical ? rect.height : rect.width) - inset(startSide) - inset(endSide);
-    const offset = (vertical ? y - rect.top : x - rect.left) - inset(startSide);
+    let length = (vertical ? rect.height : rect.width) - inset(startSide) - inset(endSide);
+    let offset = (vertical ? y - rect.top : x - rect.left) - inset(startSide);
     const { min, max } = rangeBounds(element);
+    if (style.appearance !== 'none') {
+      const crossSides = vertical ? ['Left', 'Right'] : ['Top', 'Bottom'];
+      const cross = (vertical ? rect.width : rect.height) - inset(crossSides[0]) - inset(crossSides[1]);
+      const thumb = Math.max(0, Math.min(16 * element.currentCSSZoom, cross, length));
+      length -= thumb;
+      offset -= thumb / 2;
+    }
     if (!(length > 0) || max < min) return;
     const ratio = Math.min(1, Math.max(0, offset / length));
     setValueByUser(element, String(min + (reversed ? 1 - ratio : ratio) * (max - min)));
