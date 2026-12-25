@@ -1421,7 +1421,7 @@ import {
     return doc;
   };
   // https://w3c.github.io/webdriver/#element-send-keys
-  host.__tbWebDriverUpload = function(element, files, append, strict) {
+  const uploadFiles = (element, files, append, strict) => {
     if (!element || element.tagName !== 'INPUT' || element.type !== 'file') return 'stale';
     if (strict) {
       if (typeof element.checkVisibility === 'function' && !element.checkVisibility()) {
@@ -1463,7 +1463,7 @@ import {
     return 'ok';
   };
   // https://w3c.github.io/webdriver/#element-send-keys
-  host.__tbWebDriverSendKeys = function(element, text) {
+  const sendKeys = (element, text) => {
     if (!element || typeof element.focus !== 'function') return 'not_interactable';
     const doc = element.ownerDocument || document;
     const rect = element.getBoundingClientRect();
@@ -1580,11 +1580,17 @@ import {
     const state = pointerStates.get(id);
     return state ? [state.x, state.y] : [0, 0];
   };
-  host.__tbWebDriverDispatchInput = entry => {
+  const dispatchEntry = entry => {
     if (entry.kind === 'clearClickChain') clearClickChain();
     else if (entry.kind === 'releaseAll') releaseAll();
     else if (entry.kind === 'scrollFrom') return scrollFrom(entry.node, entry.deltaX, entry.deltaY);
     else return dispatchAction(entry.source, entry.item);
     return false;
   };
+  // https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-script
+  host.__tbWebDriverUpload = (element, files, append, strict) =>
+    host.__tbRunUserInput(() => uploadFiles(element, files, append, strict));
+  host.__tbWebDriverSendKeys = (element, text) =>
+    host.__tbRunUserInput(() => sendKeys(element, text));
+  host.__tbWebDriverDispatchInput = entry => host.__tbRunUserInput(() => dispatchEntry(entry));
 }

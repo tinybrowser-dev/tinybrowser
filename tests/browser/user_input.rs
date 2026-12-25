@@ -1234,3 +1234,51 @@ fn a_frame_takes_the_selection_and_capture_of_its_own_pointer_input() {
     page.mouse_at("mouseReleased", &json!([20, 300]), 1);
     assert_eq!(page.evaluate("frames[0].log.at(-1)"), json!("p"));
 }
+
+const CHECKPOINTS: &[u8] = b"<!doctype html><button id=button>b</button><button id=other>o</button><script>\
+    globalThis.log = [];\
+    const note = name => { log.push(name); Promise.resolve().then(() => log.push(`${name}:job`)); };\
+    for (const type of ['mousedown', 'focus', 'mouseup'])\
+      button.addEventListener(type, () => note(type));\
+    button.onclick = () => note('click-handler');\
+    button.addEventListener('click', () => {\
+      note('click-listener');\
+      other.click();\
+      button.dispatchEvent(new Event('custom'));\
+      log.push('nested-returned');\
+    });\
+    button.addEventListener('custom', () => note('custom'));\
+    other.addEventListener('click', () => note('other'));\
+    button.addEventListener('keydown', () => note('keydown'));\
+    button.addEventListener('keypress', () => note('keypress'));\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-script
+#[test]
+fn a_listener_of_user_input_runs_its_microtasks_before_the_next_one_is_called() {
+    let mut page = Page::open("tinybrowser-input-checkpoints", CHECKPOINTS);
+    page.mouse("mousePressed", "#button");
+    page.mouse("mouseReleased", "#button");
+    assert_eq!(
+        page.evaluate("log.splice(0).join(' ')"),
+        json!(
+            "mousedown mousedown:job focus focus:job mouseup mouseup:job \
+             click-handler click-handler:job \
+             click-listener other custom nested-returned click-listener:job other:job custom:job"
+        )
+    );
+    page.evaluate("button.focus()");
+    page.evaluate("log.length = 0");
+    page.input(
+        "Input.dispatchKeyEvent",
+        &json!({"type": "keyDown", "key": "a", "text": "a"}),
+    );
+    assert_eq!(
+        page.evaluate("log.splice(0).join(' ')"),
+        json!("keydown keydown:job keypress keypress:job")
+    );
+    assert_eq!(
+        page.evaluate("button.click(); log.join(' ')"),
+        json!("click-handler click-listener other custom nested-returned")
+    );
+}

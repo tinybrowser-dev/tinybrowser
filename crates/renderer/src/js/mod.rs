@@ -810,6 +810,7 @@ pub(crate) struct JsRealm {
 // https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
 thread_local! {
     static JS_TURN_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static ONLY_USER_INPUT_ON_STACK: Cell<bool> = const { Cell::new(false) };
     // https://html.spec.whatwg.org/multipage/webappapis.html#entry
     static ENTRY_WORLDS: RefCell<Vec<Weak<RefCell<World>>>> = const { RefCell::new(Vec::new()) };
 }
@@ -817,6 +818,25 @@ thread_local! {
 // https://tc39.es/ecma262/#execution-context-stack
 pub(crate) fn is_execution_context_stack_empty() -> bool {
     JS_TURN_DEPTH.with(|depth| depth.get() == 0)
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-script — the engine's input handling is not script, so the stack under a listener it calls is empty
+pub(crate) fn run_user_input<T>(dispatch: impl FnOnce() -> T) -> T {
+    let outer = ONLY_USER_INPUT_ON_STACK.replace(true);
+    let result = dispatch();
+    ONLY_USER_INPUT_ON_STACK.set(outer);
+    result
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-a-callback
+pub(crate) fn run_callback<T>(ctx: &Ctx<'_>, callback: impl FnOnce() -> T) -> T {
+    let stack_becomes_empty = ONLY_USER_INPUT_ON_STACK.replace(false);
+    let result = callback();
+    if stack_becomes_empty {
+        perform_microtask_checkpoint(ctx);
+        ONLY_USER_INPUT_ON_STACK.set(true);
+    }
+    result
 }
 
 pub(crate) fn forget_registry(registry: &Rc<RefCell<RealmRegistry>>) {

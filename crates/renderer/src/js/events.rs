@@ -533,6 +533,12 @@ pub(crate) fn remove_capture(
     }
 }
 
+fn run_user_input<'js>(_ctx: Ctx<'js>, dispatch: Function<'js>) -> Result<Value<'js>> {
+    crate::js::run_user_input(|| dispatch.call(()))
+}
+
+crate::js::host_fn::host_fn!(wrap_run_user_input = run_user_input(ctx, dispatch: Function<'js>) -> try Value<'js>);
+
 pub(crate) fn install_event_target_bridge(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = super::bridge::object(ctx)?;
     crate::js::host_fn::register_host_fns!(
@@ -540,6 +546,7 @@ pub(crate) fn install_event_target_bridge(ctx: &Ctx<'_>) -> Result<()> {
         ctx,
         [
             ("__tbDispatchTargetTrusted", 2, wrap_dispatch_trusted_bridge),
+            ("__tbRunUserInput", 1, wrap_run_user_input),
             ("__tbMarkManagedHandler", 2, wrap_mark_managed_handler),
         ]
     );
@@ -2176,7 +2183,7 @@ fn call_with_current_event<'js>(
 ) {
     let realm = listener_realm(callback);
     let Some(world) = bindings::try_world(&realm) else {
-        if let Err(error) = call(&realm, seen) {
+        if let Err(error) = crate::js::run_callback(&realm, || call(&realm, seen)) {
             report_exception(&realm, &error);
         }
         return;
@@ -2194,7 +2201,7 @@ fn call_with_current_event<'js>(
         world.borrow_mut().handles.current_event =
             Some(Persistent::save(&realm, seen.event.clone()));
     }
-    let outcome = call(&realm, &seen);
+    let outcome = crate::js::run_callback(&realm, || call(&realm, &seen));
     if let Err(error) = outcome {
         report_exception(&realm, &error);
     }
