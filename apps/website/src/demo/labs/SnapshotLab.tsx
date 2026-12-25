@@ -63,12 +63,19 @@ export function SnapshotLab(props: {
     const browser = props.browser()
     const currentSnapshot = snapshot()
     if (browser !== null) {
-      void browser.disposeAllForks().catch(() => undefined)
+      void dropForks().catch(() => undefined)
       if (currentSnapshot !== null) {
         void browser.disposeSnapshot(currentSnapshot.snapshotId).catch(() => undefined)
       }
     }
   })
+
+  async function dropForks(promotedForkId?: number): Promise<void> {
+    const dropped = forks().filter((card) => card.fork.forkId !== promotedForkId)
+    forkCanvases.clear()
+    setForks([])
+    await Promise.all(dropped.map((card) => card.fork.dispose()))
+  }
 
   async function paintFork(card: ForkCardState): Promise<void> {
     const canvas = forkCanvases.get(card.fork.forkId) ?? card.canvas
@@ -86,7 +93,7 @@ export function SnapshotLab(props: {
     const tab = props.ctx.tab()
     if (tab === null) throw new Error("tinybrowser is still booting.")
     const previous = snapshot()
-    const meta = await browser.captureSnapshot(tab)
+    const meta = await browser.captureSnapshot(tab, { inFlightIo: "abort" })
     setSnapshot(meta)
     setCompressedBytes(null)
     if (previous !== null) {
@@ -152,9 +159,7 @@ export function SnapshotLab(props: {
     setNotice("")
     try {
       await props.onPromoteFork(card.fork.forkId)
-      forkCanvases.clear()
-      setForks([])
-      await browser.disposeAllForks()
+      await dropForks(card.fork.forkId)
       branchCounter = 1
       setLineage((prev) => [...prev, card.shortId])
       setCompressedBytes(null)
@@ -196,13 +201,8 @@ export function SnapshotLab(props: {
 
   async function clearForks(): Promise<void> {
     if (busy()) return
-    const browser = props.browser()
-    forkCanvases.clear()
-    setForks([])
     branchCounter = 1
-    if (browser !== null) {
-      await browser.disposeAllForks().catch(() => undefined)
-    }
+    await dropForks().catch(() => undefined)
   }
 
   async function downloadSnapshot(): Promise<void> {
@@ -268,9 +268,7 @@ export function SnapshotLab(props: {
         scale,
       })
       await props.onPromoteFork(fork.forkId)
-      forkCanvases.clear()
-      setForks([])
-      await browser.disposeAllForks()
+      await dropForks()
       branchCounter = 1
       setLineage([file.name])
       setNotice(

@@ -28,6 +28,7 @@ import { instantiate } from "@tinybrowser/wasm/instantiate"
 import { UBOL_PUBLIC_PATH } from "../../lib/ubol"
 import { decodeSnapshotFile, encodeSnapshotFile } from "../snapshot-file"
 import { wasmModuleUrl } from "../wasm-assets"
+import { Automation } from "./automation"
 import type {
   WorkerInboundMessage,
   WorkerMethod,
@@ -103,9 +104,17 @@ function isBlankFrame(rgba: Uint8Array): boolean {
   return true
 }
 
+function mainTabIdOf(owner: bigint): number | null {
+  for (const [tabId, { tab, contextId }] of tabs) {
+    if (contexts.has(contextId) && !tab.isDisposed() && tab.owner() === owner) return tabId
+  }
+  return null
+}
+
 function wireHopRecord(info: HopSettledInfo): WireHopRecord {
   return {
     id: Number(info.request.id),
+    tabId: mainTabIdOf(info.request.owner),
     owner: Number(info.request.owner),
     method: info.request.method,
     url: info.request.url,
@@ -136,6 +145,7 @@ const NetworkLayer = Network.layer({
       kind: "hop-start",
       info: {
         id: Number(info.request.id),
+        tabId: mainTabIdOf(info.request.owner),
         owner: Number(info.request.owner),
         method: info.request.method,
         url: info.request.url,
@@ -185,6 +195,7 @@ let mainRuntime: { dispose: () => Promise<void> } = initialRuntime
 
 let browser: TinyBrowserInstance | undefined
 let installedExtension: BrowserExtension | null = null
+let automation: Automation | null = null
 let ubolFiles: Record<string, Uint8Array> | undefined
 let ubolPromise: Promise<Record<string, Uint8Array>> | undefined
 
@@ -202,6 +213,8 @@ interface ForkEntry {
   tab: BrowserTab
   markMain: () => void
 }
+
+const IN_FLIGHT_POLL_MS = 100
 
 const snapshots = new Map<number, BrowserSnapshot>()
 const forks = new Map<number, ForkEntry>()
@@ -241,7 +254,13 @@ function scheduleIdlePreload(): void {
   setTimeout(preload, 0)
 }
 
-async function ensureBrowser(fontUrl?: string): Promise<TinyBrowserInstance> {
+async function loadFont(url: string): Promise<Uint8Array> {
+  const response = await fetch(url)
+  if (!response.ok) throw new Error(`font fetch failed: ${response.status}`)
+  return new Uint8Array(await response.arrayBuffer())
+}
+
+async function ensureBrowser(fontUrls: ReadonlyArray<string> = []): Promise<TinyBrowserInstance> {
   if (browser !== undefined) return browser
   const instance = await initialRuntime.runPromise(
     Effect.gen(function* () {
@@ -249,13 +268,15 @@ async function ensureBrowser(fontUrl?: string): Promise<TinyBrowserInstance> {
     }),
   )
   browser = instance
-  if (fontUrl !== undefined) {
-    const response = await fetch(fontUrl)
-    if (!response.ok) throw new Error(`font fetch failed: ${response.status}`)
-    instance.registerFont(new Uint8Array(await response.arrayBuffer()))
-  }
+  for (const font of await Promise.all(fontUrls.map(loadFont))) instance.registerFont(font)
   scheduleIdlePreload()
   return instance
+}
+
+async function untilNoInFlightIo(instance: TinyBrowserInstance): Promise<void> {
+  while (instance.bridge.inFlightCount > 0) {
+    await new Promise((resolve) => setTimeout(resolve, IN_FLIGHT_POLL_MS))
+  }
 }
 
 function registerTab(tab: BrowserTab, contextId: number): number {
@@ -369,7 +390,7 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
   try {
     switch (request.method) {
       case "init": {
-        await ensureBrowser(request.fontUrl)
+        await ensureBrowser(request.fontUrls)
         respond(request, undefined)
         return
       }
@@ -710,21 +731,25 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
       }
       case "captureSnapshot": {
         const instance = await ensureBrowser()
+        if (request.inFlightIo === "wait") await untilNoInFlightIo(instance)
         const entry = tabs.get(request.tabId)
         const activeContext = entry === undefined ? undefined : contexts.get(entry.contextId)
         const activeContextId = activeContext?.id ?? null
         const activeTabId = entry === undefined ? null : entry.tab.id.toString()
         const started = performance.now()
-        let snapshot: BrowserSnapshot
-        try {
-          snapshot = instance.prepareSnapshot({
-            mode: "live-tabs",
-            inFlightIo: "abort-pending",
-            dropRenderCaches: false,
-          })
-        } finally {
-          if (instance.isFrozen()) instance.unfreezeSnapshot()
+        const prepare = (): BrowserSnapshot => {
+          try {
+            return instance.prepareSnapshot({
+              mode: "live-tabs",
+              inFlightIo: "abort-pending",
+              dropRenderCaches: false,
+            })
+          } finally {
+            if (instance.isFrozen()) instance.unfreezeSnapshot()
+          }
         }
+        const snapshot =
+          automation === null ? prepare() : await automation.whileDisconnected(prepare)
         const captureMs = Math.max(1, Math.round(performance.now() - started))
         const snapshotId = nextSnapshotId
         nextSnapshotId += 1
@@ -810,6 +835,7 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
                 kind: "hop-start",
                 info: {
                   id: Number(info.request.id),
+                  tabId: mainTabIdOf(info.request.owner),
                   owner: Number(info.request.owner),
                   method: info.request.method,
                   url: info.request.url,
@@ -909,9 +935,11 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         const oldRuntime = mainRuntime
         mainRuntime = fork.runtime
         browser = fork.instance
-        installedExtension = null
+        installedExtension = fork.instance.getExtensions()[0] ?? null
+        automation = null
         fork.markMain()
         await oldRuntime.dispose()
+        post({ kind: "browser-replaced" })
         respond(request, {
           contextId: newContextId,
           tabId: fork.tabId,
@@ -931,15 +959,11 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         respond(request, undefined)
         return
       }
-      case "disposeAllForks": {
-        const list = Array.from(forks.values())
-        forks.clear()
-        for (const fork of list) {
-          disposeTabById(fork.tabId)
-          if (!fork.context.isDisposed()) fork.context.dispose()
-          await fork.runtime.dispose()
-        }
-        respond(request, undefined)
+      case "automate": {
+        const instance = await ensureBrowser()
+        automation ??= new Automation(instance)
+        const { bytes, buffer } = transferableBytes(await automation.run(request.step))
+        respond(request, bytes, [buffer])
         return
       }
       case "disposeSnapshot": {

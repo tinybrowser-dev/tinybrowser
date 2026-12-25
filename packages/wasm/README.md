@@ -4,8 +4,7 @@
 
 WebAssembly driver for [tinybrowser](https://github.com/tinybrowser-dev/tinybrowser)
 (`tinybrowser:browser@0.9.0`, WASI Preview 2). Embed a browser in Cloudflare
-Workers, Node, Bun, or a web page — with instant linear-memory snapshots for
-serverless, Manifest V3 extensions, and CDP/WebDriver protocol servers.
+Workers, Node, Bun, or a web page.
 
 - **Explicit by design**: no hidden singletons, no environment detection, and no
   implicit disk or network reads. Pass your own module source, `fetch`,

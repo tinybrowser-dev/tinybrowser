@@ -39,14 +39,7 @@ import {
 } from "./engine"
 import type { DemoContext, WorkerOpenedTab } from "./panels/context"
 import type { WorkerBrowser, WorkerTab } from "./worker/client"
-import {
-  DEFAULT_LAB,
-  QUICK_SITES,
-  SNAPSHOT_SITES,
-  labHash,
-  parseLabFromHash,
-  type LabId,
-} from "./labs"
+import { QUICK_SITES, SNAPSHOT_SITES, type LabId } from "./labs"
 import { AgentPanel } from "./panels/AgentPanel"
 import { ElementsPanel } from "./panels/ElementsPanel"
 import { NotAnIframe, NOT_AN_IFRAME_URL } from "./labs/NotAnIframe"
@@ -54,7 +47,6 @@ import { ScreenshotLab } from "./labs/ScreenshotLab"
 import { SnapshotLab } from "./labs/SnapshotLab"
 import { ExtensionPane, WebExtensionControls } from "./labs/WebExtensionLab"
 import { ConsolePanel } from "./shell/ConsolePanel"
-import { LabSwitch } from "./shell/LabSwitch"
 import { NetworkPanel } from "./shell/NetworkPanel"
 import { SettingsPanel } from "./shell/SettingsPanel"
 import { StoragePanel } from "./shell/StoragePanel"
@@ -85,22 +77,6 @@ interface PickCommit {
   seq: number
 }
 
-// Pages the labs mount themselves (inline fixtures and the /api/demo origin)
-// are not a useful stage for the browse lab, so it starts from a real site
-// instead.
-function isLabFixtureUrl(value: string): boolean {
-  try {
-    const parsed = new URL(value, window.location.origin)
-    return (
-      parsed.hostname === "demo.tinybrowser.invalid" ||
-      parsed.hostname === "tinybrowser.invalid" ||
-      parsed.pathname.startsWith("/api/demo/")
-    )
-  } catch {
-    return false
-  }
-}
-
 async function documentHasContent(tab: WorkerTab): Promise<boolean> {
   try {
     return (await tab.text()).trim().length > 0
@@ -121,21 +97,25 @@ function panesFor(lab: LabId): "one" | "two" | "extension" {
   switch (lab) {
     case "iframe":
       return "two"
-    case "web-extension":
+    case "extensions":
       return "extension"
     default:
       return "one"
   }
 }
 
-export function DemoApp() {
+export function DemoApp(props: { lab: LabId }) {
+  const lab = untrack(() => props.lab)
+  const canFork = lab === "browse" || lab === "snapshot"
+
   const [ready, setReady] = createSignal(false)
   const [url, setUrl] = createSignal("")
   const [canGoBack, setCanGoBack] = createSignal(false)
   const [canGoForward, setCanGoForward] = createSignal(false)
 
-  const [lab, setLab] = createSignal<LabId>(DEFAULT_LAB)
-  const [activeTabSignal, setActiveTab] = createSignal<DemoTab>("elements")
+  const [activeTabSignal, setActiveTab] = createSignal<DemoTab>(
+    lab === "accessibility" ? "accessibility" : "elements",
+  )
   const [stageMode, setStageMode] = createSignal<StageMode>("single")
   const [activeSlotSignal, setActiveSlotSignal] = createSignal<SessionSlot>("a")
   const [viewportWidth, setViewportWidth] = createSignal(DEFAULT_VIEWPORT_WIDTH)
@@ -160,8 +140,9 @@ export function DemoApp() {
     typeof import("./browser-runtime") | null
   >(null)
   const hopLog = useAtomValue(() => hopsAtom)
-  const hops = (): ReadonlyArray<HopEntry> => Array.from(hopLog().values()).reverse()
-  const requestCount = (): number => hopLog().size
+  const hops = (): ReadonlyArray<HopEntry> =>
+    Array.from(hopLog().values()).filter(isOwnHop).reverse()
+  const requestCount = (): number => hops().length
 
   const [cookies, setCookies] = createSignal<ReadonlyArray<StorageCookie>>([])
   const [localEntries, setLocalEntries] = createSignal<ReadonlyArray<StorageEntry>>([])
@@ -205,6 +186,11 @@ export function DemoApp() {
 
   function getActiveSession(): SessionState | null {
     return activeSlotSignal() === "b" && sessionB !== null ? sessionB : sessionA
+  }
+
+  function isOwnHop(hop: HopEntry): boolean {
+    if (lab !== "browse") return true
+    return hop.tabId === sessionA?.tab.tabId || hop.tabId === sessionB?.tab.tabId
   }
 
   function bumpRevision(): void {
@@ -744,6 +730,15 @@ export function DemoApp() {
     if (sessionB) await reloadSession(sessionB, false)
   }
 
+  async function paintInput(session: SessionState): Promise<void> {
+    if (loopPaused()) {
+      await renderStage()
+      return
+    }
+    settleSession(session)
+    if (await contentReady(session)) await renderStage(false, session)
+  }
+
   async function dispatchInputTo(session: SessionState, event: InputEvent): Promise<void> {
     try {
       await session.tab.dispatchInput(event)
@@ -751,11 +746,7 @@ export function DemoApp() {
       note(`input error: ${formatError(error)}`, "error")
       return
     }
-    if (loopPaused()) {
-      await renderStage()
-      return
-    }
-    settleSession(session)
+    await paintInput(session)
   }
 
   async function dispatchClickAt(
@@ -775,11 +766,7 @@ export function DemoApp() {
       note(`click error: ${formatError(error)}`, "error")
       return
     }
-    if (loopPaused()) {
-      await renderStage()
-      return
-    }
-    settleSession(session)
+    await paintInput(session)
   }
 
   async function runEval(sourceOverride?: string, label?: string): Promise<void> {
@@ -1146,74 +1133,47 @@ export function DemoApp() {
     }
   }
 
-  async function ensureLivePage(): Promise<void> {
-    const active = getActiveSession()
-    if (active === null) return
-    const current = await tabUrl(active.tab)
-    if (!isLabFixtureUrl(current)) return
-    await openUrlInActive(LIVE_PAGE_URL)
+  async function openLivePage(session: SessionState): Promise<void> {
+    const loaded = await openUrlInActive(LIVE_PAGE_URL)
+    const replaced = session.lastSource.kind !== "url" || session.lastSource.url !== LIVE_PAGE_URL
+    if (loaded || replaced) return
+    await openFixtureInActive("https://demo.tinybrowser.invalid/", interactiveAppHtml)
+    note("Could not reach /api/hop. Loaded the playground fixture instead.", "error")
   }
 
-  function syncLabHash(id: LabId): void {
-    if (typeof window === "undefined") return
-    const target = labHash(id)
-    if (window.location.hash === target) return
-    const nextUrl = window.location.pathname + window.location.search + target
-    window.history.replaceState(null, "", nextUrl)
-  }
-
-  async function selectLab(id: LabId): Promise<void> {
-    setLab(id)
-    syncLabHash(id)
-    if (!ready()) return
-    resetInspection()
-    redrawOverlays(null)
-    flush()
-    switch (id) {
+  async function startLab(session: SessionState): Promise<void> {
+    switch (lab) {
       case "browse":
-        setStageMode("single")
-        await setActiveSlot("a")
-        await ensureLivePage()
+      case "accessibility":
+      case "screenshot":
+        await openLivePage(session)
+        break
+      case "extensions":
         break
       case "iframe":
-        setStageMode("single")
-        await setActiveSlot("a")
-        flush()
         fitViewportToStack()
         await openUrlInActive(NOT_AN_IFRAME_URL)
         break
-      case "ax-tree":
-      case "screenshot":
-      case "web-extension":
-        setStageMode("single")
-        await setActiveSlot("a")
-        break
       case "snapshot":
-        setStageMode("single")
-        await setActiveSlot("a")
         await openUrlInActive(SNAPSHOT_SITES[0].url)
         break
       case "html":
-        setStageMode("single")
-        await setActiveSlot("a")
         await openFixtureInActive("https://demo.tinybrowser.invalid/", interactiveAppHtml)
         break
       case "profiles": {
         setStageMode("split")
         await ensureSessionB()
         const target = `${window.location.origin}/api/demo/hello.txt`
-        const a = sessionA
-        if (a) await mountSession(a, target, fetchPresetHtml)
-        const b = sessionB
-        if (b) await mountSession(b, target, fetchPresetHtml)
+        await mountSession(session, target, fetchPresetHtml)
+        if (sessionB) await mountSession(sessionB, target, fetchPresetHtml)
         break
       }
       case "viewports":
         setStageMode("dual")
-        await setActiveSlot("a")
+        await openLivePage(session)
         break
       default: {
-        const unhandled: never = id
+        const unhandled: never = lab
         throw new Error(`unhandled lab: ${String(unhandled)}`)
       }
     }
@@ -1239,18 +1199,7 @@ export function DemoApp() {
       setReady(true)
       flush()
 
-      if (untrack(lab) === "snapshot") {
-        await selectLab("snapshot")
-      } else {
-        const live = sessionA
-        const loadedLive = await openUrlInActive(LIVE_PAGE_URL)
-        const replaced = live.lastSource.kind !== "url" || live.lastSource.url !== LIVE_PAGE_URL
-        if (!loadedLive && !replaced) {
-          await openFixtureInActive("https://demo.tinybrowser.invalid/", interactiveAppHtml)
-          note("Could not reach /api/hop. Loaded the playground fixture instead.", "error")
-        }
-        if (lab() !== DEFAULT_LAB) void selectLab(lab())
-      }
+      await startLab(sessionA)
     } catch (error: unknown) {
       setConsoleEntries([
         {
@@ -1267,21 +1216,8 @@ export function DemoApp() {
   }
 
   onSettled(() => {
-    const initialHashLab = parseLabFromHash(window.location.hash)
-    if (initialHashLab !== null) {
-      setLab(initialHashLab)
-      document.getElementById("demo")?.scrollIntoView({ behavior: "auto", block: "start" })
-    }
-    const onHashChange = (): void => {
-      const target = parseLabFromHash(window.location.hash)
-      if (target !== null && target !== untrack(lab)) {
-        void selectLab(target)
-      }
-    }
-    window.addEventListener("hashchange", onHashChange)
     void boot()
     return () => {
-      window.removeEventListener("hashchange", onHashChange)
       if (diffTimer !== null) clearTimeout(diffTimer)
       if (viewportFrame !== null) cancelAnimationFrame(viewportFrame)
       if (viewportResizeTimer !== null) clearTimeout(viewportResizeTimer)
@@ -1409,18 +1345,16 @@ export function DemoApp() {
 
   return (
     <div class="demo">
-      <LabSwitch active={lab()} onSelect={(id) => void selectLab(id)} />
-
-      <div class="demo-workspace" data-lab={lab()}>
+      <div class="demo-workspace" data-lab={lab} data-forks={String(canFork)}>
         <div class="demo-stage-col">
-          <Show when={lab() === "iframe"}>{addressBar()}</Show>
+          <Show when={lab === "iframe"}>{addressBar()}</Show>
 
-          <div class="lab-panes" data-panes={panesFor(lab())}>
+          <div class="lab-panes" data-panes={panesFor(lab)}>
             <section class="engine-pane" aria-label="tinybrowser viewport">
-              <Show when={lab() !== "iframe"}>{addressBar()}</Show>
-              <Show when={lab() === "browse" || lab() === "snapshot"}>
+              <Show when={lab !== "iframe"}>{addressBar()}</Show>
+              <Show when={canFork}>
                 <div class="quick-sites" role="group" aria-label="Quick sites">
-                  <For each={lab() === "snapshot" ? SNAPSHOT_SITES : QUICK_SITES}>
+                  <For each={lab === "snapshot" ? SNAPSHOT_SITES : QUICK_SITES}>
                     {(site) => (
                       <button
                         type="button"
@@ -1504,16 +1438,16 @@ export function DemoApp() {
               </div>
             </section>
 
-            <Show when={lab() === "iframe"}>
+            <Show when={lab === "iframe"}>
               <NotAnIframe ctx={ctx} />
             </Show>
 
-            <Show when={lab() === "web-extension" ? browserRuntime() : null}>
+            <Show when={lab === "extensions" && ready() ? browserRuntime() : null}>
               {(runtime) => <ExtensionPane ctx={ctx} ubol={runtime().ubolAtom} />}
             </Show>
           </div>
 
-          <Show when={lab() === "html"}>
+          <Show when={lab === "html"}>
             <div class="lab-body">
               <div class="lab-body-head">
                 <button
@@ -1544,7 +1478,7 @@ export function DemoApp() {
             </div>
           </Show>
 
-          <Show when={lab() === "profiles"}>
+          <Show when={lab === "profiles"}>
             <div class="lab-body">
               <div class="lab-body-head">
                 <button
@@ -1567,15 +1501,15 @@ export function DemoApp() {
             </div>
           </Show>
 
-          <Show when={lab() === "snapshot"}>
+          <Show when={canFork}>
             <SnapshotLab ctx={ctx} browser={() => browser} onPromoteFork={promoteForkToMain} />
           </Show>
 
-          <Show when={lab() === "screenshot"}>
+          <Show when={lab === "screenshot"}>
             <ScreenshotLab ctx={ctx} />
           </Show>
 
-          <Show when={lab() === "web-extension" ? browserRuntime() : null}>
+          <Show when={lab === "extensions" && ready() ? browserRuntime() : null}>
             {(runtime) => <WebExtensionControls ctx={ctx} ubol={runtime().ubolAtom} />}
           </Show>
         </div>
@@ -1655,7 +1589,7 @@ export function DemoApp() {
               <AgentPanel
                 ctx={ctx}
                 active={() => activeTabSignal() === "accessibility"}
-                showRefs={() => lab() === "ax-tree"}
+                showRefs={() => lab === "accessibility"}
               />
             </div>
 

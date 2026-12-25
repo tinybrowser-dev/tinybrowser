@@ -36,7 +36,9 @@
         "@effect/atom-solid": "4.2.1",
         "@fontsource-variable/jetbrains-mono": "^5.3.0",
         "@fontsource-variable/plus-jakarta-sans": "^5.3.0",
+        "@fontsource/noto-sans-symbols-2": "^5.3.1",
         "@solidjs/web": "^2.0.4",
+        "@tinybrowser/sdk": "https://registry.npmjs.org/@tinybrowser/sdk/-/sdk-0.0.26.tgz",
         "@tinybrowser/wasm": "https://registry.npmjs.org/@tinybrowser/wasm/-/wasm-0.0.25.tgz",
         "astro": "^7.4.14",
         "effect": "4.2.1",
@@ -480,6 +482,8 @@
     "@fontsource-variable/jetbrains-mono": ["@fontsource-variable/jetbrains-mono@5.3.0", "", {}, "sha512-F32xpS2NsGYoQi2ADSkKTgpJj7ozajsGgDJ8woTnqjmIB+dxDIqImjl4pXZVEExu8UFZ2ndhmX18EBS/hdz3Lw=="],
 
     "@fontsource-variable/plus-jakarta-sans": ["@fontsource-variable/plus-jakarta-sans@5.3.0", "", {}, "sha512-/l/4r0yyWK9JzAlmA0LiYgGgmJe/Gswt4jTJEzr5QhJfwMbvJZDmYWyW0M4X7yCK69BajMVlV/Lx8g7WDc1+sw=="],
+
+    "@fontsource/noto-sans-symbols-2": ["@fontsource/noto-sans-symbols-2@5.3.1", "", {}, "sha512-KoVuzgu5nrWo1wE/iSZF7UNABx9V9TNZnkvHc90xGnE++n65VMYQyCrW9VKjv14hMu13JnyCie9lNhT+c7vsmg=="],
 
     "@img/colour": ["@img/colour@1.1.0", "", {}, "sha512-Td76q7j57o/tLVdgS746cYARfSyxk8iEfRxewL9h4OMzYhbW4TAcppl0mT4eyqXddh6L/jwoM75mo7ixa/pCeQ=="],
 
@@ -1910,6 +1914,8 @@
     "strip-ansi/ansi-regex": ["ansi-regex@5.0.1", "", {}, "sha512-quJQXlTSUGL2LH9SUXo8VwsY4soanhgo6LNSm84E1LBcE8s3O0wpdiRzyR9z/ZZJMlMWv37qOOb9pdJlMUEKFQ=="],
 
     "svgo/commander": ["commander@11.1.0", "", {}, "sha512-yPVavfyCcRhmorC7rWlkHn15b4wDVgVmBA7kV4QVBsF7kv/9TKJAbAXVTxvTnwP8HHKjRCJDClKbciiYS7p0DQ=="],
+
+    "tinybrowser-website/@tinybrowser/sdk": ["@tinybrowser/sdk@https://registry.npmjs.org/@tinybrowser/sdk/-/sdk-0.0.26.tgz", { "peerDependencies": { "effect": "^4.2.1" } }, "sha512-OZsVTTDnGMDB+XL1wsNXOxuvZQ2oUn7IS+5XUYsoYdWry7Jp+HP8FVEuS16MHSiWfZPaDEE3mN9ISntrthNouA=="],
 
     "tinybrowser-website/@tinybrowser/wasm": ["@tinybrowser/wasm@https://registry.npmjs.org/@tinybrowser/wasm/-/wasm-0.0.25.tgz", { "peerDependencies": { "@effect/platform-node": "^4.2.1", "effect": "^4.2.1" }, "optionalPeers": ["@effect/platform-node"] }, "sha512-Y46bHotTVlaHNwQAH5wxN39dHiEPtjXbOEBR1jtZ78FJ33QzqtBwjjQnwe2Fgb9+wlSp9ALY86VxCXv19Cckag=="],
 

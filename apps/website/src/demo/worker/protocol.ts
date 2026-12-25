@@ -32,6 +32,7 @@ export type WireFetchOutcome =
 
 export interface WireHopRecord {
   id: number
+  tabId: number | null
   owner: number
   method: string
   url: string
@@ -42,6 +43,7 @@ export interface WireHopRecord {
 
 export interface HopStartInfo {
   id: number
+  tabId: number | null
   owner: number
   method: string
   url: string
@@ -58,6 +60,13 @@ export interface WorkerScreenshotOptions {
   format?: ScreenshotFormat
   omitBackground?: boolean
 }
+
+export type AutomationStep =
+  | { tag: "open"; url: string; width: number; height: number; scale: number }
+  | { tag: "click"; selector: string }
+  | { tag: "press"; key: string }
+
+export type SnapshotInFlightIo = "abort" | "wait"
 
 export interface StepWireResult {
   delayMs: number | null
@@ -115,7 +124,7 @@ export interface PromoteForkResult {
 }
 
 export type WorkerRequest =
-  | { kind: "request"; requestId: number; method: "init"; fontUrl?: string }
+  | { kind: "request"; requestId: number; method: "init"; fontUrls: ReadonlyArray<string> }
   | { kind: "request"; requestId: number; method: "setUbolEnabled"; enabled: boolean }
   | { kind: "request"; requestId: number; method: "createUserContext" }
   | { kind: "request"; requestId: number; method: "disposeUserContext"; contextId: number }
@@ -312,7 +321,13 @@ export type WorkerRequest =
       maxHeight: number
       minSize: number
     }
-  | { kind: "request"; requestId: number; method: "captureSnapshot"; tabId: number }
+  | {
+      kind: "request"
+      requestId: number
+      method: "captureSnapshot"
+      tabId: number
+      inFlightIo: SnapshotInFlightIo
+    }
   | { kind: "request"; requestId: number; method: "exportSnapshot"; snapshotId: number }
   | { kind: "request"; requestId: number; method: "importSnapshot"; bytes: Uint8Array }
   | {
@@ -328,7 +343,7 @@ export type WorkerRequest =
     }
   | { kind: "request"; requestId: number; method: "promoteFork"; forkId: number }
   | { kind: "request"; requestId: number; method: "disposeFork"; forkId: number }
-  | { kind: "request"; requestId: number; method: "disposeAllForks" }
+  | { kind: "request"; requestId: number; method: "automate"; step: AutomationStep }
   | { kind: "request"; requestId: number; method: "disposeSnapshot"; snapshotId: number }
 
 export type WorkerMethod = WorkerRequest["method"]
@@ -399,7 +414,7 @@ export interface WorkerResultByMethod {
   forkFromSnapshot: ForkInfoWire
   promoteFork: PromoteForkResult
   disposeFork: void
-  disposeAllForks: void
+  automate: Uint8Array
   disposeSnapshot: void
 }
 
@@ -425,5 +440,6 @@ export type WorkerPushEvent =
   | { kind: "hop-start"; info: HopStartInfo }
   | { kind: "hop-settled"; record: WireHopRecord }
   | { kind: "tab-event"; tabId: number; entry: FrameEvent }
+  | { kind: "browser-replaced" }
 
 export type WorkerOutboundMessage = WorkerResponseMessage | WorkerPushEvent

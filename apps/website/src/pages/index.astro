@@ -1,7 +1,9 @@
 ---
-import AgentReviews from "@/components/AgentReviews.astro"
-import CodeBlock from "@/components/CodeBlock.astro"
+import ApiSnippet from "@/components/ApiSnippet.astro"
+import Snippet from "@/components/Snippet.astro"
+import Feature from "@/components/home/Feature.astro"
 import { DemoApp } from "@/demo/DemoApp"
+import { LiveScene } from "@/demo/live/LiveScene"
 import { CORE_WASM_URL } from "@/demo/wasm-assets"
 import Base from "@/layouts/Base.astro"
 import { formatPercent, subtestPercent, testPercent } from "@/lib/record"
@@ -14,7 +16,6 @@ const sizeMb = await binarySizeMb()
 const { latest } = loadWptSnapshot()
 const wptSubtests = latest ? subtestPercent(latest.totals) : null
 const wptFiles = latest ? testPercent(latest.totals) : null
-
 const unixCmd =
   "curl -fsSL https://raw.githubusercontent.com/tinybrowser-dev/tinybrowser/main/install.sh | sh"
 const winCmd =
@@ -32,12 +33,6 @@ const startCmd = `tinybrowser daemon start
 
 tinybrowser daemon status
 tinybrowser daemon stop`
-const cdpCmd = `import { chromium } from "playwright-core"
-
-const browser = await chromium.connectOverCDP("http://127.0.0.1:41234")
-const page = browser.contexts()[0].pages()[0]
-await page.goto("https://example.com")
-console.log(await page.title())`
 const wasmQuickstart = `import { readFile } from "node:fs/promises"
 
 import { instantiate } from "@tinybrowser/wasm/instantiate"
@@ -64,32 +59,112 @@ console.log(result.ok, result.reason, tab.title())`
 const repoBlob = "https://github.com/tinybrowser-dev/tinybrowser/blob/main"
 const docsBase = `${repoBlob}/docs`
 
-const docGuides = [
-  [
-    "docs/installation.md",
-    "WebAssembly/SDK packages, native installers, platforms, env overrides, building from source",
-  ],
-  [
-    "docs/wasm.md",
-    "Embedding @tinybrowser/wasm in Node, Bun, Cloudflare Workers, and browsers (Effect & Promise)",
-  ],
-  [
-    "docs/snapshots.md",
-    "Linear-memory snapshots for serverless/cloning, virtual clock & RNG, plus portable storageState & tabState",
-  ],
-  [
-    "docs/automation.md",
-    "Native daemon, Playwright/Selenium over CDP & WebDriver (Classic + BiDi), Wasm servers, and @tinybrowser/sdk",
-  ],
-  [
-    "docs/extensions.md",
-    "Manifest V3 extensions on native CLI and Wasm with explicit permission grants",
-  ],
-  [
-    "docs/README.md",
-    "Documentation index and master source map (browser.wit, driver.ts, types.ts, src/cli.rs)",
-  ],
-]
+const wasmEffectQuickstart = `import { NodeFileSystem, NodePath } from "@effect/platform-node"
+import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
+
+import { instantiate } from "@tinybrowser/wasm/instantiate"
+import {
+  Network,
+  TinyBrowser,
+  Wasi,
+  WasmModule,
+  WebSocketFactory,
+  fetchHttpClientLayer,
+  headerWebSocket,
+} from "@tinybrowser/wasm"
+
+const Browser = TinyBrowser.layer({ instantiate }).pipe(
+  Layer.provide(WasmModule.layerFile(new URL(import.meta.resolve("@tinybrowser/wasm/core.wasm")))),
+  Layer.provide(Network.layer().pipe(Layer.provide(fetchHttpClientLayer(fetch)))),
+  Layer.provide(WebSocketFactory.layer(headerWebSocket)),
+  Layer.provide(NodeFileSystem.layer),
+  Layer.provide(NodePath.layer),
+  Layer.provide(Wasi.layerLogger),
+)
+
+const program = Effect.gen(function* () {
+  const browser = yield* TinyBrowser
+  const tab = browser.createUserContext().createTab()
+  const result = yield* Effect.promise(() => tab.navigate("https://example.com/"))
+  return [result.reason, tab.title()]
+})
+
+console.log(await Effect.runPromise(program.pipe(Effect.provide(Browser))))`
+const embedEffectCode = `const Browser = TinyBrowser.layer({ instantiate }).pipe(
+  // the Wasm files
+  Layer.provide(WasmModule.layerBytes(bytes)),
+  // your network
+  Layer.provide(Network.layer()),
+  Layer.provide(fetchHttpClientLayer(fetch)),
+  // your sockets
+  Layer.provide(WebSocketFactory.layer(headerWebSocket)),
+  // your files
+  Layer.provide(MemoryFileSystem.layer({})),
+  Layer.provide(Wasi.layer()),
+)`
+const embedCode = `const browser = await createTinyBrowser({
+  instantiate,
+  module: { bytes },          // the Wasm files
+  fetch,                      // your network
+  webSocket: headerWebSocket, // your sockets
+  files: {},                  // your files
+})`
+const snapshotEffectCode = `const program = Effect.gen(function* () {
+  const snapshot = yield* TinyBrowser.prepareSnapshot({
+    mode: "live-tabs",
+    inFlightIo: "abort-pending",
+    dropRenderCaches: false,
+  })
+
+  return TinyBrowser.layerFromSnapshot({
+    instantiate,
+    snapshot,
+    restore: {
+      clock: { kind: "keep-frozen" },
+      rng: { kind: "reseed-from-host" },
+    },
+  }).pipe(Layer.provide(hostLayer))
+})`
+const snapshotCode = `const snapshot = browser.prepareSnapshot({
+  mode: "live-tabs",
+  inFlightIo: "abort-pending",
+  dropRenderCaches: false,
+})
+
+const clone = await restoreTinyBrowser({
+  ...hostOptions,
+  snapshot,
+  restore: {
+    clock: { kind: "keep-frozen" },
+    rng: { kind: "reseed-from-host" },
+  },
+})`
+const playwrightCode = `import { chromium } from "playwright-core"
+
+const browser = await chromium.connectOverCDP(url)
+const page = browser.contexts()[0].pages()[0]
+const input = page.getByPlaceholder("What needs to be done?")
+
+await page.goto("https://todomvc.com/examples/react/dist/")
+await input.pressSequentially("try tinybrowser")
+await input.press("Enter")
+await page.locator(".toggle").click()`
+const extensionEffectCode = `const program = Effect.gen(function* () {
+  const browser = yield* TinyBrowser
+  return browser.installExtension(
+    { type: "archive", bytes: crx },
+    { grant: "declared" },
+  )
+})`
+const extensionWasmCode = `const extension = browser.installExtension(
+  { type: "archive", bytes: crx },
+  { grant: "declared" },
+)`
+const extensionCode = `# uBlock Origin Lite, from the Chrome Web Store
+tinybrowser extension install \\
+  --web-store ddkjiahejlhfcafbddmgiahcphecmpfh \\
+  --grant-declared`
 
 const agentPrompt = `Set up tinybrowser, a tiny embeddable browser for infrastructure and automation:
 
@@ -112,22 +187,15 @@ const agentPrompt = `Set up tinybrowser, a tiny embeddable browser for infrastru
       <h1 class="demo-hero-title">tinybrowser</h1>
       <p class="demo-hero-line">
         This is tinybrowser running directly in your browser! <br /> Every pixel is painted by
-        tinybrowser.wasm instead of using an iframe.
+        tinybrowser.wasm instead of using an iframe. <a href="/demos">More demos</a>
       </p>
     </header>
-    <DemoApp client:load />
+    <DemoApp client:load lab="browse" />
   </section>
 
   <section class="hook-section">
     <p class="hook">
-      tinybrowser is a tiny, embeddable browser built for infrastructure and automation. It compiles
-      to WebAssembly (WASI P2) so it runs in Cloudflare Workers, Node, Bun, and browsers — with
-      instant linear-memory snapshots that unlock serverless scale-to-zero and fast cloning.
-    </p>
-    <p class="hook">
-      There's also a ~{sizeMb} MB native binary that speaks Chrome DevTools Protocol and W3C
-      WebDriver (Classic + BiDi), so Playwright and Selenium work directly, alongside a typed SDK
-      and Manifest V3 extensions with explicit permission grants.
+      tinybrowser is an experimental browser you can embed anywhere.
       {wptSubtests !== null && wptFiles !== null ? (
         <>
           {" "}
@@ -137,14 +205,14 @@ const agentPrompt = `Set up tinybrowser, a tiny embeddable browser for infrastru
       ) : (
         <>
           {" "}
-          See the <a href="/wpt">Web Platform Tests</a> page for current coverage.
+          See the <a href="/wpt">Web Platform Tests</a> page for current coverage.{" "}
         </>
       )}
     </p>
-    <p class="hook-note">
-      WEE WOO: still very experimental. Not all Web APIs are implemented yet (check the
-      <a href="/wpt">WPT page</a> for what works), JS runs on QuickJS-ng with no JIT (JS heavy pages
-      are slower than V8), there's no out-of-process iframe isolation yet, OS sandboxing isn't
+    <p class="hook">
+      <strong>WEE WOO:</strong> still very experimental. Not all Web APIs are implemented yet (check
+      the <a href="/wpt">WPT page</a> for what works), JS runs on QuickJS-ng with no JIT (JS heavy
+      pages are slower than V8), there's no out-of-process iframe isolation yet, OS sandboxing isn't
       battle-tested, and rendering is headless one-shot PNGs only.
     </p>
   </section>
@@ -169,118 +237,92 @@ const agentPrompt = `Set up tinybrowser, a tiny embeddable browser for infrastru
     </a>
   </section>
 
-  <section class="section" id="install">
+  <Feature id="wasm" title="WebAssembly" links={[{ label: "Docs", href: `${docsBase}/wasm.md` }]}>
+    <p>It compiles to WebAssembly, so it runs in Cloudflare Workers, Node, Bun, and browsers.</p>
+    <ApiSnippet label="Create a browser" effect={embedEffectCode} promise={embedCode} />
+    <LiveScene slot="show" client:visible scene="wasm" />
+  </Feature>
+
+  <Feature
+    id="snapshots"
+    title="Snapshots"
+    links={[
+      { label: "Demo", href: "/demos/snapshot" },
+      { label: "Docs", href: `${docsBase}/snapshots.md` },
+    ]}
+  >
+    <p>
+      Save a running browser to bytes, then restore or fork it later. Works great for serverless.
+    </p>
+    <ApiSnippet label="Snapshot and restore" effect={snapshotEffectCode} promise={snapshotCode} />
+    <LiveScene slot="show" client:visible scene="snapshots" />
+  </Feature>
+
+  <Feature
+    id="automation"
+    title="Automation"
+    links={[{ label: "Docs", href: `${docsBase}/automation.md` }]}
+  >
+    <p>
+      There's also a ~{sizeMb} MB native binary that speaks Chrome DevTools Protocol and W3C
+      WebDriver (Classic + BiDi), so Playwright and Selenium *should* work.
+    </p>
+    <Snippet label="Playwright" code={playwrightCode} lang="js" />
+    <LiveScene slot="show" client:visible scene="automation" />
+  </Feature>
+
+  <Feature
+    id="extensions"
+    title="Extensions"
+    links={[
+      { label: "Demo", href: "/demos/extensions" },
+      { label: "Docs", href: `${docsBase}/extensions.md` },
+    ]}
+  >
+    <p>
+      Runs Manifest V3 extensions from the Chrome Web Store, like uBlock Origin Lite and Dark
+      Reader.
+    </p>
+    <ApiSnippet label="WebAssembly" effect={extensionEffectCode} promise={extensionWasmCode} />
+    <Snippet label="Native binary" code={extensionCode} lang="bash" />
+    <LiveScene slot="show" client:visible scene="extensions" />
+  </Feature>
+
+  <section class="feature-start section" id="install">
     <h2>Install</h2>
+    <details class="prompt-details">
+      <summary>
+        <span class="prompt-summary-link">AI agent setup prompt</span>
+        <button type="button" class="copy-btn" data-copy={agentPrompt} data-label="Copy prompt">
+          Copy prompt
+        </button>
+      </summary>
+      <pre class="code-block code-block-wrap"><code>{agentPrompt}</code></pre>
+    </details>
 
-    <div class="install-list">
-      <details class="prompt-details">
-        <summary>
-          <span class="prompt-summary-link">AI agent setup prompt</span>
-          <button type="button" class="copy-btn" data-copy={agentPrompt} data-label="Copy prompt">
-            Copy prompt
-          </button>
-        </summary>
-        <pre class="code-block code-block-wrap"><code>{agentPrompt}</code></pre>
-      </details>
-      <div>
-        <div class="install-head">
-          <span class="install-label">WebAssembly SDK</span>
-          <button type="button" class="copy-btn" data-copy={wasmInstallCmd} data-label="Copy">
-            Copy
-          </button>
-        </div>
-        <CodeBlock code={wasmInstallCmd} lang="bash" />
+    <div class="start-paths">
+      <div class="start-path">
+        <h3>WebAssembly SDK</h3>
+        <Snippet label="Install" code={wasmInstallCmd} lang="bash" />
+        <ApiSnippet
+          label="Node quickstart"
+          effect={wasmEffectQuickstart}
+          promise={wasmQuickstart}
+        />
       </div>
-      <div>
-        <div class="install-head">
-          <span class="install-label">macOS and Linux</span>
-          <button type="button" class="copy-btn" data-copy={unixCmd} data-label="Copy">Copy</button>
-        </div>
-        <CodeBlock code={unixCmd} lang="bash" />
-      </div>
-      <div>
-        <div class="install-head">
-          <span class="install-label">Windows (PowerShell)</span>
-          <button type="button" class="copy-btn" data-copy={winCmd} data-label="Copy">Copy</button>
-        </div>
-        <CodeBlock code={winCmd} lang="powershell" />
-      </div>
-      <div>
-        <div class="install-head">
-          <span class="install-label">npm</span>
-          <button type="button" class="copy-btn" data-copy={npmCmd} data-label="Copy">Copy</button>
-        </div>
-        <CodeBlock code={npmCmd} lang="bash" />
+      <div class="start-path">
+        <h3>Native binary</h3>
+        <Snippet label="macOS and Linux" code={unixCmd} lang="bash" />
+        <Snippet label="Windows (PowerShell)" code={winCmd} lang="powershell" />
+        <Snippet label="npm" code={npmCmd} lang="bash" />
+        <Snippet label="Start the daemon" code={startCmd} lang="bash" />
       </div>
     </div>
 
-    <p class="links">
-      <a href="https://github.com/tinybrowser-dev/tinybrowser/releases" rel="noreferrer">
-        GitHub Releases
-      </a>
+    <p class="links start-links">
+      <a href={`${docsBase}/README.md`}>Documentation</a>
+      <a href="https://github.com/tinybrowser-dev/tinybrowser/releases">GitHub Releases</a>
     </p>
-  </section>
-
-  <AgentReviews />
-
-  <section class="section docs" id="documentation">
-    <h2>Documentation</h2>
-    <p>
-      Full guides live in{" "}
-      <a href={`${docsBase}/README.md`} rel="noreferrer"><code>docs/</code></a> and point directly
-      to source code for exhaustive reference.
-    </p>
-
-    <h3>WebAssembly quickstart</h3>
-    <p>
-      <code>@tinybrowser/wasm</code> is explicit by design: pass the core modules,{" "}
-      <code>fetch</code>, WebSocket factory, and file map. Both an Effect API (
-      <code>@tinybrowser/wasm</code>) and a Promise API (<code>@tinybrowser/wasm/promise</code>) are
-      included.
-    </p>
-    <div class="install-head">
-      <span class="install-label">Node / Bun</span>
-      <button type="button" class="copy-btn" data-copy={wasmQuickstart} data-label="Copy">
-        Copy
-      </button>
-    </div>
-    <CodeBlock code={wasmQuickstart} lang="js" />
-
-    <h3>Daemon &amp; Playwright quickstart</h3>
-    <div class="install-head">
-      <span class="install-label">Start the daemon</span>
-      <button type="button" class="copy-btn" data-copy={startCmd} data-label="Copy">Copy</button>
-    </div>
-    <CodeBlock code={startCmd} lang="bash" />
-    <div class="install-head">
-      <span class="install-label">Connect over CDP</span>
-      <button type="button" class="copy-btn" data-copy={cdpCmd} data-label="Copy">Copy</button>
-    </div>
-    <CodeBlock code={cdpCmd} lang="js" />
-    <p class="muted">
-      The same port serves WebDriver Classic (<code>POST /session</code>) and BiDi (
-      <code>ws://127.0.0.1:&lt;port&gt;/session</code>).
-    </p>
-
-    <h3>Guides</h3>
-    <div class="table-scroll">
-      <table>
-        <thead>
-          <tr>
-            <th>Guide</th>
-            <th>Covers</th>
-          </tr>
-        </thead>
-        <tbody>
-          {docGuides.map(([file, desc]) => <tr>
-            <td>
-              <a href={`${repoBlob}/${file}`} rel="noreferrer"><code>{file}</code></a>
-            </td>
-            <td>{desc}</td>
-          </tr>)}
-        </tbody>
-      </table>
-    </div>
   </section>
 
   <script is:inline>

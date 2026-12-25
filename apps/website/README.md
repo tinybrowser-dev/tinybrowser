@@ -1,13 +1,14 @@
 # Website
 
-The public site has the home page (`/`), the WPT dashboard (`/wpt`), and the
+The public site has the home page (`/`), one page per demo (`/demos/*`, listed in
+`src/demo/labs.ts`), the WPT dashboard (`/wpt`), and the
 Cloudflare Worker (`/api/hop`, `/api/demo/*`). The home page opens with the
 embedded Wasm demo (`src/demo/DemoApp.tsx`), a Solid island hydrated through
 `@astrojs/solid-js`. The demo runs the published `@tinybrowser/wasm` release
 pinned in `package.json` (an npm tarball URL, so Bun does not link the
 `packages/wasm` workspace), and `src/demo/wasm-assets.ts` hands Vite its core
-modules. The page then carries the install instructions and the Wasm
-quickstart. Every page renders at build time, and `/demo` redirects to `/`.
+modules. The page then has one section per main feature
+(`src/components/home/`) and the install steps. Every page renders at build time, and `/demo` redirects to `/`.
 There is no separate docs route.
 
 Install at the repository root and build from `apps/website/`:
