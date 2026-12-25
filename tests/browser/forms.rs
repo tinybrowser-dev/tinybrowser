@@ -379,6 +379,21 @@ fn a_percentage_height_in_a_cell_needs_a_specified_height() {
     assert_eq!(height("in-tall-cell"), 80.0, "a cell with a height");
 }
 
+const DROP_DOWN_WIDTHS: &[u8] =
+    b"<!doctype html><div><select><option>Lorem ipsum</option></select></div>\
+    <div style='padding-left: .25px'><select><option>Lorem ipsum</option></select></div>\
+    <div style='padding-left: .5px'><select><option>Lorem ipsum</option></select></div>\
+    <div style='padding-left: .75px'><select><option>Lorem ipsum</option></select></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+#[test]
+fn a_drop_down_box_is_as_wide_wherever_it_is_placed() {
+    let mut page = Page::open("tinybrowser-drop-down-widths", DROP_DOWN_WIDTHS);
+    let widths = page
+        .evaluate("new Set([...document.querySelectorAll('select')].map(s => s.clientWidth)).size");
+    assert_eq!(widths, json!(1));
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 #[test]
 fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
