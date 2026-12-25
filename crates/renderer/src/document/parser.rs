@@ -233,6 +233,10 @@ pub(crate) fn open(
         doc.state.parser_end_pending.remove(&document);
         doc.state.active_parser_aborted = false;
         if doc.document == Some(document) {
+            // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
+            if doc.state.iframe_load == crate::js::world::IframeLoadState::InProgress {
+                doc.state.iframe_load = crate::js::world::IframeLoadState::Muted;
+            }
             doc.state.pending_parser_script = None;
             doc.state.pending_blocking_script = None;
             doc.state.deferred_parser_scripts.clear();

@@ -2948,7 +2948,6 @@ def baseline_main(options: Options, argv: list[str]) -> int:
         eprint(f"baseline: {rev} -> {worktree}")
         for sub in (
             "third_party/rquickjs",
-            "third_party/blitz",
             "third_party/html5ever",
         ):
             pinned = git(["rev-parse", f"{rev}:{sub}"])

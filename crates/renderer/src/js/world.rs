@@ -1579,6 +1579,16 @@ enum ServiceWorkerClient {
     Registered(Box<service_workers::RegisteredClient>),
 }
 
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-in-progress
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#mute-iframe-load
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IframeLoadState {
+    #[default]
+    Idle,
+    InProgress,
+    Muted,
+}
+
 #[derive(Default)]
 pub(crate) struct DocumentState {
     service_worker_client: ServiceWorkerClient,
@@ -1664,6 +1674,8 @@ pub(crate) struct DocumentState {
     pub(crate) ignore_destructive_writes: HashMap<u32, std::num::NonZeroUsize>,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#active-parser-was-aborted
     pub(crate) active_parser_aborted: bool,
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps
+    pub(crate) iframe_load: IframeLoadState,
     // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
     pub(crate) pending_blocking_script: Option<NodeId>,
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
@@ -1775,6 +1787,7 @@ impl DocumentState {
         self.ignore_opens_during_unload = 0;
         self.ignore_destructive_writes.clear();
         self.active_parser_aborted = false;
+        self.iframe_load = IframeLoadState::Idle;
         self.pending_blocking_script = None;
         self.deferred_parser_scripts.clear();
         self.in_order_scripts.clear();

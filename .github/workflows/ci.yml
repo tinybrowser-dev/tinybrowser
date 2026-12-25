@@ -28,7 +28,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       engine: ${{ steps.detect.outputs.engine }}
-      blitz: ${{ steps.detect.outputs.blitz }}
     steps:
       - id: detect
         name: Detect affected suites
@@ -43,36 +42,29 @@ jobs:
           set -euo pipefail
           if [[ "$EVENT_NAME" == workflow_dispatch || "$EVENT_NAME" == merge_group ]]; then
             echo "engine=true" >> "$GITHUB_OUTPUT"
-            echo "blitz=true" >> "$GITHUB_OUTPUT"
-            echo "engine=true blitz=true"
+            echo "engine=true"
             exit 0
           fi
           engine=false
-          blitz=false
           files=""
           if [[ "$EVENT_NAME" == pull_request ]]; then
             if ! files="$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename')"; then
               echo "::warning::could not list the files of pull request $PR_NUMBER; running all suites"
               engine=true
-              blitz=true
               files=""
             fi
           elif [[ "$EVENT_NAME" == push ]]; then
             if [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" == 0000000000000000000000000000000000000000 ]]; then
               engine=true
-              blitz=true
             elif ! files="$(gh api "repos/$REPO/compare/${BEFORE_SHA}...${HEAD_SHA}" --jq '.files[].filename')"; then
               echo "::warning::could not compare ${BEFORE_SHA}...${HEAD_SHA}; running all suites"
               engine=true
-              blitz=true
               files=""
             elif (( $(printf '%s\n' "$files" | grep -c . || true) >= 300 )); then
               engine=true
-              blitz=true
             fi
           else
             engine=true
-            blitz=true
           fi
           while IFS= read -r f; do
             [[ -z "$f" ]] && continue
@@ -81,15 +73,9 @@ jobs:
                 engine=true
                 ;;
             esac
-            case "$f" in
-              third_party/blitz|third_party/blitz/*|Cargo.lock|rust-toolchain.toml|.github/actions/*|.github/workflows/ci.yml)
-                blitz=true
-                ;;
-            esac
           done <<< "$files"
           echo "engine=$engine" >> "$GITHUB_OUTPUT"
-          echo "blitz=$blitz" >> "$GITHUB_OUTPUT"
-          echo "engine=$engine blitz=$blitz"
+          echo "engine=$engine"
 
   packages:
     name: js packages, executor & website
@@ -319,30 +305,6 @@ jobs:
           RUSTC_WRAPPER: "sccache"
           ASAN_SYMBOLIZER_PATH: /usr/lib/llvm-18/bin/llvm-symbolizer
         run: tools/check asan-${{ matrix.part }}
-
-  blitz-fork-tests:
-    name: third_party/blitz tests
-    needs: [changes]
-    if: ${{ needs.changes.outputs.blitz == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/build-env
-        with:
-          apt: libssl-dev pkg-config libfontconfig1-dev libfreetype-dev
-          submodules: blitz
-          cache: blitz
-          lockfile: third_party/blitz/Cargo.lock
-      - name: Test the engine fork's crates
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-        working-directory: third_party/blitz
-        run: >
-          cargo test
-          -p blitz-dom -p blitz-html -p blitz-traits -p blitz-paint
-          -p blitz-tests -p blitz-test-harness
 
   playwright:
     name: "playwright: build, bridge isolation and upstream suite"

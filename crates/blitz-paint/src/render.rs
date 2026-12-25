@@ -1,0 +1,1585 @@
+mod background;
+mod border;
+mod box_shadow;
+mod clip_path;
+mod form_controls;
+mod mask;
+
+use blitz_dom::CopyStyleGetters;
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use super::kurbo_css::CssBox;
+use crate::blend::convert_blend_mode;
+use crate::color::{Color, ToColorColor};
+use crate::filters::convert_filters;
+use crate::kurbo_css::NonUniformRoundedRectRadii;
+use crate::layers::LayerManager;
+use crate::sizing::compute_object_fit;
+use crate::text::{DrawTextContext, LineTransforms, TextPaintOptions};
+use anyrender::{AntiAliasing, PaintScene};
+use blitz_dom::Point as BlitzPoint;
+use blitz_dom::node::{
+    ListItemLayout, ListItemLayoutPosition, Marker, NodeData, RasterImageData, TextInputData,
+    TextNodeData,
+};
+use blitz_dom::{BaseDocument, ElementData, HighlightColors, Highlights, Node, NodeId, local_name};
+
+use style::color::AbsoluteColor;
+use style::values::computed::{BorderCornerRadius, ColorOrAuto};
+use style::{
+    properties::{
+        ComputedValues, generated::longhands::visibility::computed_value::T as StyloVisibility,
+        style_structs::Font,
+    },
+    values::{
+        computed::{CSSPixelLength, Contain, Overflow},
+        specified::box_::{DisplayInside, DisplayOutside},
+        specified::image::ImageRendering,
+    },
+};
+
+use kurbo::{self, Affine, BezPath, Insets, Point, Rect, Shape, Size, Vec2};
+use peniko::{self, BlendMode, Fill, ImageData, ImageSampler};
+use style::computed_values::direction::T as Direction;
+use style::computed_values::isolation::T as Isolation;
+use style::computed_values::position::T as Position;
+use taffy::Layout;
+
+/// An opacity just below 1.0, used to force the renderer to allocate an isolated
+/// buffer for mask and text-clip isolation layers. Renderers (e.g. vello_cpu) may optimize
+/// layers with `Mix::Normal`/`Compose::SrcOver` and an opacity of exactly 1.0 into
+/// plain non-isolated clip layers, in which case the mask layer (or `Compose::DestIn`
+/// text-clip layer) would erase the backdrop behind the element rather than just the
+/// element's own content.
+pub(super) const ALMOST_OPAQUE: f32 = 1.0 - f32::EPSILON;
+
+/// A view of the track positions reported by taffy in physical (left-to-right /
+/// top-to-bottom) order. Taffy reports tracks in logical order, which for RTL grid
+/// containers is physically reversed.
+#[derive(Clone, Copy)]
+pub(crate) struct PhysicalTracks<'a> {
+    positions: &'a [taffy::Line<f32>],
+    reversed: bool,
+}
+
+impl<'a> PhysicalTracks<'a> {
+    pub(crate) fn from_tracks<S: taffy::CheapCloneStr>(
+        tracks: &'a taffy::DetailedGridTracksInfo<S>,
+    ) -> Self {
+        let positions = tracks.positions.as_slice();
+        let reversed = positions
+            .first()
+            .zip(positions.last())
+            .is_some_and(|(first, last)| first.start > last.start);
+        Self {
+            positions,
+            reversed,
+        }
+    }
+
+    fn get(self, index: usize) -> taffy::Line<f32> {
+        if self.reversed {
+            self.positions[self.positions.len() - 1 - index]
+        } else {
+            self.positions[index]
+        }
+    }
+
+    /// Iterate track positions in physical order
+    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = taffy::Line<f32>> + 'a {
+        (0..self.positions.len()).map(move |index| self.get(index))
+    }
+
+    /// The physical start position of the first track
+    pub(crate) fn origin(self) -> f32 {
+        if self.positions.is_empty() {
+            0.0
+        } else {
+            self.get(0).start
+        }
+    }
+
+    /// Total distance from the start of the first track to the end of the last track
+    pub(crate) fn span(self) -> f32 {
+        if self.positions.is_empty() {
+            0.0
+        } else {
+            self.get(self.positions.len() - 1).end - self.get(0).start
+        }
+    }
+}
+
+/// A short-lived struct which holds a bunch of parameters for rendering a scene so
+/// that we don't have to pass them down as parameters
+pub struct BlitzDomPainter<'dom, 'a> {
+    /// Input parameters (read only) for generating the Scene
+    pub(crate) dom: &'dom BaseDocument,
+    pub(crate) scale: f64,
+    pub(crate) visual_zoom: f64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) initial_x: f64,
+    pub(crate) initial_y: f64,
+    /// The id of the document's root element (cached to avoid re-resolving it for every element)
+    pub(crate) root_element_id: Option<NodeId>,
+    /// The element whose background paints over the whole canvas: the root
+    /// element, or one of its `body` children when the root's background is
+    /// empty (<https://drafts.csswg.org/css-backgrounds-3/#body-background>).
+    pub(crate) canvas_background_node_id: Option<NodeId>,
+    pub(crate) layer_manager: LayerManager,
+    pub(crate) draw_text_context: RefCell<DrawTextContext>,
+    pub(crate) highlights: Cow<'dom, Highlights>,
+    pub(crate) external_sub_documents: Option<&'a dyn crate::ExternalSubDocumentProvider>,
+}
+
+impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+    pub fn new(
+        dom: &'dom BaseDocument,
+        visual_zoom: f64,
+        width: u32,
+        height: u32,
+        initial_x: f64,
+        initial_y: f64,
+    ) -> Self {
+        let scale = dom.viewport().scale_f64();
+        let highlights = match dom.highlights() {
+            Some(highlights) => Cow::Borrowed(highlights),
+            None => Cow::Owned(own_selection_highlights(dom)),
+        };
+
+        let layer_manager = LayerManager::default();
+        let root_element_id = dom.try_root_element().map(|el| el.id);
+        let canvas_background_node_id =
+            canvas_background_node(dom, root_element_id).map(|node| node.id);
+
+        Self {
+            dom,
+            scale,
+            visual_zoom,
+            width,
+            height,
+            initial_x,
+            initial_y,
+            root_element_id,
+            canvas_background_node_id,
+            layer_manager,
+            draw_text_context: RefCell::new(DrawTextContext::default()),
+            highlights,
+            external_sub_documents: None,
+        }
+    }
+
+    pub fn with_external_sub_documents(
+        mut self,
+        external_sub_documents: Option<&'a dyn crate::ExternalSubDocumentProvider>,
+    ) -> Self {
+        self.external_sub_documents = external_sub_documents;
+        self
+    }
+
+    /// The node whose background is painted over the whole canvas.
+    fn canvas_background_node(&self) -> Option<&'dom Node> {
+        canvas_background_node(self.dom, self.root_element_id)
+    }
+
+    /// Draw the current tree to current render surface
+    /// Eventually we'll want the surface itself to be passed into the render function, along with things like the viewport
+    ///
+    /// This assumes styles are resolved and layout is complete.
+    /// Make sure you do those before trying to render
+    pub fn paint_scene(&self, scene: &mut impl PaintScene) {
+        if self.dom.has_pending_critical_resources() {
+            return;
+        }
+
+        // Simply render the document (the root element (note that this is not the same as the root node)))
+        // scene.reset();
+        let viewport_scroll = self.dom.as_ref().viewport_scroll();
+
+        // A document without a root element (e.g. an empty iframe sub-document) has
+        // nothing to paint.
+        let Some(root_element) = self.dom.as_ref().try_root_element() else {
+            return;
+        };
+        let root_id = root_element.id;
+        // The canvas background's painting area always covers the viewport, and
+        // grows to cover the root element's box when that is larger. Layouts
+        // are in CSS pixels and the scene is in device pixels.
+        let bg_width =
+            (self.width as f64).max(root_element.final_layout().size.width as f64 * self.scale);
+        let bg_height =
+            (self.height as f64).max(root_element.final_layout().size.height as f64 * self.scale);
+
+        // The canvas background is the root element's background, or the first
+        // `body` child's when the root has no background image and a transparent
+        // colour, and it covers the whole canvas: its background painting area
+        // extends beyond the element's own box
+        // (<https://drafts.csswg.org/css-backgrounds-3/#body-background>). The
+        // propagated values replace the source element's own, which is why the
+        // source does not paint its background again below.
+        if let Some(node) = self.canvas_background_node() {
+            // Images are sized and positioned as if painted for the root
+            // element alone, while the painting area covers the canvas
+            // (<https://drafts.csswg.org/css-backgrounds-3/#background-painting-area>).
+            let mut cx = self.element_cx(
+                node,
+                *root_element.final_layout(),
+                Affine::translate(Vec2 {
+                    x: self.initial_x,
+                    y: self.initial_y,
+                }),
+            );
+            cx.canvas_background_paint_area = Some(Rect::new(0.0, 0.0, bg_width, bg_height));
+            cx.draw_background(scene);
+        }
+
+        // The root clip rectangle is the viewport (in screen coordinates, with the
+        // initial offset already subtracted). Elements outside of this are culled, and
+        // scrollports narrow this rectangle further for their descendants.
+        let viewport_clip_rect = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
+
+        let viewport_scroll = paint_scroll_offset(viewport_scroll);
+        let root_transform = if self.visual_zoom == 1.0 {
+            Affine::translate(Vec2 {
+                x: self.initial_x - (viewport_scroll.x * self.scale),
+                y: self.initial_y - (viewport_scroll.y * self.scale),
+            })
+        } else {
+            Affine::translate(Vec2::new(self.initial_x, self.initial_y))
+                * Affine::scale(self.visual_zoom)
+                * Affine::translate(Vec2 {
+                    x: -(viewport_scroll.x * self.scale),
+                    y: -(viewport_scroll.y * self.scale),
+                })
+        };
+
+        self.render_element(scene, root_id, root_transform, viewport_clip_rect);
+    }
+
+    fn node_transform(&self, node: &Node, parent: Affine) -> Affine {
+        let location = node.final_layout().location;
+        parent
+            * Affine::translate(Vec2::new(location.x as f64, location.y as f64) * self.scale)
+            * node.transform().as_deref().copied().unwrap_or_default()
+    }
+
+    fn scrolled_transform(&self, node: &Node, transform: Affine) -> Affine {
+        let scroll = paint_scroll_offset(*node.scroll_offset());
+        transform.pre_translate(Vec2 {
+            x: -scroll.x * self.scale,
+            y: -scroll.y * self.scale,
+        })
+    }
+
+    /// Paint an SVG image as its own isolated group, so blend modes inside the image
+    /// composite with the image's own content rather than the page behind it.
+    #[cfg(feature = "svg")]
+    pub(crate) fn draw_svg_image(
+        &self,
+        scene: &mut impl PaintScene,
+        tree: &anyrender_svg::usvg::Tree,
+        transform: Affine,
+    ) {
+        // `1.0 - EPSILON` stops the layer from being demoted to a non-isolating clip layer.
+        self.layer_manager.maybe_with_layer(
+            scene,
+            true,
+            BlendMode::default(),
+            1.0 - f32::EPSILON,
+            Affine::IDENTITY,
+            &Rect::new(
+                self.initial_x,
+                self.initial_y,
+                self.initial_x + self.width as f64,
+                self.initial_y + self.height as f64,
+            ),
+            None,
+            None,
+            |scene| anyrender_svg::render_svg_tree(scene, tree, transform),
+        );
+    }
+
+    /// The axes in which a node clips its overflow.
+    fn clipped_axes(&self, node: &Node, styles: &ComputedValues) -> BlitzPoint<bool> {
+        if self.root_element_id == Some(node.id) {
+            return BlitzPoint { x: false, y: false };
+        }
+        let box_style = styles.get_box();
+        let contain_paint = box_style.slow_clone_contain().contains(Contain::PAINT) && {
+            let display = styles.clone_display();
+            let is_internal_table_box_other_than_cell = display.outside()
+                == DisplayOutside::InternalTable
+                && display.inside() != DisplayInside::TableCell;
+            !display.is_inline_flow() && !is_internal_table_box_other_than_cell
+        };
+        let element = node.element_data();
+        let clips_both_axes = element.and_then(|e| e.raster_image_data()).is_some()
+            || element.and_then(|e| e.text_input_data()).is_some()
+            || contain_paint;
+        if clips_both_axes {
+            return BlitzPoint { x: true, y: true };
+        }
+        // Any axis whose overflow is not `visible` clips, which covers scroll containers
+        // (hidden, scroll, auto) as well as `clip`. Scroll containers always clip both axes,
+        // because those values force a `visible` partner axis to compute to `auto`. So only
+        // `overflow: clip` can leave one axis clipped and the other visible.
+        BlitzPoint {
+            x: !matches!(box_style.overflow_x, Overflow::Visible),
+            y: !matches!(box_style.overflow_y, Overflow::Visible),
+        }
+    }
+
+    fn draw_text_mask(
+        &self,
+        scene: &mut impl PaintScene,
+        node_id: NodeId,
+        transform: Affine,
+        root: bool,
+    ) {
+        let node = &self.dom.as_ref().tree()[node_id];
+        let Some(styles) = node.primary_styles() else {
+            return;
+        };
+        if styles.clone_display().outside() == DisplayOutside::None
+            || (!root && node.is_out_of_flow())
+            || styles.get_inherited_box().visibility != StyloVisibility::Visible
+            || node.element_data().is_none()
+        {
+            return;
+        }
+        let cx = self.element_cx(node, *node.final_layout(), transform);
+        let clipped_axes = self.clipped_axes(node, &styles);
+        let clip = if cx.text_input.is_some() {
+            cx.frame.text_input_clip_shape()
+        } else {
+            overflow_clip_shape(&cx.frame, clipped_axes)
+        };
+        let pushed = self.layer_manager.maybe_push_layer(
+            scene,
+            clipped_axes.x || clipped_axes.y,
+            BlendMode::default(),
+            1.0,
+            transform,
+            &clip,
+            None,
+            None,
+        );
+        let transform = self.scrolled_transform(node, transform);
+        if node.flags.is_inline_root()
+            && let Some(layout) = &cx.element.inline_layout_data
+        {
+            let layout_box = node.final_layout();
+            let x = (layout_box.padding.left + layout_box.border.left) as f64;
+            let y = (layout_box.padding.top + layout_box.border.top) as f64;
+            let content_box = transform * Affine::translate((x * self.scale, y * self.scale));
+            crate::text::stroke_text(
+                scene,
+                layout.layout.lines(),
+                self.dom,
+                LineTransforms::of_inline_root(node, layout, content_box, self.scale),
+                TextPaintOptions {
+                    scale: self.scale,
+                    brush_override: Some(Color::BLACK),
+                    hint: self.visual_zoom == 1.0,
+                },
+                node.id,
+                &mut self.draw_text_context.borrow_mut(),
+            );
+        }
+        if let Some(children) = &*node.layout_children.borrow() {
+            for &child_id in children {
+                let child = &self.dom.as_ref().tree()[child_id];
+                self.draw_text_mask(
+                    scene,
+                    child_id,
+                    self.node_transform(child, transform),
+                    false,
+                );
+            }
+        }
+        self.layer_manager.maybe_pop_layer(scene, pushed);
+    }
+
+    /// Renders a node, but is guaranteed that the node is an element
+    /// This is because the font_size is calculated from layout resolution and all text is rendered directly here, instead
+    /// of a separate text stroking phase.
+    ///
+    /// In Blitz, text styling gets its attributes from its container element/resolved styles
+    /// In other libraries, text gets its attributes from a `text` element - this is not how HTML works.
+    ///
+    /// Approaching rendering this way guarantees we have all the styles we need when rendering text with not having
+    /// to traverse back to the parent for its styles, or needing to pass down styles
+    fn render_element(
+        &self,
+        scene: &mut impl PaintScene,
+        node_id: NodeId,
+        parent_style_transform: Affine,
+        clip_rect: Rect,
+    ) {
+        let node = &self.dom.as_ref().tree()[node_id];
+
+        // Only draw elements with a style
+        let Some(styles) = node.primary_styles() else {
+            return;
+        };
+
+        // Neither display: none nor display: contents paints a box.
+        if styles.clone_display().outside() == DisplayOutside::None {
+            return;
+        }
+
+        // Hide inputs with type=hidden
+        // Implemented here rather than using the style engine for performance reasons
+        if node.data.is_element_with_tag_name(&local_name!("input"))
+            && node.attr(local_name!("type")) == Some("hidden")
+        {
+            return;
+        }
+
+        // Hide elements with a visibility style other than visible
+        if styles.get_inherited_box().visibility != StyloVisibility::Visible {
+            return;
+        }
+
+        let effects = styles.get_effects();
+        let opacity = effects.opacity;
+        if opacity == 0.0 {
+            return;
+        }
+        let has_opacity = opacity < 1.0;
+
+        let clipped_axes = self.clipped_axes(node, &styles);
+        let should_clip = clipped_axes.x || clipped_axes.y;
+        let is_text_input = node
+            .element_data()
+            .and_then(|el| el.text_input_data())
+            .is_some();
+
+        // Apply padding/border offset to inline root
+        let taffy::Layout {
+            size,
+            border,
+            padding,
+            ..
+        } = *node.final_layout();
+        let box_size = Size::new(
+            size.width as f64 * self.scale,
+            size.height as f64 * self.scale,
+        );
+        let border_box = Rect::from_origin_size(Point::ORIGIN, box_size);
+        let scaled_pb = (padding + border).map(f64::from);
+        let content_position = kurbo::Point {
+            x: scaled_pb.left,
+            y: scaled_pb.top,
+        };
+        let content_box_size = kurbo::Size {
+            width: (size.width as f64 - scaled_pb.left - scaled_pb.right) * self.scale,
+            height: (size.height as f64 - scaled_pb.top - scaled_pb.bottom) * self.scale,
+        };
+
+        // Don't render things that are out of view
+        let overflow = *node.scrollable_overflow();
+        let transform = self.node_transform(node, parent_style_transform);
+        let screen_transform = Affine::translate(Vec2 {
+            x: -self.initial_x,
+            y: -self.initial_y,
+        }) * transform;
+        let screen_bbox = screen_transform.transform_rect_bbox(overflow.union(border_box));
+
+        // Cull elements that fall entirely outside the current clip rectangle. In addition to
+        // the viewport, `clip_rect` is narrowed by any ancestor scrollport (see below), so this
+        // also culls elements scrolled out of view inside a clipping/scrolling container.
+        if screen_bbox.x1 < clip_rect.x0
+            || screen_bbox.x0 > clip_rect.x1
+            || screen_bbox.y1 < clip_rect.y0
+            || screen_bbox.y0 > clip_rect.y1
+        {
+            return;
+        }
+
+        // Cull elements whose transformed geometry is not representable in f32 (e.g.
+        // `transform: scale(99e99)`): the renderer works in f32 and flattening such paths
+        // can attempt to allocate an unbounded number of line segments.
+        let f32_max = f64::from(f32::MAX);
+        if !screen_bbox.is_finite()
+            || [
+                screen_bbox.x0,
+                screen_bbox.y0,
+                screen_bbox.x1,
+                screen_bbox.y1,
+            ]
+            .iter()
+            .any(|c| c.abs() > f32_max)
+        {
+            return;
+        }
+
+        // Optimise zero-area (/very small area) clips by not rendering at all
+        let clip_area = content_box_size.width * content_box_size.height;
+        let overflow_area =
+            node.scrollable_overflow().width() * node.scrollable_overflow().height();
+        if should_clip && clip_area < 0.01 && overflow_area < 0.01 {
+            return;
+        }
+
+        let mut cx = self.element_cx(node, *node.final_layout(), transform);
+
+        // If this element clips its overflow it establishes a scrollport: narrow the clip
+        // rectangle passed to descendants to the visible (clipped) region so that content
+        // scrolled out of view is culled rather than drawn and clipped away. The box used
+        // here matches the clip applied to the content below.
+        let child_clip_rect = if should_clip {
+            let clip_box = if is_text_input {
+                cx.frame.text_input_clip_shape()
+            } else {
+                overflow_clip_shape(&cx.frame, clipped_axes)
+            };
+            clip_rect.intersect(screen_transform.transform_rect_bbox(clip_box.bounding_box()))
+        } else {
+            clip_rect
+        };
+
+        // Compute clip-path (if any) and wrap all rendering in a clip layer
+        let clip_path_shape = cx.clip_path_shape();
+        let has_clip_path = clip_path_shape.is_some();
+        let default_clip = cx.frame.border_box_path();
+        let mut clip_path_for_layer = clip_path_shape.unwrap_or(default_clip);
+        clip_path_for_layer.apply_affine(Affine::scale(self.scale));
+
+        // CSS 2 `clip` property (absolutely positioned elements only). Applies to the whole of
+        // the element's rendering (including outlines and shadows), so it is the outermost layer.
+        let css_clip_rect = cx.css_clip_rect();
+        if css_clip_rect.is_some_and(|rect| rect.is_zero_area()) {
+            return;
+        }
+        let css_clip_layer_pushed = self.layer_manager.maybe_push_layer(
+            scene,
+            css_clip_rect.is_some(),
+            BlendMode::default(),
+            1.0,
+            cx.transform,
+            &css_clip_rect.unwrap_or(Rect::ZERO),
+            None,
+            None,
+        );
+
+        // Use the viewport in scene coordinates so outlines, shadows and overflowing
+        // descendants are not clipped to the element's border box.
+        let blend = convert_blend_mode(effects.mix_blend_mode);
+        let isolate = styles.get_box().isolation == Isolation::Isolate;
+        let blend_layer_pushed = self.layer_manager.maybe_push_layer(
+            scene,
+            isolate || blend != BlendMode::default(),
+            blend,
+            if isolate { 1.0 - f32::EPSILON } else { 1.0 },
+            Affine::IDENTITY,
+            &Rect::new(
+                self.initial_x,
+                self.initial_y,
+                self.initial_x + self.width as f64,
+                self.initial_y + self.height as f64,
+            ),
+            None,
+            None,
+        );
+
+        let paints_own_box = !node.is_inline_with_only_block_children();
+
+        cx.draw_outline(scene);
+        if paints_own_box {
+            cx.draw_outset_box_shadow(scene);
+        }
+
+        // clip-path clip ayer
+        self.layer_manager.maybe_with_layer(
+            scene,
+            has_clip_path,
+            BlendMode::default(),
+            1.0,
+            cx.transform,
+            &clip_path_for_layer,
+            None,
+            None,
+            |scene| {
+                // If the element has a CSS `mask`, then push an isolation layer for the
+                // masked content. The mask is applied when the layer is popped below.
+                let mask_layer_pushed = cx.maybe_push_css_mask_layer(scene);
+                // `cx.transform` is mutated to apply scroll offsets while drawing content.
+                // Save it so that the mask can be drawn untransformed by scroll offsets.
+                let unscrolled_transform = cx.transform;
+
+                let border_box = cx.frame.border_box_path().bounding_box();
+                let filter = convert_filters(&effects.filter.0, border_box).map(Arc::new);
+                let backdrop_filter =
+                    convert_filters(&effects.backdrop_filter.0, border_box).map(Arc::new);
+
+                // Adjust effect layer clip by filter expansion area
+                //
+                // Returns a rectangle centered at the origin representing how much the filter
+                // expands the processing region in each direction. The rect coordinates are:
+                // - x0: negative left expansion
+                // - y0: negative top expansion
+                // - x1: positive right expansion
+                // - y1: positive bottom expansion
+                let filter_expansion_area = filter
+                    .as_ref()
+                    .map(|f| f.expansion_rect())
+                    .unwrap_or(Rect::ZERO);
+
+                let mut effect_layer_clip = border_box;
+                effect_layer_clip.x0 += filter_expansion_area.x0;
+                effect_layer_clip.y0 += filter_expansion_area.y0;
+                effect_layer_clip.x1 += filter_expansion_area.x1;
+                effect_layer_clip.y1 += filter_expansion_area.y1;
+
+                // Opacity/Filter layer if box has opacity or a filter.
+                // Clipped to border-box as it needs to include the background and borders.
+                self.layer_manager.maybe_with_layer(
+                    scene,
+                    has_opacity || filter.is_some() || backdrop_filter.is_some(),
+                    BlendMode::default(),
+                    opacity,
+                    cx.transform,
+                    &effect_layer_clip,
+                    filter,
+                    backdrop_filter,
+                    |scene| {
+                        if paints_own_box {
+                            // The propagated canvas background already covers
+                            // this element, whose own background values are the
+                            // initial ones
+                            // (<https://drafts.csswg.org/css-backgrounds-3/#body-background>).
+                            if self.canvas_background_node_id != Some(node_id) {
+                                cx.draw_background(scene);
+                            }
+                            cx.draw_inset_box_shadow(scene);
+                        }
+                        cx.draw_table_row_backgrounds(scene);
+                        cx.draw_table_borders(scene);
+                        if paints_own_box {
+                            cx.draw_border(scene);
+                        }
+
+                        // TODO: allow layers with opacity to be unclipped (overflow: visible)
+                        let clip = if is_text_input {
+                            &cx.frame.text_input_clip_shape()
+                        } else {
+                            &overflow_clip_shape(&cx.frame, clipped_axes)
+                        };
+
+                        // Clip layer if box requires clipping. Opacity set to 1.0
+                        self.layer_manager.maybe_with_layer(
+                            scene,
+                            should_clip,
+                            BlendMode::default(),
+                            1.0, // opacity
+                            cx.transform,
+                            clip,
+                            None,
+                            None,
+                            |scene| {
+                                // Now that background has been drawn, scroll cx in order to draw our contents
+                                // scrolled. `content_position` is applied on top of `cx.transform`, so it is
+                                // not offset as well.
+                                cx.transform = self.scrolled_transform(node, cx.transform);
+                                cx.draw_image(scene);
+                                #[cfg(feature = "svg")]
+                                cx.draw_svg(scene);
+                                cx.draw_sub_document(scene);
+                                cx.draw_input(scene);
+                                cx.draw_replaced_highlight(scene);
+                                cx.draw_drop_down_arrow(scene);
+                                cx.draw_text_input_text(scene, content_position);
+                                cx.draw_inline_layout(scene, content_position);
+                                cx.draw_marker(scene, content_position);
+                                cx.draw_children(scene, cx.transform, child_clip_rect);
+                            },
+                        );
+                    },
+                );
+
+                // Apply the CSS `mask` (if any) to the content drawn above
+                cx.transform = unscrolled_transform;
+                cx.maybe_pop_css_mask_layer(scene, mask_layer_pushed);
+            },
+        );
+
+        self.layer_manager
+            .maybe_pop_layer(scene, blend_layer_pushed);
+        self.layer_manager
+            .maybe_pop_layer(scene, css_clip_layer_pushed);
+    }
+
+    fn render_node(
+        &self,
+        scene: &mut impl PaintScene,
+        node_id: NodeId,
+        parent_style_transform: Affine,
+        clip_rect: Rect,
+    ) {
+        let node = &self.dom.as_ref().tree()[node_id];
+
+        match &node.data {
+            NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
+                self.render_element(scene, node_id, parent_style_transform, clip_rect)
+            }
+            NodeData::Text(TextNodeData { .. }) => {
+                // Text nodes should never be rendered directly
+                // (they should always be rendered as part of an inline layout)
+                // unreachable!()
+            }
+            NodeData::Document(_) => {}
+            NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => {}
+            NodeData::Doctype { .. } => {}
+            NodeData::Comment { .. } => {}
+            NodeData::ProcessingInstruction { .. } => {}
+            NodeData::CDataSection { .. } => {}
+        }
+    }
+
+    fn element_cx(
+        &'dom self,
+        node: &'dom Node,
+        layout: Layout,
+        transform: Affine,
+    ) -> ElementCx<'dom, 'a> {
+        let style = node
+            .stylo_element_data()
+            .primary_styles()
+            .as_ref()
+            .map(|styles| (*styles).clone())
+            .unwrap_or_else(|| {
+                ComputedValues::initial_values_with_font_override(Font::initial_values()).to_arc()
+            });
+
+        let scale = self.scale;
+        let frame = create_css_rect(&style, &layout, scale);
+        let element = node.element_data().unwrap();
+
+        ElementCx {
+            context: self,
+            frame,
+            scale,
+            style,
+            node,
+            element,
+            transform,
+            #[cfg(feature = "svg")]
+            svg: match element.image_data() {
+                Some(blitz_dom::node::ImageData::Svg(svg)) => Some(svg),
+                _ => None,
+            },
+            text_input: element.text_input_data(),
+            list_item: element.list_item_data.as_deref(),
+            canvas_background_paint_area: None,
+        }
+    }
+}
+
+fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
+    match image_rendering {
+        ImageRendering::Auto => peniko::ImageQuality::Medium,
+        ImageRendering::CrispEdges => peniko::ImageQuality::Low,
+        ImageRendering::Pixelated => peniko::ImageQuality::Low,
+    }
+}
+
+/// The transform from an SVG's rendered tree to a viewport of the given size.
+#[cfg(feature = "svg")]
+fn svg_viewport_affine(svg: &blitz_dom::node::SvgImageData, width: f32, height: f32) -> Affine {
+    let t = svg.viewport_transform(width, height);
+    Affine::new([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].map(f64::from))
+}
+
+/// Ensure that the `resized_image` field has a correctly sized image
+fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> peniko::ImageBrush {
+    peniko::ImageBrush {
+        image: ImageData {
+            data: image.data.clone(),
+            format: peniko::ImageFormat::Rgba8,
+            width: image.width,
+            height: image.height,
+            alpha_type: peniko::ImageAlphaType::Alpha,
+        },
+        sampler: ImageSampler {
+            x_extend: peniko::Extend::Repeat,
+            y_extend: peniko::Extend::Repeat,
+            quality,
+            alpha: 1.0,
+        },
+    }
+}
+
+/// A context of loaded and hot data to draw the element from
+struct ElementCx<'dom, 'a> {
+    context: &'dom BlitzDomPainter<'dom, 'a>,
+    frame: CssBox,
+    style: style::servo_arc::Arc<ComputedValues>,
+    scale: f64,
+    node: &'dom Node,
+    element: &'dom ElementData,
+    transform: Affine,
+    #[cfg(feature = "svg")]
+    svg: Option<&'dom blitz_dom::node::SvgImageData>,
+    text_input: Option<&'dom TextInputData>,
+    list_item: Option<&'dom ListItemLayout>,
+    canvas_background_paint_area: Option<Rect>,
+}
+
+/// The highlights of the selection Blitz tracks itself.
+fn own_selection_highlights(dom: &BaseDocument) -> Highlights {
+    let colors = HighlightColors {
+        background: AbsoluteColor::srgb_legacy(180, 213, 255, 1.0),
+        color: None,
+    };
+    Highlights {
+        text: dom
+            .get_text_selection_ranges()
+            .into_iter()
+            .map(|(node_id, start, end)| (node_id, vec![(start..end, colors)]))
+            .collect(),
+        replaced: Default::default(),
+        text_input: dom.get_focussed_node_id().map(|node_id| (node_id, colors)),
+    }
+}
+
+/// Converts parley BoundingBox into peniko Rect
+fn convert_rect(rect: &parley::BoundingBox) -> kurbo::Rect {
+    peniko::kurbo::Rect::new(rect.x0, rect.y0, rect.x1, rect.y1)
+}
+
+impl ElementCx<'_, '_> {
+    fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
+        if self.node.flags.is_inline_root() {
+            let text_layout = self.element
+                .inline_layout_data
+                .as_ref()
+                .unwrap_or_else(|| {
+                    panic!("Tried to render node marked as inline root that does not have an inline layout: {:?}", self.node);
+                });
+
+            // Text keeps its unrounded position; only box edges are snapped to whole pixels.
+            let subpixel_offset = text_layout.content_box_subpixel_offset;
+            let content_box = self.transform
+                * Affine::translate((
+                    (pos.x + subpixel_offset.x as f64) * self.scale,
+                    (pos.y + subpixel_offset.y as f64) * self.scale,
+                ));
+            let transforms =
+                LineTransforms::of_inline_root(self.node, text_layout, content_box, self.scale);
+
+            // Render inline element backgrounds (e.g. `<span style="background: ...">`)
+            // behind the text and selection highlight.
+            crate::text::draw_inline_backgrounds(
+                scene,
+                text_layout.layout.lines(),
+                self.context.dom,
+                transforms,
+                self.node.id,
+            );
+
+            let mut highlights = Vec::new();
+            for (range, colors) in self
+                .context
+                .highlights
+                .text
+                .get(&self.node.id)
+                .into_iter()
+                .flatten()
+            {
+                let mut path = BezPath::new();
+                crate::text::text_selection_rects(
+                    &text_layout.layout,
+                    self.context.dom,
+                    transforms,
+                    range.start,
+                    range.end,
+                    |transform, rect| path.extend(transform * rect.to_path(0.1)),
+                );
+                highlights.push((path, *colors));
+            }
+
+            // Render text
+            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+            self.draw_highlighted_text(scene, &highlights, |scene, brush_override| {
+                crate::text::stroke_text(
+                    scene,
+                    text_layout.layout.lines(),
+                    self.context.dom,
+                    transforms,
+                    TextPaintOptions {
+                        scale: self.scale,
+                        brush_override,
+                        hint: self.visual_zoom == 1.0,
+                    },
+                    self.node.id,
+                    &mut draw_text_context,
+                );
+            });
+        }
+    }
+
+    /// Text with `highlights` behind it, drawn in their colour where they set one.
+    fn draw_highlighted_text<S: PaintScene>(
+        &self,
+        scene: &mut S,
+        highlights: &[(BezPath, HighlightColors)],
+        mut draw_text: impl FnMut(&mut S, Option<Color>),
+    ) {
+        for (path, colors) in highlights {
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                colors.background.as_srgb_color(),
+                None,
+                path,
+                AntiAliasing::Enabled,
+            );
+        }
+
+        let recolored = || {
+            highlights
+                .iter()
+                .filter_map(|(path, colors)| colors.color.map(|color| (path, color)))
+        };
+        if recolored().next().is_none() {
+            draw_text(scene, None);
+            return;
+        }
+
+        // Glyphs drawn twice would keep a fringe of their first colour, so the unhighlighted
+        // text is clipped to everything outside the highlights.
+        let mut outside = Rect::new(
+            self.context.initial_x,
+            self.context.initial_y,
+            self.context.initial_x + f64::from(self.context.width),
+            self.context.initial_y + f64::from(self.context.height),
+        )
+        .to_path(0.1);
+        for (path, _) in recolored() {
+            outside.extend(path.iter());
+        }
+        scene.push_clip_layer(Fill::EvenOdd, Affine::IDENTITY, &outside);
+        draw_text(scene, None);
+        scene.pop_layer();
+        for (path, color) in recolored() {
+            scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, path);
+            draw_text(scene, Some(color.as_srgb_color()));
+            scene.pop_layer();
+        }
+    }
+
+    /// The tint over a replaced element that a highlight covers.
+    fn draw_replaced_highlight(&self, scene: &mut impl PaintScene) {
+        if let Some(color) = self.context.highlights.replaced.get(&self.node.id) {
+            scene.fill(
+                Fill::NonZero,
+                self.transform,
+                color.as_srgb_color(),
+                None,
+                &self.frame.content_box(),
+                AntiAliasing::Enabled,
+            );
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/input.html#the-placeholder-attribute
+    fn draw_placeholder_text(
+        &self,
+        scene: &mut impl PaintScene,
+        input_data: &TextInputData,
+        pos: Point,
+    ) {
+        let content_box = self.frame.content_box();
+        let Some(placeholder) = self
+            .context
+            .dom
+            .placeholder_text(self.node.id, content_box.width() as f32)
+        else {
+            return;
+        };
+
+        let centering = if input_data.is_multiline {
+            0.0
+        } else {
+            ((content_box.height() - f64::from(placeholder.layout.height())) / 2.0).max(0.0)
+        };
+        let subpixel_offset = input_data.content_box_subpixel_offset;
+        let transform = self.transform
+            * Affine::translate((
+                (pos.x + subpixel_offset.x as f64) * self.scale,
+                (pos.y + subpixel_offset.y as f64) * self.scale + centering,
+            ));
+
+        self.context.layer_manager.maybe_with_layer(
+            scene,
+            placeholder.opacity < 1.0,
+            BlendMode::default(),
+            placeholder.opacity,
+            self.transform,
+            &content_box,
+            None,
+            None,
+            |scene| {
+                crate::text::stroke_text(
+                    scene,
+                    placeholder.layout.lines(),
+                    self.context.dom,
+                    LineTransforms::horizontal(transform),
+                    TextPaintOptions {
+                        scale: self.scale,
+                        brush_override: Some(placeholder.color.as_srgb_color()),
+                        hint: self.visual_zoom == 1.0,
+                    },
+                    self.node.id,
+                    &mut self.context.draw_text_context.borrow_mut(),
+                );
+            },
+        );
+    }
+
+    fn draw_text_input_text(&self, scene: &mut impl PaintScene, pos: Point) {
+        // Render the text in text inputs
+        if let Some(input_data) = self.text_input {
+            self.draw_placeholder_text(scene, input_data, pos);
+
+            // For single-line inputs, add an offset to vertically center the text input layout
+            // within the content box of it's node.
+            let y_offset = self.node.text_input_v_centering_offset();
+            let subpixel_offset = input_data.content_box_subpixel_offset;
+            let pos = Point {
+                x: pos.x + subpixel_offset.x as f64,
+                y: pos.y + subpixel_offset.y as f64 + y_offset,
+            };
+
+            // Apply the scroll offset (stored in CSS pixels, scaled here to device pixels) so
+            // that the caret stays visible. Single-line inputs scroll horizontally; multi-line
+            // inputs scroll vertically.
+            let scroll_offset = input_data.scroll_offset as f64 * self.scale;
+            let (scroll_x, scroll_y) = if input_data.is_multiline {
+                (0.0, scroll_offset)
+            } else {
+                (scroll_offset, 0.0)
+            };
+
+            let transform = self.transform
+                * Affine::translate((pos.x * self.scale - scroll_x, pos.y * self.scale - scroll_y));
+
+            let focussed = self.node.is_focussed();
+            let mut highlights = Vec::new();
+            if focussed
+                && !input_data.editor.selection_is_collapsed()
+                && let Some((node_id, colors)) = self.context.highlights.text_input
+                && node_id == self.node.id
+            {
+                let mut path = BezPath::new();
+                for (rect, _line_idx) in input_data.editor.selection_geometry().iter() {
+                    path.extend(transform * convert_rect(rect).to_path(0.1));
+                }
+                highlights.push((path, colors));
+            }
+
+            if focussed
+                && input_data.editor.selection_is_collapsed()
+                && let Some(cursor) = input_data.editor.cursor_geometry(1.5)
+            {
+                let color = self.style.get_inherited_text().color;
+                let caret_color = match &self.style.get_inherited_ui().caret_color.0 {
+                    ColorOrAuto::Auto => color,
+                    ColorOrAuto::Color(caret_color) => caret_color.resolve_to_absolute(&color),
+                };
+
+                scene.fill(
+                    Fill::NonZero,
+                    transform,
+                    caret_color.as_srgb_color(),
+                    None,
+                    &convert_rect(&cursor),
+                    AntiAliasing::Enabled,
+                );
+            }
+
+            // Render text
+            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+            self.draw_highlighted_text(scene, &highlights, |scene, brush_override| {
+                crate::text::stroke_text(
+                    scene,
+                    input_data.editor.try_layout().unwrap().lines(),
+                    self.context.dom,
+                    LineTransforms::horizontal(transform),
+                    TextPaintOptions {
+                        scale: self.scale,
+                        brush_override,
+                        hint: self.visual_zoom == 1.0,
+                    },
+                    self.node.id,
+                    &mut draw_text_context,
+                );
+            });
+        }
+    }
+
+    fn draw_marker(&self, scene: &mut impl PaintScene, pos: Point) {
+        if let Some(ListItemLayout {
+            marker,
+            position: ListItemLayoutPosition::Outside(layout),
+            content_box_subpixel_offset,
+        }) = self.list_item
+        {
+            let x_padding = match marker {
+                Marker::Char(_) => 8.0,
+                Marker::String(_) => 0.0,
+            };
+            // Place the marker outside the list item's inline-start border edge
+            // (`pos` is the origin of its content box)
+            let item_layout = self.node.final_layout();
+            let left_inset = item_layout.padding.left + item_layout.border.left;
+            let x_offset = match self.style.clone_direction() {
+                Direction::Ltr => -(left_inset + x_padding + layout.full_width() / layout.scale()),
+                Direction::Rtl => item_layout.size.width - left_inset + x_padding,
+            };
+
+            // Align the marker with the baseline of the first line of text in the list item
+            let y_offset = if let Some((text_layout, first_text_line)) = &self
+                .element
+                .inline_layout_data
+                .as_ref()
+                .and_then(|text_layout| Some((text_layout, text_layout.layout.lines().next()?)))
+            {
+                (first_text_line.metrics().baseline
+                    - layout.lines().next().unwrap().metrics().baseline)
+                    / layout.scale()
+                    + text_layout.block_offset
+            } else {
+                0.0
+            };
+
+            let pos = Point {
+                x: pos.x + (content_box_subpixel_offset.x + x_offset) as f64,
+                y: pos.y + (content_box_subpixel_offset.y + y_offset) as f64,
+            };
+
+            let transform =
+                self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
+
+            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+            crate::text::stroke_text(
+                scene,
+                layout.lines(),
+                self.context.dom,
+                LineTransforms::horizontal(transform),
+                TextPaintOptions {
+                    scale: self.scale,
+                    brush_override: None,
+                    hint: self.visual_zoom == 1.0,
+                },
+                self.node.id,
+                &mut draw_text_context,
+            );
+        }
+    }
+
+    fn draw_children(
+        &self,
+        scene: &mut impl PaintScene,
+        parent_style_transform: Affine,
+        clip_rect: Rect,
+    ) {
+        // Negative z_index hoisted nodes
+
+        if let Some(hoisted) = &self.node.stacking_context {
+            for hoisted_child in hoisted.neg_z_hoisted_children() {
+                let position = hoisted_child.position(self.node.tree(), self.node.id);
+                let pos = kurbo::Vec2 {
+                    x: position.x as f64 * self.scale,
+                    y: position.y as f64 * self.scale,
+                };
+                self.render_node(
+                    scene,
+                    hoisted_child.node_id,
+                    parent_style_transform.pre_translate(pos),
+                    clip_rect,
+                );
+            }
+        }
+
+        // Regular children
+        if let Some(children) = &*self.node.paint_children.borrow() {
+            for child_id in children {
+                // Fixed-position children of the root element are positioned against
+                // the viewport and do not scroll with it, so cancel out the viewport
+                // scroll (applied in `paint_scene`). A fixed box contained by a
+                // transformed ancestor scrolls with it like any out-of-flow box.
+                let child = &self.context.dom.as_ref().tree()[*child_id];
+                let child_transform = if child.position() == Position::Fixed
+                    && Some(self.node.id) == self.context.root_element_id
+                {
+                    let scroll = paint_scroll_offset(self.context.dom.as_ref().viewport_scroll());
+                    parent_style_transform.pre_translate(kurbo::Vec2 {
+                        x: scroll.x * self.scale,
+                        y: scroll.y * self.scale,
+                    })
+                } else if let Some(offset) = child.lifted_paint_offset(self.node.id) {
+                    parent_style_transform.pre_translate(kurbo::Vec2 {
+                        x: offset.x as f64 * self.scale,
+                        y: offset.y as f64 * self.scale,
+                    })
+                } else {
+                    parent_style_transform
+                };
+                self.render_node(scene, *child_id, child_transform, clip_rect);
+            }
+        }
+
+        // Positive z_index hoisted nodes
+        if let Some(hoisted) = &self.node.stacking_context {
+            for hoisted_child in hoisted.pos_z_hoisted_children() {
+                let position = hoisted_child.position(self.node.tree(), self.node.id);
+                let pos = kurbo::Vec2 {
+                    x: position.x as f64 * self.scale,
+                    y: position.y as f64 * self.scale,
+                };
+                self.render_node(
+                    scene,
+                    hoisted_child.node_id,
+                    parent_style_transform.pre_translate(pos),
+                    clip_rect,
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "svg")]
+    fn draw_svg(&self, scene: &mut impl PaintScene) {
+        use style::properties::generated::longhands::object_fit::computed_value::T as ObjectFit;
+
+        let Some(svg) = self.svg else {
+            return;
+        };
+
+        let content_box = self.frame.content_box();
+        let width = content_box.width() as f32;
+        let height = content_box.height() as f32;
+        let svg_size = svg.tree.size();
+
+        let x = content_box.origin().x;
+        let y = content_box.origin().y;
+
+        // An SVG with an aspect ratio but no natural size is sized by the default sizing
+        // algorithm, which for `none` and `scale-down` contains it within the content box.
+        let object_fit = match self.style.clone_object_fit() {
+            ObjectFit::None | ObjectFit::ScaleDown
+                if svg.intrinsic_width().is_none()
+                    && svg.intrinsic_height().is_none()
+                    && svg.viewbox_aspect_ratio().is_some() =>
+            {
+                ObjectFit::Contain
+            }
+            object_fit => object_fit,
+        };
+        let object_position = self.style.get_object_position();
+
+        // Apply object-fit algorithm
+        let container_size = taffy::Size { width, height };
+        let object_size = taffy::Size {
+            width: svg_size.width(),
+            height: svg_size.height(),
+        };
+        let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
+
+        // Compute object-position
+        let x_offset = object_position.horizontal.resolve(
+            CSSPixelLength::new(container_size.width - paint_size.width) / self.scale as f32,
+        ) * self.scale as f32;
+        let y_offset = object_position.vertical.resolve(
+            CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
+        ) * self.scale as f32;
+        let x = x + x_offset.px() as f64;
+        let y = y + y_offset.px() as f64;
+
+        let viewport = svg_viewport_affine(svg, paint_size.width, paint_size.height);
+        let transform = self.transform * Affine::translate(Vec2 { x, y }) * viewport;
+
+        // An inline `<svg>`'s `transform` attribute is applied inside the tree, so its
+        // viewport clip is left to `overflow`.
+        if self.node.data.is_element_with_tag_name(&local_name!("svg")) {
+            self.with_replaced_content_clip(
+                scene,
+                container_size,
+                paint_size,
+                x_offset.px(),
+                y_offset.px(),
+                |scene| {
+                    self.draw_svg_image(scene, &svg.tree, transform);
+                },
+            );
+            return;
+        }
+
+        // An SVG image's root viewport clips its content, as does the content box when
+        // the object-fit rect overflows it. The viewport is rounded out to whole pixels
+        // so its clip doesn't anti-alias the content's own edges a second time.
+        let viewport_rect = Rect::new(
+            x,
+            y,
+            x + paint_size.width as f64,
+            y + paint_size.height as f64,
+        )
+        .expand();
+        self.context.layer_manager.maybe_with_layer(
+            scene,
+            true,
+            BlendMode::default(),
+            1.0,
+            self.transform,
+            &viewport_rect.intersect(content_box),
+            None,
+            None,
+            |scene| {
+                self.draw_svg_image(scene, &svg.tree, transform);
+            },
+        );
+    }
+
+    /// Clip replaced content to the content box when its object-fit/object-position
+    /// rect overflows it.
+    fn with_replaced_content_clip<S: PaintScene>(
+        &self,
+        scene: &mut S,
+        container_size: taffy::Size<f32>,
+        paint_size: taffy::Size<f32>,
+        x_offset: f32,
+        y_offset: f32,
+        paint: impl FnOnce(&mut S),
+    ) {
+        let overflows = x_offset < 0.0
+            || y_offset < 0.0
+            || x_offset + paint_size.width > container_size.width
+            || y_offset + paint_size.height > container_size.height;
+        self.context.layer_manager.maybe_with_layer(
+            scene,
+            overflows,
+            BlendMode::default(),
+            1.0,
+            self.transform,
+            &self.frame.content_box_path(),
+            None,
+            None,
+            paint,
+        );
+    }
+
+    fn draw_image(&self, scene: &mut impl PaintScene) {
+        if let Some(image) = self.element.raster_image_data() {
+            let content_box = self.frame.content_box();
+            if content_box.width() <= 0.0 || content_box.height() <= 0.0 {
+                return;
+            }
+            let x = content_box.origin().x;
+            let y = content_box.origin().y;
+
+            let object_fit = self.style.clone_object_fit();
+            let object_position = self.style.get_object_position();
+            let image_rendering = self.style.clone_image_rendering();
+            let quality = to_image_quality(image_rendering);
+
+            // Apply object-fit algorithm
+            let container_size = taffy::Size {
+                width: content_box.width() as f32,
+                height: content_box.height() as f32,
+            };
+            let object_size = taffy::Size {
+                width: image.width as f32,
+                height: image.height as f32,
+            };
+            let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
+
+            // Compute object-position
+            let x_offset = object_position.horizontal.resolve(
+                CSSPixelLength::new(container_size.width - paint_size.width) / self.scale as f32,
+            ) * self.scale as f32;
+            let y_offset = object_position.vertical.resolve(
+                CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
+            ) * self.scale as f32;
+            let x = x + x_offset.px() as f64;
+            let y = y + y_offset.px() as f64;
+
+            let x_scale = paint_size.width as f64 / object_size.width as f64;
+            let y_scale = paint_size.height as f64 / object_size.height as f64;
+            let transform = self
+                .transform
+                .pre_translate(Vec2 { x, y })
+                .pre_scale_non_uniform(x_scale, y_scale);
+
+            self.with_replaced_content_clip(
+                scene,
+                container_size,
+                paint_size,
+                x_offset.px(),
+                y_offset.px(),
+                |scene| {
+                    scene.draw_image(to_peniko_image(image, quality).as_ref(), transform);
+                },
+            );
+        }
+    }
+
+    fn draw_sub_document(&self, scene: &mut impl PaintScene) {
+        // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — the content navigable's document is rendered in the iframe's content box and clipped to it. It fills that box: `object-fit` does not apply to iframes.
+        if let Some(provider) = self.context.external_sub_documents
+            && let Some(sub_scene) = provider.scene(self.node.id)
+        {
+            let content_box = self.frame.content_box();
+            let transform = self.transform.then_translate(Vec2 {
+                x: content_box.origin().x,
+                y: content_box.origin().y,
+            });
+            self.context.layer_manager.maybe_with_layer(
+                scene,
+                true,
+                BlendMode::default(),
+                1.0,
+                self.transform,
+                &self.frame.content_box_path(),
+                None,
+                None,
+                |scene| scene.append_scene(sub_scene.clone(), transform),
+            );
+        }
+    }
+}
+impl<'dom, 'a> std::ops::Deref for ElementCx<'dom, 'a> {
+    type Target = BlitzDomPainter<'dom, 'a>;
+    fn deref(&self) -> &Self::Target {
+        self.context
+    }
+}
+
+fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
+    Insets {
+        x0: input.left,
+        y0: input.top,
+        x1: input.right,
+        y1: input.bottom,
+    }
+}
+
+/// The element whose background paints over the whole canvas: the root
+/// element, unless its computed `background-image` is `none` and its
+/// `background-color` is transparent, in which case the first HTML `body`
+/// child's background is propagated instead and treated as if it were
+/// specified on the root element
+/// (<https://drafts.csswg.org/css-backgrounds-3/#body-background>).
+fn canvas_background_node(dom: &BaseDocument, root_id: Option<NodeId>) -> Option<&Node> {
+    let root = dom.get_node(root_id?)?;
+    let node = if root_has_background(root) {
+        root
+    } else {
+        root.children
+            .iter()
+            .filter_map(|id| dom.get_node(*id))
+            .find(|node| node.data.is_element_with_tag_name(&local_name!("body")))
+            .unwrap_or(root)
+    };
+    // An element that generates no box paints no background, so the canvas
+    // stays transparent. `display: contents` generates no box of its own, so
+    // the body's background neither propagates to the canvas nor paints
+    // (<https://drafts.csswg.org/css-backgrounds-3/#special-backgrounds>).
+    node.has_boxes().then_some(node)
+}
+
+/// Whether `node`'s own background covers the canvas: it has a background
+/// image, or a non-transparent background colour. Only then is the `body`
+/// child's background left alone
+/// (<https://drafts.csswg.org/css-backgrounds-3/#body-background>).
+fn root_has_background(node: &Node) -> bool {
+    let Some(style) = node.primary_styles() else {
+        return false;
+    };
+    let background = style.get_background();
+    background
+        .background_image
+        .0
+        .iter()
+        .any(|image| !matches!(image, style::values::generics::image::Image::None))
+        || background.background_color
+            != style::values::generics::color::GenericColor::TRANSPARENT_BLACK
+}
+
+/// A scroll offset as paint applies it, snapped to the layout grid.
+///
+/// Taffy's final layout positions are rounded to whole pixels while a scroll
+/// offset can be fractional (a fractional scroll, or a fractional `zoom` such
+/// as `zoom: 0.9`). Applying the unrounded offset would snap a scrollport's
+/// edge and its scrolled content to different places, leaving a seam of the
+/// scrollport's own background at its leading edge.
+fn paint_scroll_offset(scroll: blitz_dom::Point<f64>) -> Vec2 {
+    Vec2::new(scroll.x.round(), scroll.y.round())
+}
+
+/// Convert Stylo and Taffy types into Kurbo types
+fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
+    // Resolve and rescale
+    // We have to scale since document pixels are not same same as rendered pixels
+    let width: f64 = layout.size.width as f64;
+    let height: f64 = layout.size.height as f64;
+    let border_box = Rect::new(0.0, 0.0, width * scale, height * scale);
+    let border = insets_from_taffy_rect(layout.border.map(|p| p as f64 * scale));
+    let padding = insets_from_taffy_rect(layout.padding.map(|p| p as f64 * scale));
+
+    // Resolve the radii to a length. need to downscale since the radii are in document pixels
+    let resolve_w = CSSPixelLength::new(width as _);
+    let resolve_h = CSSPixelLength::new(height as _);
+    let resolve_radii = |radius: &BorderCornerRadius| -> Vec2 {
+        Vec2 {
+            x: scale * radius.0.width.0.resolve(resolve_w).px() as f64,
+            y: scale * radius.0.height.0.resolve(resolve_h).px() as f64,
+        }
+    };
+    let s_border = style.get_border();
+    let border_radii = NonUniformRoundedRectRadii {
+        top_left: resolve_radii(&s_border.border_top_left_radius),
+        top_right: resolve_radii(&s_border.border_top_right_radius),
+        bottom_right: resolve_radii(&s_border.border_bottom_right_radius),
+        bottom_left: resolve_radii(&s_border.border_bottom_left_radius),
+    };
+
+    CssBox::new(border_box, border, padding, border_radii)
+}
+
+/// Far enough past any viewport that an unclipped axis never clips, and small enough
+/// that f32 path coordinates keep the clipped edges exact.
+const UNCLIPPED_REACH: f64 = 1.0e6;
+
+/// The overflow clip shape of a frame: its padding box, opened out along any axis
+/// that does not clip.
+fn overflow_clip_shape(
+    frame: &CssBox,
+    clipped_axes: BlitzPoint<bool>,
+) -> anyrender::NonUniformRoundedRect {
+    match clipped_axes {
+        BlitzPoint { x: true, y: false } => {
+            let rect = frame.padding_box();
+            Rect::new(
+                rect.x0,
+                rect.y0 - UNCLIPPED_REACH,
+                rect.x1,
+                rect.y1 + UNCLIPPED_REACH,
+            )
+            .into()
+        }
+        BlitzPoint { x: false, y: true } => {
+            let rect = frame.padding_box();
+            Rect::new(
+                rect.x0 - UNCLIPPED_REACH,
+                rect.y0,
+                rect.x1 + UNCLIPPED_REACH,
+                rect.y1,
+            )
+            .into()
+        }
+        _ => frame.padding_box_shape(),
+    }
+}

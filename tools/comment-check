@@ -25,6 +25,13 @@ SKIP_DIRS = {
     ".venv",
     "dist",
     "target",
+    # https://github.com/tinybrowser-dev/tinybrowser/issues/859 — transitional Blitz crates being replaced in steps 2-4
+    "blitz-dom",
+    "blitz-html",
+    "blitz-paint",
+    "blitz-traits",
+    "parley-web",
+    "stylo-taffy",
 }
 
 SAFETY_SLASH = re.compile(r"^\s*// SAFETY: \S")

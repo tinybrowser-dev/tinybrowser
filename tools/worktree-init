@@ -27,7 +27,7 @@ COMMON_DIR="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
 if [[ "$GIT_DIR" == "$COMMON_DIR" ]]; then
   echo "worktree-init: run this from a linked worktree, not the canonical checkout" >&2
   echo "worktree-init: a fresh clone initializes with:" >&2
-  echo "  git submodule update --init third_party/blitz third_party/html5ever third_party/rquickjs" >&2
+  echo "  git submodule update --init third_party/html5ever third_party/rquickjs" >&2
   echo "  git -C third_party/rquickjs submodule update --init sys/quickjs" >&2
   exit 2
 fi
@@ -87,7 +87,7 @@ init_submodule() {
   fi
 }
 
-for path in third_party/blitz third_party/html5ever third_party/rquickjs; do
+for path in third_party/html5ever third_party/rquickjs; do
   init_submodule "$path"
 done
 

@@ -1,44 +1,18 @@
-# CI gating and the merge queue
+# CI gating
 
-CI is split into two distinct layers:
+## PR workflow
 
-1. **Fast CI (`.github/workflows/ci.yml`)** runs binary pass/fail checks on every pull request (including stacked PRs) and every push to `main`.
-2. **Full WPT & Corpora (`.github/workflows/wpt.yml`)** is the single owner of `tinybrowser-wpt-results`, historical regression/flake gating, and issue tracking. It runs on pushes to `main` (path-filtered), on pull requests carrying the `full-wpt` label, on `merge_group`, and on `workflow_dispatch`.
+1. Work on a branch, push, and watch **Fast CI** (`.github/workflows/ci.yml`) on GitHub. Iterate until it is green.
+2. When the PR is ready to merge, run **Full WPT & Corpora** (`.github/workflows/wpt.yml`) by adding the `full-wpt` label.
+3. Zero regressions, flakes, or infra failures are allowed across WPT, Blink CDP, and Chromium extensions. If anything fails, fix it and rerun.
+4. Once both workflows are green, merge.
 
-## Fast CI (`.github/workflows/ci.yml`)
+## Workflows
 
-Triggers: `push` to `main`, `pull_request` (all branches), `merge_group`, and `workflow_dispatch`. Concurrency cancels in-progress runs on `pull_request` only so pushes to `main` always finish.
+- **Fast CI (`.github/workflows/ci.yml`)**: Runs on every PR and push to `main`. Covers JS/TS packages, lints/comments/deny, clippy/fmt, Rust tests, wasm/android cross-checks, ASan/LSan, and Playwright. Every check is binary pass/fail.
+- **Full WPT & Corpora (`.github/workflows/wpt.yml`)**: Runs on `main` pushes, PRs labeled `full-wpt`, `merge_group`, and `workflow_dispatch`. Runs WPT, Blink CDP (`tools/cdp-tests/run --all`), and Chromium extensions (`tools/extension-tests/run --all`), then gates against `tinybrowser-wpt-results`.
+- **Regression issues (`.github/workflows/wpt-recheck.yml`)**: Runs after `main` WPT runs to update `wpt-regression` and `wpt-flaky` issues.
 
-On `merge_group` and `workflow_dispatch` the change detector reports `engine=true` and `blitz=true`, so every check runs.
+## Merge queue ruleset
 
-- Always runs: `js packages, executor & website` (version parity, CLI tests, wasm check + `tear` models, protocol-codegen, SDK/CLI packaging checks, executor tests, website check) and `lint (idl, comments, js, python, deps)`.
-- When `engine=true`: `rust clippy & fmt`, `rust tests`, `cross-compile (wasm, android)`, `rust tests (asan & lsan, ...)` across `units`, `browser-1`, `browser-2`, and `playwright: build, bridge isolation and upstream suite`.
-- When `blitz=true`: `third_party/blitz tests`.
-
-All of these suites are expected to pass 100%, so any failing test fails its job directly without publishing to `tinybrowser-wpt-results`.
-
-## Full WPT & Corpora (`.github/workflows/wpt.yml`)
-
-Triggers: `push` to `main` (path-filtered, including `tools/cdp-tests`, `tools/extension-tests`, `third_party/blink-cdp`, and `third_party/chromium-extension-tests`), `pull_request` with the `full-wpt` label, `merge_group` (always), and `workflow_dispatch`. Concurrency cancels in-progress runs on `pull_request` only.
-
-Two extra jobs reuse the `tinybrowser-wpt` artifact from `build-browser-wpt`:
-
-- `wpt: blink cdp corpus` runs `tools/cdp-tests/run --all` and records the `cdp-corpus` suite (`suite-report-cdp-corpus`).
-- `wpt: chromium extension corpus` runs `tools/extension-tests/run --all` and records the `extension-corpus` suite (`suite-report-extension-corpus`).
-
-`wpt: score & publish` needs both corpus jobs plus the WPT chunks. It publishes each record into a scratch clone of `tinybrowser-wpt-results` (WPT at the root, corpora under `suites/`) and runs `check-gate --fail-on-regression --fail-on-flake --fail-on-infra` for `wpt`, `cdp-corpus`, and `extension-corpus`. On a push to `main` the job publishes the updated history and uploads its artifacts first, then fails if any suite regressed, flaked, or hit infrastructure failures. On `pull_request` and `merge_group` the same failure fails the job directly.
-
-## Regression and flake issues (`.github/workflows/wpt-recheck.yml`)
-
-Runs after completed `WPT` workflow runs on `main` pushes, downloads the `wpt-regressions` artifact, clones `tinybrowser-wpt-results`, and calls `regression-issue` with `--suites-dir results-history/suites` so the `wpt-regression` and `wpt-flaky` issues track WPT alongside `cdp-corpus` and `extension-corpus`.
-
-## Configuring an optional merge queue ruleset
-
-`tools/ci/configure-ruleset.sh` idempotently creates or updates the `main-merge-queue` ruleset on `main` using `gh` (requires admin rights).
-
-    ./tools/ci/configure-ruleset.sh --dry-run
-    ./tools/ci/configure-ruleset.sh --repo tinybrowser-dev/tinybrowser
-
-`--dry-run` prints the exact JSON payload without calling the API. The repository defaults to `$GH_REPO`, else the `origin` remote.
-
-The required check names are the workflows' job display names. Renaming a job breaks its required check until the list in `tools/ci/configure-ruleset.sh` is updated in the same change.
+`tools/ci/configure-ruleset.sh` creates or updates the `main-merge-queue` ruleset on `main` (pass `--dry-run` to inspect). Keep its required check names in sync when renaming workflow jobs.

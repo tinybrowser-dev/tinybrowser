@@ -1,0 +1,1285 @@
+//! Enable the dom to lay itself out using taffy
+//!
+//! In servo, style and layout happen together during traversal
+//! However, in Blitz, we do a style pass then a layout pass.
+//! This is slower, yes, but happens fast enough that it's not a huge issue.
+
+use crate::node::{ComputedStyleRef, ImageData, NodeData, SpecialElementData};
+use crate::text::parley::document::character_widths;
+use crate::{document::BaseDocument, dom_node_id, node::Node, taffy_node_id};
+use blitz_traits::node_id::NodeId as DomNodeId;
+use markup5ever::{LocalName, local_name};
+use std::cell::Ref;
+use std::ops::{Deref, DerefMut};
+use style::Atom;
+use style::values::computed::length_percentage::CalcLengthPercentage;
+use style::values::computed::{CSSPixelLength, ColumnSpan};
+use style::values::generics::column::ColumnCount;
+use style::values::generics::length::{
+    LengthPercentageOrAuto as StyloLengthPercentageOrAuto, LengthPercentageOrNormal,
+};
+use style::values::specified::box_::Appearance;
+use stylo_taffy::CopyStyleGetters;
+use stylo_taffy::TaffyStyloStyle;
+use taffy::{
+    AxisStaticEdge, AxisStaticPosition, BlockContext, CalcHandle, CoreStyle as _,
+    DetailedLayoutInfo, LayoutContainingBlock, LayoutPartialTree, MaybeMath as _, NodeId,
+    OofCandidate, ResolveOrZero, RoundTree, RunMode, TraversePartialTree, TraverseTree,
+    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_lanes_layout,
+    compute_grid_layout, compute_leaf_layout, compute_oof_layout, prelude::*,
+};
+
+pub(crate) mod construct;
+pub(crate) mod damage;
+pub(crate) mod inline;
+pub(crate) mod list;
+pub(crate) mod multicol;
+pub(crate) mod paint_tree;
+pub(crate) mod replaced;
+pub(crate) mod round;
+pub(crate) mod table;
+#[cfg(feature = "writing-mode")]
+pub(crate) mod writing_mode;
+
+use self::multicol::{LayoutMulticolContainer, MulticolContainerStyle, compute_multicol_layout};
+use self::replaced::{
+    IntrinsicSizes, ReplacedContext, compute_replaced_layout, is_replaced_element,
+};
+use self::table::TableTreeWrapper;
+
+/// The default object size for replaced elements
+/// (https://drafts.csswg.org/css-images/#default-object-size).
+const DEFAULT_OBJECT_SIZE: taffy::Size<f32> = taffy::Size {
+    width: 300.0,
+    height: 150.0,
+};
+
+// Chromium aligns the border box of a native checkbox or radio button to the line. One with
+// `appearance: none` has no baseline of its own.
+fn toggle_baseline(node: &Node, height: f32) -> Option<f32> {
+    use style::values::computed::Contain;
+    let element = node.element_data()?;
+    let style = node.primary_styles()?;
+    (element.name.local == local_name!("input")
+        && matches!(element.input_type_keyword().as_str(), "checkbox" | "radio")
+        && !style.writing_mode.is_vertical()
+        && !style.clone_contain().contains(Contain::LAYOUT)
+        && style.get_box().appearance != Appearance::None)
+        .then_some(height)
+}
+
+/// The intrinsic dimensions and default object size for a replaced element
+/// whose intrinsic dimensions are determined by its tag: an image with no
+/// loaded resource has no intrinsic dimensions and a zero default object size;
+/// a canvas has an intrinsic size and aspect ratio given by its width/height
+/// attributes (defaulting to 300x150); other replaced elements (video, iframe,
+/// embed) have no intrinsic dimensions and the 300x150 default object size.
+/// A canvas `width`/`height` attribute is a non-negative integer, not a CSS
+/// length: parsing stops at the first non-digit, so `100%` and `100e1` are
+/// 100, `0x100` is 0, and a value with no leading digit is invalid
+/// (<https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-non-negative-integers>).
+fn canvas_attribute_size(value: &str) -> Option<f32> {
+    let value = value.trim_start();
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok().map(|value| value as f32)
+}
+
+fn tag_intrinsic_sizes(
+    tag_name: &LocalName,
+    attr_size: taffy::Size<Option<f32>>,
+) -> (IntrinsicSizes, taffy::Size<f32>) {
+    if *tag_name == local_name!("img") || *tag_name == local_name!("svg") {
+        return (IntrinsicSizes::default(), taffy::Size::ZERO);
+    }
+    if *tag_name == local_name!("canvas") {
+        let width = attr_size.width.unwrap_or(300.0);
+        let height = attr_size.height.unwrap_or(150.0);
+        return (
+            IntrinsicSizes {
+                width: Some(width),
+                height: Some(height),
+                ratio: Some(width / height),
+            },
+            DEFAULT_OBJECT_SIZE,
+        );
+    }
+    (IntrinsicSizes::default(), DEFAULT_OBJECT_SIZE)
+}
+
+pub(crate) fn resolve_calc_value(calc: CalcHandle, parent_size: f32) -> f32 {
+    let calc = unsafe { &*(calc.ptr() as *const CalcLengthPercentage) };
+    let result = calc.resolve(CSSPixelLength::new(parent_size));
+    result.px()
+}
+
+/// Per-pass layout state: wraps the document for the duration of a layout pass and carries
+/// the Taffy tree trait implementations. Derefs to [`BaseDocument`].
+///
+/// Public so that embedders can drive Taffy over a Blitz document themselves (e.g. a
+/// custom `LayoutPartialTree` wrapper which intercepts some nodes — multi-column or
+/// paginated layout — and delegates everything else to Blitz).
+pub struct LayoutPassState<'doc> {
+    doc: &'doc mut BaseDocument,
+    /// The writing mode of the box whose layout algorithm is currently running (see
+    /// `layout::writing_mode`). Child styles read during that algorithm are expressed in its axes.
+    #[cfg(feature = "writing-mode")]
+    pub(crate) layout_wm: stylo_taffy::WritingMode,
+    /// The root element and the writing mode its algorithm runs in (see `BaseDocument::root_layout_wm`).
+    #[cfg(feature = "writing-mode")]
+    root_id: Option<crate::NodeId>,
+    #[cfg(feature = "writing-mode")]
+    root_wm: stylo_taffy::WritingMode,
+    /// Whether the node whose layout algorithm is running aligns its children's `align-self` in its
+    /// inline axis (a column flex container).
+    #[cfg(feature = "writing-mode")]
+    pub(crate) current_align_axis_is_inline: bool,
+    /// The box currently being laid out in an orthogonal flow and its containing block's inline
+    /// size, against which its percentage padding resolves (see `layout::writing_mode`).
+    #[cfg(feature = "writing-mode")]
+    pub(crate) orthogonal_percent_basis: Option<(crate::NodeId, f32)>,
+}
+
+impl<'doc> LayoutPassState<'doc> {
+    /// The containing block's inline size when `dom_id` is the box currently laid out in an orthogonal
+    /// flow: its percentage padding resolves against it (see `layout::writing_mode`).
+    #[inline]
+    fn orthogonal_percent_basis_of(&self, dom_id: crate::NodeId) -> Option<f32> {
+        #[cfg(feature = "writing-mode")]
+        {
+            self.orthogonal_percent_basis
+                .filter(|(node, _)| *node == dom_id)
+                .map(|(_, basis)| basis)
+        }
+        #[cfg(not(feature = "writing-mode"))]
+        {
+            let _ = dom_id;
+            None
+        }
+    }
+
+    /// Start a layout pass over `doc`.
+    pub fn new(doc: &'doc mut BaseDocument) -> Self {
+        #[cfg(feature = "writing-mode")]
+        let root_id = doc.try_root_element().map(|root| root.id);
+        Self {
+            #[cfg(feature = "writing-mode")]
+            root_wm: root_id.map_or(stylo_taffy::WritingMode::empty(), |id| {
+                doc.root_layout_wm(id)
+            }),
+            doc,
+            #[cfg(feature = "writing-mode")]
+            root_id,
+            #[cfg(feature = "writing-mode")]
+            layout_wm: stylo_taffy::WritingMode::empty(),
+            #[cfg(feature = "writing-mode")]
+            current_align_axis_is_inline: false,
+            #[cfg(feature = "writing-mode")]
+            orthogonal_percent_basis: None,
+        }
+    }
+}
+
+impl Deref for LayoutPassState<'_> {
+    type Target = BaseDocument;
+    fn deref(&self) -> &BaseDocument {
+        self.doc
+    }
+}
+
+impl DerefMut for LayoutPassState<'_> {
+    fn deref_mut(&mut self) -> &mut BaseDocument {
+        self.doc
+    }
+}
+
+impl BaseDocument {
+    /// Recursively clear hoisted child lists for this node and its subtree,
+    /// including anonymous blocks and pseudo-elements.
+    pub(crate) fn clear_subtree_hoisted_children(&self, node_id: DomNodeId) {
+        let Some(node) = self.nodes.get(node_id) else {
+            return;
+        };
+        self.clear_hoisted_children(node);
+        for &child in &node.anonymous_blocks {
+            self.clear_subtree_hoisted_children(child);
+        }
+        // Anonymous blocks borrow their children from the DOM tree.
+        if !node.is_anonymous() {
+            for child in node
+                .children
+                .iter()
+                .copied()
+                .chain(node.before())
+                .chain(node.after())
+            {
+                self.clear_subtree_hoisted_children(child);
+            }
+        }
+    }
+
+    fn clear_hoisted_children(&self, containing_block: &Node) {
+        let mut hoisted = containing_block.hoisted_children.borrow_mut();
+        for &hoisted_id in hoisted.iter() {
+            // A box which has since been claimed by another containing block
+            // must keep pointing at that one.
+            if let Some(node) = self.nodes.get(hoisted_id)
+                && node.oof_containing_block.get() == Some(containing_block.id)
+            {
+                node.oof_containing_block.set(None);
+            }
+        }
+        hoisted.clear();
+    }
+}
+
+impl LayoutPassState<'_> {
+    fn node_from_id(&self, node_id: taffy::prelude::NodeId) -> &Node {
+        &self.nodes[dom_node_id(node_id)]
+    }
+    fn node_from_id_mut(&mut self, node_id: taffy::prelude::NodeId) -> &mut Node {
+        &mut self.nodes[dom_node_id(node_id)]
+    }
+
+    /// Run the node's layout algorithm, then lay out the out-of-flow (absolute/fixed)
+    /// boxes for which it is the containing block. Must be called inside the layout
+    /// cache wrapper so that cache hits do not re-run the out-of-flow pass.
+    fn compute_child_layout_internal(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::tree::LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+    ) -> taffy::tree::LayoutOutput {
+        #[cfg(feature = "writing-mode")]
+        {
+            self.compute_child_layout_in_own_wm(node_id, inputs, block_ctx)
+        }
+        #[cfg(not(feature = "writing-mode"))]
+        {
+            self.compute_child_layout_in_current_wm(node_id, inputs, block_ctx)
+        }
+    }
+
+    /// Lay out `node_id` in the writing mode of the currently running algorithm (its parent's)
+    pub(crate) fn compute_child_layout_in_current_wm(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::tree::LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+    ) -> taffy::tree::LayoutOutput {
+        let mut inputs = inputs;
+        if inputs.known_dimensions.height.is_none() {
+            inputs.known_dimensions.height = self.list_box_height(dom_node_id(node_id), &inputs);
+        }
+        let mut output = self.dispatch_child_layout(node_id, inputs, block_ctx);
+        if let Some(baseline) =
+            toggle_baseline(&self.nodes[dom_node_id(node_id)], output.size.height)
+        {
+            output.baselines = taffy::Baselines {
+                first: Some(baseline),
+                last: Some(baseline),
+            };
+        }
+        if inputs.run_mode == RunMode::PerformLayout {
+            compute_oof_layout(self, node_id, &mut output);
+        }
+        output
+    }
+
+    /// The border-box block size of a list box without one of its own: as many rows as its
+    /// display size
+    /// (<https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2>).
+    fn list_box_height(
+        &self,
+        node_id: DomNodeId,
+        inputs: &taffy::tree::LayoutInput,
+    ) -> Option<f32> {
+        let node = &self.nodes[node_id];
+        let element = node.element_data()?;
+        if element.name.local != local_name!("select") || element.is_drop_down_box() {
+            return None;
+        }
+        let style = self.child_layout_style(node);
+        let resolve_height = |length: taffy::Dimension| {
+            taffy::MaybeResolve::maybe_resolve(
+                length,
+                inputs.parent_size.height,
+                resolve_calc_value,
+            )
+        };
+        if resolve_height(style.size().height).is_some() {
+            return None;
+        }
+        let inset = |style: &stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'_>>| {
+            (style
+                .padding()
+                .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
+                + style
+                    .border()
+                    .resolve_or_zero(inputs.parent_size.width, resolve_calc_value))
+            .vertical_axis_sum()
+        };
+        // https://html.spec.whatwg.org/multipage/form-elements.html#concept-select-size
+        let display_size = element
+            .attr(local_name!("size"))
+            .and_then(|size| size.trim().parse::<u32>().ok())
+            .filter(|size| *size > 0)
+            .unwrap_or(4);
+        // A row is as tall as the first option, or as a line of the select without one.
+        let option = self.first_option_of(node_id).map(|id| &self.nodes[id]);
+        let row = match option {
+            Some(option) => {
+                font_size_and_line_height(option)?.1 + inset(&self.child_layout_style(option))
+            }
+            None => {
+                let zoom = node.primary_styles()?.effective_zoom.value();
+                font_size_and_line_height(node)?.1 + zoom
+            }
+        };
+        let own_inset = inset(&style);
+        let outer = |length: f32| match style.box_sizing() {
+            BoxSizing::BorderBox => length,
+            BoxSizing::ContentBox => length + own_inset,
+        };
+        let mut height = display_size as f32 * row + own_inset;
+        if let Some(maximum) = resolve_height(style.max_size().height.into()) {
+            height = height.min(outer(maximum));
+        }
+        if let Some(minimum) = resolve_height(style.min_size().height.into()) {
+            height = height.max(outer(minimum));
+        }
+        Some(height.max(own_inset))
+    }
+
+    fn first_option_of(&self, node_id: DomNodeId) -> Option<DomNodeId> {
+        self.nodes[node_id].children.iter().find_map(|child| {
+            let element = self.nodes[*child].element_data()?;
+            if element.name.local == local_name!("option") {
+                Some(*child)
+            } else {
+                self.first_option_of(*child)
+            }
+        })
+    }
+
+    /// The style of a node being laid out *by* the node whose algorithm is currently running,
+    /// expressed in that node's writing mode (see `layout::writing_mode`).
+    #[inline]
+    pub(crate) fn child_layout_style<'a>(
+        &self,
+        node: &'a Node,
+    ) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'a>> {
+        #[cfg(feature = "writing-mode")]
+        {
+            let mut style = node.layout_style_in(self.layout_wm);
+            style.align_axis_is_inline = self.current_align_axis_is_inline;
+            style
+        }
+        #[cfg(not(feature = "writing-mode"))]
+        {
+            node.layout_style()
+        }
+    }
+
+    fn dispatch_child_layout(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::tree::LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+    ) -> taffy::tree::LayoutOutput {
+        let orthogonal_percent_basis = self.orthogonal_percent_basis_of(dom_node_id(node_id));
+        let font_ctx = self.font_ctx.clone();
+        let node = &mut self.nodes[dom_node_id(node_id)];
+
+        let font_styles = font_size_and_line_height(node);
+        let font_size = font_styles.map(|s| s.0);
+        let resolved_line_height = font_styles.map(|s| s.1);
+
+        match &mut node.data {
+            NodeData::Text(_data) => taffy::LayoutOutput::HIDDEN,
+            NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
+                // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-text-entry-widget
+                // https://html.spec.whatwg.org/multipage/rendering.html#the-textarea-element-2
+                let is_textarea = element_data.name.local == local_name!("textarea");
+                // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-range-control
+                let is_range = element_data.name.local == local_name!("input")
+                    && element_data.input_type_keyword() == "range";
+                if is_textarea || is_range || element_data.is_text_field() {
+                    let number = |name| {
+                        element_data.attr(name).and_then(|value| {
+                            style::servo::attr::parse_unsigned_integer(value.chars()).ok()
+                        })
+                    };
+                    let (cols, rows, size) = (
+                        number(local_name!("cols")).filter(|cols| *cols > 0),
+                        number(local_name!("rows")).filter(|rows| *rows > 0),
+                        // `size` does not apply to the Number state.
+                        number(local_name!("size")).filter(|size| {
+                            *size > 0 && element_data.input_type_keyword() != "number"
+                        }),
+                    );
+                    let (average, maximum) = node.primary_styles().map_or((8.0, 16.0), |style| {
+                        character_widths(
+                            &mut font_ctx.lock().unwrap(),
+                            style.get_font(),
+                            font_size.unwrap_or(16.0),
+                        )
+                    });
+                    let scrollbar = node.layout_style().scrollbar_width();
+                    let line_height = resolved_line_height.unwrap_or(16.0);
+                    let intrinsic = if is_range {
+                        // Chromium's track length and thumb size. It has no track or thumb
+                        // boxes to take them from here.
+                        // https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/core/layout/layout_box.cc
+                        let zoom = node
+                            .primary_styles()
+                            .map_or(1.0, |style| style.effective_zoom.value());
+                        taffy::Size {
+                            width: 129.0 * zoom,
+                            height: 16.0 * zoom,
+                        }
+                    } else if is_textarea {
+                        taffy::Size {
+                            width: cols.unwrap_or(20) as f32 * average + scrollbar,
+                            height: rows.unwrap_or(2) as f32 * line_height + scrollbar,
+                        }
+                    } else {
+                        taffy::Size {
+                            // https://html.spec.whatwg.org/multipage/rendering.html#converting-a-character-width-to-pixels — Chromium, Firefox and WPT take a `size` of 0 as 20.
+                            width: (size.unwrap_or(20) as f32 - 1.0) * average + maximum,
+                            // A text field's line is never shorter than `line-height: normal`.
+                            height: line_height.max(font_size.unwrap_or(16.0) * 1.2),
+                        }
+                    };
+                    // A percentage size or maximum is resolved against zero for the
+                    // min-content contribution, per logical axis.
+                    // https://drafts.csswg.org/css-sizing-3/#min-content-zero
+                    let min_content = {
+                        let style = node.layout_style();
+                        let inset = if style.box_sizing() == BoxSizing::BorderBox {
+                            (style
+                                .padding()
+                                .resolve_or_zero(Some(0.0), resolve_calc_value)
+                                + style
+                                    .border()
+                                    .resolve_or_zero(Some(0.0), resolve_calc_value))
+                            .sum_axes()
+                        } else {
+                            taffy::Size::ZERO
+                        };
+                        let against_zero = |length: taffy::Dimension, inset: f32| {
+                            length
+                                .into_raw()
+                                .uses_percentage()
+                                .then(|| {
+                                    taffy::MaybeResolve::maybe_resolve(
+                                        length,
+                                        Some(0.0),
+                                        resolve_calc_value,
+                                    )
+                                })
+                                .flatten()
+                                .map(|length: f32| (length - inset).max(0.0))
+                        };
+                        let contribution = |intrinsic: f32, size, maximum, inset| {
+                            let preferred = against_zero(size, inset).unwrap_or(intrinsic);
+                            against_zero(maximum, inset)
+                                .map_or(preferred, |maximum| preferred.min(maximum))
+                        };
+                        let (size, maximum) = (style.size(), style.max_size());
+                        taffy::Size {
+                            width: contribution(
+                                intrinsic.width,
+                                size.width,
+                                maximum.width.into(),
+                                inset.width,
+                            ),
+                            height: contribution(
+                                intrinsic.height,
+                                size.height,
+                                maximum.height.into(),
+                                inset.height,
+                            ),
+                        }
+                    };
+
+                    let mut output = compute_leaf_layout(
+                        inputs,
+                        &node.layout_style(),
+                        resolve_calc_value,
+                        |_known_size, available_space| taffy::Size {
+                            width: match available_space.width {
+                                AvailableSpace::MinContent => min_content.width,
+                                _ => intrinsic.width,
+                            },
+                            height: match available_space.height {
+                                AvailableSpace::MinContent => min_content.height,
+                                _ => intrinsic.height,
+                            },
+                        },
+                    );
+                    // A single-line field has nothing to scroll to in the block axis: its line
+                    // is centred, and end padding is not added after it.
+                    if !is_textarea {
+                        let style = node.layout_style();
+                        let border = style
+                            .border()
+                            .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+                        let client_height =
+                            (output.size.height - border.vertical_axis_sum()).max(0.0);
+                        let rect = output.scrollable_overflow_rect.rect();
+                        output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
+                            taffy::Rect {
+                                bottom: rect.bottom.min(client_height),
+                                ..rect
+                            },
+                            taffy::Point {
+                                x: style.direction().is_rtl(),
+                                y: false,
+                            },
+                        );
+                    }
+                    let vertical = node
+                        .primary_styles()
+                        .is_some_and(|style| style.writing_mode.is_vertical());
+                    // https://drafts.csswg.org/css-contain-2/#containment-layout
+                    let contains_layout = node.layout_style().contain().suppresses_baseline();
+                    let pb = {
+                        let style = node.layout_style();
+                        style
+                            .padding()
+                            .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
+                            + style
+                                .border()
+                                .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
+                    };
+                    if is_textarea && inputs.run_mode == RunMode::PerformLayout {
+                        let content_width = (output.size.width - pb.horizontal_axis_sum()).max(0.0);
+                        let doc = &mut *self.doc;
+                        let node = &mut doc.nodes[dom_node_id(node_id)];
+                        if let Some(input) = node
+                            .data
+                            .downcast_element_mut()
+                            .and_then(|el| el.text_input_data_mut())
+                        {
+                            input.set_wrap_width(Some(content_width));
+                            input.editor.refresh_layout(
+                                &mut doc.font_ctx.lock().unwrap(),
+                                &mut doc.layout_ctx,
+                            );
+                        }
+                    }
+                    if !vertical && !contains_layout {
+                        // A field's baselines are those of its lines of text, also when it is
+                        // empty, kept inside the box it scrolls in. A range control has no
+                        // text, and Chromium aligns its border box to the line.
+                        output.baselines = if is_range {
+                            taffy::Baselines {
+                                first: Some(output.size.height),
+                                last: Some(output.size.height),
+                            }
+                        } else {
+                            let node = &self.doc.nodes[dom_node_id(node_id)];
+                            let input = node.element_data().and_then(|el| el.text_input_data());
+                            let lines = input.and_then(|input| {
+                                let layout = input.editor.try_layout()?;
+                                let content_height = output.size.height - pb.vertical_axis_sum();
+                                let top = pb.top + input.vertical_centering_offset(content_height);
+                                let baseline = |index: usize| {
+                                    let line = layout.get(index)?;
+                                    let baseline = top + line.metrics().baseline / layout.scale();
+                                    Some(baseline.min(output.size.height))
+                                };
+                                // A textarea's last baseline is its bottom edge, as for any
+                                // scroll container.
+                                let last = if is_textarea {
+                                    Some(output.size.height)
+                                } else {
+                                    baseline(layout.len().checked_sub(1)?)
+                                };
+                                Some((baseline(0), last))
+                            });
+                            let (first, last) = lines.unwrap_or_default();
+                            taffy::Baselines { first, last }
+                        };
+                    }
+                    return output;
+                }
+
+                if element_data.name.local == local_name!("input") {
+                    match element_data.input_type_keyword().as_str() {
+                        // if the input type is hidden, hide it
+                        "hidden" => {
+                            return taffy::LayoutOutput::HIDDEN;
+                        }
+                        // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-checkbox-and-radio-button-widgets
+                        "checkbox" | "radio" => {
+                            let side = node.primary_styles().map_or(0.0, |style| {
+                                if style.get_box().appearance == Appearance::None {
+                                    0.0
+                                } else {
+                                    13.0 * style.effective_zoom.value()
+                                }
+                            });
+                            return compute_leaf_layout(
+                                inputs,
+                                &node.layout_style(),
+                                resolve_calc_value,
+                                |_known_size, _available_space| taffy::Size {
+                                    width: side,
+                                    height: side,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+
+                if is_replaced_element(element_data) {
+                    // Width/height attributes are presentational hints mapped to the CSS
+                    // width/height properties by
+                    // `synthesize_presentational_hints_for_legacy_attributes`, so they
+                    // are already part of the style. They are only read here for the
+                    // elements whose attributes determine their *intrinsic* size
+                    // (canvas, and custom widgets on canvas tags).
+                    let attr_size = taffy::Size {
+                        width: element_data
+                            .attr(local_name!("width"))
+                            .and_then(canvas_attribute_size),
+                        height: element_data
+                            .attr(local_name!("height"))
+                            .and_then(canvas_attribute_size),
+                    };
+
+                    // Get the element's intrinsic dimensions and default object size
+                    let (intrinsic_sizes, default_object_size) = match &element_data.special_data {
+                        SpecialElementData::Image(image_data) => match &**image_data {
+                            ImageData::Raster(image) => {
+                                let (width, height) = (image.width as f32, image.height as f32);
+                                (
+                                    IntrinsicSizes {
+                                        width: Some(width),
+                                        height: Some(height),
+                                        ratio: Some(width / height),
+                                    },
+                                    DEFAULT_OBJECT_SIZE,
+                                )
+                            }
+                            #[cfg(feature = "svg")]
+                            ImageData::Svg(svg) => {
+                                let mut width = svg.intrinsic_width();
+                                let mut height = svg.intrinsic_height();
+                                // An SVG with no declared dimensions and no viewBox has no
+                                // intrinsic dimensions per CSS, but usvg still resolves a
+                                // concrete size; use it in place of the default object size.
+                                if width.is_none()
+                                    && height.is_none()
+                                    && svg.viewbox_aspect_ratio().is_none()
+                                {
+                                    let size = svg.tree.size();
+                                    width = Some(size.width());
+                                    height = Some(size.height());
+                                }
+                                (
+                                    IntrinsicSizes {
+                                        width,
+                                        height,
+                                        ratio: Some(svg.aspect_ratio()),
+                                    },
+                                    DEFAULT_OBJECT_SIZE,
+                                )
+                            }
+                            ImageData::None => (IntrinsicSizes::default(), taffy::Size::ZERO),
+                        },
+                        SpecialElementData::Canvas(_) | SpecialElementData::None => {
+                            tag_intrinsic_sizes(&element_data.name.local, attr_size)
+                        }
+                        SpecialElementData::Stylesheet(_)
+                        | SpecialElementData::TextInput(_)
+                        | SpecialElementData::CheckboxInput
+                        | SpecialElementData::Slot(_) => {
+                            tag_intrinsic_sizes(&element_data.name.local, attr_size)
+                        }
+                        #[cfg(feature = "file-input")]
+                        SpecialElementData::FileInput(_) => {
+                            tag_intrinsic_sizes(&element_data.name.local, attr_size)
+                        }
+                    };
+
+                    // A replaced element's intrinsic size is a physical length, so
+                    // `zoom` scales it like any other used length; a `width: auto`
+                    // image inside a `zoom: 4` box is four times its intrinsic size
+                    // (<https://drafts.csswg.org/css-viewport/#propdef-zoom>).
+                    let zoom = node
+                        .primary_styles()
+                        .map_or(1.0, |style| style.effective_zoom.value());
+                    let (intrinsic_sizes, default_object_size) = if zoom == 1.0 {
+                        (intrinsic_sizes, default_object_size)
+                    } else {
+                        (
+                            IntrinsicSizes {
+                                width: intrinsic_sizes.width.map(|width| width * zoom),
+                                height: intrinsic_sizes.height.map(|height| height * zoom),
+                                ratio: intrinsic_sizes.ratio,
+                            },
+                            taffy::Size {
+                                width: default_object_size.width * zoom,
+                                height: default_object_size.height * zoom,
+                            },
+                        )
+                    };
+
+                    #[cfg(feature = "writing-mode")]
+                    let (intrinsic_sizes, default_object_size) =
+                        if node.writing_mode().is_vertical() {
+                            // Intrinsic sizes are physical; the element's algorithm runs in its own writing mode
+                            (
+                                crate::layout::replaced::IntrinsicSizes {
+                                    width: intrinsic_sizes.height,
+                                    height: intrinsic_sizes.width,
+                                    ratio: intrinsic_sizes.ratio.map(|ratio| 1.0 / ratio),
+                                },
+                                default_object_size.transpose(),
+                            )
+                        } else {
+                            (intrinsic_sizes, default_object_size)
+                        };
+
+                    let replaced_context = ReplacedContext {
+                        intrinsic_sizes,
+                        default_object_size,
+                    };
+
+                    let mut style = node.layout_style();
+                    style.set_percent_basis(orthogonal_percent_basis);
+                    return compute_replaced_layout(
+                        inputs,
+                        &style,
+                        resolve_calc_value,
+                        &replaced_context,
+                    );
+                }
+
+                if node.flags.is_table_root() {
+                    // The space available to an absolutely positioned table never exceeds
+                    // the size of its containing block (less the table's margins), even
+                    // when negative insets would otherwise add to it
+                    // (https://drafts.csswg.org/css-tables-3/#abspos).
+                    let mut inputs = inputs;
+                    if self.nodes[dom_node_id(node_id)].is_out_of_flow() {
+                        let margin = self.nodes[dom_node_id(node_id)]
+                            .layout_style()
+                            .margin()
+                            .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+                        let max_available_space = inputs
+                            .parent_size
+                            .maybe_sub(margin.sum_axes())
+                            .maybe_max(taffy::Size::ZERO);
+                        inputs.available_space =
+                            inputs.available_space.maybe_min(max_available_space);
+                    }
+
+                    let Some(context) = self.nodes[dom_node_id(node_id)]
+                        .data
+                        .downcast_element()
+                        .unwrap()
+                        .table_root
+                        .clone()
+                    else {
+                        panic!("Node marked as table root but doesn't have TableContext");
+                    };
+
+                    let mut table_wrapper = TableTreeWrapper {
+                        doc: self,
+                        ctx: context,
+                    };
+                    let grid = compute_grid_layout(&mut table_wrapper, node_id, inputs);
+                    let context = table_wrapper.ctx;
+                    let initial_grid_size = grid.size;
+                    // With captions the element's box is the wrapper box around
+                    // the captions and the grid, so the parent reserves that
+                    // box; the grid is laid out again inside it.
+                    let mut output = if context.captions.is_empty() {
+                        grid
+                    } else {
+                        table::layout_table_with_captions(
+                            self,
+                            node_id,
+                            inputs,
+                            context.clone(),
+                            &grid,
+                        )
+                    };
+
+                    // Rows and row groups are laid out after the grid's last pass, which
+                    // is inside the wrapper box when the table has captions.
+                    let grid_size = context
+                        .grid_layout
+                        .borrow()
+                        .map_or(initial_grid_size, |layout| layout.size);
+                    table::layout_row_boxes(self, &context, grid_size, inputs.parent_size.width);
+
+                    // Absolutely positioned children take no part in the table grid. Their
+                    // static position is the top-left of the grid's content box.
+                    if inputs.run_mode == RunMode::PerformLayout && !context.oof_children.is_empty()
+                    {
+                        let style = &context.style;
+                        let parent_width = inputs.parent_size.width;
+                        let padding = style
+                            .padding
+                            .resolve_or_zero(parent_width, resolve_calc_value);
+                        let border = style
+                            .border
+                            .resolve_or_zero(parent_width, resolve_calc_value);
+                        let static_position = taffy::Point {
+                            x: padding.left + border.left,
+                            y: padding.top + border.top,
+                        }
+                        .map(|pos| AxisStaticPosition::from_edge(pos, AxisStaticEdge::Start));
+                        let in_flow_count = context.cells.len();
+                        for (idx, (child_id, position)) in context.oof_children.iter().enumerate() {
+                            output.oof_candidates.push(OofCandidate {
+                                node: taffy_node_id(*child_id),
+                                order: (in_flow_count + idx) as u32,
+                                position: *position,
+                                static_position,
+                            });
+                        }
+                    }
+
+                    // HACK: Cap scrollable overflow at node size to prevent scrolling
+                    let overflow = output.scrollable_overflow_rect;
+                    output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
+                        taffy::Rect {
+                            left: 0.0,
+                            top: 0.0,
+                            right: overflow.right().min(output.size.width),
+                            bottom: overflow.bottom().min(output.size.height),
+                        },
+                        output.scrollable_overflow_rect.is_reversed(),
+                    );
+
+                    return output;
+                }
+
+                if node.flags.is_inline_root() {
+                    return self.compute_inline_layout(dom_node_id(node_id), inputs, block_ctx);
+                }
+
+                // The default CSS file will set
+                match node.taffy_display() {
+                    display @ (Display::Block | Display::FlowRoot) => {
+                        if self.is_multicol_container(node_id) {
+                            compute_multicol_layout(self, node_id, inputs)
+                        } else {
+                            // A flow-root does not participate in its parent's block context
+                            let block_ctx = block_ctx.filter(|_| display == Display::Block);
+                            compute_block_layout(self, node_id, inputs, block_ctx)
+                        }
+                    }
+                    Display::Flex => {
+                        #[cfg(feature = "writing-mode")]
+                        {
+                            self.current_align_axis_is_inline = node.is_column_flex_container();
+                        }
+                        compute_flexbox_layout(self, node_id, inputs)
+                    }
+                    Display::Grid => compute_grid_layout(self, node_id, inputs),
+                    Display::GridLanes => compute_grid_lanes_layout(self, node_id, inputs),
+                    Display::None => taffy::LayoutOutput::HIDDEN,
+                }
+            }
+            NodeData::Document(_) => compute_block_layout(self, node_id, inputs, None),
+
+            _ => taffy::LayoutOutput::HIDDEN,
+        }
+    }
+}
+
+impl TraversePartialTree for LayoutPassState<'_> {
+    type ChildIter<'a>
+        = RefCellChildIter<'a>
+    where
+        Self: 'a;
+
+    fn child_ids(&self, node_id: NodeId) -> Self::ChildIter<'_> {
+        let layout_children = self.node_from_id(node_id).layout_children.borrow(); //.unwrap().as_ref();
+        RefCellChildIter::new(Ref::map(layout_children, |children| {
+            children.as_ref().map(|c| c.as_slice()).unwrap_or(&[])
+        }))
+    }
+
+    fn child_count(&self, node_id: NodeId) -> usize {
+        self.node_from_id(node_id)
+            .layout_children
+            .borrow()
+            .as_ref()
+            .map(|c| c.len())
+            .unwrap_or(0)
+    }
+
+    fn get_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
+        taffy_node_id(
+            self.node_from_id(node_id)
+                .layout_children
+                .borrow()
+                .as_ref()
+                .unwrap()[index],
+        )
+    }
+}
+impl TraverseTree for LayoutPassState<'_> {}
+
+impl LayoutPartialTree for LayoutPassState<'_> {
+    type CoreContainerStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    type CustomIdent = Atom;
+
+    fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_> {
+        #[cfg(feature = "writing-mode")]
+        {
+            // Container styles are read by the node's own algorithm (or, for the containing block
+            // of an out-of-flow box, by that box's algorithm) and are expressed in the node's writing mode.
+            let dom_id = dom_node_id(node_id);
+            let mut style = self.nodes[dom_id].layout_style_in(self.layout_wm_of(dom_id));
+            style.set_percent_basis(self.orthogonal_percent_basis_of(dom_id));
+            style
+        }
+        #[cfg(not(feature = "writing-mode"))]
+        {
+            self.node_from_id(node_id).layout_style()
+        }
+    }
+
+    fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
+        let node = self.node_from_id_mut(node_id);
+        // A table with captions lays out as its wrapper box, which the parent
+        // positioned and sized; the element's own box is the grid inside it, so
+        // that borders, backgrounds and hit testing cover the table and not the
+        // captions (<https://drafts.csswg.org/css-tables-3/#table-wrapper-box>).
+        if node.flags.is_table_root()
+            && let Some(grid) = node
+                .element_data()
+                .and_then(|element| element.table_root.as_ref())
+                .filter(|table| !table.captions.is_empty())
+                .and_then(|table| *table.grid_layout.borrow())
+        {
+            let mut grid = grid;
+            grid.order = layout.order;
+            grid.location.x += layout.location.x;
+            grid.location.y += layout.location.y;
+            *node.unrounded_layout_mut() = grid;
+            return;
+        }
+        *node.unrounded_layout_mut() = *layout;
+    }
+
+    fn resolve_calc_value(&self, calc: CalcHandle, parent_size: f32) -> f32 {
+        resolve_calc_value(calc, parent_size)
+    }
+
+    #[inline(always)]
+    fn compute_child_layout(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::LayoutInput,
+    ) -> taffy::LayoutOutput {
+        compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
+            tree.compute_child_layout_internal(node_id, inputs, None)
+        })
+    }
+}
+
+impl LayoutContainingBlock for LayoutPassState<'_> {
+    type OofItemStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_> {
+        self.child_layout_style(self.node_from_id(node_id))
+    }
+
+    fn clear_hoisted_children(&mut self, node_id: NodeId) {
+        self.doc.clear_hoisted_children(self.node_from_id(node_id));
+    }
+
+    fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]) {
+        let containing_block = dom_node_id(node_id);
+        let node = self.node_from_id(node_id);
+        node.hoisted_children
+            .borrow_mut()
+            .extend(hoisted.iter().copied().map(dom_node_id));
+        for &hoisted_id in hoisted {
+            self.node_from_id(hoisted_id)
+                .oof_containing_block
+                .set(Some(containing_block));
+        }
+    }
+
+    fn get_detailed_layout_info(&self, node_id: NodeId) -> &DetailedLayoutInfo<Atom> {
+        self.node_from_id(node_id)
+            .element_data()
+            .map(|element| &element.detailed_layout_info)
+            .unwrap_or(&DetailedLayoutInfo::None)
+    }
+}
+
+impl taffy::CacheTree for LayoutPassState<'_> {
+    #[inline]
+    fn cache_get(
+        &self,
+        node_id: NodeId,
+        inputs: &taffy::LayoutInput,
+    ) -> Option<taffy::LayoutOutput> {
+        self.node_from_id(node_id)
+            .try_layout_data()?
+            .cache
+            .get(inputs)
+    }
+
+    #[inline]
+    fn cache_store(
+        &mut self,
+        node_id: NodeId,
+        inputs: &taffy::LayoutInput,
+        layout_output: taffy::LayoutOutput,
+    ) {
+        self.node_from_id_mut(node_id)
+            .cache_mut()
+            .store(inputs, layout_output);
+    }
+
+    #[inline]
+    fn cache_clear(&mut self, node_id: NodeId) {
+        self.node_from_id_mut(node_id).clear_layout_cache();
+    }
+}
+
+impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
+    type BlockContainerStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    type BlockItemStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    fn get_block_container_style(&self, node_id: NodeId) -> Self::BlockContainerStyle<'_> {
+        self.get_core_container_style(node_id)
+    }
+
+    fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_> {
+        self.child_layout_style(self.node_from_id(child_node_id))
+    }
+
+    #[inline(always)]
+    fn compute_block_child_layout(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+    ) -> taffy::LayoutOutput {
+        compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
+            tree.compute_child_layout_internal(node_id, inputs, block_ctx)
+        })
+    }
+}
+
+impl MulticolContainerStyle for TaffyStyloStyle<ComputedStyleRef<'_>> {
+    fn column_count(&self) -> Option<u16> {
+        match self.style.get_column().column_count {
+            ColumnCount::Integer(count) => Some(count.0.clamp(1, u16::MAX as i32) as u16),
+            ColumnCount::Auto => None,
+        }
+    }
+
+    fn column_width(&self) -> Option<f32> {
+        match self.style.get_column().column_width {
+            StyloLengthPercentageOrAuto::LengthPercentage(width) => Some(width.0.px()),
+            StyloLengthPercentageOrAuto::Auto => None,
+        }
+    }
+
+    fn column_gap(&self) -> taffy::LengthPercentage {
+        match &self.style.get_position().column_gap {
+            LengthPercentageOrNormal::LengthPercentage(gap) => {
+                stylo_taffy::convert::length_percentage(&gap.0)
+            }
+            // The used value of `column-gap: normal` is `1em` in multi-column layout
+            LengthPercentageOrNormal::Normal => taffy::LengthPercentage::length(
+                self.style.get_font().font_size.computed_size().px(),
+            ),
+        }
+    }
+}
+
+impl LayoutMulticolContainer for LayoutPassState<'_> {
+    type MulticolContainerStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    fn get_multicol_container_style(&self, node_id: NodeId) -> Self::MulticolContainerStyle<'_> {
+        self.get_core_container_style(node_id)
+    }
+
+    fn get_unrounded_layout(&self, node_id: NodeId) -> Layout {
+        *self.node_from_id(node_id).unrounded_layout()
+    }
+}
+
+impl LayoutPassState<'_> {
+    /// Whether a block container is laid out as a multi-column container. Containers with a
+    /// `column-span: all` child are not, as spanners are not supported: laying them out as a
+    /// single column keeps the spanner at its full width.
+    fn is_multicol_container(&self, node_id: NodeId) -> bool {
+        let node = self.node_from_id(node_id);
+        let is_multicol = node
+            .primary_styles()
+            .is_some_and(|styles| styles.get_column().is_multicol());
+        is_multicol
+            && !node.layout_children.borrow().iter().flatten().any(|id| {
+                self.nodes[*id]
+                    .primary_styles()
+                    .is_some_and(|styles| styles.get_column().column_span == ColumnSpan::All)
+            })
+    }
+}
+
+impl taffy::LayoutFlexboxContainer for LayoutPassState<'_> {
+    type FlexboxContainerStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    type FlexboxItemStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    fn get_flexbox_container_style(&self, node_id: NodeId) -> Self::FlexboxContainerStyle<'_> {
+        self.get_core_container_style(node_id)
+    }
+
+    fn get_flexbox_child_style(&self, child_node_id: NodeId) -> Self::FlexboxItemStyle<'_> {
+        self.child_layout_style(self.node_from_id(child_node_id))
+    }
+}
+
+impl taffy::LayoutGridContainer for LayoutPassState<'_> {
+    type GridContainerStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    type GridItemStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    fn get_grid_container_style(&self, node_id: NodeId) -> Self::GridContainerStyle<'_> {
+        self.get_core_container_style(node_id)
+    }
+
+    fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_> {
+        self.child_layout_style(self.node_from_id(child_node_id))
+    }
+
+    fn set_detailed_grid_info(
+        &mut self,
+        node_id: NodeId,
+        detailed_grid_info: taffy::DetailedGridInfo<Atom>,
+    ) {
+        let node = self.node_from_id_mut(node_id);
+        if let Some(element) = node.element_data_mut() {
+            element.detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
+        }
+    }
+
+    fn set_detailed_grid_lanes_info(
+        &mut self,
+        node_id: NodeId,
+        detailed_grid_lanes_info: taffy::DetailedGridLanesInfo<Atom>,
+    ) {
+        let node = self.node_from_id_mut(node_id);
+        if let Some(element) = node.element_data_mut() {
+            element.detailed_layout_info =
+                DetailedLayoutInfo::GridLanes(Box::new(detailed_grid_lanes_info));
+        }
+    }
+}
+
+impl RoundTree for LayoutPassState<'_> {
+    fn get_unrounded_layout(&self, node_id: NodeId) -> Layout {
+        *self.node_from_id(node_id).unrounded_layout()
+    }
+
+    fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
+        *self.node_from_id_mut(node_id).final_layout_mut() = *layout;
+        self.clamp_node_scroll_offset(dom_node_id(node_id));
+    }
+
+    fn is_out_of_flow(&self, node_id: NodeId) -> bool {
+        self.node_from_id(node_id)
+            .out_of_flow
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn hoisted_child_count(&self, node_id: NodeId) -> usize {
+        self.node_from_id(node_id).hoisted_children.borrow().len()
+    }
+
+    fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
+        taffy_node_id(self.node_from_id(node_id).hoisted_children.borrow()[index])
+    }
+}
+
+// pub struct ChildIter<'a>(std::slice::Iter<'a, usize>);
+// impl<'a> Iterator for ChildIter<'a> {
+//     type Item = NodeId;
+//     fn next(&mut self) -> Option<Self::Item> {
+//         self.0.next().copied().map(NodeId::from)
+//     }
+// }
+
+pub struct RefCellChildIter<'a> {
+    items: Ref<'a, [crate::NodeId]>,
+    idx: usize,
+}
+impl<'a> RefCellChildIter<'a> {
+    fn new(items: Ref<'a, [crate::NodeId]>) -> RefCellChildIter<'a> {
+        RefCellChildIter { items, idx: 0 }
+    }
+}
+
+impl Iterator for RefCellChildIter<'_> {
+    type Item = NodeId;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.items.get(self.idx).map(|id| {
+            self.idx += 1;
+            taffy_node_id(*id)
+        })
+    }
+}
+
+fn font_size_and_line_height(node: &Node) -> Option<(f32, f32)> {
+    use style::values::computed::font::LineHeight;
+
+    let style = node.primary_styles()?;
+    let font_size = style.slow_clone_font_size().used_size().px();
+    let line_height = match style.clone_line_height() {
+        LineHeight::Normal => font_size * 1.2,
+        LineHeight::Number(number) => font_size * number.0,
+        LineHeight::Length(value) => value.0.px(),
+    };
+    Some((font_size, line_height))
+}

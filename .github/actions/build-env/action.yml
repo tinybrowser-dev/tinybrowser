@@ -17,8 +17,7 @@ inputs:
     default: ""
   submodules:
     description: >-
-      `build` (engine crates), `blitz` (the fork's crates), or `wpt` (build
-      inputs plus the pinned corpus).
+      `build` (engine crates) or `wpt` (build inputs plus the pinned corpus).
     default: build
   cache:
     description: Cargo-cache key suffix; also the restore prefix.
@@ -59,17 +58,14 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        list=(third_party/blitz third_party/rquickjs third_party/html5ever)
+        list=(third_party/rquickjs third_party/html5ever)
         case "${{ inputs.submodules }}" in
           build) ;;
-          blitz) list=(third_party/blitz third_party/html5ever) ;;
           wpt) list+=(third_party/wpt) ;;
           *) echo "::error::unknown submodule set ${{ inputs.submodules }}"; exit 1 ;;
         esac
         git submodule update --init --depth 1 --jobs 4 "${list[@]}"
-        if [[ "${{ inputs.submodules }}" != blitz ]]; then
-          git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
-        fi
+        git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
     - name: Cargo cache
       uses: actions/cache@v6
       with:

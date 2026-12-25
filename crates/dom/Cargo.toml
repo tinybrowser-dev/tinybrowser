@@ -9,18 +9,16 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = [
+blitz-dom = { workspace = true, features = [
     "svg",
     "woff",
-    "accessibility",
     "file-input",
-    "custom-widget",
     "text-transform-icu",
     "floats",
     "writing-mode",
 ] }
-blitz-html = "=0.3.0-beta.8"
-blitz-traits = "=0.3.0-beta.8"
+blitz-html = { workspace = true }
+blitz-traits = { workspace = true }
 encoding_rs = "0.8"
 extensions = { workspace = true }
 html5ever = { workspace = true }
