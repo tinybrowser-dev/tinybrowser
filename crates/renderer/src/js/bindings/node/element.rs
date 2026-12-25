@@ -2243,11 +2243,13 @@ impl JsNode {
         {
             return Ok(value);
         }
+        let pin = world_rc.borrow().wrappers.pin(self.handle.get().0);
         let list = host::instance_in_world(
             ctx,
             JsTokenList {
                 element: self.handle.get(),
                 attribute,
+                pin,
             },
         )?;
         let value = Class::into_value(list);
@@ -2469,10 +2471,12 @@ impl JsNode {
         {
             return Ok(value);
         }
+        let pin = world_rc.borrow().wrappers.pin(self.handle.get().0);
         let class = host::instance_in_world(
             ctx,
             JsNamedNodeMap {
                 element: self.handle.get(),
+                pin,
             },
         )?;
         let value = Class::into_value(class);

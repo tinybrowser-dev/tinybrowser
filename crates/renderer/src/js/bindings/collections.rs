@@ -60,6 +60,7 @@ pub(crate) enum CollectionKind {
 pub(crate) struct CollectionQuery {
     pub(crate) scope: Handle,
     pub(crate) kind: CollectionKind,
+    _scope_pin: crate::js::node_wrappers::NodePin,
     // https://dom.spec.whatwg.org/#concept-collection
     #[qjs(skip_trace)]
     cache: std::cell::RefCell<Option<CollectionCache>>,
@@ -74,10 +75,15 @@ struct CollectionCache {
 }
 
 impl CollectionQuery {
-    pub(crate) fn new(scope: Handle, kind: CollectionKind) -> Self {
+    pub(crate) fn new(
+        scope: Handle,
+        kind: CollectionKind,
+        scope_pin: crate::js::node_wrappers::NodePin,
+    ) -> Self {
         Self {
             scope,
             kind,
+            _scope_pin: scope_pin,
             cache: std::cell::RefCell::new(None),
         }
     }

@@ -501,9 +501,93 @@ impl BlitzDocument {
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    pub fn drop_rendering_state(&mut self) {
+        self.base.drop_rendering_state();
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
     #[must_use]
     pub fn is_without_browsing_context(&self) -> bool {
         self.without_browsing_context
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn collect_internal_roots(&self, document: u32, out: &mut Vec<NodeId>) {
+        let local = |node| NodeId { document, node };
+        if !self.without_browsing_context {
+            out.push(local(self.base.root_node().id));
+        }
+        self.side.ranges.live_nodes(out);
+        for (_, entry) in &self.side.journal {
+            match entry {
+                JournalEntry::ChildList {
+                    target,
+                    added,
+                    removed,
+                    previous,
+                    next,
+                } => {
+                    out.push(*target);
+                    out.extend(added.iter().copied());
+                    out.extend(removed.iter().copied());
+                    if let Some(previous) = previous {
+                        out.push(*previous);
+                    }
+                    if let Some(next) = next {
+                        out.push(*next);
+                    }
+                }
+                JournalEntry::Attributes { target, .. }
+                | JournalEntry::CharacterData { target, .. } => out.push(*target),
+                JournalEntry::Adopted { node, old_document } => {
+                    out.push(*node);
+                    out.push(*old_document);
+                }
+            }
+        }
+        out.extend(self.side.added_roots.iter().copied().map(local));
+        out.extend(self.side.removed_roots.iter().copied().map(local));
+        out.extend(self.side.pending_selectedcontent.iter().copied().map(local));
+        if let Some(key_press) = self.side.key_press {
+            out.push(local(key_press));
+        }
+        for pointer in self.side.pointers.values() {
+            if let Some(capture) = pointer.pending_capture {
+                out.push(local(capture));
+            }
+        }
+        out.extend(self.side.selectionchange_targets.iter().copied().map(local));
+        out.extend(self.side.slots.signal_nodes().iter().copied().map(local));
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn prune_dead_nodes(&mut self) {
+        let base = &self.base;
+        self.side
+            .tracked_images
+            .retain(|id| base.get_node(*id).is_some());
+        self.side
+            .started_scripts
+            .retain(|id| base.get_node(*id).is_some());
+        self.side
+            .settled_selects
+            .retain(|id, _| base.get_node(*id).is_some());
+        self.side
+            .enumerated_nulls
+            .retain(|(id, _)| base.get_node(*id).is_some());
+        self.side
+            .text_selections
+            .retain(|id, _| base.get_node(*id).is_some());
+        self.side
+            .scheduled_selectionchange
+            .retain(|id| base.get_node(*id).is_some());
+        self.side
+            .element_references
+            .retain(|key, _| base.get_node(key.element).is_some());
+        self.side
+            .template_owners
+            .retain(|template, _| base.get_node(*template).is_some());
+        self.side.slots.prune(|id| base.get_node(id).is_some());
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
@@ -916,6 +1000,160 @@ impl DocumentStore {
     pub fn contains_node(&self, id: NodeId) -> bool {
         self.get(id.document)
             .is_some_and(|parsed| parsed.document.base.get_node(id.node).is_some())
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub fn sweep_unreachable(
+        &mut self,
+        external_roots: &[NodeId],
+        directed_edges: &[(NodeId, NodeId)],
+    ) -> usize {
+        let mut live_by_doc: HashMap<u32, HashSet<blitz_traits::node_id::NodeId>> = HashMap::new();
+        let mut pending = Vec::with_capacity(external_roots.len());
+        pending.extend_from_slice(external_roots);
+        for parsed in self.documents.iter().flatten() {
+            parsed
+                .document
+                .collect_internal_roots(parsed.id, &mut pending);
+        }
+        self.propagate_live_nodes(&mut live_by_doc, &mut pending, directed_edges);
+        let empty = HashSet::new();
+        let mut swept = 0usize;
+        for parsed in self.documents.iter_mut().flatten() {
+            let live = live_by_doc.get(&parsed.id).unwrap_or(&empty);
+            let removed = parsed.document.base.sweep_unreachable(live);
+            if removed > 0 {
+                parsed.document.prune_dead_nodes();
+                swept += removed;
+            }
+        }
+        if swept > 0 {
+            let live_ref = &live_by_doc;
+            let docs = &self.documents;
+            self.manual_slots.prune(|id| {
+                live_ref
+                    .get(&id.document)
+                    .is_some_and(|set| set.contains(&id.node))
+                    && Self::index(id.document)
+                        .and_then(|idx| docs.get(idx))
+                        .and_then(Option::as_ref)
+                        .is_some_and(|parsed| parsed.document.base.get_node(id.node).is_some())
+            });
+        }
+        swept
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    fn propagate_live_nodes(
+        &self,
+        live_by_doc: &mut HashMap<u32, HashSet<blitz_traits::node_id::NodeId>>,
+        pending: &mut Vec<NodeId>,
+        directed_edges: &[(NodeId, NodeId)],
+    ) {
+        let mut by_doc: HashMap<u32, Vec<blitz_traits::node_id::NodeId>> = HashMap::new();
+        while !pending.is_empty() {
+            by_doc.clear();
+            for id in pending.drain(..) {
+                by_doc.entry(id.document).or_default().push(id.node);
+            }
+            for (doc_id, roots) in &by_doc {
+                let Some(parsed) = self.get(*doc_id) else {
+                    continue;
+                };
+                let live = live_by_doc.entry(*doc_id).or_default();
+                parsed.document.base.mark_live_nodes(roots, live);
+            }
+            self.enqueue_cross_document_edges(live_by_doc, pending, directed_edges);
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    // https://dom.spec.whatwg.org/#concept-node-document
+    fn enqueue_cross_document_edges(
+        &self,
+        live_by_doc: &HashMap<u32, HashSet<blitz_traits::node_id::NodeId>>,
+        pending: &mut Vec<NodeId>,
+        directed_edges: &[(NodeId, NodeId)],
+    ) {
+        let is_live = |id: NodeId| {
+            live_by_doc
+                .get(&id.document)
+                .is_some_and(|set| set.contains(&id.node))
+        };
+        for &(src, dst) in directed_edges {
+            if is_live(src) && !is_live(dst) {
+                pending.push(dst);
+            }
+        }
+        for (slot, nodes) in self.manual_slots.entries() {
+            if is_live(slot) {
+                for &node in nodes {
+                    if !is_live(node) {
+                        pending.push(node);
+                    }
+                }
+            }
+        }
+        for parsed in self.documents.iter().flatten() {
+            let doc_id = parsed.id;
+            let live = live_by_doc.get(&doc_id);
+            let doc_has_live = live.is_some_and(|set| !set.is_empty());
+            let root = parsed.document.base.root_node().id;
+            if doc_has_live && !live.is_some_and(|set| set.contains(&root)) {
+                pending.push(NodeId {
+                    document: doc_id,
+                    node: root,
+                });
+            }
+            if doc_has_live && let Some((host_doc, host_node)) = parsed.document.side.template_host
+            {
+                let host = NodeId {
+                    document: host_doc,
+                    node: host_node,
+                };
+                if !is_live(host) {
+                    pending.push(host);
+                }
+            }
+            for (&template, &(target_doc, fragment)) in &parsed.document.side.template_owners {
+                let template_id = NodeId {
+                    document: doc_id,
+                    node: template,
+                };
+                let fragment_id = NodeId {
+                    document: target_doc,
+                    node: fragment,
+                };
+                match (is_live(template_id), is_live(fragment_id)) {
+                    (true, false) => pending.push(fragment_id),
+                    (false, true) => pending.push(template_id),
+                    _ => {}
+                }
+            }
+            for (key, reference) in &parsed.document.side.element_references {
+                let owner = NodeId {
+                    document: doc_id,
+                    node: key.element,
+                };
+                if !is_live(owner) {
+                    continue;
+                }
+                match reference {
+                    ElementReference::Element(target) => {
+                        if !is_live(*target) {
+                            pending.push(*target);
+                        }
+                    }
+                    ElementReference::Elements(targets) => {
+                        for &target in targets {
+                            if !is_live(target) {
+                                pending.push(target);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

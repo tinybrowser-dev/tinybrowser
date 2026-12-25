@@ -72,6 +72,7 @@ pub(crate) struct RealmRegistry {
     next_decoder: u64,
     last_wrapper_prune_epoch: u64,
     last_wrapper_prune_len: usize,
+    isolated_wrappers: Vec<Weak<NodeWrappers>>,
 }
 
 pub(crate) struct PrivateSlots {
@@ -638,6 +639,76 @@ impl RealmRegistry {
         true
     }
 
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn register_isolated_wrappers(&mut self, wrappers: &Rc<NodeWrappers>) {
+        self.isolated_wrappers
+            .retain(|existing| existing.strong_count() > 0);
+        self.isolated_wrappers.push(Rc::downgrade(wrappers));
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn isolated_wrappers(&mut self) -> Vec<Rc<NodeWrappers>> {
+        let mut live = Vec::new();
+        self.isolated_wrappers.retain(|weak| {
+            weak.upgrade().is_some_and(|wrappers| {
+                live.push(wrappers);
+                true
+            })
+        });
+        live
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn collect_roots(&self, out: &mut Vec<NodeId>) {
+        self.attributes.collect_roots(out);
+        self.observers.collect_roots(out);
+        self.reactions.collect_roots(out);
+        for (&container, &document) in &self.frame_documents {
+            out.push(container);
+            out.push(document);
+        }
+        for slot in self.canvases.values() {
+            if let CanvasOwner::Element(node) = slot.owner {
+                out.push(node);
+            }
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn all_live_worlds(&self) -> Vec<Rc<RefCell<World>>> {
+        let mut seen = HashSet::new();
+        let mut worlds = Vec::new();
+        for weak in self
+            .frames
+            .values()
+            .chain(self.windows.values())
+            .chain(self.documents.values())
+        {
+            if let Some(world) = weak.upgrade()
+                && seen.insert(Rc::as_ptr(&world) as usize)
+            {
+                worlds.push(world);
+            }
+        }
+        worlds
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn prune_dead_nodes(&mut self, documents: &DocumentStore) {
+        self.same_object
+            .retain(|(node, _)| documents.contains_node(*node));
+        self.creation_realms
+            .retain(|node, _| documents.contains_node(*node));
+        self.canvas_nodes
+            .retain(|node, _| documents.contains_node(*node));
+        self.canvases.retain(|_, slot| match slot.owner {
+            CanvasOwner::Element(node) => documents.contains_node(node),
+            CanvasOwner::Offscreen { .. } => true,
+        });
+        self.adopted_ids
+            .retain(|_, to| documents.contains_node(*to));
+    }
+
     pub(crate) fn same_object(
         &self,
         id: NodeId,
@@ -732,6 +803,7 @@ impl RealmRegistry {
         self.canvases.clear();
         self.canvas_nodes.clear();
         self.bitmaps.clear();
+        self.isolated_wrappers.clear();
     }
 }
 
@@ -1132,6 +1204,18 @@ impl RealmCaches {
             .retain(|(node, _), _| node.document != document);
         self.selection_range.remove(&document);
     }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn prune_dead_nodes(&mut self, keep: impl Fn(NodeId) -> bool) {
+        self.element_reference_cache.retain(|reference, _| {
+            keep(NodeId {
+                document: reference.document,
+                node: reference.key.element,
+            })
+        });
+        self.document_named.retain(|(node, _), _| keep(*node));
+        self.form_named_lists.retain(|(node, _), _| keep(*node));
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
@@ -1431,6 +1515,24 @@ impl EventTargetState {
     fn clear_realm(&mut self) {
         self.listeners.clear();
         self.handlers.clear();
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    fn prune_dead_nodes(&mut self, keep: impl Fn(NodeId) -> bool) {
+        self.listeners.retain(|key, list| {
+            let alive = match key {
+                EventTargetKey::Node(node) => keep(*node),
+                EventTargetKey::Attribute { scope, .. } => keep(*scope),
+                EventTargetKey::Window | EventTargetKey::Standalone(_) => true,
+            };
+            if !alive {
+                for listener in list.iter() {
+                    listener.removed.set(true);
+                }
+            }
+            alive
+        });
+        self.handlers.retain(|key, _| key.node.is_none_or(&keep));
     }
 }
 
@@ -1824,6 +1926,79 @@ impl DocumentState {
             .borrow_mut()
             .retain(|node, _| node.document != document);
     }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    fn collect_roots(
+        &self,
+        documents: &DocumentStore,
+        out: &mut Vec<NodeId>,
+        edges: &mut Vec<(NodeId, NodeId)>,
+    ) {
+        for (_, node) in self.pending_stylesheets.keys() {
+            if let Some(node) = node {
+                out.push(*node);
+            }
+        }
+        if let Some(script) = self.current_script {
+            out.push(script);
+        }
+        if let Some(root) = self.module_fetch_root {
+            out.push(root);
+        }
+        out.extend(self.remote_nodes.values().copied());
+        for (&dialog, &focused) in &self.dialog_previously_focused {
+            if let Some(focused) = focused {
+                edges.push((dialog, focused));
+            }
+        }
+        for (&form, entries) in self.form_past_names.borrow().iter() {
+            for (_, control) in entries {
+                edges.push((form, *control));
+            }
+        }
+        for &doc_id in self.html_parsers.keys() {
+            if let Some(parsed) = documents.get(doc_id) {
+                out.push(NodeId {
+                    document: doc_id,
+                    node: parsed.document.base.root_node().id,
+                });
+            }
+        }
+        if let Some((document, node, _)) = self.pending_parser_script {
+            out.push(NodeId { document, node });
+        }
+        if let Some(script) = self.pending_blocking_script {
+            out.push(script);
+        }
+        out.extend(self.deferred_parser_scripts.iter().copied());
+        out.extend(self.in_order_scripts.iter().copied());
+        out.extend(self.render_blocking_scripts.iter().copied());
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    fn prune_dead_nodes(&mut self, keep: impl Fn(NodeId) -> bool) {
+        self.applied_csp_metas.retain(|node| keep(*node));
+        self.blocked_bases.retain(|node| keep(*node));
+        self.base_href_seen.retain(|node, _| keep(*node));
+        self.base_results.retain(|node, _| keep(*node));
+        self.parser_inserted.retain(|node| keep(*node));
+        self.settled_stylesheets.retain(|(_, node)| keep(*node));
+        self.script_force_async_cleared.retain(|node| keep(*node));
+        self.nonce_slots.retain(|node, _| keep(*node));
+        self.creator_stacks.retain(|node, _| keep(*node));
+        self.reported_handlers.retain(|(node, _), _| keep(*node));
+        self.controls.retain(|node, _| keep(*node));
+        self.dialog_return_values.retain(|node, _| keep(*node));
+        self.dialog_previously_focused.retain(|node, _| keep(*node));
+        self.classic_script_results.retain(|node, _| keep(*node));
+        self.form_past_names.borrow_mut().retain(|form, entries| {
+            if !keep(*form) {
+                return false;
+            }
+            entries.retain(|(_, control)| keep(*control));
+            !entries.is_empty()
+        });
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2026,7 +2201,12 @@ impl World {
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     pub(crate) fn new_isolated(main: &Self, name: String) -> Self {
-        let realm = main.runtime.registry.borrow_mut().allocate_realm();
+        let wrappers = NodeWrappers::new(&main.runtime.documents);
+        let realm = {
+            let mut registry = main.runtime.registry.borrow_mut();
+            registry.register_isolated_wrappers(&wrappers);
+            registry.allocate_realm()
+        };
         build_world!(
             main.runtime.clone(),
             main.hr_origin,
@@ -2038,7 +2218,7 @@ impl World {
                 csp: None,
                 extension: None,
             }),
-            NodeWrappers::new(&main.runtime.documents),
+            wrappers,
             Rc::clone(&main.outbox),
             Rc::clone(&main.observations_pending),
             main.task_sink.clone()
@@ -2391,7 +2571,168 @@ impl World {
             .forget_realm(self.realm_id());
     }
 
+    // https://dom.spec.whatwg.org/#garbage-collection
+    fn collect_world_roots(
+        &self,
+        documents: &DocumentStore,
+        seen_docs: &mut HashSet<usize>,
+        seen_wins: &mut HashSet<usize>,
+        out: &mut Vec<NodeId>,
+        edges: &mut Vec<(NodeId, NodeId)>,
+    ) {
+        if seen_docs.insert(Rc::as_ptr(&self.doc) as usize) {
+            let doc = self.doc.borrow();
+            if let Some(doc_id) = doc.document
+                && let Some(parsed) = documents.get(doc_id)
+            {
+                out.push(NodeId {
+                    document: doc_id,
+                    node: parsed.document.base.root_node().id,
+                });
+            }
+            for &(_, container) in &doc.pending_frames {
+                out.push(container);
+            }
+            doc.state.collect_roots(documents, out, edges);
+        }
+        if seen_wins.insert(Rc::as_ptr(&self.win) as usize) {
+            let win = self.win.borrow();
+            out.extend(win.clicks_in_progress.iter().copied());
+        }
+        out.extend(self.file_pickers.values().copied());
+        for request in self.outbox.borrow().iter() {
+            match request {
+                RealmRequest::Script { element, .. } => out.push(*element),
+                RealmRequest::CspViolation(Some(node), _) => out.push(*node),
+                _ => {}
+            }
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    fn prune_world_dead_nodes(
+        &self,
+        documents: &DocumentStore,
+        seen_docs: &mut HashSet<usize>,
+        seen_wins: &mut HashSet<usize>,
+    ) {
+        if seen_docs.insert(Rc::as_ptr(&self.doc) as usize) {
+            let mut doc = self.doc.borrow_mut();
+            doc.insertion_load_fired
+                .retain(|node| documents.contains_node(*node));
+            doc.input_files
+                .retain(|node, _| documents.contains_node(*node));
+            doc.input_file_list
+                .retain(|node, _| documents.contains_node(*node));
+            doc.state
+                .prune_dead_nodes(|node| documents.contains_node(node));
+        }
+        if seen_wins.insert(Rc::as_ptr(&self.win) as usize) {
+            self.win
+                .borrow_mut()
+                .events
+                .prune_dead_nodes(|node| documents.contains_node(node));
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn reclaim_unreachable_nodes(&self) -> usize {
+        let (isolated_wrappers, live_worlds) = {
+            let mut registry = self.runtime.registry.borrow_mut();
+            (registry.isolated_wrappers(), registry.all_live_worlds())
+        };
+        let mut roots = Vec::new();
+        let mut edges = Vec::new();
+        self.runtime.wrappers.live_nodes(&mut roots);
+        for wrappers in &isolated_wrappers {
+            wrappers.live_nodes(&mut roots);
+        }
+        {
+            let registry = self.runtime.registry.borrow();
+            registry.collect_roots(&mut roots);
+        }
+        {
+            let documents = self.runtime.documents.borrow();
+            let mut seen_docs = HashSet::new();
+            let mut seen_wins = HashSet::new();
+            self.collect_world_roots(
+                &documents,
+                &mut seen_docs,
+                &mut seen_wins,
+                &mut roots,
+                &mut edges,
+            );
+            for world in &live_worlds {
+                if std::ptr::eq(world.as_ptr().cast_const(), std::ptr::from_ref(self)) {
+                    continue;
+                }
+                if let Ok(other) = world.try_borrow() {
+                    other.collect_world_roots(
+                        &documents,
+                        &mut seen_docs,
+                        &mut seen_wins,
+                        &mut roots,
+                        &mut edges,
+                    );
+                }
+            }
+        }
+        {
+            let mut registry = self.runtime.registry.borrow_mut();
+            for id in &mut roots {
+                *id = registry.live_node_id(*id);
+            }
+            for (src, dst) in &mut edges {
+                *src = registry.live_node_id(*src);
+                *dst = registry.live_node_id(*dst);
+            }
+        }
+        let swept = self
+            .runtime
+            .documents
+            .borrow_mut()
+            .sweep_unreachable(&roots, &edges);
+        self.runtime.wrappers.reset_released_since_sweep();
+        for wrappers in &isolated_wrappers {
+            wrappers.reset_released_since_sweep();
+        }
+        if swept > 0 {
+            let documents = self.runtime.documents.borrow();
+            self.runtime
+                .registry
+                .borrow_mut()
+                .prune_dead_nodes(&documents);
+            let mut seen_docs = HashSet::new();
+            let mut seen_wins = HashSet::new();
+            self.prune_world_dead_nodes(&documents, &mut seen_docs, &mut seen_wins);
+            for world in &live_worlds {
+                if std::ptr::eq(world.as_ptr().cast_const(), std::ptr::from_ref(self)) {
+                    continue;
+                }
+                if let Ok(mut other) = world.try_borrow_mut() {
+                    other.prune_world_dead_nodes(&documents, &mut seen_docs, &mut seen_wins);
+                    other
+                        .handles
+                        .caches
+                        .prune_dead_nodes(|node| documents.contains_node(node));
+                }
+            }
+        }
+        swept
+    }
+
     pub(crate) fn prune_dead_wrappers(&self) {
+        let released = {
+            let isolated = self.runtime.registry.borrow_mut().isolated_wrappers();
+            isolated
+                .iter()
+                .fold(self.runtime.wrappers.released_since_sweep(), |acc, w| {
+                    acc.saturating_add(w.released_since_sweep())
+                })
+        };
+        if released >= 64 {
+            let _ = self.reclaim_unreachable_nodes();
+        }
         let pruned = self.runtime.registry.borrow_mut().prune_dead_wrappers(
             &self.runtime.documents.borrow(),
             self.runtime.wrappers.len(),
@@ -2564,6 +2905,7 @@ impl World {
 
     pub(crate) fn add_document(&mut self, mut parsed: Parsed) -> NodeId {
         parsed.document.mark_without_browsing_context();
+        parsed.document.drop_rendering_state();
         let node = parsed.document.base.root_node().id;
         let document = self.runtime.documents.borrow_mut().insert(parsed);
         self.doc.borrow_mut().owned.insert(document);
@@ -5055,6 +5397,16 @@ impl AttributeRegistry {
     fn clear(&mut self) {
         self.entries.clear();
         self.attached.clear();
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn collect_roots(&self, out: &mut Vec<NodeId>) {
+        for entry in self.entries.values() {
+            out.push(entry.state.document);
+            if let Some(owner) = entry.state.owner {
+                out.push(owner);
+            }
+        }
     }
 }
 

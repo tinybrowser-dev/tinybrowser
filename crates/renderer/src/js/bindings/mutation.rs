@@ -18,6 +18,7 @@ pub struct JsMutationRecord<'js> {
     target: Value<'js>,
     added_nodes: Value<'js>,
     removed_nodes: Value<'js>,
+    _pins: Vec<crate::js::node_wrappers::NodePin>,
 }
 
 impl<'js> JsMutationRecord<'js> {
@@ -26,11 +27,23 @@ impl<'js> JsMutationRecord<'js> {
         let target = wrap_node(ctx, record.target.0)?;
         let added_nodes = node_list(ctx, record.target.0, std::mem::take(&mut record.added))?;
         let removed_nodes = node_list(ctx, record.target.0, std::mem::take(&mut record.removed))?;
+        let mut pins = Vec::new();
+        {
+            let world_rc = world(ctx)?;
+            let wrappers = &world_rc.borrow().wrappers;
+            if let Some(previous) = record.previous {
+                pins.push(wrappers.pin(previous.0));
+            }
+            if let Some(next) = record.next {
+                pins.push(wrappers.pin(next.0));
+            }
+        }
         Ok(Self {
             record,
             target,
             added_nodes,
             removed_nodes,
+            _pins: pins,
         })
     }
 }

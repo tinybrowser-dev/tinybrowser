@@ -948,6 +948,9 @@ impl JsRealm {
             && let Err(error) = host.context.with(|ctx| -> Result<(), JsError> {
                 let func = Function::new(ctx.clone(), |ctx: Ctx<'_>| {
                     ctx.run_gc();
+                    if let Ok(world) = bindings::world(&ctx) {
+                        let _ = world.borrow().reclaim_unreachable_nodes();
+                    }
                 })?;
                 let global = ctx.globals();
                 let prop = rquickjs::object::Property::from(func)

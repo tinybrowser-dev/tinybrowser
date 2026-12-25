@@ -1311,10 +1311,12 @@ impl JsNode {
         {
             return Ok(value);
         }
+        let pin = world_rc.borrow().wrappers.pin(self.handle.get().0);
         let value = host::instance(
             ctx,
             JsImplementation {
                 document: self.handle.get(),
+                pin,
             },
         )?
         .into_value();
@@ -1759,11 +1761,13 @@ impl JsNode {
         {
             return Ok(value);
         }
+        let pin = world_rc.borrow().wrappers.pin(self.handle.get().0);
         let list = host::instance_in_world(
             ctx,
             crate::js::bindings::JsTokenList {
                 element: self.handle.get(),
                 attribute: markup5ever::local_name!("sandbox"),
+                pin,
             },
         )?;
         let value = rquickjs::Class::into_value(list);

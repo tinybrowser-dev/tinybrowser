@@ -48,6 +48,24 @@ impl SlotTable {
     pub fn has_signals(&self) -> bool {
         !self.signals.is_empty()
     }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn signal_nodes(&self) -> &[BlitzNodeId] {
+        &self.signals
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn prune(&mut self, mut keep: impl FnMut(BlitzNodeId) -> bool) {
+        self.assigned.retain(|slot, nodes| {
+            if !keep(*slot) {
+                return false;
+            }
+            nodes.retain(|node| keep(*node));
+            !nodes.is_empty()
+        });
+        self.slot_of.retain(|node, slot| keep(*node) && keep(*slot));
+        self.signals.retain(|slot| keep(*slot));
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/scripting.html#manually-assigned-nodes
@@ -56,6 +74,27 @@ impl SlotTable {
 pub struct ManualSlots {
     nodes: HashMap<NodeId, Vec<NodeId>>,
     slot_of: HashMap<NodeId, NodeId>,
+}
+
+impl ManualSlots {
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (NodeId, &[NodeId])> {
+        self.nodes
+            .iter()
+            .map(|(&slot, nodes)| (slot, nodes.as_slice()))
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn prune(&mut self, mut keep: impl FnMut(NodeId) -> bool) {
+        self.nodes.retain(|slot, nodes| {
+            if !keep(*slot) {
+                return false;
+            }
+            nodes.retain(|node| keep(*node));
+            !nodes.is_empty()
+        });
+        self.slot_of.retain(|node, slot| keep(*node) && keep(*slot));
+    }
 }
 
 fn is_slot(base: &BaseDocument, id: BlitzNodeId) -> bool {

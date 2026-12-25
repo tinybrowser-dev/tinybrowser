@@ -77,6 +77,7 @@ impl Drop for JsRange {
 pub(crate) struct JsStaticRange {
     start: PointArg,
     end: PointArg,
+    _pins: [crate::js::node_wrappers::NodePin; 2],
 }
 
 impl<'js> Trace<'js> for JsStaticRange {
@@ -191,9 +192,24 @@ pub(crate) fn new_static_range<'js>(
     let start_offset = super::WebIdlUnsignedLong::from_js(ctx, required("startOffset")?)?.0;
     let end_container = super::host::node_argument(ctx, &required("endContainer")?)?;
     let end_offset = super::WebIdlUnsignedLong::from_js(ctx, required("endOffset")?)?.0;
+    let start = static_point(ctx, start_container, start_offset)?;
+    let end = static_point(ctx, end_container, end_offset)?;
+    let point_node = |point: &PointArg| match point {
+        PointArg::Tree(bp) => bp.node,
+        PointArg::Attribute(attr) => attr.scope,
+    };
+    let pins = {
+        let world_rc = world(ctx)?;
+        let borrowed = world_rc.borrow();
+        [
+            borrowed.wrappers.pin(point_node(&start)),
+            borrowed.wrappers.pin(point_node(&end)),
+        ]
+    };
     let range = JsStaticRange {
-        start: static_point(ctx, start_container, start_offset)?,
-        end: static_point(ctx, end_container, end_offset)?,
+        start,
+        end,
+        _pins: pins,
     };
     let constructor: rquickjs::Object = ctx.globals().get("StaticRange")?;
     let prototype: rquickjs::Object = constructor.get("prototype")?;
