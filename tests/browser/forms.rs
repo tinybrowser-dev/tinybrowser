@@ -955,6 +955,27 @@ fn a_focused_list_box_shows_its_selection_over_author_colors() {
     assert_eq!(focused, page.evaluate(system));
 }
 
+const CONTROL_RESETS: &[u8] = b"<!doctype html><div style='text-align: right'><button id=button style='width: 100px; height: 40px'>b</button>\
+    <input type=submit id=submit style='width: 100px; height: 40px'>\
+    <input type=search id=search style='width: 100px'>\
+    <textarea id=area></textarea><marquee id=marquee>m</marquee></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#form-controls
+#[test]
+fn form_controls_take_the_user_agent_box_and_alignment_resets() {
+    let mut page = Page::open("tinybrowser-control-resets", CONTROL_RESETS);
+    let sizes = page.evaluate(
+        "['button', 'submit', 'search'].map(id => document.getElementById(id).offsetWidth)",
+    );
+    assert_eq!(sizes, json!([100, 100, 100]));
+    let styles = page.evaluate(
+        "(() => { const style = id => getComputedStyle(document.getElementById(id)); \
+         return [style('area').display, style('area').textAlign, style('search').textAlign, \
+         style('marquee').overflow]; })()",
+    );
+    assert_eq!(styles, json!(["inline-block", "start", "start", "hidden"]));
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 #[test]
 fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
