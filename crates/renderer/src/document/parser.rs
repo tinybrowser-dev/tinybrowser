@@ -905,6 +905,9 @@ fn process_inserted(
             InsertedKind::Meta => {
                 world_ref.apply_meta_referrer(node.id);
                 world_ref.apply_meta_policy(node.id);
+                if let Some(value) = world_ref.meta_refresh(node.id) {
+                    world_ref.queue_declarative_refresh(value);
+                }
             }
             InsertedKind::Iframe | InsertedKind::Other | InsertedKind::Input => {}
         }

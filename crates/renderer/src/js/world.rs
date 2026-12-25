@@ -2292,6 +2292,8 @@ impl World {
         self.clear_outbox();
         match window {
             WindowObject::New => {
+                // https://html.spec.whatwg.org/multipage/interaction.html#user-activation-data-model
+                self.forget_user_activation();
                 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
                 self.win.borrow_mut().events.reset_for_navigation();
                 self.handles.pending_timings = crate::js::bindings::PendingTimings::default();
@@ -4007,6 +4009,22 @@ impl World {
             .push_back(RealmRequest::DynamicImport(request));
     }
 
+    // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh
+    pub(crate) fn meta_refresh(&self, id: NodeId) -> Option<String> {
+        let parsed = self.document(id)?;
+        let base = &parsed.document.base;
+        if !crate::dom::tree::is_connected(base, id.node) {
+            return None;
+        }
+        let equiv = crate::dom::tree::attr(base, id.node, "http-equiv")?;
+        if !equiv.eq_ignore_ascii_case("refresh") {
+            return None;
+        }
+        crate::dom::tree::attr(base, id.node, "content")
+            .filter(|content| !content.is_empty())
+            .map(str::to_owned)
+    }
+
     // https://w3c.github.io/webappsec-csp/#meta-element
     pub(crate) fn apply_meta_policy(&mut self, id: NodeId) {
         if self.doc.borrow().state.applied_csp_metas.contains(&id) {
@@ -4681,6 +4699,12 @@ impl World {
         let mut win = self.win.borrow_mut();
         win.transient_activation = Some(Instant::now() + Duration::from_secs(5));
         win.sticky_activation = true;
+    }
+
+    fn forget_user_activation(&self) {
+        let mut win = self.win.borrow_mut();
+        win.transient_activation = None;
+        win.sticky_activation = false;
     }
 
     pub(crate) fn user_activation_active(&self) -> bool {
