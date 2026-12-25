@@ -17,7 +17,9 @@ mod messaging;
 mod remote;
 mod render;
 mod scheduler;
+mod scroll_position;
 mod storage;
+mod tab_history;
 pub(crate) mod task_queue;
 #[cfg(test)]
 mod test_services;
@@ -69,16 +71,18 @@ pub use protocol::{
     DomRequest, DomStyleSheet, DriverScript, Emulation, EntryId, ExecutionTarget, ExtensionHost,
     FiniteF64, ForcedColorsTheme, FrameId, GeolocationCoordinates, GeolocationEmulation,
     HistoryHandling, HistorySnapshot, HistoryUpdateKind, HttpHead, HyperlinkDownload, InitScript,
-    InitScriptId, InputEvent, InvalidJsHeapLimit, JsHeapLimit, LocalWindowInit, LocalWindowScripts,
-    MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES, MAX_RESPONSE_BODY_BYTES, MediaFeature,
+    InitScriptId, InputEvent, InvalidJsHeapLimit, JointHistory, JointHistorySnapshot, JsHeapLimit,
+    LocalWindowInit, LocalWindowScripts, MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES,
+    MAX_RESPONSE_BODY_BYTES, MAX_SCROLL_REGIONS, MainNavigationHistory, MediaFeature,
     MediaFeatureValue, MediaKeyword, MediaMatch, MessagingHost, Mount, NameChange,
-    NavigationPayload, NavigationSource, NetworkHost, NoExtensionHost, NodeFlag, NodeFlags,
-    OpenedWindow, OpenerPolicy, OrientationType, PageState, PointerActionProps, PolicyContainer,
-    PostedMessage, PromptKind, PromptOutcome, ReferrerRequest, RenderRequest, RendererEvent,
-    RequestCache, RequestInitiator, RequestPolicy, ResolvedActionOrigin, ResourceLimit,
-    ResponseBody, ResponseHead, ResponseSource, STORAGE_QUOTA_BYTES, SandboxFlags,
-    ScreenOrientation, ScreencastFormat, ScreencastFrame, ScreencastMetadata, ScreencastOptions,
-    ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptCookie, ScriptFailure, ScriptSource,
+    NavigationPayload, NavigationSource, NestedHistory, NetworkHost, NoExtensionHost, NodeFlag,
+    NodeFlags, OpenedWindow, OpenerPolicy, OrientationType, PageState, PersistedState,
+    PointerActionProps, PolicyContainer, PostedMessage, PromptKind, PromptOutcome, ReferrerRequest,
+    RenderRequest, RendererEvent, RequestCache, RequestInitiator, RequestPolicy,
+    ResolvedActionOrigin, ResourceLimit, ResponseBody, ResponseHead, ResponseSource,
+    STORAGE_QUOTA_BYTES, SandboxFlags, ScreenOrientation, ScreencastFormat, ScreencastFrame,
+    ScreencastMetadata, ScreencastOptions, ScreenshotClip, ScreenshotFormat, ScreenshotRequest,
+    ScriptCookie, ScriptFailure, ScriptSource, ScrollPositionData, ScrollRestoration,
     SerializedOrigin, ServiceWorkerClient, ServiceWorkerHost, ServiceWorkerOutcome, StackFrame,
     StorageChange, StorageError, StorageHost, StorageKey, StorageKind, StreamId, TabError,
     TabState, TargetName, TargetOrigin, TimeZone, TimerId, UnloadCheck, UploadCompletion, UploadId,

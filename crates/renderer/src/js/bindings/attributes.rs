@@ -18,7 +18,8 @@ use markup5ever::{LocalName, QualName};
 use crate::documents::{JournalEntry, ReferenceKey, ReferenceSource};
 use crate::dom::tree::{NodeId, qualified_name};
 use crate::js::world::{
-    AttrAttachError, AttrState, EventTargetKey, FrameNavigation, Handle, NavigationTarget, World,
+    AttrAttachError, AttrState, DocumentLifecycle, EventTargetKey, FrameNavigation, Handle,
+    NavigationTarget, World,
 };
 use crate::names::qualified_name_eq;
 use crate::task_queue::RealmId;
@@ -193,8 +194,29 @@ impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
 
     // https://dom.spec.whatwg.org/#dom-domtokenlist-supports
     fn supports(&self, ctx: Ctx<'js>, token: rquickjs::String<'js>) -> Result<bool> {
-        let token = token.to_string()?;
+        let token = token.to_string()?.to_ascii_lowercase();
         match self.attribute.as_ref() {
+            // https://html.spec.whatwg.org/multipage/links.html#linkTypes
+            "rel" => {
+                let element = self.live_element(&ctx)?;
+                let is_link = world(&ctx)?
+                    .borrow()
+                    .document(element)
+                    .is_some_and(|parsed| {
+                        parsed
+                            .document
+                            .base
+                            .get_node(element.node)
+                            .and_then(blitz_dom::Node::element_data)
+                            .is_some_and(|data| data.name.local == markup5ever::local_name!("link"))
+                    });
+                let supported: &[&str] = if is_link {
+                    &["icon", "modulepreload", "stylesheet"]
+                } else {
+                    &["noopener", "noreferrer", "opener"]
+                };
+                Ok(supported.contains(&token.as_str()))
+            }
             // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-sandbox
             "sandbox" => Ok(crate::protocol::SandboxFlags::supports(&token)),
             // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#blocking-attributes
@@ -1746,6 +1768,9 @@ fn apply_input_type_change(ctx: &Ctx<'_>, element: NodeId, previous: Option<&str
     apply_input_selection(&world_rc, element, old, new);
     // https://html.spec.whatwg.org/multipage/input.html#the-input-element
     world_rc.borrow_mut().clear_control_edit_state(element);
+    world_rc
+        .borrow()
+        .with_control_mut(element, |control| control.value_before_user_edit = None);
     apply_radio_group_after_type_change(&world_rc, element, new);
     Ok(())
 }
@@ -2069,13 +2094,18 @@ fn navigate_from_attribute_change(
         world.borrow_mut().queue_script(element, run);
         return Ok(());
     }
-    if let Some(markup) = srcdoc {
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#navigate-an-iframe-or-frame
+    let replace = {
+        let world = world.borrow();
         world
-            .borrow_mut()
-            .queue_frame_navigation(FrameNavigation::srcdoc(
-                NavigationTarget::Container(element),
-                markup,
-            ));
+            .frame_for_container(element)
+            .and_then(|frame| world.frame_world(frame))
+            .is_some_and(|child| child.borrow().doc().lifecycle == DocumentLifecycle::Loading)
+    };
+    if let Some(markup) = srcdoc {
+        let mut navigation = FrameNavigation::srcdoc(NavigationTarget::Container(element), markup);
+        navigation.replace = replace;
+        world.borrow_mut().queue_frame_navigation(navigation);
         return Ok(());
     }
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-referrerpolicy
@@ -2083,10 +2113,11 @@ fn navigate_from_attribute_change(
         crate::dom::tree::attr(&parsed.document.base, element.node, "referrerpolicy")
             .and_then(net::ReferrerPolicy::parse)
     });
-    world.borrow_mut().queue_frame_navigation(
+    let mut navigation =
         FrameNavigation::get(NavigationTarget::Container(element), spec.to_owned())
-            .with_referrer_policy(referrer_policy),
-    );
+            .with_referrer_policy(referrer_policy);
+    navigation.replace = replace;
+    world.borrow_mut().queue_frame_navigation(navigation);
     Ok(())
 }
 

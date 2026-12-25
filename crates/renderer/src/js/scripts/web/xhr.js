@@ -2,7 +2,7 @@ import { __tbBrand, __tbDefineInterface, __tbHasBrand, __tbIDLString } from '../
 import {
   ArrayBuffer, Boolean, Date, JSON, Number, String, Symbol, __tbApply, __tbArray, __tbBytesCopy,
   __tbDefineProperty, __tbStringEndsWith, __tbStringSplit, __tbStringToLowerCase, __tbStringTrim,
-  __tbUint8Array,
+  TypeError, __tbUint8Array,
 } from '../primordials.js';
 import { __tbDecodeBytes, __tbIsArrayBuffer, __tbUtf8Encode } from './encoding.js';
 import {
@@ -13,6 +13,7 @@ import {
 import { __tbBlobData, __tbParamsSlots } from './file_data.js';
 import { __tbMakeBlob } from './file.js';
 import { __tbEventTargetConstructor } from './constructors.js';
+import { __tbSetManagedHandler } from './messaging.js';
 
 // https://xhr.spec.whatwg.org/#the-xmlhttprequest-interface
 const __tbXhrData = host.slots('tinybrowser.xhr');
@@ -129,17 +130,32 @@ const __tbXhrFinish = (xhr, data, generation, status, bytes, url, fields, sync) 
   xhr.dispatchEvent(new ProgressEvent('load', { loaded: bytes.length }));
   xhr.dispatchEvent(new ProgressEvent('loadend', { loaded: bytes.length }));
 };
-const XMLHttpRequestUpload = class XMLHttpRequestUpload extends __tbEventTargetConstructor {};
-const XMLHttpRequest = class XMLHttpRequest extends __tbEventTargetConstructor {
-  constructor() {
+// https://xhr.spec.whatwg.org/#xmlhttprequesteventtarget
+const __tbXhrTargetKey = Symbol('XMLHttpRequestEventTarget');
+const __tbXhrHandlers = host.slots('tinybrowser.xhr.handlers');
+const XMLHttpRequestEventTarget = class XMLHttpRequestEventTarget extends __tbEventTargetConstructor {
+  constructor(...args) {
+    if (args[0] !== __tbXhrTargetKey) throw new TypeError('Illegal constructor');
     super();
+    __tbXhrHandlers.set(this, { __proto__: null });
+  }
+};
+const XMLHttpRequestUpload = class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {
+  constructor(...args) {
+    if (args[0] !== __tbXhrTargetKey) throw new TypeError('Illegal constructor');
+    super(__tbXhrTargetKey);
+  }
+};
+const XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarget {
+  constructor() {
+    super(__tbXhrTargetKey);
     __tbXhrData.set(this, {
         __proto__: null,
         state: 0, sent: false, method: '', url: '', headers: new __tbHeadersConstructor(),
         responseHeaders: new __tbHeadersConstructor(), responseURL: '', status: 0, responseBytes: host.slots.bytes(0),
         responseType: '', overrideMimeType: null, timeout: 0, withCredentials: false, sync: false, generation: 0,
         request: null, timer: null, started: 0, responseDocument: undefined,
-        upload: new XMLHttpRequestUpload(),
+        upload: new XMLHttpRequestUpload(__tbXhrTargetKey),
     });
   }
   get readyState() { return __tbBrand(this, __tbXhrData).state; }
@@ -393,13 +409,28 @@ for (const [name, value] of [['UNSENT', 0], ['OPENED', 1], ['HEADERS_RECEIVED', 
     __tbDefineProperty(target, name, { __proto__: null, value, writable: false, enumerable: true, configurable: false });
   }
 }
-for (const name of ['onreadystatechange', 'onloadstart', 'onprogress', 'onabort', 'onerror', 'onload', 'ontimeout', 'onloadend']) {
-  __tbDefineProperty(XMLHttpRequest.prototype, name, { __proto__: null, value: null, writable: true, enumerable: true, configurable: true });
-  __tbDefineProperty(XMLHttpRequestUpload.prototype, name, { __proto__: null, value: null, writable: true, enumerable: true, configurable: true });
-}
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
+const __tbXhrEventHandlers = (prototype, names) => {
+  for (let index = 0; index < names.length; index++) {
+    const name = names[index];
+    const type = name.slice(2);
+    const get = function () { return __tbBrand(this, __tbXhrHandlers)[name] ?? null; };
+    const set = function (value) {
+      __tbSetManagedHandler(this, __tbBrand(this, __tbXhrHandlers), type, name, value);
+    };
+    __tbDefineProperty(get, 'name', { __proto__: null, value: `get ${name}`, configurable: true });
+    __tbDefineProperty(set, 'name', { __proto__: null, value: `set ${name}`, configurable: true });
+    __tbDefineProperty(prototype, name, { __proto__: null, get, set, enumerable: true, configurable: true });
+  }
+};
+__tbXhrEventHandlers(XMLHttpRequestEventTarget.prototype,
+  ['onloadstart', 'onprogress', 'onabort', 'onerror', 'onload', 'ontimeout', 'onloadend']);
+__tbXhrEventHandlers(XMLHttpRequest.prototype, ['onreadystatechange']);
+__tbDefineProperty(XMLHttpRequestEventTarget.prototype, Symbol.toStringTag, { __proto__: null, value: 'XMLHttpRequestEventTarget', configurable: true });
 __tbDefineProperty(XMLHttpRequest.prototype, Symbol.toStringTag, { __proto__: null, value: 'XMLHttpRequest', configurable: true });
 __tbDefineProperty(XMLHttpRequestUpload.prototype, Symbol.toStringTag, { __proto__: null, value: 'XMLHttpRequestUpload', configurable: true });
 
 // https://webidl.spec.whatwg.org/#es-interfaces
+__tbDefineInterface('XMLHttpRequestEventTarget', XMLHttpRequestEventTarget);
 __tbDefineInterface('XMLHttpRequestUpload', XMLHttpRequestUpload);
 __tbDefineInterface('XMLHttpRequest', XMLHttpRequest);

@@ -608,7 +608,7 @@ fn prepare(
         Script::Classic(ScriptElementSource::Inline { .. }) => {
             prepare_inline_classic_script(world, document, node, already_started_by_parser)
         }
-        script @ Script::Classic(ScriptElementSource::Src(_)) => {
+        script @ Script::Classic(ScriptElementSource::Src(..)) => {
             let mode = crate::js::parser_script_mode(&world.borrow(), node);
             match mode {
                 // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
@@ -905,6 +905,9 @@ fn process_inserted(
             InsertedKind::Meta => {
                 world_ref.apply_meta_referrer(node.id);
                 world_ref.apply_meta_policy(node.id);
+                if let Some(value) = world_ref.meta_refresh(node.id) {
+                    world_ref.queue_declarative_refresh(value);
+                }
             }
             InsertedKind::Iframe | InsertedKind::Other | InsertedKind::Input => {}
         }

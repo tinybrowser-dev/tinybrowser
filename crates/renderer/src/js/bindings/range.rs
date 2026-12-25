@@ -13,9 +13,10 @@ use super::node::core::{adopt_node, insert_tree_node, insertion_tree_nodes, spli
 use super::node::document::{
     DeclarativeShadowRoots, html_fragment_context, parse_html_fragment_snapshots,
 };
+use super::node::element::{bounding_rect, rect_array};
 use super::{
     attr_wrapper, character_data, destroy_child_navigables, fixup_focus_after_removal,
-    realm_registry, replace_character_data, required_node, schedule_mutation_delivery,
+    realm_registry, rect_object, replace_character_data, required_node, schedule_mutation_delivery,
     set_character_data, throw_dom, throw_dom_error, world, world_for_node, wrap_node,
 };
 use crate::dom::adoption::CloneDepth;
@@ -1573,6 +1574,19 @@ impl<'js> range_generated::Range<'js> for JsRange {
         }
     }
 
+    // https://drafts.csswg.org/cssom-view/#dom-range-getclientrects
+    fn get_client_rects(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
+        let rects = self.client_rects(&ctx)?;
+        rect_array(&ctx, &rects)
+    }
+
+    // https://drafts.csswg.org/cssom-view/#dom-range-getboundingclientrect
+    fn get_bounding_client_rect(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
+        let (left, top, width, height) =
+            bounding_rect(&self.client_rects(&ctx)?).unwrap_or_default();
+        Ok(rect_object(&ctx, left, top, width, height)?.into_value())
+    }
+
     // https://dom.spec.whatwg.org/#dom-range-intersectsnode
     fn intersects_node(&self, ctx: Ctx<'js>, node: NodeReference) -> Result<bool> {
         let state = self.load(&ctx)?;
@@ -1886,6 +1900,27 @@ impl<'js> abstract_range_generated::AbstractRange<'js> for JsRange {
 }
 
 impl JsRange {
+    // https://drafts.csswg.org/cssom-view/#dom-range-getclientrects
+    fn client_rects(&self, ctx: &Ctx<'_>) -> Result<Vec<(f64, f64, f64, f64)>> {
+        let state = self.load(ctx)?;
+        if state.attr.is_some() {
+            return Ok(Vec::new());
+        }
+        let owner = world(ctx)?;
+        let world = owner.borrow();
+        let Some(mut parsed) = world.document_mut(state.start.node) else {
+            return Ok(Vec::new());
+        };
+        let base = &mut parsed.document.base;
+        base.resolve_if_needed(world.runtime.animation_seconds());
+        Ok(
+            crate::dom::range_geometry::range_client_rects(base, state.start, state.end)
+                .into_iter()
+                .map(|rect| (rect.x, rect.y, rect.width, rect.height))
+                .collect(),
+        )
+    }
+
     fn extract_into_slot(&self, ctx: &Ctx<'_>, fragment: NodeId, state: &RangeState) -> Result<()> {
         // https://dom.spec.whatwg.org/#concept-range-extract
         if state.start == state.end {

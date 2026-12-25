@@ -11,7 +11,7 @@ use crate::dom::tree::NodeId;
 use rquickjs::{Class, Ctx, Exception, Function, Object, Persistent, Result, Value};
 
 use crate::js::events::JsEvent;
-use crate::js::world::{EventTargetKey, World};
+use crate::js::world::{EventTargetKey, NavigationKind, World};
 use crate::protocol::FrameId;
 
 fn world_for_window_this<'js>(ctx: &Ctx<'js>, this: &Object<'js>) -> Result<Rc<RefCell<World>>> {
@@ -246,7 +246,14 @@ fn navigate_location_from(
     let same_engine = caller.borrow().runtime.engine_id == owner.borrow().runtime.engine_id;
     let source = same_engine.then(|| caller.borrow().frame()).flatten();
     let user_activated = caller.borrow().user_activation_active();
-    navigate_location(owner, spec, source, user_activated);
+    navigate_location(
+        owner,
+        spec,
+        source,
+        user_activated,
+        NavigationKind::Navigate,
+        false,
+    );
     if !same_engine {
         owner.borrow().runtime.wake.notify_one();
     }
@@ -259,16 +266,27 @@ fn navigate_location(
     spec: String,
     source: Option<FrameId>,
     user_activated: bool,
+    kind: NavigationKind,
+    replace: bool,
 ) {
+    let replace = replace || location_must_replace(owner, user_activated);
     let mut navigation = crate::js::world::FrameNavigation::get(
         crate::js::world::NavigationTarget::Target(crate::protocol::TargetName::Current),
         spec,
     )
+    .with_kind(kind)
     .with_user_activation(user_activated);
     if let Some(source) = source {
         navigation = navigation.with_source(source);
     }
+    navigation.replace = replace;
     owner.borrow_mut().queue_frame_navigation(navigation);
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#location-object-navigate
+fn location_must_replace(owner: &Rc<RefCell<World>>, user_activated: bool) -> bool {
+    !user_activated
+        && owner.borrow().doc().lifecycle == crate::js::world::DocumentLifecycle::Loading
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
@@ -352,8 +370,10 @@ fn navigate_to_fragment(
     if owner.borrow().is_unloading() {
         return;
     }
-    let (old_url, handling) = owner.borrow_mut().apply_fragment_url(url, force_replace);
-    sync_fragment_state(ctx, caller, owner);
+    let user_activated = caller.borrow().user_activation_active();
+    let replace = force_replace || location_must_replace(owner, user_activated);
+    owner.borrow().queue_scroll_report();
+    let (old_url, handling) = owner.borrow_mut().apply_fragment_url(url, replace);
     owner.borrow_mut().outbox.borrow_mut().push_back(
         crate::js::world::RealmRequest::FragmentNavigation {
             old_url,
@@ -361,16 +381,17 @@ fn navigate_to_fragment(
             handling,
         },
     );
+    sync_fragment_state(ctx, caller, owner);
+    owner.borrow().scroll_to_document_fragment();
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
 fn sync_fragment_state(ctx: &Ctx<'_>, caller: &Rc<RefCell<World>>, owner: &Rc<RefCell<World>>) {
     let update = |ctx: &Ctx<'_>| -> Result<()> {
-        let length = owner.borrow().doc().history.length;
         let restore: rquickjs::Function =
             crate::js::bridge::object(ctx)?.get("__tbHistoryRestore")?;
-        let _: Value = restore.call((Option::<String>::None, length))?;
+        let _: Value = restore.call((Option::<String>::None,))?;
         crate::js::events::fire_trusted_popstate(ctx, Value::new_null(ctx.clone()))
     };
     let result = if Rc::ptr_eq(caller, owner) {
@@ -546,7 +567,14 @@ fn navigate_scripted_location<'js>(
     if only_fragment_changed(owner, &url) {
         navigate_to_fragment(ctx, &caller, owner, &url, replace);
     } else {
-        navigate_location(owner, url.as_str().to_owned(), source, user_activated);
+        navigate_location(
+            owner,
+            url.as_str().to_owned(),
+            source,
+            user_activated,
+            NavigationKind::Navigate,
+            replace,
+        );
     }
     Ok(())
 }
@@ -560,7 +588,14 @@ fn navigate_scripted_reload(ctx: &Ctx<'_>, owner: &Rc<RefCell<World>>) -> Result
     let source = caller.borrow().frame();
     let user_activated = caller.borrow().user_activation_active();
     let current = owner.borrow().doc().document_url.as_str().to_owned();
-    navigate_location(owner, current, source, user_activated);
+    navigate_location(
+        owner,
+        current,
+        source,
+        user_activated,
+        NavigationKind::Reload,
+        true,
+    );
     Ok(())
 }
 

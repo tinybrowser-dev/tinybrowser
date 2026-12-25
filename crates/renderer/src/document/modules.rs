@@ -44,6 +44,8 @@ struct ModuleJob {
     continuation: ModuleContinuation,
     element: Option<NodeId>,
     key: ModuleKey,
+    // https://url.spec.whatwg.org/#concept-url-blob-entry
+    entry: Option<crate::protocol::BlobRecord>,
     delays_load: bool,
     stack: Vec<ModuleRequest>,
     visited: HashSet<ModuleKey>,
@@ -77,7 +79,8 @@ pub(super) enum ModuleContinuation {
 }
 
 pub(super) enum ModuleRoot {
-    External(ModuleKey),
+    // https://url.spec.whatwg.org/#concept-url-blob-entry
+    External(ModuleKey, Option<crate::protocol::BlobRecord>),
     Inline {
         name: Url,
         source: String,
@@ -115,13 +118,17 @@ impl Document {
         root_checked: bool,
     ) {
         let key = match &root {
-            ModuleRoot::External(key) => key.clone(),
+            ModuleRoot::External(key, _) => key.clone(),
             ModuleRoot::Inline { name, .. } => ModuleKey::new(name.clone(), ModuleType::JavaScript),
         };
         let delays_load = !matches!(
             continuation,
             ModuleContinuation::Import { .. } | ModuleContinuation::Preload { .. }
         );
+        let entry = match &root {
+            ModuleRoot::External(_, entry) => entry.clone(),
+            ModuleRoot::Inline { .. } => None,
+        };
         if let ModuleRoot::Inline {
             name,
             source,
@@ -167,6 +174,7 @@ impl Document {
                 continuation,
                 element,
                 key: key.clone(),
+                entry,
                 delays_load,
                 stack: vec![ModuleRequest {
                     key,
@@ -464,11 +472,20 @@ impl Document {
         else {
             return Err(());
         };
+        let entry = self
+            .module_fetches
+            .jobs
+            .get(&id)
+            .filter(|job| job.key == *key)
+            .and_then(|job| job.entry.clone());
         let source = {
             let world = self.world.borrow();
             match url.scheme() {
                 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
-                "blob" => world.object_url_text(url.as_str()).map(String::into_bytes),
+                "blob" => entry
+                    .or_else(|| world.object_url(url.as_str()))
+                    .filter(|record| Self::module_mime_allowed(key, Some(&record.content_type)))
+                    .map(|record| record.contents),
                 "data" => {
                     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
                     crate::engine::decode_data_url_bounded(url.as_str())
@@ -850,7 +867,7 @@ impl Document {
                 module_type,
             },
             None,
-            ModuleRoot::External(key),
+            ModuleRoot::External(key, None),
             false,
         );
     }

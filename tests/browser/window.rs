@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::fixture::{Fixture, TestServer, attach, evaluate, ok, open_page, poll_until, server};
+use crate::fixture::{
+    Fixture, Page, TestServer, attach, evaluate, ok, open_page, poll_until, server,
+};
 
 fn open_popup(
     page_host: &str,
@@ -844,7 +846,7 @@ fn a_traversal_restores_the_name_the_group_opens() {
                         fetch('/ready?where=back');\
                       } else {\
                         sessionStorage.setItem('came-back', '1');\
-                        location.href = '/two';\
+                        onload = function () { setTimeout(function () { location.href = '/two'; }); };\
                       }\
                       </script>",
                 ),
@@ -1646,6 +1648,134 @@ fn a_same_origin_document_takes_over_the_window_of_the_initial_blank_document() 
             true,
             "/child",
             ["window load", "frame load"]
+        ])
+    );
+}
+
+// https://webidl.spec.whatwg.org/#js-unsigned-long
+// https://webidl.spec.whatwg.org/#js-long
+#[test]
+fn a_number_passed_for_a_handle_or_an_index_is_converted_by_web_idl() {
+    let mut page = Page::open("tinybrowser-idl-numbers", b"<!doctype html><p id=p>ab</p>");
+    assert_eq!(
+        page.evaluate(
+            "(async () => {
+              const frames = [];
+              cancelAnimationFrame(-1);
+              cancelAnimationFrame(NaN);
+              cancelAnimationFrame(1e20);
+              const kept = requestAnimationFrame(() => frames.push('kept'));
+              const dropped = requestAnimationFrame(() => frames.push('dropped'));
+              cancelAnimationFrame(dropped + 2 ** 32);
+              await new Promise(resolve => requestAnimationFrame(resolve));
+              const timers = [];
+              clearTimeout(-1);
+              clearTimeout(1e10);
+              clearInterval(Infinity);
+              clearTimeout('length');
+              clearTimeout(1000000);
+              const first = setTimeout(() => timers.push('first'), 0);
+              const second = setTimeout(() => timers.push('second'), 0);
+              clearTimeout(first + 2 ** 32);
+              await new Promise(resolve => setTimeout(resolve, 0));
+              getSelection().collapse(p.firstChild, 0);
+              let extended = 'no error';
+              try { getSelection().extend(p.firstChild, -1); } catch (error) { extended = error.name; }
+              const transfer = new DataTransfer();
+              transfer.items.add(new File(['a'], 'a.txt'));
+              return [frames, timers, second - first, extended,
+                transfer.files.item(2 ** 32).name, transfer.files.item(0.5).name];
+            })()"
+        ),
+        json!([
+            ["kept"],
+            ["second"],
+            1,
+            "IndexSizeError",
+            "a.txt",
+            "a.txt"
+        ])
+    );
+}
+
+// https://xhr.spec.whatwg.org/#xmlhttprequesteventtarget
+#[test]
+fn xml_http_request_event_target_is_the_parent_of_both_request_interfaces() {
+    let mut page = Page::open("tinybrowser-xhr-event-target", b"<!doctype html>");
+    let checks = r"(() => {
+      const proto = XMLHttpRequestEventTarget.prototype;
+      let illegal = [];
+      for (const make of [XMLHttpRequestEventTarget, XMLHttpRequestUpload]) {
+        try { new make(); } catch (error) { illegal.push(error.name); }
+      }
+      const request = new XMLHttpRequest();
+      const order = [];
+      request.addEventListener('load', () => order.push('first'));
+      request.onload = () => order.push('handler');
+      request.addEventListener('load', () => order.push('last'));
+      request.dispatchEvent(new Event('load'));
+      request.upload.onerror = () => false;
+      const cancelled = !request.upload.dispatchEvent(new Event('error', { cancelable: true }));
+      request.onabort = 5;
+      return [
+        Object.getPrototypeOf(XMLHttpRequest) === XMLHttpRequestEventTarget,
+        Object.getPrototypeOf(XMLHttpRequestUpload.prototype) === proto,
+        Object.getPrototypeOf(XMLHttpRequestEventTarget) === EventTarget,
+        illegal,
+        ['onload', 'onerror', 'onabort', 'onprogress', 'onloadstart', 'onloadend', 'ontimeout']
+          .every(name => Object.hasOwn(proto, name) && !Object.hasOwn(XMLHttpRequest.prototype, name)),
+        Object.hasOwn(XMLHttpRequest.prototype, 'onreadystatechange'),
+        order,
+        cancelled,
+        request.onabort,
+        String(request.upload),
+      ];
+    })()";
+    let expected = json!([
+        true,
+        true,
+        true,
+        ["TypeError", "TypeError"],
+        true,
+        true,
+        ["first", "handler", "last"],
+        true,
+        null,
+        "[object XMLHttpRequestUpload]"
+    ]);
+    assert_eq!(page.evaluate(checks), expected, "window");
+    let worker = format!(
+        "new Promise(resolve => {{
+          const source = `postMessage(eval(${{JSON.stringify({checks:?})}}))`;
+          const worker = new Worker(URL.createObjectURL(new Blob([source])));
+          worker.onmessage = event => resolve(event.data);
+        }})"
+    );
+    assert_eq!(page.evaluate(&worker), expected, "dedicated worker");
+}
+
+// https://w3c.github.io/selection-api/#dom-selection-extend
+#[test]
+fn extend_to_a_doctype_is_an_invalid_node_type_at_any_offset() {
+    let mut page = Page::open(
+        "tinybrowser-extend-doctype",
+        b"<!doctype html><p id=p>ab</p>",
+    );
+    assert_eq!(
+        page.evaluate(
+            "(() => {
+              getSelection().collapse(p.firstChild, 0);
+              return [-17, 0, 1].map(offset => {
+                try { getSelection().extend(document.doctype, offset); }
+                catch (error) { return error.name; }
+                return 'no error';
+              });
+            })()"
+        ),
+        json!([
+            "InvalidNodeTypeError",
+            "InvalidNodeTypeError",
+            "InvalidNodeTypeError"
         ])
     );
 }

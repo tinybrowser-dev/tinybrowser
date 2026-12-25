@@ -6,9 +6,12 @@ use blitz_dom::node::TextLayout;
 use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeData};
 use parley::{Affinity, BreakReason, Cluster, Cursor};
 use style::computed_values::direction::T as Direction;
+use style::values::computed::UserSelect;
 
+use crate::dom::grapheme::cluster_at;
 use crate::dom::range::BoundaryPoint;
 use crate::dom::tree::{BlitzId, NodeId, attr, root_of};
+use crate::number::f64_to_f32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alteration {
@@ -77,6 +80,114 @@ impl Granularity {
             _ => None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionUnit {
+    Caret,
+    Word,
+    Block,
+}
+
+impl SelectionUnit {
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "caret" => Some(Self::Caret),
+            "word" => Some(Self::Word),
+            "block" => Some(Self::Block),
+            _ => None,
+        }
+    }
+}
+
+pub struct PointRequest {
+    pub target: NodeId,
+    pub within: Option<BlitzId>,
+    pub x: f32,
+    pub y: f32,
+    pub unit: SelectionUnit,
+}
+
+// https://drafts.csswg.org/css-ui-4/#content-selection — Chromium starts no selection on a button
+#[must_use]
+pub fn is_selectable(base: &BaseDocument, id: BlitzId) -> bool {
+    let mut current = base.get_node(id);
+    while let Some(node) = current {
+        if let Some(element) = node.element_data() {
+            if *element.name.local == *"button" {
+                return false;
+            }
+            match node.primary_styles().map(|style| style.clone_user_select()) {
+                Some(UserSelect::Auto) | None => {}
+                Some(value) => return value != UserSelect::None,
+            }
+        }
+        current = node.flat_parent().and_then(|parent| base.get_node(parent));
+    }
+    true
+}
+
+// https://w3c.github.io/selection-api/#user-interactions
+#[must_use]
+pub fn unit_at_point(
+    base: &BaseDocument,
+    request: &PointRequest,
+) -> Option<(BoundaryPoint, BoundaryPoint)> {
+    let target = request.target.node;
+    if !is_selectable(base, target) {
+        return None;
+    }
+    let start = BoundaryPoint {
+        node: NodeId {
+            document: request.target.document,
+            node: request.within.unwrap_or(target),
+        },
+        offset: 0,
+    };
+    let scope = Scope::of(base, start);
+    let scroll = base.viewport_scroll();
+    let (x, y) = (
+        request.x + f64_to_f32(scroll.x),
+        request.y + f64_to_f32(scroll.y),
+    );
+    let mut container = start.node.node;
+    let nearest = loop {
+        if let Some(found) = scope.nearest(container, x, y) {
+            break found;
+        }
+        let parent = scope.node(container).and_then(Node::flat_parent);
+        match parent {
+            Some(parent) if request.within.is_none() && Some(container) != scope.host => {
+                container = parent;
+            }
+            _ => return Some((start, start)),
+        }
+    };
+    let caret = scope.caret_on(&nearest, x, request.unit == SelectionUnit::Word)?;
+    let (from, to) = match request.unit {
+        SelectionUnit::Caret => (caret.clone(), caret),
+        SelectionUnit::Word => {
+            let end = scope.word(&caret, true).unwrap_or_else(|| caret.clone());
+            let begin = scope.word(&end, false).unwrap_or_else(|| caret.clone());
+            if begin.index > caret.index && begin.leaf.root == caret.leaf.root {
+                (caret, begin)
+            } else {
+                (begin, end)
+            }
+        }
+        SelectionUnit::Block => (
+            scope.paragraph_boundary(&caret, false),
+            scope.paragraph_boundary(&caret, true),
+        ),
+    };
+    Some((scope.boundary_point(&from)?, scope.boundary_point(&to)?))
+}
+
+struct Nearest {
+    leaf: Leaf,
+    line: usize,
+    distance: (f32, f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -263,6 +374,11 @@ struct Placement {
     line: Option<(BlitzId, usize)>,
 }
 
+pub(crate) fn containing_root(base: &BaseDocument, node: BlitzId) -> Option<BlitzId> {
+    let parent = base.get_node(node)?.layout_parent.get()?;
+    Some(base.get_node(parent)?.inline_root_ancestor()?.id)
+}
+
 struct Scope<'a> {
     base: &'a BaseDocument,
     document: u32,
@@ -299,11 +415,6 @@ impl<'a> Scope<'a> {
         Some(range.start..range.end)
     }
 
-    fn containing_root(&self, node: BlitzId) -> Option<BlitzId> {
-        let parent = self.node(node)?.layout_parent.get()?;
-        Some(self.node(parent)?.inline_root_ancestor()?.id)
-    }
-
     fn leaf(&self, id: BlitzId) -> Option<Leaf> {
         let node = self.node(id)?;
         match &node.data {
@@ -311,7 +422,7 @@ impl<'a> Scope<'a> {
                 if root_of(self.base, id) != self.tree_root {
                     return None;
                 }
-                let root = self.containing_root(id)?;
+                let root = containing_root(self.base, id)?;
                 let range = self.layout_range(root, id)?;
                 (!range.is_empty()).then_some(Leaf {
                     node: id,
@@ -328,7 +439,7 @@ impl<'a> Scope<'a> {
                 if root_of(self.base, id) != self.tree_root {
                     return None;
                 }
-                let root = self.containing_root(id);
+                let root = containing_root(self.base, id);
                 let range = root.and_then(|root| self.object_range(root, id));
                 if is_break {
                     return Some(Leaf {
@@ -693,7 +804,7 @@ impl<'a> Scope<'a> {
                         });
                     }
                     let cluster = Cluster::from_byte_index(&layout.layout, index)?;
-                    let range = cluster.text_range();
+                    let range = cluster_at(&layout.text, index);
                     if cluster.is_hard_line_break() {
                         is_past_break = true;
                     } else if !is_hidden(layout, range.start) {
@@ -751,8 +862,8 @@ impl<'a> Scope<'a> {
             if leaf.kind == LeafKind::Text {
                 let layout = self.text_layout(leaf.root?)?;
                 while index > leaf.range.start {
-                    let cluster = Cluster::from_byte_index(&layout.layout, index - 1)?;
-                    let range = cluster.text_range();
+                    let range = cluster_at(&layout.text, index - 1);
+                    let cluster = Cluster::from_byte_index(&layout.layout, range.start)?;
                     if cluster.is_hard_line_break() {
                         return Some(Step {
                             caret: self.settle_backward(leaf, index),
@@ -812,7 +923,7 @@ impl<'a> Scope<'a> {
         let cursor = Cursor::from_byte_index(&layout.layout, caret.index, caret.affinity);
         let [left, right] = cursor.visual_clusters(&layout.layout);
         let cluster = if rightwards { right } else { left }?;
-        let range = cluster.text_range();
+        let range = cluster_at(&layout.text, cluster.text_range().start);
         if !line.text_range().contains(&range.start)
             || cluster.is_hard_line_break()
             || is_hidden(layout, range.start)
@@ -1012,6 +1123,91 @@ impl<'a> Scope<'a> {
                 .and_then(|node| node.layout_parent.get());
         }
         false
+    }
+
+    fn nearest(&self, container: BlitzId, x: f32, y: f32) -> Option<Nearest> {
+        let gap = |at: f32, low: f32, high: f32| (low - at).max(at - high).max(0.0);
+        let mut best: Option<Nearest> = None;
+        let mut offer = |leaf: &Leaf, line: usize, distance: (f32, f32)| {
+            if best.as_ref().is_none_or(|best| distance < best.distance) {
+                best = Some(Nearest {
+                    leaf: leaf.clone(),
+                    line,
+                    distance,
+                });
+            }
+        };
+        let leaves = self
+            .leaf(container)
+            .into_iter()
+            .chain(self.leaves_within(container, true));
+        for leaf in leaves {
+            if !is_selectable(self.base, leaf.node) {
+                continue;
+            }
+            let Some(root) = leaf.root else {
+                let node = self.node(leaf.node)?;
+                let position = node.absolute_position(0.0, 0.0);
+                let size = node.final_layout().size;
+                let distance = (
+                    gap(y, position.y, position.y + size.height),
+                    gap(x, position.x, position.x + size.width),
+                );
+                offer(&leaf, 0, distance);
+                continue;
+            };
+            let layout = self.text_layout(root)?;
+            let scale = layout.layout.scale();
+            let (left, _) = self.origin(root)?;
+            for line in line_at(layout, leaf.range.start)..=line_at(layout, leaf.range.end) {
+                let Some((top, bottom)) = self.line_extent(root, line) else {
+                    continue;
+                };
+                let metrics = *layout.layout.get(line)?.metrics();
+                let start = left + (metrics.offset + metrics.inline_min_coord) / scale;
+                let distance = (
+                    gap(y, top, bottom),
+                    gap(x, start, start + metrics.advance / scale),
+                );
+                offer(&leaf, line, distance);
+            }
+        }
+        best
+    }
+
+    fn caret_on(&self, nearest: &Nearest, x: f32, under: bool) -> Option<Caret> {
+        let leaf = &nearest.leaf;
+        let Some(root) = leaf.root else {
+            let node = self.node(leaf.node)?;
+            let middle = node.absolute_position(0.0, 0.0).x + node.final_layout().size.width / 2.0;
+            return Some(if x > middle {
+                Caret::after(leaf.clone())
+            } else {
+                Caret::before(leaf.clone())
+            });
+        };
+        let caret = self.place_on_line(leaf, root, nearest.line, x)?;
+        if !under || caret.leaf.kind != LeafKind::Text {
+            return Some(caret);
+        }
+        let layout = self.text_layout(root)?;
+        let scale = layout.layout.scale();
+        let metrics = *layout.layout.get(nearest.line)?.metrics();
+        let (left, _) = self.origin(root)?;
+        let Some((cluster, _)) = Cluster::from_point(
+            &layout.layout,
+            (x - left) * scale,
+            f32::midpoint(metrics.block_min_coord, metrics.block_max_coord),
+        ) else {
+            return Some(caret);
+        };
+        let index = cluster.text_range().start;
+        let visible = visible_line(layout, nearest.line)?;
+        let leaf = self
+            .leaves_on(&caret.leaf, root, &visible)
+            .into_iter()
+            .find(|leaf| leaf.kind == LeafKind::Text && leaf.range.contains(&index));
+        Some(leaf.map_or(caret, |leaf| Caret::text(leaf, index, Affinity::Downstream)))
     }
 
     fn place_on_line(&self, near: &Leaf, root: BlitzId, line: usize, x: f32) -> Option<Caret> {
@@ -1311,13 +1507,7 @@ fn visible_line(layout: &TextLayout, line: usize) -> Option<Range<usize>> {
     if text[range.start..end].ends_with('\n') {
         end -= 1;
     }
-    while end > range.start
-        && text.as_bytes()[end - 1] == b' '
-        && layout.offset_map.is_collapsible_space(end - 1, ' ')
-    {
-        end -= 1;
-    }
-    Some(range.start..end)
+    Some(range.start..layout.end_without_hanging_spaces(range.start..end))
 }
 
 fn is_hidden(layout: &TextLayout, index: usize) -> bool {
@@ -1327,7 +1517,7 @@ fn is_hidden(layout: &TextLayout, index: usize) -> bool {
         && visible_line(layout, line).is_some_and(|visible| index >= visible.end)
 }
 
-fn character_data(node: &Node) -> Option<&str> {
+pub(crate) fn character_data(node: &Node) -> Option<&str> {
     match &node.data {
         NodeData::Text(text) => Some(&text.content),
         NodeData::CDataSection { contents }
@@ -1337,7 +1527,7 @@ fn character_data(node: &Node) -> Option<&str> {
     }
 }
 
-fn byte_offset(text: &str, utf16_offset: u32) -> usize {
+pub(crate) fn byte_offset(text: &str, utf16_offset: u32) -> usize {
     let mut remaining = utf16_offset as usize;
     for (index, character) in text.char_indices() {
         if remaining < character.len_utf16() {

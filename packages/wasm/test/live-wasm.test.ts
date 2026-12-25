@@ -1065,6 +1065,33 @@ describe("live Wasm integration", () => {
     });
   });
 
+  // https://drafts.csswg.org/css-transitions-1/#starting — the wasm build is the 32-bit one, and the two dropped nodes make the engine reuse their slots for the ones that transition.
+  test("a transition on an element in a reused node slot reaches its end value", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createUserContext();
+      const tab = context.createTab();
+      await tab.setContent(
+        "<!doctype html><style>p{color:rgb(72,72,72);transition:color .1s}.done p{color:rgb(148,148,148)}</style><body><div></div><ul></ul>",
+        "http://transition.test/",
+      );
+      try {
+        tab.evaluate(
+          "const scratch = document.querySelector('div'); scratch.innerHTML = '<i></i><i></i>'; scratch.innerHTML = ''",
+        );
+        tab.evaluate(
+          "document.querySelector('ul').innerHTML = '<li><p>todo</p></li>'; window.ended = []; document.querySelector('p').addEventListener('transitionend', (event) => ended.push(event.propertyName))",
+        );
+        expect(tab.evaluate("getComputedStyle(document.querySelector('p')).color")).toBe("rgb(72, 72, 72)");
+        tab.evaluate("document.querySelector('li').className = 'done'");
+        await stepUntil(tab, "String(ended)", (value) => value === "color");
+        expect(tab.evaluate("getComputedStyle(document.querySelector('p')).color")).toBe("rgb(148, 148, 148)");
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
   test("an AbortSignal stops the pump without cancelling the navigation exchange", async () => {
     await withBrowser(async (browser) => {
       const context = browser.createUserContext();

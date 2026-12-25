@@ -107,6 +107,7 @@ impl Engine {
             &mut parsed.document.base,
             world.runtime.animation_seconds(),
         );
+        parsed.document.sync_highlights();
         let provider = SubDocuments { frame, scenes };
         let mut scene = Scene::new();
         let visual_zoom = scale / parsed.document.base.viewport().scale_f64();

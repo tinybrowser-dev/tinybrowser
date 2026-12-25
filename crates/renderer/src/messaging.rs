@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, MutexGuard};
 
 use crate::dom::tree::NodeId;
-use crate::protocol::{ExecutionTarget, FrameId, SandboxFlags, TargetName};
+use crate::protocol::{ExecutionTarget, FrameId, NestedHistory, SandboxFlags, TargetName};
 
 #[derive(Clone)]
 pub(crate) struct SharedHandle(Arc<SyncMutex<Shared>>);
@@ -598,23 +598,26 @@ pub(crate) enum Delivery {
 
 pub(crate) struct Shared {
     pub(crate) tree: FrameTree,
+    // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
+    pub(crate) history: crate::tab_history::TabHistory,
     pub(crate) ports: PortTable,
     pub(crate) deliveries: Vec<Delivery>,
-    pub(crate) focused_frame: FrameId,
+    pub(crate) pressed_keys: Vec<(String, String)>,
     keepalive_fetches: usize,
     next_frame: u64,
     document_ids: HashMap<FrameId, DocumentId>,
     next_document: u64,
-    removed_frames: Vec<(FrameId, Option<NodeId>)>,
+    removed_frames: Vec<(FrameId, Option<NodeId>, NestedHistory)>,
 }
 
 impl Default for Shared {
     fn default() -> Self {
         Self {
             tree: FrameTree::default(),
+            history: crate::tab_history::TabHistory::default(),
             ports: PortTable::default(),
             deliveries: Vec::new(),
-            focused_frame: FrameId::MAIN,
+            pressed_keys: Vec::new(),
             keepalive_fetches: 0,
             next_frame: 1,
             document_ids: HashMap::new(),
@@ -669,30 +672,59 @@ impl Shared {
         self.ports.requeue_close(endpoint, &mut self.deliveries);
     }
 
-    pub(crate) fn detach_child_frames(&mut self, frame: FrameId) {
+    pub(crate) fn detach_child_frames(&mut self, frame: FrameId, history: NestedHistory) {
         let mut removed = Vec::new();
-        let mut pending: Vec<FrameId> = self.tree.children(frame).to_vec();
-        while let Some(child) = pending.pop() {
-            pending.extend(self.tree.children(child).iter().copied());
-            removed.push(child);
+        let mut pending: Vec<(FrameId, FrameId)> = self
+            .tree
+            .children(frame)
+            .iter()
+            .map(|child| (*child, frame))
+            .collect();
+        while let Some((child, owner)) = pending.pop() {
+            pending.extend(
+                self.tree
+                    .children(child)
+                    .iter()
+                    .map(|nested| (*nested, child)),
+            );
+            removed.push((child, owner));
         }
-        for child in &removed {
-            let container = self.tree.remove(*child).map(|origin| origin.container);
-            self.forget_document(*child);
-            self.close_target_ports((*child).into());
-            self.removed_frames.push((*child, container));
+        for (child, owner) in removed {
+            let container = self.tree.remove(child).map(|origin| origin.container);
+            self.discard_history(child, owner, history);
+            self.forget_document(child);
+            self.close_target_ports(child.into());
+            self.removed_frames.push((child, container, history));
+        }
+    }
+
+    pub(crate) fn discard_history(
+        &mut self,
+        frame: FrameId,
+        owner: FrameId,
+        history: NestedHistory,
+    ) {
+        match history {
+            NestedHistory::Destroyed => self.history.remove_frame(frame),
+            NestedHistory::Retained => self.history.retain_frame(frame, owner),
         }
     }
 
     pub(crate) fn remove_child_navigable(&mut self, frame: FrameId, container: NodeId) {
-        self.detach_child_frames(frame);
+        self.detach_child_frames(frame, NestedHistory::Destroyed);
         self.tree.remove(frame);
+        self.history.remove_frame(frame);
         self.forget_document(frame);
         self.close_target_ports(frame.into());
-        self.removed_frames.push((frame, Some(container)));
+        self.removed_frames
+            .push((frame, Some(container), NestedHistory::Destroyed));
     }
 
-    pub(crate) fn take_removed_frames(&mut self) -> Vec<(FrameId, Option<NodeId>)> {
+    pub(crate) fn has_removed_frames(&self) -> bool {
+        !self.removed_frames.is_empty()
+    }
+
+    pub(crate) fn take_removed_frames(&mut self) -> Vec<(FrameId, Option<NodeId>, NestedHistory)> {
         std::mem::take(&mut self.removed_frames)
     }
 }

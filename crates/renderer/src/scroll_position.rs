@@ -1,0 +1,125 @@
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#persisted-user-state-restoration
+
+use crate::Parsed;
+use crate::protocol::{ElementScroll, MAX_SCROLL_REGIONS, ScrollOffset, ScrollPositionData};
+
+const TOLERANCE: f64 = 0.5;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreAttempt {
+    WhenReachable,
+    Final,
+}
+
+pub(crate) fn viewport_offset(parsed: &Parsed) -> ScrollOffset {
+    let scroll = parsed.document.base.viewport_scroll();
+    ScrollOffset {
+        x: scroll.x,
+        y: scroll.y,
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#restorable-scrollable-regions
+pub(crate) fn capture(parsed: &Parsed) -> ScrollPositionData {
+    let base = &parsed.document.base;
+    let root = base.try_root_element().map(|root| root.id);
+    let mut elements = Vec::new();
+    let mut pending = vec![(base.root_node().id, Vec::new())];
+    while let Some((id, path)) = pending.pop() {
+        let Some(node) = base.get_node(id) else {
+            continue;
+        };
+        if let Some(element) = node.element_data()
+            && Some(id) != root
+            && &*element.name.local != "iframe"
+            && elements.len() < MAX_SCROLL_REGIONS
+        {
+            let offset = node.scroll_offset();
+            if offset.x != 0.0 || offset.y != 0.0 {
+                elements.push(ElementScroll {
+                    path: path.clone(),
+                    local_name: element.name.local.to_string(),
+                    offset: ScrollOffset {
+                        x: offset.x,
+                        y: offset.y,
+                    },
+                });
+            }
+        }
+        for (index, child) in node.children.iter().enumerate().rev() {
+            let mut child_path = path.clone();
+            child_path.push(index);
+            pending.push((*child, child_path));
+        }
+    }
+    ScrollPositionData {
+        viewport: viewport_offset(parsed),
+        elements,
+    }
+}
+
+fn find(parsed: &Parsed, element: &ElementScroll) -> Option<blitz_dom::NodeId> {
+    let base = &parsed.document.base;
+    let id = element
+        .path
+        .iter()
+        .try_fold(base.root_node().id, |id, index| {
+            base.get_node(id)?.children.get(*index).copied()
+        })?;
+    let name = &base.get_node(id)?.element_data()?.name.local;
+    (**name == *element.local_name).then_some(id)
+}
+
+fn viewport_reaches(parsed: &Parsed, target: ScrollOffset) -> bool {
+    let base = &parsed.document.base;
+    let Some(root) = base.try_root_element() else {
+        return false;
+    };
+    let size = root.final_layout().size;
+    let (width, height) = base.viewport().logical_size();
+    let max_x = f64::from(size.width.max(root.scroll_width())) - f64::from(width);
+    let max_y = f64::from(size.height.max(root.scroll_height())) - f64::from(height);
+    target.x <= max_x.max(0.0) + TOLERANCE && target.y <= max_y.max(0.0) + TOLERANCE
+}
+
+fn element_reaches(parsed: &Parsed, element: &ElementScroll) -> bool {
+    let Some(node) = find(parsed, element).and_then(|id| parsed.document.base.get_node(id)) else {
+        return false;
+    };
+    let size = node.final_layout().size;
+    element.offset.x <= f64::from(node.scroll_width() - size.width).max(0.0) + TOLERANCE
+        && element.offset.y <= f64::from(node.scroll_height() - size.height).max(0.0) + TOLERANCE
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data
+pub(crate) fn restore(
+    parsed: &mut Parsed,
+    data: &ScrollPositionData,
+    attempt: RestoreAttempt,
+) -> bool {
+    let reachable = viewport_reaches(parsed, data.viewport)
+        && data
+            .elements
+            .iter()
+            .all(|element| element_reaches(parsed, element));
+    if !reachable && attempt == RestoreAttempt::WhenReachable {
+        return false;
+    }
+    let regions: Vec<_> = data
+        .elements
+        .iter()
+        .filter_map(|element| find(parsed, element).map(|id| (id, element.offset)))
+        .collect();
+    let root = parsed.document.base.try_root_element().map(|root| root.id);
+    for (id, offset) in root
+        .map(|root| (root, data.viewport))
+        .into_iter()
+        .chain(regions)
+    {
+        parsed
+            .document
+            .base
+            .scroll_to(id, offset.x, offset.y, blitz_dom::ScrollBehavior::Instant);
+    }
+    true
+}

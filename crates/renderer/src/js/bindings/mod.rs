@@ -21,7 +21,9 @@ pub(crate) mod enumerated;
 mod exceptions;
 pub(crate) mod focus;
 pub(crate) mod forms;
+pub(crate) use forms::commit_user_change;
 pub(crate) mod geometry;
+mod held_keys;
 pub(crate) mod host;
 mod inner_text;
 mod messaging;
@@ -29,6 +31,7 @@ mod mutation;
 mod node;
 mod origin;
 mod performance;
+mod pointer;
 pub(crate) use node::document::{prepare_classic_script, prepare_parked_classic_script};
 mod parsing;
 mod range;
@@ -66,8 +69,8 @@ pub(super) use element_reference::{
 };
 pub(super) use exceptions::JsDomException;
 pub(super) use focus::{
-    blur_node, element_click, fixup_focus_after_removal, focus_node, install_webdriver_bridge,
-    is_focusable,
+    blur_node, element_click, fixup_focus_after_removal, focus_node, focusable_area_of,
+    install_webdriver_bridge, is_focusable,
 };
 pub(super) use messaging::{
     BODY_WINDOW_HANDLERS, DOCUMENT_HANDLER_NAMES, HANDLER_ATTRIBUTES, WINDOW_HANDLER_NAMES,
@@ -1024,6 +1027,7 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
     cssom_host::install(ctx)?;
     origin::install(ctx)?;
     selection::install(ctx)?;
+    pointer::install(ctx)?;
     Ok(())
 }
 
@@ -1063,6 +1067,7 @@ fn computed_pseudo_element(code: i32) -> Option<style::selector_parser::PseudoEl
         3 => Some(PseudoElement::Selection),
         4 => Some(PseudoElement::FirstLine),
         5 => Some(PseudoElement::FirstLetter),
+        7 => Some(PseudoElement::Placeholder),
         _ => None,
     }
 }
@@ -1077,6 +1082,7 @@ fn parse_pseudo_element(text: String) -> i32 {
         ComputedPseudoElement::Cascaded(PseudoElement::Selection) => 3,
         ComputedPseudoElement::Cascaded(PseudoElement::FirstLine) => 4,
         ComputedPseudoElement::Cascaded(PseudoElement::FirstLetter) => 5,
+        ComputedPseudoElement::Cascaded(PseudoElement::Placeholder) => 7,
         ComputedPseudoElement::Unsupported => 6,
         ComputedPseudoElement::Cascaded(_) | ComputedPseudoElement::Invalid => -1,
     }
@@ -2002,6 +2008,15 @@ pub(crate) fn world(ctx: &Ctx<'_>) -> Result<Rc<RefCell<World>>> {
 
 pub(crate) fn world_for_node(ctx: &Ctx<'_>, id: NodeId) -> Result<Rc<RefCell<World>>> {
     owning_world(ctx, id).ok_or_else(|| Exception::throw_type(ctx, "stale node"))
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#concept-relevant-realm — adopting a node into another document does not change its realm
+pub(crate) fn relevant_world(ctx: &Ctx<'_>, id: NodeId) -> Option<Rc<RefCell<World>>> {
+    let registry = realm_registry(ctx).ok()?;
+    let registry = registry.borrow();
+    registry
+        .creation_realm(id)
+        .or_else(|| registry.owner_world(id))
 }
 
 pub(crate) fn owning_world(ctx: &Ctx<'_>, id: NodeId) -> Option<Rc<RefCell<World>>> {

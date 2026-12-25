@@ -366,6 +366,7 @@ pub enum DialKind {
     Stylesheet,
     Image,
     Font,
+    Object,
     FrameLoad,
     // https://w3c.github.io/webappsec-csp/#report-violation — sends no-cors with redirect mode "error", matching Chromium over literal Fetch pre-send rejection
     CspReport,
@@ -755,6 +756,7 @@ impl DialRequest {
             | RequestPolicy::Stylesheet { .. }
             | RequestPolicy::Image { .. }
             | RequestPolicy::Font
+            | RequestPolicy::Object
             | RequestPolicy::CspReportTo
             | RequestPolicy::CspReportUri => Destination::Subresource,
         };
@@ -905,6 +907,8 @@ pub enum RequestPolicy {
     },
     // https://drafts.csswg.org/css-fonts-4/#font-fetching-requirements
     Font,
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element — sends no-cors, matching Chromium for an image object, over the spec's "navigate"
+    Object,
     FrameLoad,
     // https://w3c.github.io/reporting/#try-delivery
     CspReportTo,
@@ -923,6 +927,7 @@ impl RequestPolicy {
             Self::Stylesheet { .. } => DialKind::Stylesheet,
             Self::Image { .. } => DialKind::Image,
             Self::Font => DialKind::Font,
+            Self::Object => DialKind::Object,
             Self::FrameLoad => DialKind::FrameLoad,
             Self::CspReportTo | Self::CspReportUri => DialKind::CspReport,
         }
@@ -939,6 +944,7 @@ impl RequestPolicy {
             Self::ClassicScript { crossorigin }
             | Self::Stylesheet { crossorigin }
             | Self::Image { crossorigin } => potential_cors(crossorigin),
+            Self::Object => potential_cors(None),
             Self::WorkerScript => crate::cors::CorsParameters {
                 mode: crate::cors::RequestMode::SameOrigin,
                 credentials: crate::cors::CredentialsMode::SameOrigin,

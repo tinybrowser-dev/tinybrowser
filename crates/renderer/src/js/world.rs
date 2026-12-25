@@ -121,6 +121,9 @@ pub(crate) enum SameObject {
     ClassList,
     Blocking,
     Sandbox,
+    RelList,
+    Sizes,
+    HtmlFor,
     Attributes,
     Style,
     Dataset,
@@ -136,10 +139,13 @@ pub(crate) enum SameObject {
 }
 
 impl SameObject {
-    pub(crate) const ALL: [SameObject; 15] = [
+    pub(crate) const ALL: [SameObject; 18] = [
         SameObject::ClassList,
         SameObject::Blocking,
         SameObject::Sandbox,
+        SameObject::RelList,
+        SameObject::Sizes,
+        SameObject::HtmlFor,
         SameObject::Attributes,
         SameObject::Style,
         SameObject::Dataset,
@@ -759,8 +765,19 @@ pub(crate) struct PlannedNavigation {
     order: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NavigationKind {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    Navigate,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
+    Reload,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
+    Traverse,
+}
+
 #[derive(Clone)]
 pub(crate) struct FrameNavigation {
+    pub(crate) kind: NavigationKind,
     pub(crate) target: NavigationTarget,
     pub(crate) spec: String,
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
@@ -779,11 +796,16 @@ pub(crate) struct FrameNavigation {
     pub(crate) planned: Option<PlannedNavigation>,
     // https://fetch.spec.whatwg.org/#concept-request-cache-mode
     pub(crate) cache: net::RequestCache,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the source chose historyHandling "replace".
+    pub(crate) replace: bool,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-persisted-state — what the new document restores.
+    pub(crate) persisted: crate::protocol::PersistedState,
 }
 
 impl FrameNavigation {
     pub(crate) fn get(target: NavigationTarget, spec: String) -> Self {
         Self {
+            kind: NavigationKind::Navigate,
             target,
             spec,
             srcdoc: None,
@@ -796,6 +818,8 @@ impl FrameNavigation {
             user_activated: false,
             planned: None,
             cache: net::RequestCache::Default,
+            replace: false,
+            persisted: crate::protocol::PersistedState::default(),
         }
     }
 
@@ -804,6 +828,11 @@ impl FrameNavigation {
         let mut navigation = Self::get(target, String::new());
         navigation.srcdoc = Some(markup);
         navigation
+    }
+
+    pub(crate) fn with_kind(mut self, kind: NavigationKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     pub(crate) fn with_referrer_policy(mut self, policy: Option<ReferrerPolicy>) -> Self {
@@ -1105,6 +1134,16 @@ impl RealmCaches {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded-time
+// https://html.spec.whatwg.org/multipage/browsers.html#creating-a-new-browsing-context — the initial about:blank is completely loaded when it is created.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocumentLifecycle {
+    InitialAboutBlank,
+    Loading,
+    CompletelyLoaded,
+}
+
 // https://html.spec.whatwg.org/multipage/dom.html#document
 pub(crate) struct DocumentData {
     pub(crate) document: Option<u32>,
@@ -1137,7 +1176,10 @@ pub(crate) struct DocumentData {
     pub(crate) import_map: crate::js::modules::ImportMap,
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxing-flag-set
     pub(crate) sandbox: SandboxFlags,
-    pub(crate) history: crate::protocol::HistorySnapshot,
+    pub(crate) history: crate::tab_history::DocumentHistory,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data — the position still to restore in this document.
+    pub(crate) scroll_restore: Option<crate::protocol::ScrollPositionData>,
+    pub(crate) lifecycle: DocumentLifecycle,
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-files
     pub(crate) input_files: HashMap<NodeId, Vec<Persistent<Value<'static>>>>,
     pub(crate) input_file_list: HashMap<NodeId, Persistent<Value<'static>>>,
@@ -1154,6 +1196,25 @@ pub(crate) struct DocumentData {
 }
 
 impl DocumentData {
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading
+    pub(crate) fn finish_loading(&mut self) {
+        if self.lifecycle == DocumentLifecycle::Loading {
+            self.lifecycle = DocumentLifecycle::CompletelyLoaded;
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    pub(crate) fn history_handling(
+        &self,
+        requested: crate::protocol::HistoryHandling,
+    ) -> crate::protocol::HistoryHandling {
+        if self.lifecycle == DocumentLifecycle::InitialAboutBlank {
+            crate::protocol::HistoryHandling::Replace
+        } else {
+            requested
+        }
+    }
+
     // https://privacycg.github.io/storage-access/#first-party-site-context
     fn refresh_first_party(&mut self) {
         self.first_party = self.parent_context.as_ref().is_none_or(|parent| {
@@ -1432,6 +1493,7 @@ pub(crate) enum RealmRequest {
         // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — the parser decided the script kind and source before later scripts could mutate the element.
         prepared: Option<super::Script>,
     },
+    Record(Box<crate::protocol::BrowserEvent>),
     HistoryPush {
         url: String,
         state: Option<String>,
@@ -1444,7 +1506,7 @@ pub(crate) enum RealmRequest {
     StopLoading,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
     FragmentNavigation {
-        old_url: String,
+        old_url: Url,
         url: Url,
         handling: crate::protocol::HistoryHandling,
     },
@@ -1650,6 +1712,7 @@ pub(crate) enum ScriptRunMode {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ControlState {
     pub(crate) user_edited: bool,
+    pub(crate) value_before_user_edit: Option<String>,
     pub(crate) bad_input: bool,
     pub(crate) custom_validity: Vec<u16>,
     pub(crate) number_buffer: Option<String>,
@@ -1805,6 +1868,8 @@ pub(crate) struct NavigationIntent<'a> {
     pub(crate) referrer_policy: Option<net::ReferrerPolicy>,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation
     pub(crate) form: Option<NodeId>,
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm — the navigable whose history entry is replaced if it is the chosen one.
+    pub(crate) replaces: Option<FrameId>,
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
@@ -1906,7 +1971,9 @@ impl World {
             },
             import_map: crate::js::modules::ImportMap::default(),
             sandbox: SandboxFlags::default(),
-            history: crate::protocol::HistorySnapshot::default(),
+            history: crate::tab_history::DocumentHistory::new(runtime.shared.clone(), target),
+            scroll_restore: None,
+            lifecycle: DocumentLifecycle::InitialAboutBlank,
             input_files: HashMap::new(),
             input_file_list: HashMap::new(),
             font_registrations: HashMap::new(),
@@ -2209,6 +2276,7 @@ impl World {
         {
             let mut doc = self.doc.borrow_mut();
             doc.document = Some(id);
+            doc.lifecycle = DocumentLifecycle::Loading;
             doc.owned.insert(id);
             doc.state.reset();
         }
@@ -2224,6 +2292,8 @@ impl World {
         self.clear_outbox();
         match window {
             WindowObject::New => {
+                // https://html.spec.whatwg.org/multipage/interaction.html#user-activation-data-model
+                self.forget_user_activation();
                 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
                 self.win.borrow_mut().events.reset_for_navigation();
                 self.handles.pending_timings = crate::js::bindings::PendingTimings::default();
@@ -2561,10 +2631,66 @@ impl World {
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-document-hasfocus
     pub(crate) fn has_focus(&self) -> bool {
-        let focused_frame = self.runtime.shared.lock().focused_frame;
         self.frame()
-            .is_some_and(|frame| frame == FrameId::MAIN || frame == focused_frame)
+            .is_some_and(|frame| self.focus_chain_includes(frame))
             && !self.runtime.page_state.borrow().unfocused
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
+    pub(crate) fn frame_container(&self, frame: FrameId) -> Option<NodeId> {
+        self.runtime.shared.lock().tree.container(frame)
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree
+    pub(crate) fn frame_chain(&self, frame: FrameId) -> Vec<FrameId> {
+        let shared = self.runtime.shared.lock();
+        let mut chain = vec![frame];
+        let mut current = frame;
+        while let Some(parent) = shared.tree.parent(current) {
+            chain.push(parent);
+            current = parent;
+        }
+        chain.reverse();
+        chain
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#focus-chain
+    pub(crate) fn focus_chain_includes(&self, frame: FrameId) -> bool {
+        let mut current = frame;
+        loop {
+            let (parent, container) = {
+                let shared = self.runtime.shared.lock();
+                (shared.tree.parent(current), shared.tree.container(current))
+            };
+            let (Some(parent), Some(container)) = (parent, container) else {
+                return current == FrameId::MAIN;
+            };
+            let holds = self
+                .frame_world(parent)
+                .is_some_and(|world| world.borrow().focused_area() == Some(container));
+            if !holds {
+                return false;
+            }
+            current = parent;
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
+    pub(crate) fn focused_area(&self) -> Option<NodeId> {
+        self.active_element(self.main_document_id()?)
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
+    pub(crate) fn focused_frame_from(&self, frame: FrameId) -> FrameId {
+        let mut current = frame;
+        while let Some(child) = self
+            .frame_world(current)
+            .and_then(|world| world.borrow().focused_area())
+            .and_then(|area| self.frame_for_container(area))
+        {
+            current = child;
+        }
+        current
     }
 
     // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a document is a client from its creation, so its controller is the worker that is active then and not the one that is active when script first asks.
@@ -2941,7 +3067,7 @@ impl World {
             opener,
             payload,
             referrer_policy,
-            form,
+            ..
         } = intent;
         let (selected, source) = {
             let world = world_rc.borrow();
@@ -2958,7 +3084,7 @@ impl World {
             (selected, source)
         };
         if let Some(frame) = selected {
-            World::navigate_selected(world_rc, frame, url, opener, payload, referrer_policy, form);
+            World::navigate_selected(world_rc, frame, intent);
             return Some(OpenedNavigable::Frame(frame));
         }
         let services = world_rc.borrow().runtime.services.clone();
@@ -2988,12 +3114,17 @@ impl World {
     pub(crate) fn navigate_selected(
         world_rc: &Rc<RefCell<World>>,
         frame: FrameId,
-        url: Option<&Url>,
-        opener: crate::protocol::OpenerPolicy,
-        payload: &crate::protocol::NavigationPayload,
-        referrer_policy: Option<net::ReferrerPolicy>,
-        form: Option<NodeId>,
+        intent: NavigationIntent<'_>,
     ) {
+        let NavigationIntent {
+            url,
+            target: _,
+            opener,
+            payload,
+            referrer_policy,
+            form,
+            replaces,
+        } = intent;
         let Some(url) = url else {
             return;
         };
@@ -3001,6 +3132,7 @@ impl World {
         let mut navigation = FrameNavigation::get(NavigationTarget::Frame(frame), url.to_string())
             .with_user_activation(user_activated)
             .with_referrer_policy(referrer_policy);
+        navigation.replace = replaces == Some(frame);
         navigation.method.clone_from(&payload.method);
         navigation.body.clone_from(&payload.body);
         navigation.content_type.clone_from(&payload.content_type);
@@ -3093,11 +3225,11 @@ impl World {
         &mut self,
         url: &Url,
         force_replace: bool,
-    ) -> (String, crate::protocol::HistoryHandling) {
+    ) -> (Url, crate::protocol::HistoryHandling) {
         let (old_url, origin, domain, replace) = {
             let doc = self.doc.borrow();
             (
-                doc.document_url.as_str().to_owned(),
+                doc.document_url.clone(),
                 doc.origin.clone(),
                 Rc::clone(&doc.domain),
                 force_replace || doc.document_url == *url,
@@ -3105,24 +3237,55 @@ impl World {
         };
         self.set_url_with_origin(url.clone(), origin);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-        let handling = if replace {
+        let requested = if replace {
             crate::protocol::HistoryHandling::Replace
         } else {
             crate::protocol::HistoryHandling::Push
         };
+        let handling = self.doc.borrow().history_handling(requested);
         {
             let mut doc = self.doc.borrow_mut();
             // https://html.spec.whatwg.org/multipage/browsers.html#relaxing-the-same-origin-restriction
             doc.domain = domain;
             doc.history.apply(None, handling);
         }
-        self.apply_fragment_target(url);
         (old_url, handling)
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-position-data
+    pub(crate) fn scroll_position_data(&self) -> Option<crate::protocol::ScrollPositionData> {
+        self.main_document()
+            .map(|parsed| crate::scroll_position::capture(&parsed))
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state — a position still being restored is not the user's, so the entry keeps the saved one.
+    pub(crate) fn leaving_scroll_position(&self) -> Option<crate::protocol::ScrollPositionData> {
+        if self.doc.borrow().scroll_restore.is_some() {
+            return None;
+        }
+        self.scroll_position_data()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state
+    pub(crate) fn queue_scroll_report(&self) {
+        if let Some(scroll) = self.leaving_scroll_position() {
+            self.outbox
+                .borrow_mut()
+                .push_back(RealmRequest::Record(Box::new(
+                    crate::protocol::BrowserEvent::ScrollPositionChanged { scroll },
+                )));
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-the-fragment-identifier
+    pub(crate) fn scroll_to_document_fragment(&self) {
+        let url = self.doc.borrow().document_url.clone();
+        self.apply_fragment_target(&url);
     }
 
     // https://drafts.csswg.org/selectors-4/#the-target-pseudo
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-fragid
-    pub(crate) fn apply_fragment_target(&self, url: &Url) {
+    pub(crate) fn mark_fragment_target(&self, url: &Url) {
         let Some(mut parsed) = self.main_document_mut() else {
             return;
         };
@@ -3132,6 +3295,14 @@ impl World {
                 .into_owned()
         });
         parsed.document.base.set_url_target(target.as_deref());
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-fragid
+    pub(crate) fn apply_fragment_target(&self, url: &Url) {
+        self.mark_fragment_target(url);
+        let Some(mut parsed) = self.main_document_mut() else {
+            return;
+        };
         let Some(fragment) = url.fragment() else {
             return;
         };
@@ -3576,10 +3747,12 @@ impl World {
 
     pub(crate) fn queue_script(&mut self, element: NodeId, run: ScriptRunMode) {
         self.block_rendering_on_script(element);
+        // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — the URL is parsed at insertion, before the inserting script can change or revoke it.
+        let prepared = super::script_at(self, element).filter(super::Script::has_url);
         self.outbox.borrow_mut().push_back(RealmRequest::Script {
             element,
             run,
-            prepared: None,
+            prepared,
         });
     }
 
@@ -3760,6 +3933,16 @@ impl World {
         taken
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    pub(crate) fn has_unrecorded_history_update(&self) -> bool {
+        self.outbox.borrow().iter().any(|request| {
+            matches!(
+                request,
+                RealmRequest::HistoryPush { .. } | RealmRequest::FragmentNavigation { .. }
+            )
+        })
+    }
+
     pub(crate) fn has_outbox_work(&self) -> bool {
         !self.outbox.borrow().is_empty()
     }
@@ -3824,6 +4007,22 @@ impl World {
         self.outbox
             .borrow_mut()
             .push_back(RealmRequest::DynamicImport(request));
+    }
+
+    // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh
+    pub(crate) fn meta_refresh(&self, id: NodeId) -> Option<String> {
+        let parsed = self.document(id)?;
+        let base = &parsed.document.base;
+        if !crate::dom::tree::is_connected(base, id.node) {
+            return None;
+        }
+        let equiv = crate::dom::tree::attr(base, id.node, "http-equiv")?;
+        if !equiv.eq_ignore_ascii_case("refresh") {
+            return None;
+        }
+        crate::dom::tree::attr(base, id.node, "content")
+            .filter(|content| !content.is_empty())
+            .map(str::to_owned)
     }
 
     // https://w3c.github.io/webappsec-csp/#meta-element
@@ -4500,6 +4699,12 @@ impl World {
         let mut win = self.win.borrow_mut();
         win.transient_activation = Some(Instant::now() + Duration::from_secs(5));
         win.sticky_activation = true;
+    }
+
+    fn forget_user_activation(&self) {
+        let mut win = self.win.borrow_mut();
+        win.transient_activation = None;
+        win.sticky_activation = false;
     }
 
     pub(crate) fn user_activation_active(&self) -> bool {

@@ -96,6 +96,11 @@ impl Engine {
         }
         self.reconcile_frames();
         self.screencast_after_rendering_update();
+        for frame in &documents {
+            if let Some(document) = self.frames.get_mut(frame) {
+                document.refresh_hover();
+            }
+        }
     }
 
     // https://w3c.github.io/IntersectionObserver/#compute-the-intersection

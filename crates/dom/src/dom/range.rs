@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use blitz_dom::NodeData;
 
-use crate::dom::tree::{NodeId, child_ids};
+use crate::dom::tree::{BlitzId, NodeId, child_ids};
 
 // https://dom.spec.whatwg.org/#concept-range-bp
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +255,45 @@ fn append_contained_text(
             append_contained_text(document, state, descendant, units);
         }
     }
+}
+
+// https://dom.spec.whatwg.org/#concept-tree-order — from the first node the range reaches into to the last
+#[must_use]
+pub fn nodes_in_range(
+    base: &blitz_dom::BaseDocument,
+    start: BoundaryPoint,
+    end: BoundaryPoint,
+) -> Vec<BlitzId> {
+    let child = |id: BlitzId, offset: u32| {
+        base.get_node(id)?
+            .children
+            .get(usize::try_from(offset).ok()?)
+            .copied()
+    };
+    // https://dom.spec.whatwg.org/#concept-tree-following
+    let following = |mut id: BlitzId| loop {
+        let parent = base.get_node(id)?.parent?;
+        let siblings = &base.get_node(parent)?.children;
+        let index = siblings.iter().position(|&sibling| sibling == id)?;
+        if let Some(&next) = siblings.get(index + 1) {
+            return Some(next);
+        }
+        id = parent;
+    };
+    let (start_node, end_node) = (start.node.node, end.node.node);
+    let first = if is_character_data(base, start.node) {
+        Some(start_node)
+    } else {
+        child(start_node, start.offset).or_else(|| following(start_node))
+    };
+    let past_end = if is_character_data(base, end.node) {
+        following(end_node)
+    } else {
+        child(end_node, end.offset).or_else(|| following(end_node))
+    };
+    std::iter::successors(first, |&id| child(id, 0).or_else(|| following(id)))
+        .take_while(|&id| Some(id) != past_end)
+        .collect()
 }
 
 // https://dom.spec.whatwg.org/#concept-range-bp

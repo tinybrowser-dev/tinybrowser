@@ -825,30 +825,29 @@ export const __tbMaterializePort = id => {
   return port;
 };
 // https://webidl.spec.whatwg.org/#idl-event-handler
-export const __tbEventHandler = value => {
-  if (value === null || value === undefined) return null;
-  if (typeof value === 'function') return value;
-  if (typeof value === 'object' && typeof value.handleEvent === 'function') return value;
-  return null;
-};
+// https://webidl.spec.whatwg.org/#LegacyTreatNonObjectAsNull
+export const __tbEventHandler = value =>
+  typeof value === 'function' || (typeof value === 'object' && value !== null) ? value : null;
 const __tbPortLookup = id => {
   const port = __tbPorts[id];
   return port === undefined ? null : port;
 };
 // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
 // https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
-function __tbSetManagedHandler(target, data, type, prop, value, coerce) {
+export function __tbSetManagedHandler(target, data, type, prop, value) {
   const listenerKey = prop + 'Listener';
   const handler = __tbEventHandler(value);
-  data[prop] = coerce ? handler : value;
+  data[prop] = handler;
   if (typeof host.__tbMarkManagedHandler === 'function') {
     host.__tbMarkManagedHandler(target, type);
   }
   if (handler !== null) {
     if (!data[listenerKey]) {
+      // https://html.spec.whatwg.org/multipage/webappapis.html#the-event-handler-processing-algorithm
       const wrapper = function(event) {
-        const current = __tbEventHandler(data[prop]);
-        if (current !== null) return current.call(this, event);
+        const current = data[prop];
+        if (typeof current !== 'function') return;
+        if (__tbApply(current, this, [event]) === false) event.preventDefault();
       };
       target.addEventListener(type, wrapper);
       data[listenerKey] = wrapper;
@@ -889,19 +888,19 @@ const __tbMessagePortConstructor = globalThis.MessagePort = class MessagePort ex
   get onmessage() { return __tbBrand(this, __tbPortData).onmessage; }
   set onmessage(value) {
     const data = __tbBrand(this, __tbPortData);
-    __tbSetManagedHandler(this, data, 'message', 'onmessage', value, true);
+    __tbSetManagedHandler(this, data, 'message', 'onmessage', value);
     // https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports
     if (!data.closed) host.__tbPortStart(data.id);
   }
   get onmessageerror() { return __tbBrand(this, __tbPortData).onmessageerror; }
   set onmessageerror(value) {
     const data = __tbBrand(this, __tbPortData);
-    __tbSetManagedHandler(this, data, 'messageerror', 'onmessageerror', value, true);
+    __tbSetManagedHandler(this, data, 'messageerror', 'onmessageerror', value);
   }
   get onclose() { return __tbBrand(this, __tbPortData).onclose; }
   set onclose(value) {
     const data = __tbBrand(this, __tbPortData);
-    __tbSetManagedHandler(this, data, 'close', 'onclose', value, true);
+    __tbSetManagedHandler(this, data, 'close', 'onclose', value);
   }
 };
 Object.defineProperty(globalThis.MessagePort.prototype, Symbol.toStringTag, { value: 'MessagePort', writable: false, enumerable: false, configurable: true });
@@ -954,12 +953,12 @@ globalThis.BroadcastChannel = class BroadcastChannel extends EventTarget {
   get onmessage() { return __tbBrand(this, __tbBroadcastData).onmessage; }
   set onmessage(value) {
     const data = __tbBrand(this, __tbBroadcastData);
-    __tbSetManagedHandler(this, data, 'message', 'onmessage', value, false);
+    __tbSetManagedHandler(this, data, 'message', 'onmessage', value);
   }
   get onmessageerror() { return __tbBrand(this, __tbBroadcastData).onmessageerror; }
   set onmessageerror(value) {
     const data = __tbBrand(this, __tbBroadcastData);
-    __tbSetManagedHandler(this, data, 'messageerror', 'onmessageerror', value, false);
+    __tbSetManagedHandler(this, data, 'messageerror', 'onmessageerror', value);
   }
 };
 Object.defineProperty(globalThis.BroadcastChannel.prototype, Symbol.toStringTag, {

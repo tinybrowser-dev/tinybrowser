@@ -1827,7 +1827,7 @@ impl Apply for command::HistoryEvicted {
 
 impl Apply for command::SetHistory {
     fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
-        engine.set_history(self.frame, &self.history);
+        engine.set_history(&self.history, &self.states);
         Ok(())
     }
 }

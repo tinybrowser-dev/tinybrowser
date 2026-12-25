@@ -59,6 +59,7 @@ pub(crate) use runtime::{FrameRuntime, SharedRuntime};
 pub(crate) use world::{FrameNavigation, NavigationTarget, RealmRegistry};
 
 use crate::body_streams::BodyEvent;
+use crate::engine::input::FrameInput;
 use crate::protocol::TimeZone;
 use crate::scheduler::SchedulerTaskId;
 use crate::time_zone::{self, TimeZoneCell};
@@ -183,6 +184,7 @@ const ISOLATED_DEFERRED_INTERFACES: &[&str] = &[
     "FileReader",
     "FileList",
     "XMLHttpRequest",
+    "XMLHttpRequestEventTarget",
     "XMLHttpRequestUpload",
     "ProgressEvent",
     "WebSocket",
@@ -288,7 +290,18 @@ pub(crate) enum Script {
 #[derive(Clone)]
 pub(crate) enum ScriptElementSource {
     Inline { source: String, line: u32 },
-    Src(String),
+    // https://url.spec.whatwg.org/#concept-url-blob-entry — parsing the URL takes the entry, so a later revocation does not reach it.
+    Src(String, Option<crate::protocol::BlobRecord>),
+}
+
+impl Script {
+    pub(crate) fn has_url(&self) -> bool {
+        match self {
+            Self::Classic(source) | Self::Module(source) | Self::ImportMap(source) => {
+                matches!(source, ScriptElementSource::Src(..))
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -797,6 +810,7 @@ pub(crate) struct JsRealm {
 // https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
 thread_local! {
     static JS_TURN_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static ONLY_USER_INPUT_ON_STACK: Cell<bool> = const { Cell::new(false) };
     // https://html.spec.whatwg.org/multipage/webappapis.html#entry
     static ENTRY_WORLDS: RefCell<Vec<Weak<RefCell<World>>>> = const { RefCell::new(Vec::new()) };
 }
@@ -804,6 +818,25 @@ thread_local! {
 // https://tc39.es/ecma262/#execution-context-stack
 pub(crate) fn is_execution_context_stack_empty() -> bool {
     JS_TURN_DEPTH.with(|depth| depth.get() == 0)
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-script — the engine's input handling is not script, so the stack under a listener it calls is empty
+pub(crate) fn run_user_input<T>(dispatch: impl FnOnce() -> T) -> T {
+    let outer = ONLY_USER_INPUT_ON_STACK.replace(true);
+    let result = dispatch();
+    ONLY_USER_INPUT_ON_STACK.set(outer);
+    result
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-a-callback
+pub(crate) fn run_callback<T>(ctx: &Ctx<'_>, callback: impl FnOnce() -> T) -> T {
+    let stack_becomes_empty = ONLY_USER_INPUT_ON_STACK.replace(false);
+    let result = callback();
+    if stack_becomes_empty {
+        perform_microtask_checkpoint(ctx);
+        ONLY_USER_INPUT_ON_STACK.set(true);
+    }
+    result
 }
 
 pub(crate) fn forget_registry(registry: &Rc<RefCell<RealmRegistry>>) {
@@ -1707,19 +1740,13 @@ impl JsRealm {
     // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
     pub(crate) fn dispatch_input(
         &self,
-        events: &[crate::InputEvent],
+        input: &FrameInput,
         deadline: Option<Instant>,
-    ) -> Result<(), JsError> {
+    ) -> Result<bool, JsError> {
         self.with_budget(deadline, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let dispatch: Function = bridge::object(&ctx)?.get("__tbWebDriverDispatchInput")?;
-                let entries = rquickjs::Array::new(ctx.clone())?;
-                for (index, event) in events.iter().enumerate() {
-                    let entry = build_input_entry(&ctx, event)?;
-                    entries.set(index, entry)?;
-                }
-                let _: Value = dispatch.call((entries,))?;
-                Ok(())
+                Ok(dispatch.call((build_frame_entry(&ctx, input)?,))?)
             })
         })
     }
@@ -1728,12 +1755,11 @@ impl JsRealm {
     pub(crate) fn restore_history(
         &self,
         state: Option<&str>,
-        length: usize,
     ) -> Result<Persistent<Value<'static>>, JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Defer, || {
             self.context.with(|ctx| {
                 let restore: Function = bridge::object(&ctx)?.get("__tbHistoryRestore")?;
-                let state: Value = restore.call((state, length))?;
+                let state: Value = restore.call((state,))?;
                 Ok(Persistent::save(&ctx, state))
             })
         })
@@ -3473,9 +3499,17 @@ fn install_history_host_functions(
     ctx: &Ctx<'_>,
     world: &Rc<RefCell<World>>,
 ) -> Result<(), JsError> {
-    let snapshot = world.borrow().doc().history.clone();
-    bridge::object(ctx)?.set("__tbHistoryLength", snapshot.length.max(1))?;
-    bridge::object(ctx)?.set("__tbHistoryState", snapshot.state)?;
+    let state = world.borrow().doc().history.state.clone();
+    let length_world = Rc::downgrade(world);
+    bridge::object(ctx)?.set(
+        "__tbHistoryLength",
+        Func::from(move || {
+            length_world
+                .upgrade()
+                .map_or(1, |world| world.borrow().doc().history.length())
+        }),
+    )?;
+    bridge::object(ctx)?.set("__tbHistoryState", state)?;
     let update = |handling: crate::protocol::HistoryHandling| {
         let update_world = Rc::downgrade(world);
         move |ctx: Ctx<'_>, url: String, state: String| {
@@ -3494,7 +3528,7 @@ fn install_history_host_functions(
             let next = Url::parse(&url)
                 .map_err(|_| bindings::throw_dom(&ctx, "SecurityError", "Invalid history URL"))?;
             let Some(update_world) = update_world.upgrade() else {
-                return Ok::<usize, rquickjs::Error>(0);
+                return Ok::<(), rquickjs::Error>(());
             };
             let world = update_world.borrow();
             if !world.history_url_allowed(&next) {
@@ -3504,12 +3538,14 @@ fn install_history_host_functions(
                     "Document URL cannot be rewritten to the history URL",
                 ));
             }
-            let length = {
+            world.queue_scroll_report();
+            let handling = {
                 let mut doc = world.doc_mut();
                 doc.document_url = next;
                 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+                let handling = doc.history_handling(handling);
                 doc.history.apply(Some(state.clone()), handling);
-                doc.history.length
+                handling
             };
             world
                 .outbox
@@ -3519,7 +3555,7 @@ fn install_history_host_functions(
                     state: Some(state),
                     handling,
                 });
-            Ok::<usize, rquickjs::Error>(length)
+            Ok::<(), rquickjs::Error>(())
         }
     };
     bridge::object(ctx)?.set(
@@ -3530,16 +3566,61 @@ fn install_history_host_functions(
         "__tbHistoryReplace",
         Func::from(update(crate::protocol::HistoryHandling::Replace)),
     )?;
+    install_scroll_restoration_host_functions(ctx, world)?;
     let traverse_world = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbHistoryTraverse",
         Func::from(move |delta: i32| {
             if let Some(traverse_world) = traverse_world.upgrade() {
+                traverse_world.borrow().queue_scroll_report();
                 traverse_world
                     .borrow()
                     .outbox
                     .borrow_mut()
                     .push_back(RealmRequest::HistoryTraverse { delta });
+            }
+        }),
+    )?;
+    Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scroll-restoration
+fn install_scroll_restoration_host_functions(
+    ctx: &Ctx<'_>,
+    world: &Rc<RefCell<World>>,
+) -> Result<(), JsError> {
+    let get_world = Rc::downgrade(world);
+    bridge::object(ctx)?.set(
+        "__tbHistoryScrollRestoration",
+        Func::from(move || {
+            let restoration = get_world
+                .upgrade()
+                .map_or_default(|world| world.borrow().doc().history.restoration);
+            match restoration {
+                crate::protocol::ScrollRestoration::Auto => "auto",
+                crate::protocol::ScrollRestoration::Manual => "manual",
+            }
+        }),
+    )?;
+    let set_world = Rc::downgrade(world);
+    bridge::object(ctx)?.set(
+        "__tbHistorySetScrollRestoration",
+        Func::from(move |value: String| {
+            // https://webidl.spec.whatwg.org/#dfn-attribute-setter — a value outside the enumeration is ignored.
+            let restoration = match value.as_str() {
+                "auto" => crate::protocol::ScrollRestoration::Auto,
+                "manual" => crate::protocol::ScrollRestoration::Manual,
+                _ => return,
+            };
+            if let Some(world) = set_world.upgrade() {
+                let world = world.borrow();
+                world.doc_mut().history.restoration = restoration;
+                world
+                    .outbox
+                    .borrow_mut()
+                    .push_back(RealmRequest::Record(Box::new(
+                        crate::protocol::BrowserEvent::ScrollRestorationChanged { restoration },
+                    )));
             }
         }),
     )?;
@@ -3826,6 +3907,7 @@ fn open_window(
             payload: &payload,
             referrer_policy: None,
             form: None,
+            replaces: None,
         },
     )?;
     Some(WindowOpenAnswer {
@@ -4140,7 +4222,14 @@ pub(crate) fn script_at(world: &World, id: crate::dom::tree::NodeId) -> Option<S
         return None;
     }
     let source = match crate::dom::tree::attr(base, id.node, "src") {
-        Some(src) if !src.trim().is_empty() => ScriptElementSource::Src(src.to_owned()),
+        Some(src) if !src.trim().is_empty() => {
+            // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+            let blob = url::Url::parse(src)
+                .ok()
+                .filter(|url| url.scheme() == "blob")
+                .and_then(|url| world.object_url(url.as_str()));
+            ScriptElementSource::Src(src.to_owned(), blob)
+        }
         _ => ScriptElementSource::Inline {
             source: crate::dom::text::child_text_content(base, id.node),
             line: parsed.script_lines.get(&id.node).copied().unwrap_or(0),
@@ -4469,6 +4558,24 @@ fn resolve_imported_script(
     let Some(parsed) = url::Url::parse(url).ok() else {
         return Ok(None);
     };
+    // https://w3c.github.io/webappsec-csp/#should-block-request
+    let (csp, origin) = {
+        let world = import_world.borrow();
+        (world.effective_csp(), world.doc().origin.clone())
+    };
+    if modules::script_request_blocked(
+        import_world,
+        ctx,
+        url,
+        &origin,
+        &csp,
+        net::csp::Destination::Script,
+        "",
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
     let body = if parsed.scheme() == "data" {
         let Some((content_type, body)) = crate::engine::decode_data_url_bounded(url) else {
             return Ok(None);
@@ -4478,75 +4585,99 @@ fn resolve_imported_script(
             return Ok(None);
         }
         body
+    } else if parsed.scheme() == "blob" {
+        let record = import_world.borrow().object_url(parsed.as_str());
+        let Some(record) =
+            record.filter(|record| javascript_module_mime(Some(&record.content_type)))
+        else {
+            return Ok(None);
+        };
+        record.contents
     } else {
-        if !matches!(
-            parsed.scheme(),
-            "http" | "https" | web_origin::EXTENSION_SCHEME
-        ) {
-            return Ok(None);
-        }
-        let world = import_world.borrow();
-        // https://github.com/tinybrowser-dev/tinybrowser/issues/610 — an http(s) import needs a network round trip the cooperative surface cannot make.
-        if parsed.scheme() != web_origin::EXTENSION_SCHEME
-            && !world.runtime.worker_dir.hosting().allows_blocking_network()
-        {
-            return Err(bindings::throw_dom(
-                ctx,
-                "NetworkError",
-                &unsupported_blocking_network(&format!(
-                    "importScripts of {}: URLs",
-                    parsed.scheme()
-                )),
-            ));
-        }
-        let partition_key = world.partition_key();
-        let doc = world.doc();
-        let mut dial = DialRequest::new(
-            RequestPolicy::ClassicScript { crossorigin: None },
-            &parsed,
-            &doc.origin,
-        );
-        // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
-        dial.user_prompts = false;
-        dial.cache = world.imported_script_cache();
-        dial.partition_key = partition_key;
-        dial.referrer = ReferrerRequest::Client {
-            url: doc.referrer_url.clone(),
-        };
-        dial.referrer_policy = doc.policy.referrer_policy.unwrap_or_default();
-        drop(doc);
-        dial.timeout = net::RequestTimeout::At(Duration::from_secs(30));
-        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension import is answered from the installed package on the host thread, without a network round trip.
-        let outcome = if parsed.scheme() == web_origin::EXTENSION_SCHEME {
-            world.runtime.services.dial_sync(dial)
-        } else {
-            world
-                .runtime
-                .services
-                .dial_blocking(dial, Duration::from_secs(30))
-        };
-        let Ok(outcome) = outcome else {
+        let Some(body) = dial_imported_script(ctx, import_world, &parsed, csp)? else {
             return Ok(None);
         };
-        if !(200..300).contains(&outcome.status) {
-            return Ok(None);
-        }
-        if let Some(content_type) = &outcome.content_type
-            && !crate::sniff::extract_mime_type(content_type)
-                .is_some_and(|mime| mime.is_javascript())
-        {
-            return Ok(None);
-        }
-        match outcome.body {
-            crate::protocol::ResponseBody::Bytes(body) => body,
-            crate::protocol::ResponseBody::Streamed(_)
-            | crate::protocol::ResponseBody::Undecodable => return Ok(None),
-        }
+        body
     };
     // https://infra.spec.whatwg.org/#utf-8-decode
     let source = String::from_utf8_lossy(&body);
     let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
     Ok(Some(source.to_owned()))
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
+fn dial_imported_script(
+    ctx: &Ctx<'_>,
+    import_world: &Rc<RefCell<World>>,
+    parsed: &url::Url,
+    csp: net::csp::List,
+) -> rquickjs::Result<Option<Vec<u8>>> {
+    if !matches!(
+        parsed.scheme(),
+        "http" | "https" | web_origin::EXTENSION_SCHEME
+    ) {
+        return Ok(None);
+    }
+    let world = import_world.borrow();
+    // https://github.com/tinybrowser-dev/tinybrowser/issues/610 — an http(s) import needs a network round trip the cooperative surface cannot make.
+    if parsed.scheme() != web_origin::EXTENSION_SCHEME
+        && !world.runtime.worker_dir.hosting().allows_blocking_network()
+    {
+        return Err(bindings::throw_dom(
+            ctx,
+            "NetworkError",
+            &unsupported_blocking_network(&format!("importScripts of {}: URLs", parsed.scheme())),
+        ));
+    }
+    let partition_key = world.partition_key();
+    let doc = world.doc();
+    let mut dial = DialRequest::new(
+        RequestPolicy::ClassicScript { crossorigin: None },
+        parsed,
+        &doc.origin,
+    );
+    // https://w3c.github.io/webappsec-csp/#should-block-response
+    dial.csp = Some(Box::new(crate::RedirectGate::new(
+        csp,
+        &doc.origin,
+        net::csp::Destination::Script,
+    )));
+    // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
+    dial.user_prompts = false;
+    dial.cache = world.imported_script_cache();
+    dial.partition_key = partition_key;
+    dial.referrer = ReferrerRequest::Client {
+        url: doc.referrer_url.clone(),
+    };
+    dial.referrer_policy = doc.policy.referrer_policy.unwrap_or_default();
+    drop(doc);
+    dial.timeout = net::RequestTimeout::At(Duration::from_secs(30));
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension import is answered from the installed package on the host thread, without a network round trip.
+    let outcome = if parsed.scheme() == web_origin::EXTENSION_SCHEME {
+        world.runtime.services.dial_sync(dial)
+    } else {
+        world
+            .runtime
+            .services
+            .dial_blocking(dial, Duration::from_secs(30))
+    };
+    let Ok(outcome) = outcome else {
+        return Ok(None);
+    };
+    if !(200..300).contains(&outcome.status) {
+        return Ok(None);
+    }
+    if let Some(content_type) = &outcome.content_type
+        && !crate::sniff::extract_mime_type(content_type).is_some_and(|mime| mime.is_javascript())
+    {
+        return Ok(None);
+    }
+    match outcome.body {
+        crate::protocol::ResponseBody::Bytes(body) => Ok(Some(body)),
+        crate::protocol::ResponseBody::Streamed(_) | crate::protocol::ResponseBody::Undecodable => {
+            Ok(None)
+        }
+    }
 }
 
 fn header_pairs(headers: Vec<Vec<String>>) -> rquickjs::Result<Vec<(String, String)>> {
@@ -5170,6 +5301,84 @@ fn pointer_source<'js>(
         source.set("parameters", params)?;
     }
     Ok(source)
+}
+
+fn build_frame_entry<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    input: &FrameInput,
+) -> rquickjs::Result<rquickjs::Object<'js>> {
+    match input {
+        FrameInput::Event { event, screen } => {
+            let entry = build_input_entry(ctx, event)?;
+            if let Some(screen) = screen
+                && entry.contains_key("item")?
+            {
+                set_screen_point(&entry.get("item")?, *screen)?;
+            }
+            Ok(entry)
+        }
+        FrameInput::PointerOverContainer {
+            id,
+            pointer_type,
+            point,
+            screen,
+        } => {
+            let entry = pointer_entry(ctx, id, pointer_type.as_deref(), "pointerOver")?;
+            let item: rquickjs::Object = entry.get("item")?;
+            item.set("x", point[0])?;
+            item.set("y", point[1])?;
+            set_screen_point(&item, *screen)?;
+            Ok(entry)
+        }
+        FrameInput::PointerPosition {
+            id,
+            pointer_type,
+            point,
+        } => {
+            let entry = pointer_entry(ctx, id, pointer_type.as_deref(), "pointerPosition")?;
+            let item: rquickjs::Object = entry.get("item")?;
+            item.set("x", point[0])?;
+            item.set("y", point[1])?;
+            Ok(entry)
+        }
+        FrameInput::PointerLeave {
+            id,
+            pointer_type,
+            screen,
+        } => {
+            let entry = pointer_entry(ctx, id, pointer_type.as_deref(), "pointerLeave")?;
+            set_screen_point(&entry.get("item")?, *screen)?;
+            Ok(entry)
+        }
+        FrameInput::ScrollFrom { container, delta } => {
+            let entry = rquickjs::Object::new(ctx.clone())?;
+            entry.set("kind", "scrollFrom")?;
+            entry.set("node", bindings::wrap_node(ctx, *container)?)?;
+            entry.set("deltaX", delta[0])?;
+            entry.set("deltaY", delta[1])?;
+            Ok(entry)
+        }
+    }
+}
+
+fn pointer_entry<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    id: &str,
+    pointer_type: Option<&str>,
+    kind: &str,
+) -> rquickjs::Result<rquickjs::Object<'js>> {
+    let entry = rquickjs::Object::new(ctx.clone())?;
+    entry.set("source", pointer_source(ctx, id, pointer_type)?)?;
+    let item = rquickjs::Object::new(ctx.clone())?;
+    item.set("type", kind)?;
+    entry.set("item", item)?;
+    Ok(entry)
+}
+
+// https://drafts.csswg.org/cssom-view/#dom-mouseevent-screenx
+fn set_screen_point(item: &rquickjs::Object<'_>, screen: [f64; 2]) -> rquickjs::Result<()> {
+    item.set("screenX", screen[0])?;
+    item.set("screenY", screen[1])
 }
 
 fn build_input_entry<'js>(

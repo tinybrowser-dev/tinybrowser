@@ -26,6 +26,7 @@ use crate::exchange::{self, Queue, RequestId, ServerInput};
 use crate::frames::{FrameInfo, MainSpace};
 use crate::history::{
     Commit, EntryId, HistorySnapshot, HistoryStep, ImportedHistoryEntry, SessionHistory,
+    TraversalMove, TraversalMoves,
 };
 use crate::manager::{BrowsingContextGroupId, RendererGroup, RendererProcessManager};
 use crate::navigable::NavigableUrl;
@@ -2008,6 +2009,16 @@ impl Binding {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+#[derive(Default)]
+enum RendererCommit {
+    #[default]
+    Auto,
+    Replace,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
+    Reload(crate::history::EntryId),
+}
+
 struct Tab {
     id: TabId,
     user_context: UserContextId,
@@ -2042,6 +2053,7 @@ struct Tab {
     next_init_script: u64,
     history: SessionHistory,
     traversal: Option<crate::history::EntryId>,
+    renderer_commit: RendererCommit,
     document: DocumentLoad,
     navigation: Navigation,
     committing_nav: Option<NavigationId>,
@@ -2123,6 +2135,7 @@ impl Tab {
             next_init_script: 1,
             history: SessionHistory::new(NavigableUrl::about_blank(), initial_name),
             traversal: None,
+            renderer_commit: RendererCommit::Auto,
             document: DocumentLoad::Loading,
             navigation: Navigation::Idle,
             committing_nav: None,
@@ -2171,7 +2184,7 @@ impl Tab {
             .unwrap_or_else(|| Site::opaque(self.id));
         let mount = Mount {
             head: ResponseHead {
-                history: self.history.renderer_snapshot(),
+                history: self.history.mount_snapshot(),
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings_for_mount(),
@@ -2265,6 +2278,7 @@ impl Tab {
         self.cancel_dial();
         self.navigation.cancel();
         self.traversal = None;
+        self.renderer_commit = RendererCommit::Auto;
         self.navigation.clear_failure();
         self.history = history;
         let name = self.tabs.name(self.id);
@@ -2307,7 +2321,7 @@ impl Tab {
             .unwrap_or_else(|| Site::opaque(self.id));
         let mount = Mount {
             head: ResponseHead {
-                history: history.renderer_snapshot(),
+                history: history.mount_snapshot(),
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings_for_mount(),
@@ -2334,6 +2348,7 @@ impl Tab {
         self.cancel_dial();
         self.navigation.cancel();
         self.traversal = None;
+        self.renderer_commit = RendererCommit::Auto;
         self.navigation.clear_failure();
         let (site, mount) = match history.as_ref() {
             Some(history) => self.local_mount(history, url.as_url(), &html, tab),
@@ -2391,6 +2406,7 @@ impl Tab {
         _unload: UnloadPermit,
     ) {
         self.traversal = None;
+        self.renderer_commit = RendererCommit::Auto;
         self.nav_epoch = self.nav_epoch.saturating_add(1);
         self.navigation.clear_failure();
         self.navigation = Navigation::Active(Box::new(ActiveNavigation {
@@ -2423,7 +2439,8 @@ impl Tab {
                 return Err(TabError::InvalidUrl { spec: request.url });
             }
         };
-        if self.navigates_to_fragment(&url) {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+        if request.navigation.method == net::Method::GET && self.navigates_to_fragment(&url) {
             self.requested_navigations.insert(FrameId::MAIN, request.id);
             if let Err(error) = self
                 .renderer_request(command::NavigateFragment {
@@ -3040,7 +3057,7 @@ impl Tab {
         }
         self.sync_outgoing_name();
         let state = self.commit_state(&history_url);
-        let commit = self.history_commit(&history_url, &state);
+        let commit = self.history_commit(&history_url, &state, false);
         let mut history = self.history.clone();
         if !history.commit(commit) {
             if let Err(error) = self.tabs.reset_main_sandbox(self.id, previous_csp) {
@@ -3064,7 +3081,7 @@ impl Tab {
         let previous_main = self.tabs.main_document(self.id);
         let mount = Mount {
             head: ResponseHead {
-                history: history.renderer_snapshot(),
+                history: history.mount_snapshot(),
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings_for_mount(),
@@ -3227,7 +3244,17 @@ impl Tab {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
         self.history.sync_current_name(outgoing_name);
         let name = self.tabs.name(self.id);
-        let commit = self.cross_document_commit(&url, name.clone());
+        let commit = match std::mem::take(&mut self.renderer_commit) {
+            RendererCommit::Reload(entry) => Commit::Traverse {
+                entry,
+                url: url.clone(),
+            },
+            RendererCommit::Replace => Commit::Replace {
+                url: url.clone(),
+                name: name.clone(),
+            },
+            RendererCommit::Auto => self.cross_document_commit(&url, name.clone()),
+        };
         self.history.commit(commit);
         if let Err(error) = self.tabs.settle_document_name(self.id, outgoing_name, name) {
             logging::debug!(target: "browser::tab", "document name skipped: {error}");
@@ -3241,7 +3268,6 @@ impl Tab {
         self.navigation.clear_failure();
         let url = self.document_url.clone();
         self.record_commit(&url).await;
-        self.sync_histories().await;
         self.record_event(TabEvent::Navigated).await;
     }
 
@@ -3411,7 +3437,8 @@ impl Tab {
             .set_subresources_bypass_cache(request.cache == net::RequestCache::Reload);
         match result {
             Ok(outcome) => {
-                self.handle_navigation_ok(request.id, outcome).await;
+                let replaces = self.replaces_current_entry(&request);
+                Box::pin(self.handle_navigation_ok(request.id, outcome, replaces)).await;
             }
             Err(failure) => {
                 self.handle_navigation_err(request.url.as_url(), &failure)
@@ -3421,7 +3448,23 @@ impl Tab {
         self.committing_nav = None;
     }
 
-    async fn handle_navigation_ok(&mut self, navigation: NavigationId, outcome: NavOutcome) {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — "auto" replaces for the current URL, from the browser UI or the same origin.
+    fn replaces_current_entry(&self, request: &NavigationRequest) -> bool {
+        matches!(request.purpose, NavigationPurpose::Navigate)
+            && self.history.entry_url(self.history.current_entry()) == Some(request.url.as_url())
+            && (request.starter == NavigationStarter::Client
+                || request
+                    .initiator
+                    .as_ref()
+                    .is_some_and(|initiator| initiator.origin == self.document_origin))
+    }
+
+    async fn handle_navigation_ok(
+        &mut self,
+        navigation: NavigationId,
+        outcome: NavOutcome,
+        replaces: bool,
+    ) {
         let status = outcome.status;
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#process-a-navigate-response
         if status == 204 || status == 205 {
@@ -3452,7 +3495,7 @@ impl Tab {
         let headers = outcome.headers.clone();
         let request_meta = outcome.request_meta.clone();
         let streamed = matches!(outcome.body, NavBody::Stream(_));
-        if let Some(body) = self.commit_navigation(outcome).await {
+        if let Some(body) = self.commit_navigation(outcome, replaces).await {
             if let Some(ref req_meta) = request_meta
                 && streamed
             {
@@ -3526,7 +3569,11 @@ impl Tab {
         self.traversal = None;
     }
 
-    async fn commit_navigation(&mut self, mut outcome: NavOutcome) -> Option<Vec<u8>> {
+    async fn commit_navigation(
+        &mut self,
+        mut outcome: NavOutcome,
+        replaces: bool,
+    ) -> Option<Vec<u8>> {
         // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
         if self.emulation().bypass_csp {
             outcome.head.bypass_csp();
@@ -3549,7 +3596,7 @@ impl Tab {
         }
         self.sync_outgoing_name();
         let state = self.commit_state(&final_url);
-        let commit = self.history_commit(&navigable, &state);
+        let commit = self.history_commit(&navigable, &state, replaces);
         let mut history = self.history.clone();
         if !history.commit(commit) {
             if let Err(error) = self.tabs.reset_main_sandbox(self.id, previous_csp) {
@@ -3564,7 +3611,7 @@ impl Tab {
             return None;
         }
         let head = ResponseHead {
-            history: history.renderer_snapshot(),
+            history: history.mount_snapshot(),
             viewport: Some(self.viewport),
             init_scripts: self.init_scripts_for_mount(),
             bindings: self.bindings_for_mount(),
@@ -3681,9 +3728,6 @@ impl Tab {
         .await;
         self.history
             .begin(frame, url, replace, entry, None, pending);
-        if !pending {
-            self.sync_histories().await;
-        }
     }
 
     async fn record_or_hold_binding(&mut self, frame: FrameId, name: &str, payload: &str) {
@@ -3723,13 +3767,20 @@ impl Tab {
                 self.handle_frame_navigation_started(frame, url, *replace, *entry, *pending)
                     .await;
             }
-            BrowserEvent::MainNavigationStarted { url } => {
-                self.handle_main_navigation_started(frame, url).await;
+            BrowserEvent::MainNavigationStarted { url, history } => {
+                self.handle_main_navigation_started(frame, url, *history)
+                    .await;
             }
             BrowserEvent::FrameAdded { url, entry } => {
                 self.handle_frame_added(frame, url, *entry).await;
             }
-            BrowserEvent::FrameRemoved => self.handle_frame_removed(frame).await,
+            BrowserEvent::FrameRemoved { history } => self.on_frame_removed(frame, *history).await,
+            BrowserEvent::ScrollPositionChanged { .. }
+            | BrowserEvent::ScrollRestorationChanged { .. } => self.history.persist(frame, event),
+            BrowserEvent::HistoryRevision { revision } => {
+                self.history.acknowledge(*revision);
+                self.sync_histories().await;
+            }
             BrowserEvent::HistoryUpdated {
                 url,
                 state,
@@ -3739,10 +3790,12 @@ impl Tab {
                 self.handle_history_updated(frame, url, state.as_deref(), *handling, *kind)
                     .await;
             }
-            BrowserEvent::HistoryTraversal { delta } => {
-                self.record_event(TabEvent::HistoryTraversal { delta: *delta })
-                    .await;
-                let _result = self.traverse(HistoryStep::Delta(*delta), frame).await;
+            BrowserEvent::HistoryTraversal { deltas } => {
+                for delta in deltas {
+                    self.record_event(TabEvent::HistoryTraversal { delta: *delta })
+                        .await;
+                }
+                self.traverse_queued(deltas, frame).await;
             }
             BrowserEvent::DocumentOpened => self.handle_document_opened(frame).await,
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
@@ -3801,9 +3854,21 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-    async fn handle_main_navigation_started(&mut self, frame: FrameId, url: &str) {
+    async fn handle_main_navigation_started(
+        &mut self,
+        frame: FrameId,
+        url: &str,
+        history: renderer::MainNavigationHistory,
+    ) {
         if let Some(url) = main_navigation_claim(self.binding.site(), frame, url) {
             self.end_replaced_navigation();
+            self.renderer_commit = match history {
+                renderer::MainNavigationHistory::Auto => RendererCommit::Auto,
+                renderer::MainNavigationHistory::Replace => RendererCommit::Replace,
+                renderer::MainNavigationHistory::Reload => {
+                    RendererCommit::Reload(self.history.current_entry())
+                }
+            };
             self.record_navigation_began(NavigationId::mint(), FrameId::MAIN, url.to_string())
                 .await;
         }
@@ -4058,14 +4123,12 @@ impl Tab {
                 .tabs
                 .frame_parent(self.id, frame)
                 .unwrap_or(FrameId::MAIN);
-            // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted — the commit is reported before the history sync, which waits for the renderer and so for the new document's scripts.
             self.record_event(TabEvent::FrameNavigated {
                 frame,
                 parent,
                 url: url_str,
             })
             .await;
-            self.sync_histories().await;
             return;
         }
         self.commit_main_navigation(navigable, outgoing_name).await;
@@ -4118,8 +4181,20 @@ impl Tab {
         self.record_event(TabEvent::Load).await;
     }
 
+    fn discard_frame_history(
+        &mut self,
+        frame: FrameId,
+        owner: FrameId,
+        history: renderer::NestedHistory,
+    ) {
+        match history {
+            renderer::NestedHistory::Destroyed => self.history.remove_frame(frame),
+            renderer::NestedHistory::Retained => self.history.retain_frame(frame, owner),
+        }
+    }
+
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed
-    async fn handle_frame_removed(&mut self, frame: FrameId) {
+    async fn on_frame_removed(&mut self, frame: FrameId, history: renderer::NestedHistory) {
         let mut detached = match self.tabs.take_detached_frame(self.id, frame) {
             Ok(Some(detached)) => detached,
             Ok(None) => return,
@@ -4131,15 +4206,14 @@ impl Tab {
         let root = detached.remove(0);
         let parent = root.parent.unwrap_or(FrameId::MAIN);
         let url = root.url;
-        self.history.remove_frame(frame);
+        self.discard_frame_history(frame, parent, history);
         self.requested_navigations.remove(&frame);
         self.began_navigations.remove(&frame);
         for info in &detached {
-            self.history.remove_frame(info.id);
+            self.discard_frame_history(info.id, info.parent.unwrap_or(FrameId::MAIN), history);
             self.requested_navigations.remove(&info.id);
             self.began_navigations.remove(&info.id);
         }
-        self.sync_histories().await;
         self.record_event(TabEvent::FrameDetached {
             frame,
             parent,
@@ -4160,7 +4234,6 @@ impl Tab {
             logging::debug!(target: "browser::tab", "frame {frame:?} added after it left the tab");
             return;
         };
-        self.sync_histories().await;
         self.record_event(attached).await;
     }
 
@@ -4217,7 +4290,6 @@ impl Tab {
             kind,
         })
         .await;
-        self.sync_histories().await;
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#determining-the-origin
@@ -4251,28 +4323,28 @@ impl Tab {
                 .renderer_request(command::HistoryEvicted { entries: evicted })
                 .await;
         }
-        let snapshots: Vec<(FrameId, renderer::HistorySnapshot)> = self
-            .history
-            .frames()
-            .into_iter()
-            .filter_map(|frame| {
-                self.history
-                    .renderer_snapshot_for(frame)
-                    .map(|snapshot| (frame, snapshot))
+        let _result = self
+            .renderer_request(command::SetHistory {
+                history: self.history.joint_snapshot(),
+                states: self.history.frame_states(),
             })
-            .collect();
-        for (frame, history) in snapshots {
-            let _result = self
-                .renderer_request(command::SetHistory { frame, history })
-                .await;
-        }
+            .await;
     }
 
-    fn history_commit(&mut self, url: &NavigableUrl, state: &renderer::TabState) -> Commit {
+    fn history_commit(
+        &mut self,
+        url: &NavigableUrl,
+        state: &renderer::TabState,
+        replaces: bool,
+    ) -> Commit {
         match self.traversal.take() {
             Some(entry) => Commit::Traverse {
                 entry,
                 url: url.clone(),
+            },
+            None if replaces => Commit::Replace {
+                url: url.clone(),
+                name: state.name.clone(),
             },
             None => self.cross_document_commit(url, state.name.clone()),
         }
@@ -4303,18 +4375,48 @@ impl Tab {
         self.history.sync_current_name(name.as_ref());
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — a step that keeps every document finishes before the next one, a step that loads one gives way to the steps queued after it.
+    async fn traverse_queued(&mut self, deltas: &[i32], caller: FrameId) {
+        let mut loading_step = None;
+        for delta in deltas {
+            if *delta == 0 {
+                self.traverse_loading(loading_step.take(), caller).await;
+                let _result = self.traverse(HistoryStep::Delta(0), caller).await;
+                continue;
+            }
+            let from = loading_step.unwrap_or(self.history.current_step());
+            let Some(target_step) = self.history.step_from(from, *delta) else {
+                continue;
+            };
+            if loading_step.is_some() || self.history.moves_to(target_step).loads_documents() {
+                loading_step = Some(target_step);
+            } else {
+                let _result = self.traverse_to_step(target_step, caller).await;
+            }
+        }
+        self.traverse_loading(loading_step, caller).await;
+    }
+
+    async fn traverse_loading(&mut self, target_step: Option<u64>, caller: FrameId) {
+        if let Some(target_step) = target_step
+            && target_step != self.history.current_step()
+        {
+            let _result = self.traverse_to_step(target_step, caller).await;
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
     async fn traverse(&mut self, step: HistoryStep, caller: FrameId) -> Result<(), TabError> {
-        if caller == FrameId::MAIN {
-            self.sync_outgoing_name();
-        }
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-go
         if step == HistoryStep::Delta(0) {
+            if caller == FrameId::MAIN {
+                self.sync_outgoing_name();
+            }
             return self
                 .reload_frame(NavigationId::mint(), caller, ReloadCache::Revalidate)
                 .await;
         }
-        let Some(target_step) = self.history.target_step(step, caller) else {
+        let Some(target_step) = self.history.target_step(step) else {
             return match step {
                 HistoryStep::Entry(entry) => {
                     Err(TabError::UnknownHistoryEntry { entry: entry.get() })
@@ -4322,26 +4424,21 @@ impl Tab {
                 HistoryStep::Delta(_) => Ok(()),
             };
         };
-        let previous_step = self.history.current_step();
-        let mut main_move = None;
-        let mut child_moves = Vec::new();
-        for frame in self.history.frames() {
-            let Some(target) = self.history.active_entry_at(frame, target_step) else {
-                continue;
-            };
-            let current = self.history.active_entry_at(frame, previous_step);
-            if current == Some(target) {
-                continue;
-            }
-            let same_document =
-                current.is_some_and(|current| self.history.same_document(current, target));
-            if frame == FrameId::MAIN {
-                main_move = Some((target, same_document));
-            } else {
-                child_moves.push((frame, target, same_document));
-            }
+        self.traverse_to_step(target_step, caller).await
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-traverse-history-step
+    async fn traverse_to_step(
+        &mut self,
+        target_step: u64,
+        caller: FrameId,
+    ) -> Result<(), TabError> {
+        if caller == FrameId::MAIN {
+            self.sync_outgoing_name();
         }
-        let permit = if Self::traversal_loads_documents(main_move, &child_moves) {
+        let moves = self.history.moves_to(target_step);
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — a traversal that keeps every document in place unloads nothing.
+        let permit = if moves.loads_documents() {
             self.prompt_to_unload(FrameId::MAIN).await?
         } else {
             Some(UnloadPermit::nothing_unloads())
@@ -4349,37 +4446,29 @@ impl Tab {
         let Some(permit) = permit else {
             return Ok(());
         };
-        self.perform_traversal(main_move, child_moves, target_step, permit)
-            .await
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — a traversal that keeps every document in place unloads nothing.
-    fn traversal_loads_documents(
-        main_move: Option<(EntryId, bool)>,
-        child_moves: &[(FrameId, EntryId, bool)],
-    ) -> bool {
-        main_move.is_some_and(|(_, same_document)| !same_document)
-            || child_moves
-                .iter()
-                .any(|(_, _, same_document)| !same_document)
+        self.perform_traversal(moves, target_step, permit).await
     }
 
     async fn perform_traversal(
         &mut self,
-        main_move: Option<(EntryId, bool)>,
-        child_moves: Vec<(FrameId, EntryId, bool)>,
+        moves: TraversalMoves,
         target_step: u64,
         permit: UnloadPermit,
     ) -> Result<(), TabError> {
         let mut main_reloads = false;
-        if let Some((entry, same_document)) = main_move {
+        if let Some(TraversalMove {
+            entry,
+            same_document,
+        }) = moves.main
+        {
             let url = self
                 .history
                 .entry_navigable(entry)
                 .cloned()
                 .ok_or(TabError::UnknownHistoryEntry { entry: entry.get() })?;
             if same_document {
-                let Some(history) = self.history.renderer_snapshot_for_entry(entry) else {
+                let Some(history) = self.history.renderer_snapshot_for_entry(entry, target_step)
+                else {
                     return Ok(());
                 };
                 let result = self
@@ -4412,11 +4501,18 @@ impl Tab {
                 self.traversal = Some(entry);
             }
         }
-        for (frame, entry, same_document) in child_moves {
+        for (
+            frame,
+            TraversalMove {
+                entry,
+                same_document,
+            },
+        ) in moves.children
+        {
             let Some(url) = self.history.entry_url(entry).cloned() else {
                 continue;
             };
-            let Some(history) = self.history.renderer_snapshot_for_entry(entry) else {
+            let Some(history) = self.history.renderer_snapshot_for_entry(entry, target_step) else {
                 continue;
             };
             self.history.discard_pending(frame);
@@ -4502,7 +4598,10 @@ impl Tab {
         let Some(url) = self.history.entry_url(entry).cloned() else {
             return Ok(());
         };
-        let Some(history) = self.history.renderer_snapshot_for_entry(entry) else {
+        let Some(history) = self
+            .history
+            .renderer_snapshot_for_entry(entry, self.history.current_step())
+        else {
             return Ok(());
         };
         self.history.discard_pending(frame);

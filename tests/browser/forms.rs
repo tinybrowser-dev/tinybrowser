@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::fixture::{TestServer, evaluate, ok, open_page, server};
+use crate::fixture::{Page, Screenshot, TestServer, evaluate, ok, open_page, server};
 
 const PAGE: &[u8] = b"<!doctype html><meta charset=utf-8><body></body>";
 
@@ -183,4 +183,560 @@ fn a_task_queued_before_a_submit_runs_before_the_navigation() {
         json!("after")
     );
     assert_eq!(server.history("/submitted"), Vec::<String>::new());
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#interactively-validate-the-constraints
+const REPORT: &[u8] = b"<!doctype html>\
+    <form id=form><input id=hidden required style='display: none'><input id=first required>\
+    <input id=second required><button id=submit>x</button></form>\
+    <input id=lone required><x-field id=custom tabindex=0></x-field>\
+    <script>\
+    customElements.define('x-field', class extends HTMLElement {\
+      static formAssociated = true;\
+      constructor() {\
+        super();\
+        this.internals = this.attachInternals();\
+        this.internals.setValidity({ customError: true }, 'bad');\
+      }\
+    });\
+    </script>";
+
+#[test]
+fn interactive_validation_focuses_the_first_unhandled_invalid_control() {
+    let mut page = Page::open("tinybrowser-report-validity", REPORT);
+    let mut focused = |action: &str| {
+        page.evaluate(&format!(
+            "document.activeElement.blur(); {action}; document.activeElement.id"
+        ))
+    };
+    assert_eq!(focused("form.requestSubmit()"), json!("first"));
+    assert_eq!(focused("submit.focus(); submit.click()"), json!("first"));
+    assert_eq!(focused("form.reportValidity()"), json!("first"));
+    assert_eq!(focused("lone.reportValidity()"), json!("lone"));
+    assert_eq!(
+        focused("custom.internals.reportValidity()"),
+        json!("custom")
+    );
+    assert_eq!(focused("form.checkValidity()"), json!(""));
+    assert_eq!(focused("lone.checkValidity()"), json!(""));
+    assert_eq!(
+        focused("first.oninvalid = event => event.preventDefault(); form.requestSubmit()"),
+        json!("second")
+    );
+    assert_eq!(
+        focused("second.oninvalid = first.oninvalid; form.reportValidity()"),
+        json!("")
+    );
+}
+
+const PLACEHOLDERS: &[u8] = b"<!doctype html><style>\
+    body { margin: 0 }\
+    input, textarea { position: absolute; left: 0; width: 200px; border: 0; padding: 0;\
+        font: 30px/40px sans-serif; background: #fff; caret-color: transparent; outline: 0 }\
+    input { height: 40px }\
+    textarea { height: 80px; resize: none }\
+    #plain { top: 0 }\
+    #faded { top: 100px }\
+    #area { top: 200px }\
+    #joined { top: 300px }\
+    #split { top: 400px }\
+    #grey { top: 500px }\
+    ::placeholder { color: rgb(255, 0, 0) }\
+    #faded::placeholder { opacity: 0.5; font-style: italic }\
+    #grey::placeholder { color: revert }\
+    </style>\
+    <input id=plain placeholder=HHHH>\
+    <input id=faded placeholder=HHHH>\
+    <textarea id=area placeholder='HHHH&#13;&#10;HHHH'></textarea>\
+    <input id=joined placeholder='HH&#13;&#10;HH'>\
+    <input id=split placeholder=HHHH>\
+    <input id=grey placeholder=HHHH>";
+
+// https://html.spec.whatwg.org/multipage/input.html#the-placeholder-attribute
+// https://drafts.csswg.org/css-pseudo-4/#placeholder-pseudo
+#[test]
+fn a_placeholder_paints_while_the_value_is_empty() {
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    let has = |shot: &Screenshot, top: u32, height: u32, color: [u8; 4]| {
+        shot.region(0, top, 200, height).contains(&color)
+    };
+    let mut page = Page::open("tinybrowser-placeholder", PLACEHOLDERS);
+    let shot = page.screenshot();
+    assert!(has(&shot, 0, 40, RED), "a shown placeholder");
+    assert!(has(&shot, 100, 40, [255, 127, 127, 255]), "half opacity");
+    assert!(!has(&shot, 100, 40, RED), "half opacity is not solid");
+    assert!(has(&shot, 200, 40, RED), "the first line of a textarea");
+    assert!(has(&shot, 240, 40, RED), "the second line of a textarea");
+    assert_eq!(
+        shot.region(0, 300, 200, 40),
+        shot.region(0, 400, 200, 40),
+        "an input drops newlines"
+    );
+    assert!(has(&shot, 500, 40, [117, 117, 117, 255]), "the UA grey");
+
+    let color = |id: &str| {
+        format!("getComputedStyle(document.getElementById('{id}'), '::placeholder').color")
+    };
+    assert_eq!(page.evaluate(&color("plain")), json!("rgb(255, 0, 0)"));
+    assert_eq!(page.evaluate(&color("grey")), json!("rgb(117, 117, 117)"));
+
+    let shown = "document.getElementById('plain').matches(':placeholder-shown')";
+    page.evaluate("document.getElementById('plain').focus()");
+    assert!(has(&page.screenshot(), 0, 40, RED), "shown while focused");
+    assert_eq!(page.evaluate(shown), json!(true));
+
+    page.input("Input.insertText", &json!({"text": "x"}));
+    assert!(!has(&page.screenshot(), 0, 40, RED), "gone after typing");
+    assert_eq!(page.evaluate(shown), json!(false));
+
+    page.evaluate("document.getElementById('plain').value = ''");
+    assert!(has(&page.screenshot(), 0, 40, RED), "back when cleared");
+    assert_eq!(page.evaluate(shown), json!(true));
+
+    page.evaluate("document.getElementById('plain').placeholder = ''");
+    assert!(!has(&page.screenshot(), 0, 40, RED), "an empty attribute");
+}
+
+const TEXT_FIELD_SIZES: &[u8] = b"<!doctype html>\
+    <input id=plain><input id=twenty size=20><input id=thirty size=30><input id=forty size=40>\
+    <input id=zero size=0><input id=junk size=x><input id=unknown type=nonsense size=30>\
+    <input id=number type=number size=40>\
+    <textarea id=area></textarea><textarea id=twentycols cols=20 rows=2></textarea>\
+    <textarea id=wide cols=40></textarea><textarea id=tall rows=6></textarea>\
+    <button id=button>b</button><select id=select><option>o</option></select>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-text-entry-widget
+// https://html.spec.whatwg.org/multipage/rendering.html#the-textarea-element-2
+#[test]
+fn text_fields_are_sized_by_character_width_and_control_font() {
+    let mut page = Page::open("tinybrowser-text-field-sizes", TEXT_FIELD_SIZES);
+    let mut size = |id: &str, side: &str| {
+        page.evaluate(&format!(
+            "document.getElementById('{id}').getBoundingClientRect().{side}"
+        ))
+        .as_f64()
+        .expect("a length")
+    };
+
+    let twenty = size("twenty", "width");
+    assert!(twenty < 250.0, "20 characters of 13px text, got {twenty}");
+    for id in ["plain", "junk", "number"] {
+        assert!((size(id, "width") - twenty).abs() < 1.0, "{id}");
+    }
+    assert!((size("zero", "width") - twenty).abs() < 1.0);
+    let ten = size("thirty", "width") - twenty;
+    assert!(ten > 40.0, "size widens the field, got {ten}");
+    assert!((size("forty", "width") - twenty - 2.0 * ten).abs() < 1.0);
+    assert!((size("unknown", "width") - size("thirty", "width")).abs() < 1.0);
+
+    let area = size("area", "width");
+    assert!((size("twentycols", "width") - area).abs() < 1.0);
+    assert!(size("wide", "width") - area > 100.0, "cols widens it");
+    let height = size("area", "height");
+    assert!((size("twentycols", "height") - height).abs() < 1.0);
+    assert!(size("tall", "height") - height > 50.0, "rows heightens it");
+
+    for id in ["plain", "area", "button", "select"] {
+        let font = page.evaluate(&format!(
+            "getComputedStyle(document.getElementById('{id}')).fontSize"
+        ));
+        assert_eq!(font, json!("13.3333px"), "{id}");
+    }
+
+    assert_eq!(
+        page.evaluate("getComputedStyle(document.getElementById('area')).whiteSpace"),
+        json!("pre-wrap")
+    );
+
+    page.evaluate("document.getElementById('plain').size = 30");
+    let resized = page.evaluate("document.getElementById('plain').offsetWidth");
+    let thirty = page.evaluate("document.getElementById('thirty').offsetWidth");
+    assert_eq!(resized, thirty, "a new size relays out");
+}
+
+const CELL_PERCENTAGES: &[u8] = b"<!doctype html><style>\
+    .bare { appearance: none; border: 0; margin: 0; padding: 0 }\
+    .fill { width: 100%; height: 100%; vertical-align: top }\
+    .table { display: table; width: 200px }\
+    .cell { display: table-cell }</style>\
+    <input class=bare id=alone>\
+    <div class=table style='height: 0'><div class=cell><input class='bare fill' id=in-auto-row></div></div>\
+    <div class=table style='height: 100px'><div class=cell><input class='bare fill' id=in-tall-table></div></div>\
+    <div class=table><div class=cell style='height: 80px'><input class='bare fill' id=in-tall-cell></div></div>";
+
+// https://drafts.csswg.org/css-tables-3/#row-layout
+#[test]
+fn a_percentage_height_in_a_cell_needs_a_specified_height() {
+    let mut page = Page::open("tinybrowser-cell-percentages", CELL_PERCENTAGES);
+    let mut height = |id: &str| {
+        page.evaluate(&format!("document.getElementById('{id}').offsetHeight"))
+            .as_f64()
+            .expect("a length")
+    };
+    let alone = height("alone");
+    assert_eq!(height("in-auto-row"), alone, "a row that did not grow");
+    assert_eq!(height("in-tall-table"), 100.0, "a row that grew");
+    assert_eq!(height("in-tall-cell"), 80.0, "a cell with a height");
+}
+
+const DROP_DOWN_WIDTHS: &[u8] =
+    b"<!doctype html><div><select><option>Lorem ipsum</option></select></div>\
+    <div style='padding-left: .25px'><select><option>Lorem ipsum</option></select></div>\
+    <div style='padding-left: .5px'><select><option>Lorem ipsum</option></select></div>\
+    <div style='padding-left: .75px'><select><option>Lorem ipsum</option></select></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+#[test]
+fn a_drop_down_box_is_as_wide_wherever_it_is_placed() {
+    let mut page = Page::open("tinybrowser-drop-down-widths", DROP_DOWN_WIDTHS);
+    let widths = page
+        .evaluate("new Set([...document.querySelectorAll('select')].map(s => s.clientWidth)).size");
+    assert_eq!(widths, json!(1));
+}
+
+const PERCENTAGE_CONTRIBUTIONS: &[u8] = b"<!doctype html><style>input { appearance: none; border: 0; margin: 0; padding: 0 }</style>\
+    <div id=shrink style='width: min-content'><input style='width: calc(40px + 100%)'></div>\
+    <div style='display: flex; flex-direction: column; height: 300px'><div style='flex: 0 0 200px'></div>\
+        <input id=vertical style='writing-mode: vertical-lr; height: 100%'></div>";
+
+// https://drafts.csswg.org/css-sizing-3/#min-content-zero
+#[test]
+fn a_percentage_sized_field_contributes_its_size_against_zero() {
+    let mut page = Page::open(
+        "tinybrowser-percentage-contributions",
+        PERCENTAGE_CONTRIBUTIONS,
+    );
+    let shrink = page.evaluate("document.getElementById('shrink').offsetWidth");
+    assert_eq!(shrink, json!(40));
+    let vertical = page.evaluate("document.getElementById('vertical').offsetHeight");
+    assert_eq!(vertical, json!(100));
+}
+
+const FIELD_OVERFLOW: &[u8] = b"<!doctype html><input id=field value=X style='font: 100px/1 monospace; height: 100px; padding: 10px'>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-text-entry-widget
+#[test]
+fn a_single_line_field_does_not_scroll_in_the_block_axis() {
+    let mut page = Page::open("tinybrowser-field-overflow", FIELD_OVERFLOW);
+    let height = page.evaluate("document.getElementById('field').scrollHeight");
+    assert_eq!(height, json!(120));
+}
+
+const RANGE_SIZES: &[u8] = b"<!doctype html><input type=range id=plain>\
+    <input type=range id=none style='appearance: none'>\
+    <input type=range id=authored style='width: 200px; height: 40px'>\
+    <input type=range id=vertical style='writing-mode: vertical-lr'>\
+    <div id=shrink style='width: min-content'><input type=range></div>\
+    <div style='display: flex; flex-direction: column; width: 300px'><input type=range id=column></div>\
+    <div style='display: grid; width: 300px'><input type=range id=grid></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-range-control
+#[test]
+fn a_range_control_has_an_intrinsic_size() {
+    let mut page = Page::open("tinybrowser-range-sizes", RANGE_SIZES);
+    let sizes = page.evaluate(
+        "['plain', 'none', 'authored', 'vertical', 'column', 'grid'].map(id => \
+         document.getElementById(id).offsetWidth + 'x' + document.getElementById(id).offsetHeight)",
+    );
+    assert_eq!(
+        sizes,
+        json!(["129x16", "129x16", "200x40", "16x129", "296x16", "296x16"])
+    );
+    let shrink = page.evaluate("document.getElementById('shrink').offsetWidth");
+    assert_eq!(shrink, json!(133), "the control and its margins");
+}
+
+const CONTROL_BASELINES: &[u8] = b"<!doctype html><style>body { font: 16px/20px sans-serif } div { margin-bottom: 4px }\
+    .flex { display: flex; align-items: baseline } i { display: inline-block } input, textarea, select { margin: 0; font: inherit }</style>\
+    <div><span id=text style='display: inline-block'>x</span><i></i></div>\
+    <div><input id=empty><i></i></div>\
+    <div><input id=valued value=v><i></i></div>\
+    <div><input id=tall style='height: 60px'><i></i></div>\
+    <div><input id=clipped style='overflow: hidden'><i></i></div>\
+    <div><textarea id=area></textarea><i></i></div>\
+    <div class=flex><textarea id=flexarea></textarea><i></i></div>\
+    <div><select id=select style='height: 60px'><option>a</option></select><i></i></div>\
+    <div><input type=checkbox id=check><i></i></div>\
+    <div><input type=radio id=radio><i></i></div>\
+    <div><input type=range id=range><i></i></div>\
+    <div><input type=checkbox id=bare style='appearance: none; width: 30px; height: 30px; margin: 3px'><i></i></div>";
+
+// https://drafts.csswg.org/css-inline-3/#baseline-source
+#[test]
+fn a_control_sits_on_the_baseline_of_its_text() {
+    let mut page = Page::open("tinybrowser-control-baselines", CONTROL_BASELINES);
+    let mut baseline = |id: &str| {
+        page.evaluate(&format!(
+            "(() => {{ const c = document.getElementById('{id}'); \
+             return c.nextElementSibling.getBoundingClientRect().top - \
+             c.getBoundingClientRect().top; }})()"
+        ))
+        .as_f64()
+        .expect("a length")
+    };
+    let text = baseline("text");
+    let field = baseline("empty");
+    assert!(
+        (field - text - 3.0).abs() <= 1.0,
+        "got {field}, text {text}"
+    );
+    for id in ["valued", "clipped", "flexarea"] {
+        assert_eq!(baseline(id), field, "{id}");
+    }
+    let tall = baseline("tall");
+    assert!(
+        (tall - field - 20.0).abs() <= 1.0,
+        "centred text, got {tall}"
+    );
+    let select = baseline("select");
+    assert!(
+        (select - text - 20.0).abs() <= 1.0,
+        "centred label, got {select}"
+    );
+    assert_eq!(
+        baseline("area"),
+        46.0,
+        "an inline textarea sits on its bottom edge"
+    );
+    assert_eq!(baseline("check"), 20.0, "the border box of a checkbox");
+    assert_eq!(baseline("radio"), 18.0, "the border box of a radio button");
+    assert_eq!(baseline("range"), 16.0, "the border box of a range control");
+    assert_eq!(
+        baseline("bare"),
+        39.0,
+        "the margin box without an appearance"
+    );
+}
+
+const SELECT_WIDTHS: &[u8] = b"<!doctype html><style>.plain { appearance: none }</style>\
+    <select id=empty></select>\
+    <select id=bare class=plain></select>\
+    <select id=contained style='contain: size'><option>a much longer label than that</option></select>\
+    <select id=short><option>abc</option></select>\
+    <select id=long><option>abc</option><option>a much longer label than that</option></select>\
+    <select id=group><optgroup label='a much longer label than that'><option>abc</option></optgroup></select>\
+    <select id=padded style='padding: 10px'><option>abc</option></select>\
+    <select id=authored style='width: 60px'><option>a much longer label than that</option></select>\
+    <div style='width: min-content'><select id=shrink><option>abc</option></select></div>\
+    <div style='display: flex'><select id=flex><option>abc</option></select></div>\
+    <div style='display: grid; width: 300px'><select id=grid><option>abc</option></select></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+#[test]
+fn a_drop_down_box_is_as_wide_as_its_widest_label() {
+    let mut page = Page::open("tinybrowser-select-widths", SELECT_WIDTHS);
+    let mut read = |expression: &str| page.evaluate(expression).as_f64().expect("a length");
+    let size = |id: &str, side: &str| format!("document.getElementById('{id}').offset{side}");
+    let empty = read(&size("empty", "Width"));
+    assert_eq!(empty, 22.0, "the border and the room for the arrow");
+    assert_eq!(
+        read(&size("bare", "Width")),
+        2.0,
+        "no arrow without an appearance"
+    );
+    assert_eq!(read(&size("contained", "Width")), 22.0, "size containment");
+    let short = read(&size("short", "Width"));
+    assert!(short > 35.0 && short < 55.0, "got {short}");
+    let height = read(&size("short", "Height"));
+    assert_eq!(
+        read(&size("empty", "Height")),
+        height,
+        "an empty box is a line tall"
+    );
+    let long = read(&size("long", "Width"));
+    assert!(
+        long > short + 100.0,
+        "the widest option, not the selected one: {long}"
+    );
+    assert!(
+        read(&size("group", "Width")) >= long,
+        "an optgroup label counts"
+    );
+    assert_eq!(read(&size("padded", "Width")), short + 20.0);
+    assert_eq!(read(&size("authored", "Width")), 60.0);
+    assert_eq!(read(&size("authored", "Height")), height, "one line");
+    assert_eq!(read(&size("shrink", "Width")), short);
+    assert_eq!(read(&size("flex", "Width")), short);
+    assert_eq!(read(&size("grid", "Width")), 300.0);
+
+    let grow = "(() => {{ const s = document.getElementById('short'); \
+        s.add(new Option('a much longer label than that')); return s.offsetWidth; }})()";
+    assert_eq!(read(&grow.replace("{{", "{").replace("}}", "}")), long);
+    read("document.getElementById('short').options[1].text = 'x', 0");
+    assert_eq!(
+        read(&size("short", "Width")),
+        short,
+        "a changed label relays out"
+    );
+    read("document.getElementById('group').firstChild.label = 'x', 0");
+    assert!(
+        read(&size("group", "Width")) < long,
+        "a changed group label relays out"
+    );
+    let nested = "const group = document.getElementById('group'); \
+        group.firstChild.append(new Option('a much longer label than that'));";
+    page.evaluate(nested);
+    let grown = page.evaluate("document.getElementById('group').offsetWidth");
+    assert!(
+        grown.as_f64() >= Some(long),
+        "an option added to a group relays out"
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
+#[test]
+fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
+    let mut page = Page::open("tinybrowser-early-value", EARLY_VALUES);
+    let shot = page.screenshot();
+    for (top, what) in [(0, "an input"), (100, "a textarea"), (200, "a kept value")] {
+        let text = shot.region(0, top, 200, 40);
+        assert!(text.contains(&[0, 0, 255, 255]), "{what} shows its value");
+        assert!(
+            !text.contains(&[255, 0, 0, 255]),
+            "{what} hides its placeholder"
+        );
+    }
+}
+
+const EARLY_VALUES: &[u8] = b"<!doctype html><style>\
+    body { margin: 0 }\
+    input, textarea { position: absolute; left: 0; width: 200px; height: 40px; border: 0;\
+        padding: 0; font: 30px/40px sans-serif; color: rgb(0, 0, 255); background: #fff }\
+    ::placeholder { color: rgb(255, 0, 0) }\
+    </style><body><script>\
+    for (const [tag, top] of [['input', 0], ['textarea', 100], ['input', 200]]) {\
+      const field = document.createElement(tag);\
+      field.style.top = top + 'px';\
+      field.placeholder = 'HHHH';\
+      field.value = 'HHHH';\
+      document.body.append(field);\
+      if (top === 200) { field.setAttribute('value', 'x'); field.removeAttribute('value'); }\
+    }\
+    </script>";
+
+const DISABLED: &[u8] = b"<!doctype html><style>\
+    button, input, fieldset, x-control, label, p { display: block; margin: 0; height: 30px; width: 200px }\
+    span { display: inline-block; width: 100px; height: 20px }\
+    </style>\
+    <div id=outer><form id=form>\
+    <button id=button disabled><span id=child>child</span></button>\
+    <fieldset disabled style='height: 90px'><legend><input type=checkbox id=legend></legend>\
+    <input type=checkbox id=fieldset><label for=fieldset id=label>label</label></fieldset>\
+    <x-control id=custom disabled>custom</x-control>\
+    <input type=submit id=submit disabled>\
+    </form><p id=text>text</p></div>\
+    <script>\
+    customElements.define('x-control', class extends HTMLElement { static formAssociated = true; });\
+    globalThis.log = [];\
+    const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick', 'change', 'submit'];\
+    const outer = document.getElementById('outer');\
+    for (const element of [outer, ...outer.querySelectorAll('[id]')])\
+      for (const type of types)\
+        element.addEventListener(type, event => {\
+          if (type === 'submit') event.preventDefault();\
+          log.push(`${type}@${element.id}`);\
+        });\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#enabling-and-disabling-form-controls:-the-disabled-attribute
+#[test]
+fn a_disabled_form_control_gets_no_mouse_events_and_passes_none_on() {
+    let mut page = Page::open("tinybrowser-disabled-controls", DISABLED);
+    let heard = |page: &mut Page, id: &str| {
+        let point = page.evaluate(&format!(
+            "(() => {{ log.length = 0; const r = document.getElementById('{id}').getBoundingClientRect(); \
+             return [r.x + 3, r.y + 3]; }})()"
+        ));
+        for kind in ["mousePressed", "mouseReleased"] {
+            page.mouse_at(kind, &point, 1);
+        }
+        page.evaluate("log.join(' ')")
+    };
+    for id in ["button", "fieldset", "custom", "submit"] {
+        let expected = ["pointerdown", "pointerup"]
+            .map(|kind| format!("{kind}@{id} {kind}@form {kind}@outer"))
+            .join(" ");
+        assert_eq!(heard(&mut page, id), json!(expected), "#{id}");
+    }
+    assert_eq!(
+        heard(&mut page, "child"),
+        json!(
+            "pointerdown@child pointerdown@button pointerdown@form pointerdown@outer \
+             mousedown@child pointerup@child pointerup@button pointerup@form pointerup@outer \
+             mouseup@child click@child"
+        )
+    );
+    for id in ["legend", "label", "text"] {
+        let events = heard(&mut page, id);
+        assert!(
+            events
+                .as_str()
+                .is_some_and(|events| events.contains(&format!("click@{id}"))),
+            "#{id}: {events}"
+        );
+    }
+    assert_eq!(
+        page.evaluate("['legend', 'fieldset'].map(id => document.getElementById(id).checked)"),
+        json!([true, false])
+    );
+    assert_eq!(
+        page.evaluate(
+            "log.length = 0; for (const e of document.querySelectorAll('#button, #fieldset, #custom, #submit')) e.click(); \
+             document.querySelector('fieldset').click(); log.join(' ')"
+        ),
+        json!("click@form click@outer")
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-a-element
+// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
+#[test]
+fn anchors_and_their_neighbours_reflect_their_attributes() {
+    let server = TestServer::start(vec![("/", ok("text/html", PAGE))], None);
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-reflected-members",
+        &format!("http://{}/", server.address()),
+    );
+    let script = "(() => {
+      document.body.innerHTML = '<a id=a href=/x rel=\"next opener\">De<b>u</b>tsch<!--c--></a>';
+      const a = document.getElementById('a');
+      const before = a.text;
+      a.text = '<i>x</i>';
+      const after = [a.text, a.childNodes.length, a.firstChild.nodeType];
+      const rel = a.relList;
+      const same = rel === a.relList;
+      a.relList = 'noopener';
+      const link = document.createElement('link');
+      link.sizes = '16x16 32x32';
+      const output = document.createElement('output');
+      output.htmlFor = 'one two';
+      const source = document.createElement('source');
+      source.width = 12;
+      source.setAttribute('height', 'x');
+      return [before, after, same, a.getAttribute('rel'), rel.supports('NoReferrer'),
+        rel.supports('stylesheet'), link.relList.supports('stylesheet'),
+        document.createElement('area').relList.value, document.createElement('form').relList.length,
+        link.getAttribute('sizes'), link.sizes.length, output.htmlFor.contains('two'),
+        source.getAttribute('width'), source.width, source.height];
+    })()";
+    assert_eq!(
+        evaluate(&mut client, &session, script),
+        json!([
+            "Deutsch",
+            ["<i>x</i>", 1, 3],
+            true,
+            "noopener",
+            true,
+            false,
+            true,
+            "",
+            0,
+            "16x16 32x32",
+            2,
+            true,
+            "12",
+            12,
+            0
+        ])
+    );
 }

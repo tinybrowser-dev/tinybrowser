@@ -693,13 +693,11 @@ pub(crate) async fn add_preload_script(
             install_context_preload_script(state, &mut entry, &user_context, None).await;
         }
     }
-    let sid = state.session_id().await;
-    if let Some(sid) = sid {
-        let mut guard = state.sessions.lock().await;
-        if let Some(session) = guard.open.get_mut(&sid) {
+    state
+        .with_session(|session| {
             session.preload_scripts.push((script_id.clone(), entry));
-        }
-    }
+        })
+        .await;
     Ok(AddPreloadScriptResult {
         script: PreloadScript(script_id),
     })
@@ -756,30 +754,25 @@ pub(crate) async fn apply_global_preload_scripts(
     state: &Arc<BidiState>,
     user_context: &UserContextId,
 ) {
-    let sid = state.session_id().await;
-    let Some(sid) = sid else {
-        return;
-    };
-    let globals = {
-        let guard = state.sessions.lock().await;
-        guard.open.get(&sid).map_or_else(Vec::new, |session| {
-            global_preload_scripts(&session.preload_scripts)
-        })
-    };
+    let globals = state
+        .with_session(|session| global_preload_scripts(&session.preload_scripts))
+        .await
+        .unwrap_or_default();
     for (script_id, mut entry) in globals {
         let before = entry.context_script_ids.len();
         install_context_preload_script(state, &mut entry, user_context, None).await;
         let added = entry.context_script_ids.split_off(before);
-        let mut guard = state.sessions.lock().await;
-        if let Some(stored) = guard.open.get_mut(&sid).and_then(|session| {
-            session
-                .preload_scripts
-                .iter_mut()
-                .find(|(id, _)| id == &script_id)
-                .map(|(_, entry)| entry)
-        }) {
-            stored.context_script_ids.extend(added);
-        }
+        state
+            .with_session(|session| {
+                if let Some((_, stored)) = session
+                    .preload_scripts
+                    .iter_mut()
+                    .find(|(id, _)| id == &script_id)
+                {
+                    stored.context_script_ids.extend(added);
+                }
+            })
+            .await;
     }
 }
 
@@ -789,18 +782,16 @@ pub(crate) async fn remove_preload_script(
     params: RemovePreloadScriptParameters,
 ) -> BidiResult<EmptyResult> {
     let script_id = params.script.0.as_str();
-    let removed = {
-        let sid = state.session_id().await;
-        let mut guard = state.sessions.lock().await;
-        sid.and_then(|id| guard.open.get_mut(&id))
-            .and_then(|session| {
-                let index = session
-                    .preload_scripts
-                    .iter()
-                    .position(|(id, _)| id == script_id)?;
-                Some(session.preload_scripts.remove(index).1)
-            })
-    };
+    let removed = state
+        .with_session(|session| {
+            let index = session
+                .preload_scripts
+                .iter()
+                .position(|(id, _)| id == script_id)?;
+            Some(session.preload_scripts.remove(index).1)
+        })
+        .await
+        .flatten();
     let Some(entry) = removed else {
         return Err(BidiError::no_such_script(format!(
             "unknown preload script: {script_id}"

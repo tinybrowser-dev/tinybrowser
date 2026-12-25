@@ -1,4 +1,5 @@
-import { Number, Object, TypeError } from '../primordials.js';
+import { __tbIDLUnsignedLong } from '../bindings.js';
+import { Object, TypeError } from '../primordials.js';
 
 // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#animation-frames — the map of animation frame callbacks is native (js/animation_frames.rs) and the rendering step runs it.
 {
@@ -15,7 +16,10 @@ import { Number, Object, TypeError } from '../primordials.js';
   // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-animationframeprovider-cancelanimationframe
   Object.defineProperty(globalThis, 'cancelAnimationFrame', {
     value: function cancelAnimationFrame(handle) {
-      host.__tbCancelAnimationFrame(Number(handle));
+      if (arguments.length < 1) {
+        throw new TypeError('cancelAnimationFrame requires a handle');
+      }
+      host.__tbCancelAnimationFrame(__tbIDLUnsignedLong(handle));
     },
     writable: true, enumerable: true, configurable: true,
   });
