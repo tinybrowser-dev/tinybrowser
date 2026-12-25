@@ -249,6 +249,8 @@ import { TypeError, __tbApply, __tbDefineProperty } from '../primordials.js';
       const index = __tbIDLUnsignedLong(offset);
       if (!inDocumentTree(node)) return;
       const range = requireRange();
+      // https://dom.spec.whatwg.org/#concept-range-bp-set
+      checkNode(node);
       if (index > lengthOf(node)) {
         throw new DOMException('offset is past the node length', 'IndexSizeError');
       }

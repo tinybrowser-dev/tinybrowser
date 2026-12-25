@@ -323,8 +323,18 @@ fn has_activation(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
     }
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionOnFocus {
+    StartOfEditingHost,
+    Unchanged,
+}
+
 pub(crate) fn focus_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
+    update_focus(ctx, target, SelectionOnFocus::StartOfEditingHost)
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps
+fn update_focus(ctx: &Ctx<'_>, target: NodeId, selection: SelectionOnFocus) -> Result<()> {
     let node = focusable_area_of(ctx, target)?.unwrap_or(target);
     if is_focusable(ctx, node)? {
         focus_frame_of(ctx, node)?;
@@ -371,6 +381,10 @@ pub(crate) fn focus_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
     world
         .borrow()
         .with_control_mut(node, |control| control.value_before_user_edit = None);
+    // https://w3c.github.io/uievents/#event-type-focus — as in Chromium, the selection is in place when the event runs
+    if selection == SelectionOnFocus::StartOfEditingHost {
+        select_start_of_editing_host(ctx, node)?;
+    }
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "focus", false, previous)?;
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "focusin", true, previous)?;
     Ok(())
@@ -416,11 +430,8 @@ enum MouseFocus {
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-focus — as in Chromium, focusing an editing host that does not hold the selection puts the caret at its start
-pub(crate) fn select_start_of_editing_host(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
+fn select_start_of_editing_host(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     let world = world_for_node(ctx, node)?;
-    if world.borrow().active_element(node.document_id()) != Some(node) {
-        return Ok(());
-    }
     {
         let world = world.borrow();
         let Some(mut parsed) = world.document_mut(node) else {
@@ -704,12 +715,13 @@ fn mouse_focus<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
         )
     };
     match focus {
-        MouseFocus::Area(area) => focus_node(
+        MouseFocus::Area(area) => update_focus(
             &ctx,
             NodeId {
                 document,
                 node: area,
             },
+            SelectionOnFocus::Unchanged,
         ),
         MouseFocus::NavigableContainer(container) => {
             let container = NodeId {
@@ -1824,10 +1836,7 @@ fn focus_next(ctx: Ctx<'_>, backward: bool) -> Result<()> {
         None => positions.iter().find(tabbable),
     };
     match next {
-        Some(next) => {
-            focus_node(&ctx, next.node)?;
-            select_start_of_editing_host(&ctx, next.node)
-        }
+        Some(next) => focus_node(&ctx, next.node),
         None => Ok(()),
     }
 }

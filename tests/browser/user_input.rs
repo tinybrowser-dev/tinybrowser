@@ -1213,6 +1213,25 @@ fn focusing_an_editing_host_without_the_pointer_puts_the_caret_at_its_start() {
     assert_eq!(page.evaluate("plain.textContent"), json!("wxabvc"));
 }
 
+// https://w3c.github.io/uievents/#event-type-focus
+#[test]
+fn a_focus_listener_already_sees_the_caret_in_the_editing_host() {
+    let mut page = Page::open("tinybrowser-editing-host-focus-event", EDITING_HOSTS);
+    assert_eq!(
+        page.evaluate(
+            "(() => {
+              const seen = [];
+              for (const type of ['focus', 'focusin']) {
+                plain.addEventListener(type, () => seen.push(getSelection().anchorNode === plain.firstChild));
+              }
+              plain.focus();
+              return seen;
+            })()"
+        ),
+        json!([true, true])
+    );
+}
+
 // https://w3c.github.io/selection-api/#user-interactions
 #[test]
 fn a_frame_takes_the_selection_and_capture_of_its_own_pointer_input() {
