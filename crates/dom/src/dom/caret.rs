@@ -1507,13 +1507,7 @@ fn visible_line(layout: &TextLayout, line: usize) -> Option<Range<usize>> {
     if text[range.start..end].ends_with('\n') {
         end -= 1;
     }
-    while end > range.start
-        && text.as_bytes()[end - 1] == b' '
-        && layout.offset_map.is_collapsible_space(end - 1, ' ')
-    {
-        end -= 1;
-    }
-    Some(range.start..end)
+    Some(range.start..layout.end_without_hanging_spaces(range.start..end))
 }
 
 fn is_hidden(layout: &TextLayout, index: usize) -> bool {
@@ -1523,7 +1517,7 @@ fn is_hidden(layout: &TextLayout, index: usize) -> bool {
         && visible_line(layout, line).is_some_and(|visible| index >= visible.end)
 }
 
-fn character_data(node: &Node) -> Option<&str> {
+pub(crate) fn character_data(node: &Node) -> Option<&str> {
     match &node.data {
         NodeData::Text(text) => Some(&text.content),
         NodeData::CDataSection { contents }

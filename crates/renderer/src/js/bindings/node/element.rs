@@ -1797,13 +1797,8 @@ impl JsNode {
     }
 
     pub(super) fn get_client_rects<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        let array = Array::new(ctx.clone())?;
-        for (index, (left, top, width, height)) in
-            self.client_rects(&ctx, false).into_iter().enumerate()
-        {
-            array.set(index, rect_object(&ctx, left, top, width, height)?)?;
-        }
-        Ok(array.into_value())
+        let rects = self.client_rects(&ctx, false);
+        rect_array(&ctx, &rects)
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-getclientrects
@@ -3575,19 +3570,29 @@ pub(crate) fn element_client_rects(world: &World, id: NodeId) -> Vec<(f64, f64, 
         .collect()
 }
 
+// https://drafts.csswg.org/cssom-view/#element-get-the-bounding-box — Chromium also leaves a rect with one zero side out of the union
 pub(crate) fn bounding_rect(rects: &[(f64, f64, f64, f64)]) -> Option<(f64, f64, f64, f64)> {
-    let (first, rest) = rects.split_first()?;
-    let mut left = first.0;
-    let mut top = first.1;
-    let mut right = first.0 + first.2;
-    let mut bottom = first.1 + first.3;
-    for rect in rest {
-        left = left.min(rect.0);
-        top = top.min(rect.1);
-        right = right.max(rect.0 + rect.2);
-        bottom = bottom.max(rect.1 + rect.3);
+    let first = *rects.first()?;
+    if rects.iter().all(|rect| rect.2 == 0.0 || rect.3 == 0.0) {
+        return Some(first);
     }
-    Some((left, top, right - left, bottom - top))
+    rects
+        .iter()
+        .filter(|rect| rect.2 != 0.0 || rect.3 != 0.0)
+        .map(|&(x, y, width, height)| (x, y, x + width, y + height))
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+        .map(|(left, top, right, bottom)| (left, top, right - left, bottom - top))
+}
+
+pub(in crate::js::bindings) fn rect_array<'js>(
+    ctx: &Ctx<'js>,
+    rects: &[(f64, f64, f64, f64)],
+) -> Result<Value<'js>> {
+    let array = Array::new(ctx.clone())?;
+    for (index, &(left, top, width, height)) in rects.iter().enumerate() {
+        array.set(index, rect_object(ctx, left, top, width, height)?)?;
+    }
+    Ok(array.into_value())
 }
 
 impl From<element_generated::ScrollLogicalPosition> for blitz_dom::ScrollLogicalPosition {

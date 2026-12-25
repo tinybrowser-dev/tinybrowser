@@ -53,3 +53,85 @@ fn a_relatively_positioned_inline_moves_its_box_its_content_and_its_hits() {
         serde_json::json!(["inner", [[100, 0], [100, 50], [100, 50]]])
     );
 }
+
+// https://drafts.csswg.org/cssom-view/#dom-range-getclientrects
+// https://drafts.csswg.org/cssom-view/#dom-range-getboundingclientrect
+#[test]
+fn a_range_measures_the_text_and_the_elements_it_selects() {
+    const RANGES: &[u8] = b"<!doctype html><style>body { margin: 0; font: 16px/20px monospace }\
+        #line { width: max-content; margin: 0 } #wrap { width: 6ch } #gone { display: none }</style>\
+        <p id=line>hello world foo</p><div id=wrap>aaaa bbbb cccc</div>\
+        <div id=mixed>one <b id=bold>two</b> three<br id=break>four</div>\
+        <div id=emoji>a&#x1F600;b</div><div id=space>   </div><div id=gone>gone</div>";
+    let server = TestServer::start(vec![("/", ok("text/html", RANGES))], None);
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-range-rects",
+        &format!("http://{}/", server.address()),
+    );
+    let script = "(() => {
+      const text = (id, index = 0) => document.getElementById(id).childNodes[index];
+      const ch = document.getElementById('bold').getBoundingClientRect().width / 3;
+      const box = r => [Math.round(r.x / ch), Math.round(r.y / 20), Math.round(r.width / ch)];
+      const make = (start, from, end, to) => {
+        const range = document.createRange();
+        range.setStart(start, from);
+        range.setEnd(end, to);
+        return range;
+      };
+      const rects = range => [...range.getClientRects()].map(box);
+      const bounds = range => box(range.getBoundingClientRect());
+      const hello = make(text('line'), 0, text('line'), 5);
+      const wrapped = make(text('wrap'), 2, text('wrap'), 12);
+      const mixed = make(text('mixed'), 2, text('mixed', 4), 2);
+      const element = document.getElementById('mixed');
+      const bold = document.getElementById('bold').getBoundingClientRect();
+      const inner = make(text('bold'), 0, text('bold'), 3).getBoundingClientRect();
+      return [
+        hello instanceof Range && hello.getClientRects() instanceof DOMRectList,
+        rects(hello),
+        rects(wrapped), bounds(wrapped),
+        rects(mixed), bounds(mixed),
+        rects(make(element, 3, element, 4)),
+        rects(make(text('line'), 3, text('line'), 3)),
+        rects(make(text('line'), 15, text('line'), 15)),
+        rects(make(text('wrap'), 5, text('wrap'), 5)),
+        rects(make(element, 1, element, 1)),
+        rects(make(text('emoji'), 2, text('emoji'), 3)),
+        rects(make(text('space'), 0, text('space'), 3)),
+        rects(make(text('gone'), 0, text('gone'), 4)),
+        rects(document.createRange()),
+        bounds(document.createRange()),
+        Math.abs(inner.width - bold.width) < 0.1 && inner.left === bold.left
+          && inner.height < bold.height,
+      ];
+    })()";
+    assert_eq!(
+        evaluate(&mut client, &session, script),
+        serde_json::json!([
+            true,
+            [[0, 0, 5]],
+            [[2, 1, 2], [0, 2, 4], [0, 3, 2]],
+            [0, 1, 4],
+            [
+                [2, 4, 2],
+                [4, 4, 3],
+                [4, 4, 3],
+                [7, 4, 6],
+                [13, 4, 0],
+                [0, 5, 2]
+            ],
+            [0, 4, 13],
+            [[13, 4, 0]],
+            [[3, 0, 0]],
+            [[15, 0, 0]],
+            [[0, 2, 0]],
+            [],
+            [[1, 6, 2]],
+            [],
+            [],
+            [],
+            [0, 0, 0],
+            true,
+        ])
+    );
+}
