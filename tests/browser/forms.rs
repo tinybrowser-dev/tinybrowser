@@ -422,6 +422,30 @@ fn a_single_line_field_does_not_scroll_in_the_block_axis() {
     assert_eq!(height, json!(120));
 }
 
+const RANGE_SIZES: &[u8] = b"<!doctype html><input type=range id=plain>\
+    <input type=range id=none style='appearance: none'>\
+    <input type=range id=authored style='width: 200px; height: 40px'>\
+    <input type=range id=vertical style='writing-mode: vertical-lr'>\
+    <div id=shrink style='width: min-content'><input type=range></div>\
+    <div style='display: flex; flex-direction: column; width: 300px'><input type=range id=column></div>\
+    <div style='display: grid; width: 300px'><input type=range id=grid></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-range-control
+#[test]
+fn a_range_control_has_an_intrinsic_size() {
+    let mut page = Page::open("tinybrowser-range-sizes", RANGE_SIZES);
+    let sizes = page.evaluate(
+        "['plain', 'none', 'authored', 'vertical', 'column', 'grid'].map(id => \
+         document.getElementById(id).offsetWidth + 'x' + document.getElementById(id).offsetHeight)",
+    );
+    assert_eq!(
+        sizes,
+        json!(["129x16", "129x16", "200x40", "16x129", "296x16", "296x16"])
+    );
+    let shrink = page.evaluate("document.getElementById('shrink').offsetWidth");
+    assert_eq!(shrink, json!(133), "the control and its margins");
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 #[test]
 fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
