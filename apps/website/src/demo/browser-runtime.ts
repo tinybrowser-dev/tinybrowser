@@ -6,6 +6,7 @@ import sans from "@fontsource-variable/plus-jakarta-sans/files/plus-jakarta-sans
 import symbols from "@fontsource/noto-sans-symbols-2/files/noto-sans-symbols-2-symbols-400-normal.woff2"
 
 import { hopsAtom } from "./hops"
+import { loadEngineModules } from "./wasm-assets"
 import {
   createWorkerBrowser,
   type WorkerBrowser,
@@ -16,7 +17,7 @@ import {
 export async function startBrowser(handlers: WorkerPushHandlers = {}): Promise<WorkerBrowser> {
   const browser = createWorkerBrowser(handlers)
   try {
-    await browser.init([sans, symbols])
+    await browser.init(await loadEngineModules(), [sans, symbols])
   } catch (cause: unknown) {
     browser.terminate()
     throw cause

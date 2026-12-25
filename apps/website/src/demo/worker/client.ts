@@ -1,3 +1,4 @@
+import type { EngineModules } from "../wasm-assets"
 import type {
   AxTree,
   AxTreeOptions,
@@ -240,8 +241,8 @@ export class WorkerBrowser {
     return this.request("automate", { step })
   }
 
-  async init(fontUrls: ReadonlyArray<string>): Promise<void> {
-    await this.request("init", { fontUrls })
+  async init(modules: EngineModules, fontUrls: ReadonlyArray<string>): Promise<void> {
+    await this.request("init", { modules, fontUrls })
   }
 
   async setUbolEnabled(enabled: boolean): Promise<WorkerExtension | null> {

@@ -1,3 +1,4 @@
+import type { EngineModules } from "../wasm-assets"
 import type {
   AxTree,
   AxTreeOptions,
@@ -124,7 +125,13 @@ export interface PromoteForkResult {
 }
 
 export type WorkerRequest =
-  | { kind: "request"; requestId: number; method: "init"; fontUrls: ReadonlyArray<string> }
+  | {
+      kind: "request"
+      requestId: number
+      method: "init"
+      modules: EngineModules
+      fontUrls: ReadonlyArray<string>
+    }
   | { kind: "request"; requestId: number; method: "setUbolEnabled"; enabled: boolean }
   | { kind: "request"; requestId: number; method: "createUserContext" }
   | { kind: "request"; requestId: number; method: "disposeUserContext"; contextId: number }
