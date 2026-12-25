@@ -135,3 +135,32 @@ fn a_range_measures_the_text_and_the_elements_it_selects() {
         ])
     );
 }
+
+// https://drafts.csswg.org/cssom-view/#dom-element-getclientrects
+// https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsettop
+#[test]
+fn scrolling_a_box_moves_what_it_holds_and_not_the_box() {
+    const SCROLLERS: &[u8] = b"<!doctype html><style>body { margin: 0; font: 16px/20px monospace }\
+        div.scroller { height: 20px; width: 200px; overflow: auto }</style>\
+        <div class=scroller id=lines><span id=inline>first</span><br>second</div>\
+        <div class=scroller id=blocks><div id=block>first</div><div>second</div></div>";
+    let server = TestServer::start(vec![("/", ok("text/html", SCROLLERS))], None);
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-scrolled-rects",
+        &format!("http://{}/", server.address()),
+    );
+    let script = "(() => {
+      const nodes = ['lines', 'inline', 'blocks', 'block'].map(id => document.getElementById(id));
+      const range = document.createRange();
+      range.selectNodeContents(nodes[1].firstChild);
+      const tops = () => [...nodes, range].map(node => node.getBoundingClientRect().top);
+      const before = tops();
+      nodes[0].scrollTop = nodes[2].scrollTop = 20;
+      return [tops().map((top, index) => Math.round(top - before[index])),
+        nodes[1].offsetTop, nodes[3].offsetTop];
+    })()";
+    assert_eq!(
+        evaluate(&mut client, &session, script),
+        serde_json::json!([[0, -20, 0, -20, -20], 0, 20])
+    );
+}
