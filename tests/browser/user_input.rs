@@ -1248,3 +1248,19 @@ fn a_display_contents_element_takes_focus_and_one_under_display_none_does_not() 
         json!("shown")
     );
 }
+
+// https://html.spec.whatwg.org/multipage/interaction.html#dom-window-focus
+#[test]
+fn focusing_the_window_of_a_removed_frame_leaves_focus_where_it_is() {
+    let mut page = Page::open(
+        "tinybrowser-removed-frame-focus",
+        b"<!doctype html><input id=field>",
+    );
+    assert_eq!(
+        page.evaluate(
+            "field.focus(); const frame = document.body.appendChild(document.createElement('iframe'));\
+             const removed = frame.contentWindow; frame.remove(); removed.focus(); document.activeElement.id"
+        ),
+        json!("field")
+    );
+}
