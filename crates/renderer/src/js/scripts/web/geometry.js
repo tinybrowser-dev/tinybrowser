@@ -1,3 +1,5 @@
+import { Array, Number, Object, TypeError } from '../primordials.js';
+
 // https://drafts.fxtf.org/geometry/#DOMMatrix
 (function () {
   if (typeof globalThis.DOMMatrix === 'function') {

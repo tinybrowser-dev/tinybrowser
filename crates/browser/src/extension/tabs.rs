@@ -322,7 +322,7 @@ impl TabsService<'_> {
         &self,
         caller: &ExtensionCaller,
         tab_id: Option<i64>,
-        _bypass_cache: bool,
+        bypass_cache: bool,
     ) -> ExtensionApiReply {
         let tab = match tab_id {
             Some(tab_id) => match self.lookup(tab_id) {
@@ -344,7 +344,7 @@ impl TabsService<'_> {
         rt::spawn(async move {
             let reply = ExtensionApiReply::from_result(
                 handle
-                    .reload()
+                    .reload(crate::ReloadCache::from_bypass(bypass_cache))
                     .await
                     .map(|()| StructuredValue::Null)
                     .map_err(|error| error.to_string()),

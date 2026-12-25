@@ -24,28 +24,53 @@ pub struct BlobRecord {
     pub content_type: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BlobOrigin<Owner> {
-    Tuple(url::Origin),
-    Opaque { owner: Owner, scope: u64 },
+// https://w3c.github.io/FileAPI/#blob-url-obtain-object
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlobRequester {
+    Environment,
+    TopLevelSelfFetch,
+}
+
+// https://w3c.github.io/FileAPI/#blob-url-entry-environment
+#[derive(Clone, Debug)]
+pub struct BlobEnvironment<Owner, TopLevelSite> {
+    pub owner: Owner,
+    pub scope: u64,
+    pub origin: Option<url::Origin>,
+    pub top_level_site: TopLevelSite,
+}
+
+impl<Owner: Eq, TopLevelSite: Eq> BlobEnvironment<Owner, TopLevelSite> {
+    // https://html.spec.whatwg.org/multipage/browsers.html#same-origin
+    fn is_same_origin(&self, other: &Self) -> bool {
+        match (&self.origin, &other.origin) {
+            (Some(own), Some(other)) => own == other,
+            (None, None) => self.owner == other.owner && self.scope == other.scope,
+            _ => false,
+        }
+    }
+
+    // https://w3c.github.io/FileAPI/#check-for-same-partition-blob-url-usage
+    // https://storage.spec.whatwg.org/#obtain-a-storage-key-for-non-storage-purposes — the key is only the origin there; Chromium and Firefox add the top-level site and WPT expects it.
+    fn is_same_partition(&self, other: &Self) -> bool {
+        self.is_same_origin(other) && self.top_level_site == other.top_level_site
+    }
 }
 
 #[derive(Clone, Debug)]
-struct BlobEntry<Owner> {
+struct BlobEntry<Owner, TopLevelSite> {
     contents: Arc<[u8]>,
     content_type: Arc<str>,
-    origin: BlobOrigin<Owner>,
-    owner: Owner,
-    scope: u64,
+    environment: BlobEnvironment<Owner, TopLevelSite>,
 }
 
 #[derive(Debug)]
-struct BlobTable<Owner> {
-    entries: HashMap<String, BlobEntry<Owner>>,
+struct BlobTable<Owner, TopLevelSite> {
+    entries: HashMap<String, BlobEntry<Owner, TopLevelSite>>,
     bytes: usize,
 }
 
-impl<Owner> Default for BlobTable<Owner> {
+impl<Owner, TopLevelSite> Default for BlobTable<Owner, TopLevelSite> {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
@@ -55,11 +80,11 @@ impl<Owner> Default for BlobTable<Owner> {
 }
 
 #[derive(Debug)]
-pub struct ObjectUrlStore<Owner> {
-    table: SyncMutex<BlobTable<Owner>>,
+pub struct ObjectUrlStore<Owner, TopLevelSite> {
+    table: SyncMutex<BlobTable<Owner, TopLevelSite>>,
 }
 
-impl<Owner> Default for ObjectUrlStore<Owner> {
+impl<Owner, TopLevelSite> Default for ObjectUrlStore<Owner, TopLevelSite> {
     fn default() -> Self {
         Self {
             table: SyncMutex::new(BlobTable::default()),
@@ -89,17 +114,15 @@ fn object_url_id() -> Option<String> {
     Some(id)
 }
 
-impl<Owner: Copy + Eq> ObjectUrlStore<Owner> {
-    fn lock(&self) -> MutexGuard<'_, BlobTable<Owner>> {
+impl<Owner: Copy + Eq, TopLevelSite: Eq> ObjectUrlStore<Owner, TopLevelSite> {
+    fn lock(&self) -> MutexGuard<'_, BlobTable<Owner, TopLevelSite>> {
         self.table.lock()
     }
 
     // https://w3c.github.io/FileAPI/#dfn-createObjectURL
     pub fn create(
         &self,
-        owner: Owner,
-        scope: u64,
-        origin: Option<url::Origin>,
+        environment: BlobEnvironment<Owner, TopLevelSite>,
         contents: Vec<u8>,
         content_type: String,
     ) -> Result<String, ObjectUrlError> {
@@ -117,63 +140,56 @@ impl<Owner: Copy + Eq> ObjectUrlStore<Owner> {
             return Err(ObjectUrlError::QuotaExceeded);
         }
         let id = object_url_id().ok_or(ObjectUrlError::EntropyUnavailable)?;
-        let (serialized, stored_origin) = match origin {
-            Some(origin @ url::Origin::Tuple(..)) => {
-                (web_origin::serialize(&origin), BlobOrigin::Tuple(origin))
-            }
-            Some(url::Origin::Opaque(_)) | None => {
-                ("null".to_owned(), BlobOrigin::Opaque { owner, scope })
-            }
-        };
+        let serialized = environment
+            .origin
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), web_origin::serialize);
         let url = format!("blob:{serialized}/{id}");
         table.entries.insert(
             url.clone(),
             BlobEntry {
                 contents: Arc::from(contents),
                 content_type: Arc::from(content_type),
-                origin: stored_origin,
-                owner,
-                scope,
+                environment,
             },
         );
         table.bytes = total;
         Ok(url)
     }
 
-    fn matches_caller(
-        entry: &BlobEntry<Owner>,
-        owner: Owner,
-        scope: u64,
-        caller_origin: Option<&url::Origin>,
-    ) -> bool {
-        match (&entry.origin, caller_origin) {
-            (BlobOrigin::Tuple(stored), Some(caller)) => stored == caller,
-            (
-                BlobOrigin::Opaque {
-                    owner: stored_owner,
-                    scope: stored_scope,
-                },
-                None,
-            ) => *stored_owner == owner && *stored_scope == scope,
-            _ => false,
-        }
-    }
-
-    // https://w3c.github.io/FileAPI/#blob-url-resolve
+    // https://w3c.github.io/FileAPI/#blob-url-obtain-object
     #[must_use]
     pub fn resolve(
         &self,
-        owner: Owner,
-        scope: u64,
-        caller_origin: Option<&url::Origin>,
+        environment: &BlobEnvironment<Owner, TopLevelSite>,
+        requester: BlobRequester,
         url: &str,
     ) -> Option<BlobRecord> {
         let table = self.lock();
-        let entry = table.entries.get(object_url_key(url))?;
-        Self::matches_caller(entry, owner, scope, caller_origin).then(|| BlobRecord {
-            contents: entry.contents.to_vec(),
-            content_type: entry.content_type.to_string(),
-        })
+        table
+            .entries
+            .get(object_url_key(url))
+            .filter(|entry| match requester {
+                BlobRequester::Environment => entry.environment.is_same_partition(environment),
+                BlobRequester::TopLevelSelfFetch => entry.environment.origin == environment.origin,
+            })
+            .map(|entry| BlobRecord {
+                contents: entry.contents.to_vec(),
+                content_type: entry.content_type.to_string(),
+            })
+    }
+
+    // https://url.spec.whatwg.org/#concept-url-origin
+    #[must_use]
+    pub fn is_same_origin(
+        &self,
+        environment: &BlobEnvironment<Owner, TopLevelSite>,
+        url: &str,
+    ) -> bool {
+        self.lock()
+            .entries
+            .get(object_url_key(url))
+            .is_some_and(|entry| entry.environment.is_same_origin(environment))
     }
 
     // https://w3c.github.io/FileAPI/#blob-url-resolve
@@ -181,25 +197,21 @@ impl<Owner: Copy + Eq> ObjectUrlStore<Owner> {
     pub fn resolve_navigation(&self, url: &str) -> Option<(Vec<u8>, String, Option<url::Origin>)> {
         let table = self.lock();
         let entry = table.entries.get(object_url_key(url))?;
-        let origin = match &entry.origin {
-            BlobOrigin::Tuple(origin) => Some(origin.clone()),
-            BlobOrigin::Opaque { .. } => None,
-        };
         Some((
             entry.contents.to_vec(),
             entry.content_type.to_string(),
-            origin,
+            entry.environment.origin.clone(),
         ))
     }
 
     // https://w3c.github.io/FileAPI/#dfn-revokeObjectURL
-    pub fn revoke(&self, owner: Owner, scope: u64, caller_origin: Option<&url::Origin>, url: &str) {
+    pub fn revoke(&self, environment: &BlobEnvironment<Owner, TopLevelSite>, url: &str) {
         let key = object_url_key(url);
         let mut table = self.lock();
         let allowed = table
             .entries
             .get(key)
-            .is_some_and(|entry| Self::matches_caller(entry, owner, scope, caller_origin));
+            .is_some_and(|entry| entry.environment.is_same_partition(environment));
         if !allowed {
             return;
         }
@@ -214,7 +226,7 @@ impl<Owner: Copy + Eq> ObjectUrlStore<Owner> {
         let mut table = self.lock();
         let mut released = 0usize;
         table.entries.retain(|_, entry| {
-            if entry.owner == owner && entry.scope == scope {
+            if entry.environment.owner == owner && entry.environment.scope == scope {
                 released = released.saturating_add(entry.contents.len() + entry.content_type.len());
                 false
             } else {
@@ -229,7 +241,7 @@ impl<Owner: Copy + Eq> ObjectUrlStore<Owner> {
         let mut table = self.lock();
         let mut released = 0usize;
         table.entries.retain(|_, entry| {
-            if entry.owner == owner {
+            if entry.environment.owner == owner {
                 released = released.saturating_add(entry.contents.len() + entry.content_type.len());
                 false
             } else {

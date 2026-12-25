@@ -167,7 +167,11 @@ export async function paintCanvas(options: {
   paintDiffEnabled: boolean
   onClearDiff: () => void
   deferBlankFrame?: boolean
-}): Promise<{ diffTimer?: ReturnType<typeof setTimeout>; skipped: boolean; error?: string }> {
+}): Promise<{
+  diffTimer?: ReturnType<typeof setTimeout> | undefined
+  skipped: boolean
+  error?: string
+}> {
   const {
     session,
     targetCanvas,

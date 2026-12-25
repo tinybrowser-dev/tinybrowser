@@ -1,3 +1,5 @@
+import { Number, Object, Reflect, String, Symbol, TypeError } from '../primordials.js';
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#report-the-error
 (function() {
   const errorData = host.slots('ErrorEvent');

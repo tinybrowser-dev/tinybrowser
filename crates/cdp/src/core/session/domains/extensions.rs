@@ -4,14 +4,14 @@ use browser::BrowserHandle;
 use cdp_protocol::extensions as cdp;
 
 use crate::core::FileReader;
-use crate::core::dispatch::{DispatchError, DispatchResult, reply, target_id};
+use crate::core::dispatch::{DispatchError, Outcome, reply, target_id};
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Extensions/
 pub(super) async fn execute(
     command: cdp::Command,
     browser: &BrowserHandle,
     files: Arc<dyn FileReader>,
-) -> Result<DispatchResult, DispatchError> {
+) -> Outcome {
     match command {
         // https://chromedevtools.github.io/devtools-protocol/tot/Extensions/#method-loadUnpacked
         cdp::Command::LoadUnpacked(params) => {

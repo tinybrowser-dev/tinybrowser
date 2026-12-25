@@ -166,7 +166,7 @@ export function DemoApp(props: { lab: LabId }) {
   let openedTabClaim: ((opened: WorkerOpenedTab) => Promise<boolean> | boolean) | null = null
   let sessionB: SessionState | null = null
   let pinnedInspect: InspectHit | null = null
-  let pinHighlight: { rect: DomRect; label?: string } | null = null
+  let pinHighlight: { rect: DomRect; label: string | undefined } | null = null
   let pickPreviewHit: InspectHit | null = null
   let pickSeq = 0
   let consoleSeq = 0

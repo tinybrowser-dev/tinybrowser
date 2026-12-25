@@ -83,7 +83,7 @@ impl Document {
             Some(id) => {
                 self.ensure_js()?;
                 self.js
-                    .as_ref()
+                    .get()
                     .map(|js| js.pointer_pos(id))
                     .transpose()
                     .map_err(TabError::from)?
@@ -99,7 +99,7 @@ impl Document {
                 } else {
                     self.ensure_js()?;
                     self.js
-                        .as_ref()
+                        .get()
                         .map(|js| js.pointer_pos(id))
                         .transpose()
                         .map_err(TabError::from)?
@@ -160,7 +160,7 @@ impl Document {
                     return Err(crate::ActionOriginError::NoSuchNode);
                 }
                 let suffix = &shared_id[at + SEP.len()..];
-                if let Some(js) = self.js.as_ref()
+                if let Some(js) = self.js.get()
                     && js.has_bidi_attr_shared_id(shared_id)
                 {
                     return Err(crate::ActionOriginError::NoSuchElement);
@@ -221,7 +221,7 @@ impl Document {
         let deadline = timeout.map(super::remote_script_deadline);
         let result = self
             .js
-            .as_ref()
+            .get()
             .ok_or(TabError::Script(crate::ScriptFailure::HostMissing))?
             .dispatch_input(events, deadline)
             .map_err(TabError::from);
@@ -493,7 +493,7 @@ impl Document {
                 Some(realm) => realm,
                 None => return Ok(DomReply::Resolved { object: None }),
             },
-            None => match self.js.as_ref() {
+            None => match self.js.get() {
                 Some(realm) => realm,
                 None => return Ok(DomReply::Resolved { object: None }),
             },
@@ -511,7 +511,8 @@ impl Document {
         let mut node = None;
         for realm in self
             .js
-            .iter()
+            .get()
+            .into_iter()
             .chain(self.isolated_js.values().map(|(_, realm)| realm))
         {
             node = realm
@@ -887,7 +888,7 @@ impl Document {
         let Some(node) = self.node_by_remote(remote) else {
             return Ok(DomReply::Focused { node_id: None });
         };
-        if let Some(realm) = self.js.as_ref() {
+        if let Some(realm) = self.js.get() {
             realm.focus_node(node).map_err(|error| TabError::Dom {
                 message: error.to_string(),
             })?;

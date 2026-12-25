@@ -139,10 +139,25 @@ impl HeldScripts {
     }
 }
 
+fn blob_environment(
+    scope: u64,
+    origin: &crate::protocol::SerializedOrigin,
+) -> webstorage::BlobEnvironment<(), ()> {
+    webstorage::BlobEnvironment {
+        owner: (),
+        scope,
+        origin: match origin {
+            crate::protocol::SerializedOrigin::Tuple(origin) => Some(origin.clone()),
+            crate::protocol::SerializedOrigin::Opaque => None,
+        },
+        top_level_site: (),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct NullServices {
     storage: SyncMutex<HashMap<(StorageKind, crate::protocol::StorageKey, String), String>>,
-    object_urls: webstorage::ObjectUrlStore<()>,
+    object_urls: webstorage::ObjectUrlStore<(), ()>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     local_window: SyncMutex<Option<crate::protocol::LocalWindowInit>>,
     hanging_dial: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
@@ -270,12 +285,25 @@ impl NetworkHost for NullServices {
         }
     }
 
-    fn dial_read(&self, stream: crate::protocol::StreamId) -> Result<Option<Vec<u8>>, DialFailure> {
-        crate::protocol::NoNetwork.dial_read(stream)
+    fn read_body(
+        &self,
+        stream: crate::protocol::StreamId,
+        completion: crate::protocol::BodyReadCompletion,
+    ) {
+        crate::protocol::NoNetwork.read_body(stream, completion);
     }
 
     fn cancel_stream(&self, stream: crate::protocol::StreamId) {
         crate::protocol::NoNetwork.cancel_stream(stream);
+    }
+
+    fn send_upload(
+        &self,
+        upload: crate::protocol::UploadId,
+        part: crate::protocol::UploadPart,
+        completion: crate::protocol::UploadCompletion,
+    ) {
+        crate::protocol::NoNetwork.send_upload(upload, part, completion);
     }
 
     fn dial_sync(&self, request: DialRequest) -> Result<crate::protocol::DialOutcome, DialFailure> {
@@ -404,12 +432,8 @@ impl StorageHost for NullServices {
         contents: Vec<u8>,
         content_type: String,
     ) -> Option<String> {
-        let origin = match origin {
-            crate::protocol::SerializedOrigin::Tuple(origin) => Some(origin.clone()),
-            crate::protocol::SerializedOrigin::Opaque => None,
-        };
         self.object_urls
-            .create((), scope, origin, contents, content_type)
+            .create(blob_environment(scope, origin), contents, content_type)
             .ok()
     }
 
@@ -417,21 +441,26 @@ impl StorageHost for NullServices {
         &self,
         scope: u64,
         origin: &crate::protocol::SerializedOrigin,
+        requester: crate::protocol::BlobRequester,
         url: &str,
     ) -> Option<crate::protocol::BlobRecord> {
-        let origin = match origin {
-            crate::protocol::SerializedOrigin::Tuple(origin) => Some(origin),
-            crate::protocol::SerializedOrigin::Opaque => None,
-        };
-        self.object_urls.resolve((), scope, origin, url)
+        self.object_urls
+            .resolve(&blob_environment(scope, origin), requester, url)
+    }
+
+    fn object_url_is_same_origin(
+        &self,
+        scope: u64,
+        origin: &crate::protocol::SerializedOrigin,
+        url: &str,
+    ) -> bool {
+        self.object_urls
+            .is_same_origin(&blob_environment(scope, origin), url)
     }
 
     fn revoke_object_url(&self, scope: u64, origin: &crate::protocol::SerializedOrigin, url: &str) {
-        let origin = match origin {
-            crate::protocol::SerializedOrigin::Tuple(origin) => Some(origin),
-            crate::protocol::SerializedOrigin::Opaque => None,
-        };
-        self.object_urls.revoke((), scope, origin, url);
+        self.object_urls
+            .revoke(&blob_environment(scope, origin), url);
     }
 
     fn unload_object_urls(&self, scope: u64) {
@@ -479,18 +508,13 @@ impl BrowsingContextHost for NullServices {
         Some(std::sync::Arc::new(Self::default()))
     }
 
-    fn opens_window_as_tab(&self) -> bool {
-        crate::protocol::NoBrowsingContextHost.opens_window_as_tab()
-    }
-
     fn frame_created(
         &self,
         frame: FrameId,
         parent: FrameId,
-        kind: crate::protocol::FrameKind,
         sandbox: crate::protocol::SandboxFlags,
     ) {
-        crate::protocol::NoBrowsingContextHost.frame_created(frame, parent, kind, sandbox);
+        crate::protocol::NoBrowsingContextHost.frame_created(frame, parent, sandbox);
     }
 
     fn frame_destroyed(&self, frame: FrameId) {

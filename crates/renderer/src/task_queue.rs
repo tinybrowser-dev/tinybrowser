@@ -1,6 +1,6 @@
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -54,7 +54,9 @@ impl TaskSource {
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop
 pub(crate) enum RealmTask {
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range
-    SelectionChanged(NodeId),
+    TextControlSelect(NodeId),
+    // https://w3c.github.io/selection-api/#dfn-schedule-a-selectionchange-event
+    SelectionChange(NodeId),
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-dialog-toggle-event-task
     ToggleEvent {
@@ -68,20 +70,25 @@ pub(crate) enum RealmTask {
     FilePickerCancel(NodeId),
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
     RejectionTasks(RealmId),
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    SchedulerTurn,
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop — the documents of one page share an event loop, so their tasks share one order.
+#[derive(Clone, Default)]
+pub(crate) struct TaskOrder(Rc<Cell<u64>>);
+
+impl TaskOrder {
+    pub(crate) fn next(&self) -> u64 {
+        let order = self.0.get();
+        self.0.set(order.wrapping_add(1));
+        order
+    }
 }
 
 struct TaskQueueInner<T> {
     queues: [VecDeque<(u64, T)>; TaskSource::COUNT],
-    next_seq: u64,
-}
-
-impl<T> Default for TaskQueueInner<T> {
-    fn default() -> Self {
-        Self {
-            queues: std::array::from_fn(|_| VecDeque::new()),
-            next_seq: 0,
-        }
-    }
+    order: TaskOrder,
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#task-queue
@@ -93,18 +100,27 @@ impl<T> Clone for TaskQueue<T> {
     }
 }
 
-impl<T> Default for TaskQueue<T> {
-    fn default() -> Self {
-        Self(Rc::new(RefCell::new(TaskQueueInner::default())))
-    }
-}
-
 impl<T> TaskQueue<T> {
+    pub(crate) fn new(order: TaskOrder) -> Self {
+        Self(Rc::new(RefCell::new(TaskQueueInner {
+            queues: std::array::from_fn(|_| VecDeque::new()),
+            order,
+        })))
+    }
+
+    pub(crate) fn oldest(&self) -> Option<u64> {
+        self.0
+            .borrow()
+            .queues
+            .iter()
+            .filter_map(|queue| queue.front().map(|(order, _)| *order))
+            .min()
+    }
+
     pub(crate) fn push(&self, source: TaskSource, kind: T) {
         let mut inner = self.0.borrow_mut();
-        let seq = inner.next_seq;
-        inner.next_seq = inner.next_seq.wrapping_add(1);
-        inner.queues[source.index()].push_back((seq, kind));
+        let order = inner.order.next();
+        inner.queues[source.index()].push_back((order, kind));
     }
 
     pub(crate) fn pop_front(&self) -> Option<T> {

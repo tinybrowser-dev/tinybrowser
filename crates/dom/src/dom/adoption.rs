@@ -6,6 +6,7 @@ use markup5ever::QualName;
 
 use crate::documents::{BlitzDocument, DocumentStore, JournalEntry};
 use crate::dom::TreeError;
+use crate::dom::custom_element_registry::Registries;
 use crate::dom::tree::{NodeId, shadow_root};
 
 pub enum ImportSnapshot {
@@ -16,6 +17,7 @@ pub enum ImportSnapshot {
         form_state: blitz_dom::FormControlState,
         // https://dom.spec.whatwg.org/#concept-node-adopt — an adopted element keeps its custom element state, a cloned one does not.
         custom_element: Option<Box<blitz_dom::CustomElementState>>,
+        custom_element_registry: blitz_dom::CustomElementRegistry,
         children: Vec<ImportSnapshot>,
         shadow_root: Option<ShadowRootSnapshot>,
     },
@@ -148,6 +150,7 @@ pub fn import_snapshot(
                 custom_element: (shadow_roots == ShadowRoots::All)
                     .then(|| element.custom_element.clone())
                     .flatten(),
+                custom_element_registry: element.custom_element_registry,
                 children,
                 shadow_root: shadow_root_snapshot(doc, id.document, element, shadow_roots),
             })
@@ -193,6 +196,7 @@ pub fn materialize_import(
     doc: &mut BlitzDocument,
     document: u32,
     snapshot: &ImportSnapshot,
+    registries: Registries,
 ) -> std::result::Result<NodeId, TreeError> {
     match snapshot {
         ImportSnapshot::Element {
@@ -200,9 +204,11 @@ pub fn materialize_import(
             attributes,
             form_state,
             custom_element,
+            custom_element_registry,
             children,
             shadow_root,
         } => {
+            let registry = registries.of_element(*custom_element_registry);
             let blitz_id = doc
                 .base
                 .mutate()
@@ -214,24 +220,25 @@ pub fn materialize_import(
             {
                 element.adopt_cloned_state(form_state.clone());
                 element.custom_element.clone_from(custom_element);
+                element.custom_element_registry = registry;
             }
             // https://html.spec.whatwg.org/multipage/input.html#the-input-element
             crate::dom::input::sync_sanitized_value(doc, blitz_id);
-            let parent = if crate::dom::tree::is_template_tag(name) {
-                doc.base.mutate().template_contents(blitz_id)
+            // https://html.spec.whatwg.org/multipage/scripting.html#template-contents — the contents belong to an inert document, whose registry is null.
+            let (parent, child_registries) = if crate::dom::tree::is_template_tag(name) {
+                (
+                    doc.base.mutate().template_contents(blitz_id),
+                    Registries::Copy,
+                )
             } else {
-                blitz_id
+                (blitz_id, registries.of_children(registry))
             };
             for child in children {
-                let child_id = materialize_import(doc, document, child)?;
+                let child_id = materialize_import(doc, document, child, child_registries)?;
                 doc.base.mutate().append_children(parent, &[child_id.node]);
             }
-            if let Some(ShadowRootSnapshot { init, children }) = shadow_root {
-                let shadow = doc.base.mutate().attach_shadow_root(blitz_id, *init);
-                for child in children {
-                    let child_id = materialize_import(doc, document, child)?;
-                    doc.base.mutate().append_children(shadow, &[child_id.node]);
-                }
+            if let Some(shadow_root) = shadow_root {
+                materialize_shadow_root(doc, document, blitz_id, shadow_root, registries)?;
             }
             Ok(NodeId {
                 document,
@@ -287,18 +294,46 @@ pub fn materialize_import(
                 node: blitz_id,
             })
         }
-        ImportSnapshot::Fragment(children) => materialize_children(doc, document, children),
+        ImportSnapshot::Fragment(children) => {
+            materialize_children(doc, document, children, registries)
+        }
     }
+}
+
+// https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
+fn materialize_shadow_root(
+    doc: &mut BlitzDocument,
+    document: u32,
+    host: blitz_traits::node_id::NodeId,
+    ShadowRootSnapshot { init, children }: &ShadowRootSnapshot,
+    registries: Registries,
+) -> std::result::Result<(), TreeError> {
+    let registry = registries.of_shadow_root(init.custom_element_registry);
+    let shadow = doc.base.mutate().attach_shadow_root(
+        host,
+        blitz_dom::ShadowRootInit {
+            custom_element_registry: registry,
+            ..*init
+        },
+    );
+    let child_registries = registries.of_shadow_children(registry);
+    for child in children {
+        let child = materialize_import(doc, document, child, child_registries)?;
+        doc.base.mutate().append_children(shadow, &[child.node]);
+    }
+    doc.assign_slottables_for_tree(shadow);
+    Ok(())
 }
 
 pub fn materialize_children(
     doc: &mut BlitzDocument,
     document: u32,
     snapshots: &[ImportSnapshot],
+    registries: Registries,
 ) -> std::result::Result<NodeId, TreeError> {
     let fragment = doc.create_fragment();
     for snapshot in snapshots {
-        let child = materialize_import(doc, document, snapshot)?;
+        let child = materialize_import(doc, document, snapshot, registries)?;
         doc.base.mutate().append_children(fragment, &[child.node]);
     }
     Ok(NodeId {
@@ -404,7 +439,7 @@ pub fn clone_within_document(
     }
     let snapshot = import_snapshot(doc, id, CloneDepth::Shallow, ShadowRoots::Clonable)
         .ok_or(TreeError::Hierarchy)?;
-    let fresh = materialize_import(doc, doc_id, &snapshot)?;
+    let fresh = materialize_import(doc, doc_id, &snapshot, Registries::Copy)?;
     // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:cloning-steps
     doc.copy_script_started(id.node, fresh.node);
     Ok(fresh)
@@ -418,10 +453,17 @@ pub fn adopt_across_store(
     if node.document == parent.document {
         return Ok(node);
     }
-    let snapshot = store
+    let (snapshot, registries, old_document) = store
         .get(node.document)
         .and_then(|parsed| {
-            import_snapshot(&parsed.document, node, CloneDepth::Deep, ShadowRoots::All)
+            let snapshot =
+                import_snapshot(&parsed.document, node, CloneDepth::Deep, ShadowRoots::All)?;
+            let old_document = NodeId {
+                document: node.document,
+                node: parsed.document.base.root_node().id,
+            };
+            let registries = Registries::adopt_from(&parsed.document);
+            Some((snapshot, registries, old_document))
         })
         .ok_or(TreeError::Hierarchy)?;
     store
@@ -430,7 +472,10 @@ pub fn adopt_across_store(
         .and_then(|parsed| detach_for_adopt(&mut parsed.document, node))?;
     let fresh = {
         let target = store.get_mut(parent.document).ok_or(TreeError::Stale)?;
-        materialize_import(&mut target.document, parent.document, &snapshot)?
+        let fresh =
+            materialize_import(&mut target.document, parent.document, &snapshot, registries)?;
+        target.document.journal_adoption(fresh, old_document);
+        fresh
     };
     let to_mark = {
         let source = store.get(node.document).ok_or(TreeError::Stale)?;

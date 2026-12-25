@@ -1,6 +1,5 @@
 use rt::SyncMutex;
 use std::collections::{HashMap, VecDeque};
-use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -10,6 +9,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use http_body::Body as _;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper_tls::HttpsConnector;
@@ -23,6 +23,7 @@ use tower_service::Service;
 use url::Url;
 
 use super::resolve::{HostMap, ResolveFailure};
+use super::sockets::{SocketLimits, SocketSlot};
 use super::{HopBudget, Transport, TrustedCa, WireBody, WireRequest, WireResponse};
 use crate::AddressSpace;
 use crate::config::{
@@ -228,7 +229,7 @@ where
     }
 }
 
-type RequestBody = BoxBody<Bytes, Infallible>;
+type OutboundBody = BoxBody<Bytes, crate::RequestAborted>;
 
 #[derive(Clone)]
 struct DefaultPort<C>(C);
@@ -268,11 +269,11 @@ fn with_default_port(dst: hyper::Uri) -> hyper::Uri {
     hyper::Uri::from_parts(parts).unwrap_or(dst)
 }
 
-type TunnelClient = Client<HttpsConnector<Tunnel<HttpConnector<HostResolver>>>, RequestBody>;
+type TunnelClient = Client<HttpsConnector<Tunnel<HttpConnector<HostResolver>>>, OutboundBody>;
 type Socks4Client =
-    Client<HttpsConnector<DefaultPort<SocksV4<HttpConnector<HostResolver>>>>, RequestBody>;
+    Client<HttpsConnector<DefaultPort<SocksV4<HttpConnector<HostResolver>>>>, OutboundBody>;
 type Socks5Client =
-    Client<HttpsConnector<DefaultPort<SocksV5<HttpConnector<HostResolver>>>>, RequestBody>;
+    Client<HttpsConnector<DefaultPort<SocksV5<HttpConnector<HostResolver>>>>, OutboundBody>;
 
 #[derive(Clone)]
 enum ProxiedClient {
@@ -284,7 +285,7 @@ enum ProxiedClient {
 impl ProxiedClient {
     async fn request(
         &self,
-        request: hyper::Request<RequestBody>,
+        request: hyper::Request<OutboundBody>,
     ) -> Result<hyper::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
         match self {
             Self::Tunnel(client) => client.request(request).await,
@@ -324,6 +325,7 @@ pub(crate) struct HttpEngine {
     clients: PnaClients,
     proxied: ProxyRoutes,
     dial_gates: Arc<SyncMutex<BoundedHostMap<Arc<DialGate>>>>,
+    pub(crate) sockets: Arc<SocketLimits>,
     // https://websockets.spec.whatwg.org/#websocket-opening-handshake — ws switches through the http proxy rules and wss through https, the same mapping the fetch path uses.
     pub(crate) proxy: ProxyRules,
     pub(crate) host_map: HostMap,
@@ -333,16 +335,16 @@ pub(crate) struct HttpEngine {
 
 #[derive(Clone)]
 struct PnaClients {
-    public: Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody>,
-    private: Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody>,
-    local: Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody>,
+    public: Client<HttpsConnector<HttpConnector<HostResolver>>, OutboundBody>,
+    private: Client<HttpsConnector<HttpConnector<HostResolver>>, OutboundBody>,
+    local: Client<HttpsConnector<HttpConnector<HostResolver>>, OutboundBody>,
 }
 
 impl PnaClients {
     fn for_space(
         &self,
         space: AddressSpace,
-    ) -> &Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody> {
+    ) -> &Client<HttpsConnector<HttpConnector<HostResolver>>, OutboundBody> {
         match space {
             AddressSpace::Local => &self.local,
             AddressSpace::Private => &self.private,
@@ -363,6 +365,7 @@ struct DialGate {
 struct DialGateState {
     idle: bool,
     established: Option<Instant>,
+    multiplexed: bool,
     waiters: Vec<Waker>,
 }
 
@@ -376,6 +379,7 @@ impl DialGate {
             state: SyncMutex::new(DialGateState {
                 idle: true,
                 established: None,
+                multiplexed: false,
                 waiters: Vec::new(),
             }),
         }
@@ -410,8 +414,15 @@ impl DialGate {
         std::future::poll_fn(|cx| self.poll_enter(cx)).await
     }
 
-    fn mark_established(&self) {
-        self.state.lock().established = Some(Instant::now());
+    fn mark_established(&self, version: hyper::Version) {
+        let mut state = self.state.lock();
+        state.established = Some(Instant::now());
+        state.multiplexed = version == hyper::Version::HTTP_2;
+    }
+
+    // https://www.rfc-editor.org/rfc/rfc9113#section-5.1.2 — one connection carries every request, and the server limits how many at a time.
+    fn is_multiplexed(&self) -> bool {
+        self.state.lock().multiplexed
     }
 
     fn release(&self) {
@@ -491,7 +502,7 @@ fn build_tls_connector(
     tokio_native_tls::TlsConnector::from(tls)
 }
 
-fn origin_key(url: &Url) -> String {
+pub(crate) fn origin_key(url: &Url) -> String {
     format!(
         "{}://{}:{}",
         url.scheme(),
@@ -500,7 +511,7 @@ fn origin_key(url: &Url) -> String {
     )
 }
 
-fn http_client<C>(connector: C) -> Client<C, RequestBody>
+fn http_client<C>(connector: C) -> Client<C, OutboundBody>
 where
     C: Connect + Clone + Send + Sync + 'static,
 {
@@ -518,7 +529,7 @@ fn pna_client(
     host_map: &HostMap,
     system: &GaiResolver,
     tls: &tokio_native_tls::TlsConnector,
-) -> Client<HttpsConnector<HttpConnector<HostResolver>>, RequestBody> {
+) -> Client<HttpsConnector<HttpConnector<HostResolver>>, OutboundBody> {
     let resolver = HostResolver {
         host_map: host_map.clone(),
         system: system.clone(),
@@ -592,6 +603,7 @@ impl HttpEngine {
             clients,
             proxied,
             dial_gates: Arc::new(SyncMutex::new(BoundedHostMap::new(MAX_DIAL_GATES))),
+            sockets: Arc::new(SocketLimits::new()),
             proxy: websocket_proxy,
             host_map,
             websocket_tls,
@@ -607,6 +619,51 @@ impl HttpEngine {
         gates.insert(key.to_owned(), Arc::clone(&gate));
         gate
     }
+}
+
+// https://fetch.spec.whatwg.org/#concept-http-network-fetch
+fn hyper_request(
+    method: &crate::Method,
+    url: &Url,
+    headers: &HeaderMap,
+    body: Option<crate::RequestBody>,
+) -> Result<hyper::Request<OutboundBody>, NetError> {
+    let null_source = body
+        .as_ref()
+        .is_some_and(crate::RequestBody::has_null_source);
+    let request_body = match body {
+        Some(crate::RequestBody::Bytes(bytes)) => {
+            Full::new(bytes).map_err(|never| match never {}).boxed()
+        }
+        Some(crate::RequestBody::Stream(stream)) => stream.into_body().boxed(),
+        None => Empty::<Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed(),
+    };
+    let mut request = hyper::Request::builder()
+        .method(method.as_http().clone())
+        .uri(
+            url.as_str()
+                .parse::<hyper::Uri>()
+                .map_err(|_| NetError::RejectedRequest)?,
+        )
+        .body(request_body)
+        .map_err(|_| NetError::RejectedRequest)?;
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch — a body with a null source is a network error on an HTTP/1.x connection, which is how the client treats a request that asks for HTTP/2.
+    if null_source {
+        *request.version_mut() = hyper::Version::HTTP_2;
+    }
+    // https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1
+    if !null_source && url.scheme() == "http" && headers.value("connection").is_none() {
+        request.headers_mut().append(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("keep-alive"),
+        );
+    }
+    for (name, value) in headers.typed_iter() {
+        request.headers_mut().append(name.clone(), value.clone());
+    }
+    Ok(request)
 }
 
 impl Transport for HttpEngine {
@@ -631,10 +688,10 @@ impl Transport for HttpEngine {
             let host = wire_url.host_str().unwrap_or_default().to_owned();
             let proxied = self.proxied.route(&wire_url);
             // https://wicg.github.io/private-network-access/#integration-with-fetch
-            let required = if proxied.is_some() || destination.is_top_level_navigation() {
+            let required = if proxied.is_some() {
                 AddressSpace::Local
             } else {
-                initiator_space
+                destination.required_space(initiator_space)
             };
             // https://url.spec.whatwg.org/#host-parsing — an IP-literal host skips the DNS resolver, so the connector never sees it
             if let Some(ip) = literal_host(&wire_url)
@@ -642,46 +699,34 @@ impl Transport for HttpEngine {
             {
                 return Err(NetError::RejectedRequest);
             }
-            let request_body = match body {
-                Some(bytes) => Full::new(bytes).boxed(),
-                None => Empty::<Bytes>::new().boxed(),
-            };
-            let mut request = hyper::Request::builder()
-                .method(method.as_http().clone())
-                .uri(
-                    wire_url
-                        .as_str()
-                        .parse::<hyper::Uri>()
-                        .map_err(|_| NetError::RejectedRequest)?,
-                )
-                .body(request_body)
-                .map_err(|_| NetError::RejectedRequest)?;
-            // https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1
-            if wire_url.scheme() == "http" && headers.value("connection").is_none() {
-                request.headers_mut().append(
-                    hyper::header::CONNECTION,
-                    hyper::header::HeaderValue::from_static("keep-alive"),
-                );
-            }
-            for (name, value) in headers.typed_iter() {
-                request.headers_mut().append(name.clone(), value.clone());
-            }
+            let request = hyper_request(&method, &wire_url, &headers, body)?;
 
-            let gate = self.dial_gate(&origin_key(&wire_url));
+            let key = origin_key(&wire_url);
+            let gate = self.dial_gate(&key);
+            let sockets = if proxied.is_some() {
+                &self.sockets.proxied
+            } else {
+                &self.sockets.direct
+            };
             // https://www.rfc-editor.org/rfc/rfc9113#section-3.3 — one h2 connection carries every concurrent request to an origin
             let attempt = async {
                 let _permit = gate.enter().await;
-                let result = match proxied {
+                let slot = if gate.is_multiplexed() {
+                    None
+                } else {
+                    Some(sockets.acquire(&key).await)
+                };
+                let response = match proxied {
                     Some(proxied) => proxied.request(request).await,
                     None => self.clients.for_space(required).request(request).await,
-                };
-                if result.is_ok() {
-                    gate.mark_established();
-                }
-                result
+                }?;
+                gate.mark_established(response.version());
+                let slot = slot.filter(|_| !gate.is_multiplexed());
+                Ok((response, slot))
             };
-            let response = match within(budget.clone(), TimeoutKind::Global, attempt).await {
-                Ok(Ok(response)) => response,
+            let (response, slot) = match within(budget.clone(), TimeoutKind::Global, attempt).await
+            {
+                Ok(Ok(answered)) => answered,
                 Ok(Err(error)) => return Err(map_client_error(error, &host)),
                 Err(error) => return Err(error),
             };
@@ -704,6 +749,7 @@ impl Transport for HttpEngine {
             for (name, value) in response.headers() {
                 mapped.append_header(name.clone(), value.clone());
             }
+            let slot = slot.filter(|_| !response.body().is_end_stream());
             let body = response.into_body().map_err(|error| {
                 NetError::Transport(TransportError::Io(std::io::Error::other(error)))
             });
@@ -711,6 +757,7 @@ impl Transport for HttpEngine {
                 inner: body.boxed_unsync(),
                 budget,
                 timer: None,
+                slot,
             }
             .boxed_unsync();
             Ok(WireResponse {
@@ -739,6 +786,8 @@ struct BodyDeadline {
     inner: WireBody,
     budget: HopBudget,
     timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    // https://www.rfc-editor.org/rfc/rfc9112#section-9.4 — an HTTP/1.1 response owns its connection until the body ends.
+    slot: Option<SocketSlot>,
 }
 
 impl http_body::Body for BodyDeadline {
@@ -755,12 +804,21 @@ impl http_body::Body for BodyDeadline {
                 .timer
                 .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline.into())));
             if timer.as_mut().poll(cx).is_ready() {
+                this.slot = None;
                 return Poll::Ready(Some(Err(timed_out(
                     this.budget.timeout_kind(TimeoutKind::RecvBody),
                 ))));
             }
         }
-        Pin::new(&mut this.inner).poll_frame(cx)
+        let frame = std::task::ready!(Pin::new(&mut this.inner).poll_frame(cx));
+        if !matches!(frame, Some(Ok(_))) || this.inner.is_end_stream() {
+            this.slot = None;
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
     }
 }
 
@@ -975,7 +1033,7 @@ mod tests {
         };
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished(), "a second dial is not started");
-        gate.mark_established();
+        gate.mark_established(hyper::Version::HTTP_11);
         drop(first);
         assert!(
             !waiter.await.expect("join"),

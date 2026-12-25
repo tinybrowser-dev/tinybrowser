@@ -61,7 +61,7 @@ export const QUICK_SITES: ReadonlyArray<QuickSite> = [
   { label: "NPR text", url: "https://text.npr.org/" },
 ]
 
-export const SNAPSHOT_SITES: ReadonlyArray<QuickSite> = [
+export const SNAPSHOT_SITES: readonly [QuickSite, ...ReadonlyArray<QuickSite>] = [
   { label: "Minesweeper", url: "https://minesweeperonline.com/" },
   { label: "Game of Life", url: "https://playgameoflife.com/" },
   { label: "TodoMVC", url: "https://todomvc.com/examples/react/dist/" },

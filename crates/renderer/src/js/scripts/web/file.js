@@ -1,3 +1,18 @@
+import { __tbBrand, __tbIDLString } from '../bindings.js';
+import {
+  ArrayBuffer, Boolean, Date, Number, Object, Promise, String, Symbol, TypeError, __tbApply,
+  __tbArray, __tbAsciiLower, __tbBytesConcat, __tbBytesCopy, __tbDefineProperty, __tbFreeze, __tbObjectCreate,
+  __tbPrivateMap, __tbStringCtor, __tbToDOMString, __tbUint8Array,
+} from '../primordials.js';
+import {
+  __tbBase64Encode, __tbClampRound, __tbDecodeBytes, __tbEncoding, __tbIsArrayBuffer,
+  __tbIsomorphicDecode, __tbNativeEndings, __tbUtf8Encode,
+} from './encoding.js';
+import {
+  __tbBlobData, __tbFileData, __tbFileListData, __tbProgressData, __tbReaderData,
+} from './file_data.js';
+import defer * as streams from './streams.js';
+
 // https://xhr.spec.whatwg.org/#interface-progressevent
 globalThis.ProgressEvent = class ProgressEvent extends Event {
   constructor(type, init) {
@@ -26,7 +41,7 @@ const __tbConvertBlobParts = blobParts => {
     const fromBlob = part !== null && typeof part === 'object' ? __tbBlobData.get(part) : undefined;
     if (fromBlob !== undefined) {
       __tbArray.push(converted, fromBlob.bytes);
-    } else if (part instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && part instanceof SharedArrayBuffer)) {
+    } else if (__tbIsArrayBuffer(part) || (typeof SharedArrayBuffer !== 'undefined' && part instanceof SharedArrayBuffer)) {
       __tbArray.push(converted, __tbBytesCopy(new __tbUint8Array(part)));
     } else if (ArrayBuffer.isView(part)) {
       __tbArray.push(converted, __tbBytesCopy(new __tbUint8Array(part.buffer, part.byteOffset, part.byteLength)));
@@ -71,21 +86,10 @@ const __tbBlobType = value => {
   }
   return value.toLowerCase();
 };
-const __tbBlobBytes = (converted, endings) => {
-  const chunks = __tbArray.map(converted, part => typeof part === 'string'
+const __tbBlobBytes = (converted, endings) => __tbBytesConcat(
+  __tbArray.map(converted, part => typeof part === 'string'
     ? __tbUtf8Encode(endings === 'native' ? __tbNativeEndings(part) : part)
-    : part);
-  let length = 0;
-  for (let index = 0; index < chunks.length; index++) length += chunks[index].length;
-  const bytes = host.slots.bytes(length);
-  let offset = 0;
-  for (let index = 0; index < chunks.length; index++) {
-    const chunk = chunks[index];
-    for (let byte = 0; byte < chunk.length; byte++) bytes[offset + byte] = chunk[byte];
-    offset += chunk.length;
-  }
-  return bytes;
-};
+    : part));
 globalThis.Blob = class Blob {
   constructor(blobParts, options) {
     const converted = __tbConvertBlobParts(blobParts);
@@ -142,7 +146,7 @@ globalThis.Blob = class Blob {
   // https://w3c.github.io/FileAPI/#dom-blob-stream
   stream() {
     const bytes = __tbBytesCopy(__tbBrand(this, __tbBlobData).bytes);
-    return new ReadableStream({
+    return new streams.ReadableStream({
       start(controller) {
         if (bytes.length > 0) controller.enqueue(bytes);
         controller.close();
@@ -152,7 +156,7 @@ globalThis.Blob = class Blob {
   // https://w3c.github.io/FileAPI/#dom-blob-textstream
   textStream() {
     const text = __tbDecodeBytes(__tbBrand(this, __tbBlobData).bytes, 'utf-8', false, false);
-    return new ReadableStream({
+    return new streams.ReadableStream({
       start(controller) {
         if (text.length > 0) controller.enqueue(text);
         controller.close();
@@ -163,7 +167,7 @@ globalThis.Blob = class Blob {
 Object.defineProperty(globalThis.Blob.prototype, Symbol.toStringTag, { value: 'Blob', writable: false, enumerable: false, configurable: true });
 // https://fetch.spec.whatwg.org/#dom-body-blob
 const __tbBlobPrototype = globalThis.Blob.prototype;
-const __tbMakeBlob = (bytes, type) => {
+export const __tbMakeBlob = (bytes, type) => {
   const blob = Object.create(__tbBlobPrototype);
   __tbBlobData.set(blob, { bytes, type });
   return blob;
@@ -327,7 +331,7 @@ const __tbFileReaderRead = (reader, blob, kind, argument) => {
           } else if (kind === 'arraybuffer') {
             result = __tbBytesCopy(source.bytes).buffer;
           } else {
-            result = __tbToLatin1(source.bytes);
+            result = __tbIsomorphicDecode(source.bytes);
           }
         } catch (exception) {
           error = exception;
@@ -372,7 +376,7 @@ const __tbFirstUri = value => {
   }
   return '';
 };
-globalThis.DataTransfer = class DataTransfer {
+export const __tbDataTransferConstructor = globalThis.DataTransfer = class DataTransfer {
   constructor() {
     __tbDataTransferFiles.set(this, []);
     __tbDataTransferData.set(this, new __tbPrivateMap());

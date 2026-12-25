@@ -368,7 +368,7 @@ async fn request_shaping_custom_method_fragments_and_rejections_are_wire_visible
         .headers
         .append("User-Agent", "request/wins")
         .expect("header");
-    request.body = Some(b"name=value".to_vec());
+    request.body = Some(b"name=value".to_vec().into());
     agent.send(request).await.expect("shaped request");
     let request = &server.requests()[0];
     assert_eq!(request.target, "/shape");
@@ -545,7 +545,7 @@ async fn cross_origin_redirect_drops_caller_forbidden_headers() {
         .headers
         .append("Content-Length", "7")
         .expect("length");
-    request.body = Some(b"field=1".to_vec());
+    request.body = Some(b"field=1".to_vec().into());
     default_agent()
         .send(request)
         .await
@@ -578,7 +578,7 @@ async fn redirect_status_decides_the_method_and_body_of_the_next_hop() {
                 .headers
                 .append("Content-Type", "text/plain")
                 .expect("content-type");
-            request.body = Some(b"field=1".to_vec());
+            request.body = Some(b"field=1".to_vec().into());
         }
         let response = default_agent()
             .send(request)
@@ -904,7 +904,7 @@ async fn same_origin_post_carries_the_origin_header() {
         net::cors::CredentialsMode::Include,
         origin.clone(),
     );
-    request.body = Some(b"field=1".to_vec());
+    request.body = Some(b"field=1".to_vec().into());
     default_agent()
         .send(request)
         .await

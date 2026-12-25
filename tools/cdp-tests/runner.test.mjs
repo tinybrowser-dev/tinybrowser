@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+
+import { superviseWorker } from "../lib/test-runner.mjs";
+import { ProtocolConnection } from "./protocol.mjs";
 
 const RUNNER = join(import.meta.dirname, "runner.mjs");
 const WORKER = join(import.meta.dirname, "test/fixture-worker.mjs");
@@ -135,4 +139,58 @@ test("runner kills workers on termination", async () => {
   } finally {
     rmSync(directory, { force: true, recursive: true });
   }
+});
+
+function exitedWorker() {
+  const stream = () => Object.assign(new EventEmitter(), { resume() {} });
+  return Object.assign(new EventEmitter(), { connected: true, stderr: stream(), stdout: stream() });
+}
+
+// https://nodejs.org/api/child_process.html#event-exit
+test("a result that arrives after the exit event still counts", async () => {
+  const worker = exitedWorker();
+  const supervised = superviseWorker(worker, { expectedId: "a", timeoutMs: 1_000 });
+  worker.emit("exit", 0, null);
+  worker.emit("message", { result: { id: "a", status: "PASS" }, type: "result" });
+  worker.emit("disconnect");
+  assert.deepEqual(await supervised, { id: "a", status: "PASS" });
+});
+
+test("a worker that exits without a result is a crash", async () => {
+  const worker = exitedWorker();
+  const supervised = superviseWorker(worker, { expectedId: "a", timeoutMs: 1_000 });
+  worker.emit("exit", 1, null);
+  worker.emit("disconnect");
+  assert.equal((await supervised).status, "CRASH");
+});
+
+// https://websockets.spec.whatwg.org/#feedback-from-the-protocol
+test("a test that waits for a reply sees the event right after it", async () => {
+  const socket = Object.assign(new EventTarget(), { send() {}, close() {} });
+  const connection = new ProtocolConnection(socket, Date.now() + 1_000);
+  const receive = (message) => {
+    socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }));
+  };
+  const reply = connection.send("Runtime.evaluate");
+  setImmediate(() => {
+    receive({ id: 1, result: {} });
+    receive({ method: "Network.responseReceived", params: {} });
+    socket.dispatchEvent(new Event("close"));
+  });
+  await reply;
+  const seen = [];
+  connection.listen((message) => seen.push(message.method));
+  await connection.closed;
+  assert.deepEqual(seen, ["Network.responseReceived"]);
+});
+
+test("a wait that starts late ends at the deadline of the test", async () => {
+  const socket = Object.assign(new EventTarget(), { send() {}, close() {} });
+  const started = Date.now();
+  const connection = new ProtocolConnection(socket, started + 200);
+  const early = assert.rejects(connection.send("Page.enable"), /timed out/);
+  await new Promise((resolveWait) => setTimeout(resolveWait, 150));
+  await assert.rejects(connection.send("Network.enable"), /timed out/);
+  await early;
+  assert.ok(Date.now() - started < 300);
 });

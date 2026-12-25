@@ -45,8 +45,9 @@ pub struct ContentScripts {
 pub enum NetworkCall {
     Dial(network::Dial),
     CancelDial(network::CancelDial),
-    DialRead(network::DialRead),
+    ReadBody(network::ReadBody),
     CancelStream(network::CancelStream),
+    SendUpload(network::SendUpload),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,6 +64,7 @@ pub enum StorageCall {
     CookieStoreSet(storage::CookieStoreSet),
     BlobCreate(storage::BlobCreate),
     BlobResolve(storage::BlobResolve),
+    BlobSameOrigin(storage::BlobSameOrigin),
     BlobRevoke(storage::BlobRevoke),
     BlobUnload(storage::BlobUnload),
 }
@@ -143,8 +145,10 @@ macro_rules! service_requests {
 service_requests!(network in NetworkCall as Network {
     Dial => Result<DialOutcome, DialFailure>,
     CancelDial => (),
-    DialRead => Result<Option<BodyChunk>, DialFailure>,
+    ReadBody => Result<Option<BodyChunk>, DialFailure>,
     CancelStream => (),
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body — false once the network reads no more of the body.
+    SendUpload => bool,
 });
 
 service_requests!(storage in StorageCall as Storage {
@@ -160,6 +164,7 @@ service_requests!(storage in StorageCall as Storage {
     CookieStoreSet => (),
     BlobCreate => Option<String>,
     BlobResolve => Option<renderer::BlobRecord>,
+    BlobSameOrigin => bool,
     BlobRevoke => (),
     BlobUnload => (),
 });

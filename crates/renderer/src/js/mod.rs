@@ -5,11 +5,11 @@
 
 mod animation_frames;
 mod bindings;
-mod blob;
 mod bridge;
 mod canvas;
 mod compression;
 mod crypto;
+pub(crate) mod deferred;
 mod encoding;
 mod events;
 mod extension;
@@ -20,6 +20,7 @@ mod host_fn;
 mod intl;
 pub(crate) mod modules;
 mod runtime;
+mod shims;
 mod stack;
 pub(crate) mod stack_trace;
 mod url_parts;
@@ -31,12 +32,10 @@ mod observers;
 mod reactions;
 
 pub(crate) use bindings::ResourceTiming;
-pub(crate) use bindings::install_parsed_handlers;
 pub(crate) use bindings::selector_matching_elements;
+pub(crate) use bindings::{HandlerUpdate, install_parsed_handlers};
 pub(crate) use bindings::{bounding_rect, element_at_point, element_client_rects};
-pub(crate) use bindings::{
-    construct_parsed_element, finish_parsed_element, has_custom_element, notify_parsed_connected,
-};
+pub(crate) use bindings::{custom_elements, host};
 
 // https://w3c.github.io/IntersectionObserver/#compute-the-intersection
 #[derive(Clone, Copy)]
@@ -59,7 +58,9 @@ pub use runtime::Stop;
 pub(crate) use runtime::{FrameRuntime, SharedRuntime};
 pub(crate) use world::{FrameNavigation, NavigationTarget, RealmRegistry};
 
+use crate::body_streams::BodyEvent;
 use crate::protocol::TimeZone;
+use crate::scheduler::SchedulerTaskId;
 use crate::time_zone::{self, TimeZoneCell};
 
 use enumerated::Enumerated;
@@ -79,13 +80,13 @@ use url::Url;
 use ::extensions::ExtensionContext;
 
 use crate::protocol::{
-    ConsoleLevel, DialRequest, ExecutionTarget, FrameId, ReferrerRequest, RequestPolicy,
-    TargetName, WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget, WindowId,
+    ConsoleLevel, DialRequest, ExecutionTarget, FrameId, JsHeapLimit, ReferrerRequest,
+    RequestPolicy, TargetName, WebSocketId, WebSocketOpenRequest, WebSocketPayload,
+    WebSocketTarget, WindowId,
 };
 
 pub(crate) use world::{CreatorInfo, NavigationReferrer, PolicyContainer, RealmRequest, World};
 
-const MAX_RUNTIME_MEMORY: usize = 256 * 1024 * 1024;
 const MAX_WORKER_RUNTIME_MEMORY: usize = 64 * 1024 * 1024;
 
 // https://tc39.es/ecma262/#sec-agents
@@ -95,11 +96,18 @@ pub(crate) enum RuntimeKind {
     Worker,
 }
 
-impl RuntimeKind {
-    const fn memory_limit(self) -> usize {
-        match self {
-            Self::Window => MAX_RUNTIME_MEMORY,
-            Self::Worker => MAX_WORKER_RUNTIME_MEMORY,
+#[derive(Default)]
+struct RuntimeLimits {
+    window_heap: Cell<JsHeapLimit>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#the-javascript-agent
+    applied: Cell<Option<(usize, usize)>>,
+}
+
+impl RuntimeLimits {
+    fn heap_bytes(&self, kind: RuntimeKind) -> usize {
+        match kind {
+            RuntimeKind::Window => self.window_heap.get().bytes(),
+            RuntimeKind::Worker => MAX_WORKER_RUNTIME_MEMORY,
         }
     }
 }
@@ -121,34 +129,41 @@ enum MicrotaskCheckpoint {
     Defer,
 }
 
-static WEB_APIS_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/js_blobs/web_bundle.deflate"
-)));
+const BUILT_REALM_GC_THRESHOLD: usize = 4 * 1024 * 1024;
 
-static WORKER_APIS_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/js_blobs/worker_bundle.deflate"
-)));
-
-static ISOLATED_CORE_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/js_blobs/isolated_core_bundle.deflate"
-)));
-
-static ISOLATED_EXTRA_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/js_blobs/isolated_extra_bundle.deflate"
-)));
-
-static EXTENSION_API_SHIM: blob::ShimBlob = blob::ShimBlob::new(include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/js_blobs/chrome_api.deflate"
-)));
-
-const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
-    "Intl",
+// https://webidl.spec.whatwg.org/#define-the-attributes
+// https://webidl.spec.whatwg.org/#define-the-operations
+const ISOLATED_DEFERRED_MEMBERS: &[&str] = &[
     "fetch",
+    "navigator",
+    "customElements",
+    "structuredClone",
+    "performance",
+    "indexedDB",
+    "crypto",
+    "history",
+    "cookieStore",
+    "scheduler",
+    "createImageBitmap",
+    "postMessage",
+    "origin",
+    "parent",
+    "top",
+    "name",
+    "open",
+    "close",
+    "length",
+    "localStorage",
+    "sessionStorage",
+];
+
+// https://webidl.spec.whatwg.org/#define-the-global-property-references
+const ISOLATED_DEFERRED_INTERFACES: &[&str] = &[
+    "Scheduler",
+    "TaskController",
+    "TaskPriorityChangeEvent",
+    "TaskSignal",
+    "Intl",
     "Request",
     "Response",
     "Headers",
@@ -168,15 +183,12 @@ const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "FileReader",
     "FileList",
     "XMLHttpRequest",
-    "XMLHttpRequestEventTarget",
     "XMLHttpRequestUpload",
     "ProgressEvent",
     "WebSocket",
     "CloseEvent",
-    "navigator",
     "Navigator",
     "Origin",
-    "customElements",
     "CustomElementRegistry",
     "ElementInternals",
     "CustomStateSet",
@@ -184,16 +196,12 @@ const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "MessagePort",
     "MessageEvent",
     "BroadcastChannel",
-    "structuredClone",
-    "QuotaExceededError",
-    "performance",
     "Performance",
     "PerformanceEntry",
     "PerformanceMark",
     "PerformanceMeasure",
     "PerformanceObserver",
     "PerformanceResourceTiming",
-    "indexedDB",
     "IDBFactory",
     "IDBDatabase",
     "IDBTransaction",
@@ -203,25 +211,58 @@ const ISOLATED_DEFERRED_GLOBALS: &[&str] = &[
     "IDBKeyRange",
     "IDBRequest",
     "IDBOpenDBRequest",
-    "crypto",
     "Crypto",
     "SubtleCrypto",
     "CryptoKey",
-    "history",
     "PopStateEvent",
     "FormData",
     "Worker",
     "SharedWorker",
-    "cookieStore",
     "CookieStore",
     "CookieChangeEvent",
     "WebAssembly",
     "OffscreenCanvas",
     "FontFace",
     "FontFaceSet",
-    "CSSColorValue",
     "CanvasFilter",
+    "DataTransfer",
+    "OffscreenCanvasRenderingContext2D",
+    "Storage",
+    "StorageEvent",
+    "FontFaceSetLoadEvent",
+    "CSSRGB",
+    "CSSHSL",
+    "PluginArray",
+    "MimeTypeArray",
+    "WindowControlsOverlay",
+    "NavigatorUAData",
+    "UserActivation",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamBYOBReader",
+    "ReadableStreamDefaultController",
+    "ReadableByteStreamController",
+    "ReadableStreamBYOBRequest",
+    "WritableStreamDefaultWriter",
+    "WritableStreamDefaultController",
+    "TransformStreamDefaultController",
+    "Geolocation",
+    "GeolocationPositionError",
+    "GeolocationPosition",
+    "GeolocationCoordinates",
+    "PerformanceObserverEntryList",
+    "PerformanceTiming",
+    "PerformanceNavigation",
+    "PerformanceNavigationTiming",
+    "DOMStringList",
+    "IDBVersionChangeEvent",
+    "IDBRecord",
+    "IDBCursorWithValue",
 ];
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-item
+fn frame_indexes() -> impl Iterator<Item = String> {
+    (0..crate::messaging::MAX_FRAMES).map(|index| index.to_string())
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScriptValue {
@@ -337,6 +378,8 @@ pub(crate) struct DialOptions {
     pub(crate) body_len: u64,
     // https://fetch.spec.whatwg.org/#concept-request-body
     pub(crate) has_body: bool,
+    // https://fetch.spec.whatwg.org/#concept-body-source
+    pub(crate) upload: Option<crate::protocol::UploadId>,
     pub(crate) integrity: Option<String>,
     pub(crate) cache: crate::protocol::RequestCache,
     pub(crate) delivery: crate::protocol::BodyDelivery,
@@ -419,6 +462,9 @@ impl DialOptions {
                 .unwrap_or(false),
             body_len: options.get::<_, Option<u64>>("bodySize")?.unwrap_or(0),
             has_body: options.get::<_, Option<bool>>("hasBody")?.unwrap_or(false),
+            upload: options
+                .get::<_, Option<u64>>("upload")?
+                .map(crate::protocol::UploadId::new),
             integrity: options.get::<_, Option<String>>("integrity")?,
             cache,
             delivery,
@@ -448,8 +494,7 @@ pub const fn derive_random_seed(seed: u64, index: u64) -> u64 {
 #[derive(Clone)]
 pub(crate) struct SharedJsRuntime {
     slot: Rc<OnceCell<Result<Runtime, Box<str>>>>,
-    // https://html.spec.whatwg.org/multipage/webappapis.html#the-javascript-agent
-    limits: Rc<Cell<Option<(usize, usize)>>>,
+    limits: Rc<RuntimeLimits>,
     // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
     time_zone: TimeZoneCell,
 }
@@ -463,7 +508,7 @@ impl Default for SharedJsRuntime {
 #[derive(Clone)]
 pub(crate) struct JsRuntimeHandle {
     slot: Weak<OnceCell<Result<Runtime, Box<str>>>>,
-    limits: Weak<Cell<Option<(usize, usize)>>>,
+    limits: Weak<RuntimeLimits>,
     time_zone: TimeZoneCell,
 }
 
@@ -519,7 +564,7 @@ impl SharedJsRuntime {
     pub(crate) fn new(time_zone: TimeZoneCell) -> Self {
         Self {
             slot: Rc::new(OnceCell::new()),
-            limits: Rc::new(Cell::new(None)),
+            limits: Rc::new(RuntimeLimits::default()),
             time_zone,
         }
     }
@@ -549,22 +594,27 @@ impl SharedJsRuntime {
         }
     }
 
+    pub(crate) fn set_window_heap_limit(&self, limit: JsHeapLimit) {
+        self.limits.window_heap.set(limit);
+    }
+
     // https://tc39.es/ecma262/#sec-agents
     pub(crate) fn set_limits(&self, kind: RuntimeKind, clock: &rt::Clock) {
-        let limits = (kind.memory_limit(), stack::MAX_RUNTIME_STACK);
-        if self.limits.get() == Some(limits) {
+        let limits = (self.limits.heap_bytes(kind), stack::MAX_RUNTIME_STACK);
+        if self.limits.applied.get() == Some(limits) {
             return;
         }
         if let Ok(runtime) = self.get(clock) {
             runtime.set_memory_limit(limits.0);
             runtime.set_max_stack_size(limits.1);
-            self.limits.set(Some(limits));
+            self.limits.applied.set(Some(limits));
         }
     }
 
     pub(crate) fn get(&self, clock: &rt::Clock) -> Result<&Runtime, JsError> {
         let slot = self.slot.get_or_init(|| {
             let runtime = Runtime::new().map_err(|err| err.to_string().into_boxed_str())?;
+            runtime.set_gc_threshold(BUILT_REALM_GC_THRESHOLD);
             // https://tc39.es/ecma262/#sec-date.now
             // https://w3c.github.io/hr-time/#dfn-time-origin
             let date_clock = clock.clone();
@@ -581,6 +631,10 @@ impl SharedJsRuntime {
             runtime.set_loader(modules::WebModuleResolver, modules::WebModuleLoader);
             // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
             runtime.set_dynamic_import_handler(Some(Box::new(dynamic_import)));
+            // https://tc39.es/proposal-defer-import-eval/
+            runtime.set_deferred_property_handler(Box::new(|ctx, object, name, key| {
+                deferred::define(&ctx, &object, &name, key)
+            }));
             // https://html.spec.whatwg.org/multipage/webappapis.html#unhandled-promise-rejections
             runtime.set_host_promise_rejection_tracker(Some(Box::new(
                 |ctx, promise, reason, handled| {
@@ -747,6 +801,11 @@ thread_local! {
     static ENTRY_WORLDS: RefCell<Vec<Weak<RefCell<World>>>> = const { RefCell::new(Vec::new()) };
 }
 
+// https://tc39.es/ecma262/#execution-context-stack
+pub(crate) fn is_execution_context_stack_empty() -> bool {
+    JS_TURN_DEPTH.with(|depth| depth.get() == 0)
+}
+
 pub(crate) fn forget_registry(registry: &Rc<RefCell<RealmRegistry>>) {
     bindings::forget_registry(registry);
 }
@@ -876,11 +935,8 @@ impl JsRealm {
                 .and_then(|text| text.to_string().ok())
                 .or_else(|| {
                     value.as_object().and_then(|object| {
-                        object
-                            .get::<_, Option<String>>("stack")
-                            .ok()
-                            .flatten()
-                            .or_else(|| object.get::<_, Option<String>>("message").ok().flatten())
+                        let read = |name| object.get::<_, Option<String>>(name).ok().flatten();
+                        Some(format!("{}\n{}", read("message")?, read("stack")?))
                     })
                 })
                 .unwrap_or_else(|| format!("{value:?}"))
@@ -979,18 +1035,6 @@ impl JsRealm {
             Err(JsError::Interrupted) => Err(WorkerScriptError::Interrupted),
             Err(_) => Err(WorkerScriptError::Runtime),
         }
-    }
-
-    pub(crate) fn run_deferred_inline_script(
-        &self,
-        id: crate::dom::tree::NodeId,
-    ) -> Result<(), JsError> {
-        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
-            self.context.with(|ctx| {
-                bindings::prepare_classic_script(&ctx, id)?;
-                Ok(())
-            })
-        })
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
@@ -1281,6 +1325,19 @@ impl JsRealm {
             .map_err(JsError::engine)
     }
 
+    // https://wicg.github.io/scheduling-apis/#sec-patches-html-event-loop-processing
+    pub(crate) fn run_scheduler_task(&self, id: SchedulerTaskId) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let run: Function = bridge::object(&ctx)?.get("__tbRunSchedulerTask")?;
+                let ran = run.call::<_, ()>((js_number(id.0),));
+                // https://wicg.github.io/scheduling-apis/#set-the-continuation-state-value
+                ctx.set_job_state(Value::new_undefined(ctx.clone()));
+                Ok(ran?)
+            })
+        })
+    }
+
     pub(crate) fn fire_timer(&self, js_id: PageTimerId) -> Result<(), JsError> {
         // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
         let driver = self
@@ -1439,11 +1496,11 @@ impl JsRealm {
     pub(crate) fn report_emulation_changes(&self) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
-                let host = bridge::object(&ctx)?;
-                let Some(func) = host.get::<_, Option<Function>>("__tbEmulationChanged")? else {
-                    return Ok(());
-                };
-                func.call::<_, ()>(())?;
+                for name in ["__tbEmulationChanged", "__tbGeolocationEmulationChanged"] {
+                    if let Some(func) = deferred::evaluated_host_function(&ctx, name)? {
+                        func.call::<_, ()>(())?;
+                    }
+                }
                 Ok(())
             })
         })
@@ -1485,6 +1542,31 @@ impl JsRealm {
                     return Ok(());
                 };
                 func.call::<_, ()>(())?;
+                Ok(())
+            })
+        })
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch
+    pub(crate) fn deliver_body_event(&self, event: BodyEvent) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let bridge = bridge::object(&ctx)?;
+                match event {
+                    BodyEvent::Read { stream, read } => {
+                        let finish: Function = bridge.get("__tbFinishBodyRead")?;
+                        let failed = read.is_err();
+                        let chunk = read
+                            .unwrap_or_default()
+                            .map(|bytes| TypedArray::new(ctx.clone(), bytes))
+                            .transpose()?;
+                        finish.call::<_, ()>((stream.get(), chunk, failed))?;
+                    }
+                    BodyEvent::Upload { upload, wants_more } => {
+                        let resume: Function = bridge.get("__tbResumeUpload")?;
+                        resume.call::<_, ()>((upload.get(), wants_more))?;
+                    }
+                }
                 Ok(())
             })
         })
@@ -1754,7 +1836,7 @@ impl JsRealm {
     // https://w3c.github.io/resource-timing/#dfn-add-a-performanceresourcetiming-entry
     pub(crate) fn queue_resource_timing(
         &self,
-        entry: bindings::ResourceTiming<'_>,
+        entry: bindings::ResourceTiming,
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
@@ -1774,13 +1856,23 @@ impl JsRealm {
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range
-    pub(crate) fn fire_selection_changed(
+    pub(crate) fn fire_text_control_select(
         &self,
         id: crate::dom::tree::NodeId,
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
-                bindings::fire_selection_changed(&ctx, id)?;
+                bindings::fire_text_control_select(&ctx, id)?;
+                Ok(())
+            })
+        })
+    }
+
+    // https://w3c.github.io/selection-api/#dfn-fire-a-selectionchange-event
+    pub(crate) fn fire_selectionchange(&self, id: crate::dom::tree::NodeId) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                bindings::fire_selectionchange(&ctx, id)?;
                 Ok(())
             })
         })
@@ -2180,17 +2272,6 @@ impl JsRealm {
         })
     }
 
-    pub(crate) fn flush_frame_sets(&self, frame: u64) -> Result<(), JsError> {
-        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
-            let frame = js_number(frame);
-            self.context.with(|ctx| {
-                let flush: Function = bridge::object(&ctx)?.get("__tbFlushFrameSets")?;
-                flush.call::<_, ()>((frame,))?;
-                Ok(())
-            })
-        })
-    }
-
     // https://html.spec.whatwg.org/multipage/web-messaging.html#disentangle
     pub(crate) fn deliver_port_close(&self, endpoint: u64) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
@@ -2368,89 +2449,59 @@ impl JsRealm {
         ctx: &Ctx<'_>,
         world: &Rc<RefCell<World>>,
     ) -> rquickjs::Result<()> {
-        let loaded = Rc::new(Cell::new(false));
+        let loaded = Cell::new(false);
         let extra_world = Rc::downgrade(world);
-        let ensure_loaded = Rc::clone(&loaded);
-        bridge::object(ctx)?.set(
-            "__tbEnsureIsolatedExtras",
-            Func::from(move |ctx: Ctx<'_>| -> rquickjs::Result<()> {
-                if ensure_loaded.replace(true) {
-                    return Ok(());
-                }
-                let Some(extra_world) = extra_world.upgrade() else {
-                    return Ok(());
-                };
-                let globals = ctx.globals();
-                for name in ISOLATED_DEFERRED_GLOBALS {
-                    let _ = globals.remove(*name);
-                }
-                let _shims = blob::DecompressionScope::enter();
-                fonts::install(&ctx)?;
-                intl::install(&ctx)?;
-                crypto::install(&ctx)
-                    .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
-                compression::install(&ctx)?;
-                encoding::install(&ctx)?;
-                Self::install_websocket_host_functions(&ctx, &extra_world)
-                    .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
-                bridge::evaluate_shim(&ctx, &ISOLATED_EXTRA_SHIM)?;
-                crate::js::canvas::install_serialization(&ctx)?;
-                reactions::capture(&ctx)?;
-                if let Ok(constructor) = ctx.globals().get::<_, Object>("PopStateEvent")
-                    && let Ok(prototype) = constructor.get::<_, Object>("prototype")
-                {
-                    extra_world
-                        .borrow_mut()
-                        .intern_brand("PopStateEvent", Persistent::save(&ctx, prototype));
-                }
-                Self::capture_event_ctors(&ctx, &extra_world);
-                Ok(())
-            }),
-        )?;
-        let names = Array::new(ctx.clone())?;
-        for (index, name) in ISOLATED_DEFERRED_GLOBALS.iter().enumerate() {
-            names.set(index, *name)?;
-        }
-        let installer: Function = ctx.eval(
-            "(function(host, names) {
-                'use strict';
-                if (globalThis.Document && globalThis.Document.prototype) {
-                    Object.defineProperty(globalThis.Document.prototype, 'fonts', {
-                        configurable: true,
-                        enumerable: true,
-                        get() {
-                            delete globalThis.Document.prototype.fonts;
-                            host.__tbEnsureIsolatedExtras();
-                            return this.fonts;
-                        },
-                    });
-                }
-                for (let i = 0; i < names.length; i++) {
-                    const name = names[i];
-                    Object.defineProperty(globalThis, name, {
-                        configurable: true,
-                        enumerable: false,
-                        get() {
-                            host.__tbEnsureIsolatedExtras();
-                            return globalThis[name];
-                        },
-                        set(value) {
-                            Object.defineProperty(globalThis, name, {
-                                value,
-                                writable: true,
-                                enumerable: true,
-                                configurable: true,
-                            });
-                        },
-                    });
-                }
-            })",
-        )?;
-        installer.call::<_, ()>((bridge::object(ctx)?, names))
+        let load = Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> rquickjs::Result<()> {
+            if loaded.replace(true) {
+                return Ok(());
+            }
+            let Some(extra_world) = extra_world.upgrade() else {
+                return Ok(());
+            };
+            let globals = ctx.globals();
+            for name in ISOLATED_DEFERRED_MEMBERS
+                .iter()
+                .chain(ISOLATED_DEFERRED_INTERFACES)
+            {
+                globals.remove(*name)?;
+            }
+            for index in frame_indexes() {
+                globals.remove(index)?;
+            }
+            fonts::install(&ctx)?;
+            intl::install(&ctx)?;
+            crypto::install(&ctx)
+                .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
+            compression::install(&ctx)?;
+            encoding::install(&ctx)?;
+            Self::install_websocket_host_functions(&ctx, &extra_world)
+                .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
+            bridge::evaluate_bundle(&ctx, &shims::ISOLATED_EXTRA)?;
+            crate::js::canvas::install_serialization(&ctx)?;
+            bindings::custom_elements::capture(&ctx)?;
+            if let Ok(constructor) = ctx.globals().get::<_, Object>("PopStateEvent")
+                && let Ok(prototype) = constructor.get::<_, Object>("prototype")
+            {
+                extra_world
+                    .borrow_mut()
+                    .intern_brand("PopStateEvent", Persistent::save(&ctx, prototype));
+            }
+            Self::capture_event_ctors(&ctx, &extra_world);
+            Ok(())
+        })?;
+        bridge::object(ctx)?.set("__tbLoadWebApis", load.clone())?;
+        let document: Object = ctx.globals().get("Document")?;
+        let prototype: Object = document.get("prototype")?;
+        let globals = ctx.globals();
+        let members = ISOLATED_DEFERRED_MEMBERS.iter().copied();
+        deferred::install_names(&globals, members, true, load.clone())?;
+        let interfaces = ISOLATED_DEFERRED_INTERFACES.iter().copied();
+        deferred::install_names(&globals, interfaces, false, load.clone())?;
+        deferred::install_names(&globals, frame_indexes(), false, load.clone())?;
+        deferred::install_names(&prototype, ["fonts"], true, load)
     }
 
     fn install(&self) -> Result<(), JsError> {
-        let _shims = blob::DecompressionScope::enter();
         let world = self.world.clone();
         let isolated = world.borrow().is_isolated();
         let observations_pending = Rc::clone(&world.borrow().observations_pending);
@@ -2472,7 +2523,7 @@ impl JsRealm {
             bindings::install_messaging(&ctx)?;
             reactions::install(&ctx)?;
             if isolated {
-                bridge::evaluate_shim(&ctx, &ISOLATED_CORE_SHIM)?;
+                bridge::evaluate_bundle(&ctx, &shims::ISOLATED_CORE)?;
                 let constructor: Object = ctx.globals().get("HashChangeEvent")?;
                 let prototype: Object = constructor.get("prototype")?;
                 world
@@ -2486,9 +2537,9 @@ impl JsRealm {
                 crypto::install(&ctx)?;
                 compression::install(&ctx)?;
                 encoding::install(&ctx)?;
-                bridge::evaluate_shim(&ctx, &WEB_APIS_SHIM)?;
+                bridge::evaluate_bundle(&ctx, &shims::WINDOW)?;
                 crate::js::canvas::install_serialization(&ctx)?;
-                reactions::capture(&ctx)?;
+                bindings::custom_elements::capture(&ctx)?;
                 for name in ["PopStateEvent", "HashChangeEvent"] {
                     let constructor: Object = ctx.globals().get(name)?;
                     let prototype: Object = constructor.get("prototype")?;
@@ -2518,13 +2569,12 @@ impl JsRealm {
         context: ExtensionContext,
     ) -> Result<(), JsError> {
         crate::js::extension::install(ctx, world, context)?;
-        bridge::evaluate_shim(ctx, &EXTENSION_API_SHIM)?;
+        bridge::evaluate_shim(ctx, &shims::CHROME)?;
         Ok(())
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#the-workerglobalscope-common-interface
     fn install_worker(&self) -> Result<(), JsError> {
-        let _shims = blob::DecompressionScope::enter();
         let world = self.world.clone();
         bridge::prepare(&self.runtime, &world)?;
         self.context.with(|ctx| {
@@ -2543,7 +2593,7 @@ impl JsRealm {
             bindings::install_messaging(&ctx)?;
             // https://html.spec.whatwg.org/multipage/workers.html#apis-available-to-workers
             crate::js::canvas::install(&ctx)?;
-            bridge::evaluate_shim(&ctx, &WORKER_APIS_SHIM)?;
+            bridge::evaluate_bundle(&ctx, &shims::WORKER)?;
             if let Some(context) = extension_context(&world) {
                 Self::install_extension_api_ctx(&ctx, &world, context)?;
             }
@@ -3024,6 +3074,10 @@ impl JsRealm {
                     let Some(eval_world) = eval_world.upgrade() else {
                         return Ok(());
                     };
+                    // https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-classic-script
+                    if eval_world.borrow().scripting_disabled() {
+                        return Ok(());
+                    }
                     let timer = crate::js::world::ScriptFetchOptions {
                         credentials: net::cors::CredentialsMode::from_idl(&credentials)
                             .unwrap_or_default(),
@@ -3399,9 +3453,8 @@ impl JsRealm {
 
 // https://cookiestore.spec.whatwg.org/#process-cookie-changes
 fn process_cookie_changes_now(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-    let process: Option<rquickjs::Function> =
-        bridge::object(ctx)?.get("__tbCookieStoreProcessChanges")?;
-    let Some(process) = process else {
+    let Some(process) = deferred::evaluated_host_function(ctx, "__tbCookieStoreProcessChanges")?
+    else {
         return Ok(());
     };
     let _: Value = process.call(())?;
@@ -3582,7 +3635,7 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
     );
 
     install_user_prompt_host_function(ctx, world)?;
-    install_auxiliary_host_functions(ctx, world)?;
+    install_window_close_host_function(ctx, world)?;
     Ok(())
 }
 
@@ -3801,10 +3854,7 @@ fn window_global(ctx: Ctx<'_>, window: u64) -> rquickjs::Result<Option<rquickjs:
     let Some(target) = same_origin_window(&ctx, window)? else {
         return Ok(None);
     };
-    let Some(global) = target.borrow().window_object() else {
-        return Ok(None);
-    };
-    Ok(Some(global.restore(&ctx)?))
+    bindings::realm_window(&ctx, &target)
 }
 
 fn window_document(ctx: Ctx<'_>, window: u64) -> rquickjs::Result<rquickjs::Value<'_>> {
@@ -3869,26 +3919,10 @@ fn set_window_name(ctx: Ctx<'_>, window: u64, name: String) -> rquickjs::Result<
     Ok(())
 }
 
-fn install_auxiliary_host_functions(
+fn install_window_close_host_function(
     ctx: &Ctx<'_>,
     world: &Rc<RefCell<World>>,
 ) -> Result<(), JsError> {
-    let opener = Rc::downgrade(world);
-    bridge::object(ctx)?.set(
-        "__tbWindowOpenerFrame",
-        Func::from(move || {
-            let opener = opener.upgrade()?;
-            let world = opener.borrow();
-            let frame = world.frame()?;
-            let shared = world.runtime.shared.lock();
-            shared
-                .tree
-                .opener(frame)
-                .filter(|opener| shared.tree.is_alive(*opener))
-                .map(|opener| crate::js::js_number(opener.get()))
-        }),
-    )?;
-
     let close = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbCloseWindow",
@@ -3896,22 +3930,22 @@ fn install_auxiliary_host_functions(
             let Some(close) = close.upgrade() else {
                 return;
             };
+            // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-close
+            let window = {
+                let world = close.borrow();
+                if world.frame() != Some(FrameId::MAIN) {
+                    return;
+                }
+                world.win().own_window
+            };
+            let Some(window) = window else {
+                return;
+            };
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload
             if let Err(error) = crate::js::events::fire_document_unload(&ctx) {
                 crate::js::bindings::host::report_callback_error(&ctx, &error);
             }
-            let world = close.borrow();
-            let Some(frame) = world.frame() else {
-                return;
-            };
-            // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
-            if frame == FrameId::MAIN
-                && let Some(window) = world.win().own_window
-            {
-                world.runtime.services.window_close(window);
-                return;
-            }
-            world.close_auxiliary(frame);
+            close.borrow().runtime.services.window_close(window);
         }),
     )?;
     Ok(())
@@ -4290,32 +4324,65 @@ fn install_stream_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
                 .is_ok_and(|parsed| !secure_context::is_potentially_trustworthy(&parsed))
         }),
     )?;
-    let read_world = Rc::downgrade(world);
+    let realm = world.borrow().realm_id();
+    let read_outbox = Rc::clone(&world.borrow().outbox);
     bridge::object(ctx)?.set(
-        "__tbFetchRead",
-        Func::from(move |stream: u64| -> rquickjs::Result<Option<Vec<u8>>> {
-            let Some(read_world) = read_world.upgrade() else {
-                return Ok(None);
-            };
-            read_world
-                .borrow()
-                .runtime
-                .services
-                .dial_read(crate::protocol::StreamId::from_page(stream))
-                .map_err(|_| rquickjs::Error::new_from_js("dial", "network error"))
+        "__tbReadBody",
+        Func::from(move |stream: u64| {
+            read_outbox.borrow_mut().push_back(RealmRequest::ReadBody {
+                realm,
+                stream: crate::protocol::StreamId::from_page(stream),
+            });
         }),
     )?;
-    let cancel_world = Rc::downgrade(world);
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+    let upload_world = Rc::downgrade(world);
     bridge::object(ctx)?.set(
-        "__tbFetchCancel",
+        "__tbOpenUpload",
+        Func::from(move |ctx: Ctx<'_>| {
+            upload_world
+                .upgrade()
+                .map(|world| world.borrow().runtime.next_upload_id().get())
+                .ok_or_else(|| Exception::throw_internal(&ctx, "the realm is gone"))
+        }),
+    )?;
+    let upload_outbox = Rc::clone(&world.borrow().outbox);
+    bridge::object(ctx)?.set(
+        "__tbSendUpload",
+        Func::from(move |upload: u64, chunk: Option<TypedArray<'_, u8>>| {
+            upload_outbox
+                .borrow_mut()
+                .push_back(RealmRequest::SendUpload {
+                    realm,
+                    upload: crate::protocol::UploadId::new(upload),
+                    part: chunk.map_or(crate::protocol::UploadPart::End, |chunk| {
+                        crate::protocol::UploadPart::Chunk(bindings::buffer_source_copy(&chunk))
+                    }),
+                });
+        }),
+    )?;
+    let abort_outbox = Rc::clone(&world.borrow().outbox);
+    bridge::object(ctx)?.set(
+        "__tbAbortUpload",
+        Func::from(move |upload: u64| {
+            abort_outbox
+                .borrow_mut()
+                .push_back(RealmRequest::SendUpload {
+                    realm,
+                    upload: crate::protocol::UploadId::new(upload),
+                    part: crate::protocol::UploadPart::Abort,
+                });
+        }),
+    )?;
+    let cancel_outbox = Rc::clone(&world.borrow().outbox);
+    bridge::object(ctx)?.set(
+        "__tbCancelBody",
         Func::from(move |stream: u64| {
-            if let Some(cancel_world) = cancel_world.upgrade() {
-                cancel_world
-                    .borrow()
-                    .runtime
-                    .services
-                    .cancel_stream(crate::protocol::StreamId::from_page(stream));
-            }
+            cancel_outbox
+                .borrow_mut()
+                .push_back(RealmRequest::CancelBody(
+                    crate::protocol::StreamId::from_page(stream),
+                ));
         }),
     )?;
     Ok(())
@@ -4441,6 +4508,7 @@ fn resolve_imported_script(
         );
         // https://fetch.spec.whatwg.org/#concept-request-traversable-for-user-prompts
         dial.user_prompts = false;
+        dial.cache = world.imported_script_cache();
         dial.partition_key = partition_key;
         dial.referrer = ReferrerRequest::Client {
             url: doc.referrer_url.clone(),
@@ -4688,7 +4756,7 @@ pub(crate) fn error_stack_top(ctx: &Ctx<'_>) -> Option<(String, u32, u32)> {
         let Some(url) = frame.filename.and_then(|atom| atom.to_string().ok()) else {
             continue;
         };
-        if url == crate::js::bridge::ENGINE_FILENAME {
+        if crate::js::bridge::is_engine_script(&url) {
             continue;
         }
         return Some((url, frame.line, frame.column));

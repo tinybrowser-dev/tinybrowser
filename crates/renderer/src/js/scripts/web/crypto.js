@@ -1,7 +1,19 @@
+import {
+  __tbBrand, __tbDefineGlobalAttribute, __tbDefineInterface, __tbDefineSecureInterface,
+  __tbIDLBoolean, __tbIDLDictionary, __tbIDLEnum, __tbIDLResultDictionary, __tbIDLSequence,
+  __tbIDLString, __tbIDLTypedArrayBuffer, __tbIDLTypedArrayByteLength,
+  __tbIDLTypedArrayByteOffset, __tbIDLTypedArraySet, __tbIDLTypedArrayTag, __tbInstallInterface,
+} from '../bindings.js';
+import {
+  Number, Symbol, TypeError, __tbApply, __tbArray, __tbAsciiLower, __tbBytesCopy,
+  __tbDefineProperty, __tbJsonParse, __tbJsonStringify, __tbNumberIsFinite, __tbObjectKeys,
+  __tbSetPrototypeOf, __tbStringSplit, __tbUint8Array,
+} from '../primordials.js';
+import { __tbBufferSource, __tbBufferSourceBytes, __tbIsBufferSource } from './encoding.js';
+import { QuotaExceededError, __tbDOMException } from './constructors.js';
+
 // https://w3c.github.io/webcrypto/#Crypto-interface
 {
-  const Exception = DOMException;
-  const QuotaExceeded = globalThis.QuotaExceededError;
   const hexDigits = '0123456789abcdef';
   // https://w3c.github.io/webcrypto/#Crypto-method-getRandomValues
   const fill = bytes => {
@@ -157,17 +169,17 @@
     try {
       key = jsonWebKey(__tbJsonParse(host.__tbDecode(bytes, 'utf-8', false, false)));
     } catch {
-      throw new Exception('The key is not a JSON Web Key', 'DataError');
+      throw new __tbDOMException('The key is not a JSON Web Key', 'DataError');
     }
-    if (key.kty === undefined) throw new Exception('The key has no kty member', 'DataError');
+    if (key.kty === undefined) throw new __tbDOMException('The key has no kty member', 'DataError');
     return key;
   };
 
-  const syntaxError = message => new Exception(message, 'SyntaxError');
-  const dataError = message => new Exception(message, 'DataError');
-  const operationError = message => new Exception(message, 'OperationError');
-  const accessError = message => new Exception(message, 'InvalidAccessError');
-  const notSupported = message => new Exception(message, 'NotSupportedError');
+  const syntaxError = message => new __tbDOMException(message, 'SyntaxError');
+  const dataError = message => new __tbDOMException(message, 'DataError');
+  const operationError = message => new __tbDOMException(message, 'OperationError');
+  const accessError = message => new __tbDOMException(message, 'InvalidAccessError');
+  const notSupported = message => new __tbDOMException(message, 'NotSupportedError');
   const outputOrFailure = bytes => {
     if (bytes === undefined) throw operationError('The operation failed');
     return bytes;
@@ -894,10 +906,10 @@
     getRandomValues(array) {
       // https://w3c.github.io/webcrypto/#Crypto-method-getRandomValues
       if (!isIntegerType(__tbApply(__tbIDLTypedArrayTag, array, []))) {
-        throw new Exception('destination must be an integer TypedArray', 'TypeMismatchError');
+        throw new __tbDOMException('destination must be an integer TypedArray', 'TypeMismatchError');
       }
       const length = __tbApply(__tbIDLTypedArrayByteLength, array, []);
-      if (length > 65536) throw new QuotaExceeded('random byte quota exceeded');
+      if (length > 65536) throw new QuotaExceededError('random byte quota exceeded');
       const bytes = new __tbUint8Array(
         __tbApply(__tbIDLTypedArrayBuffer, array, []),
         __tbApply(__tbIDLTypedArrayByteOffset, array, []),
@@ -920,9 +932,7 @@
       return uuid;
     }
   }, []);
-  __tbDefineProperty(globalThis, 'Crypto', {
-    __proto__: null, value: Crypto, writable: true, enumerable: false, configurable: true,
-  });
+  __tbDefineInterface('Crypto', Crypto);
   // https://w3c.github.io/webcrypto/#Crypto-interface — a [SecureContext] member is absent from an insecure realm, so the accessor and the classes it names are.
   if (host.__tbSecureContext === true) {
     // https://webidl.spec.whatwg.org/#define-the-attributes
@@ -934,15 +944,12 @@
       __tbDefineProperty(value.prototype, Symbol.toStringTag, {
         __proto__: null, value: name, configurable: true,
       });
-      __tbDefineProperty(globalThis, name, {
-        __proto__: null, value, writable: true, enumerable: false, configurable: true,
-      });
     }
   } else {
     delete Crypto.prototype.subtle;
   }
+  __tbDefineSecureInterface('SubtleCrypto', SubtleCrypto);
+  __tbDefineSecureInterface('CryptoKey', CryptoKey);
   // https://w3c.github.io/webcrypto/#WindowOrWorkerGlobalScope-partial
-  __tbDefineProperty(globalThis, 'crypto', {
-    __proto__: null, get: () => crypto, enumerable: true, configurable: true,
-  });
+  __tbDefineGlobalAttribute('crypto', () => crypto);
 }

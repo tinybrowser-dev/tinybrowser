@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::fixture::{
     Fixture, TestServer, attach, attach_target, base64_decode, create_target, evaluate, load_page,
-    ok, open_page, png_dimensions, poll_until, renderer_children,
+    ok, open_page, png_dimensions, poll_until, renderer_children, request_header,
 };
 use serde_json::{Value, json};
 
@@ -358,8 +358,19 @@ fn navigate_to_history_entry_takes_the_entry_id() {
             Some(&session),
         )
         .expect("traverse to the first entry");
-    server.wait_count("/one", 2);
-    crate::fixture::wait_for_load(&mut client, &session, Duration::from_secs(10));
+    crate::fixture::poll_until("the first document", || {
+        (evaluate(
+            &mut client,
+            &session,
+            "[document.body?.textContent, document.readyState]",
+        ) == json!(["one", "complete"]))
+        .then_some(())
+    });
+    assert_eq!(
+        server.history("/one").len(),
+        1,
+        "a traversal shows the stored response"
+    );
     let after = client
         .call("Page.getNavigationHistory", &json!({}), Some(&session))
         .expect("history after");
@@ -1209,6 +1220,65 @@ fn document_close_finishes_after_a_pending_blocking_script() {
         "document.close() still finishes the document after its blocking script"
     );
     assert_eq!(evaluate(&mut client, &session, "window.__ran"), json!(true));
+}
+
+// https://w3c.github.io/FileAPI/#dfn-createObjectURL
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
+#[test]
+fn an_isolated_world_creates_blob_urls_and_submits_multipart_forms() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/",
+                ok(
+                    "text/html",
+                    b"<!doctype html><form method=post enctype=multipart/form-data action=/submit>\
+                      <input name=field value=text></form>",
+                ),
+            ),
+            ("/submit", ok("text/html", b"<!doctype html>submitted")),
+        ],
+        None,
+    );
+    let (_fixture, mut client) = start();
+    let target_id = create_target(&mut client, &format!("http://{}/", server.address()));
+    let session = attach_target(&mut client, &target_id);
+    poll_until("the form to be parsed", || {
+        (evaluate(&mut client, &session, "document.forms.length") == json!(1)).then_some(())
+    });
+    let tree = client
+        .call("Page.getFrameTree", &json!({}), Some(&session))
+        .expect("frame tree");
+    let world = client
+        .call(
+            "Page.createIsolatedWorld",
+            &json!({"frameId": tree["frameTree"]["frame"]["id"], "worldName": "utility"}),
+            Some(&session),
+        )
+        .expect("isolated world");
+    let result = client
+        .call(
+            "Runtime.evaluate",
+            &json!({
+                "contextId": world["executionContextId"],
+                "expression": "document.forms[0].submit(); URL.createObjectURL(new Blob(['x']))",
+                "returnByValue": true,
+            }),
+            Some(&session),
+        )
+        .expect("evaluate in the isolated world");
+    assert!(
+        result["result"]["value"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("blob:")),
+        "{result}"
+    );
+    let head = server.wait("/submit");
+    assert!(
+        request_header(&head, "content-type")
+            .is_some_and(|value| value.starts_with("multipart/form-data; boundary=")),
+        "{head}"
+    );
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld

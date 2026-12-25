@@ -163,12 +163,16 @@ export function superviseWorker(
     worker.once("error", (error) => {
       finish({ id: expectedId, message: describe(error.stack ?? String(error)), status: "CRASH" });
     });
+    // https://nodejs.org/api/child_process.html#event-exit — the exit can come before the last message, the disconnect cannot.
     worker.once("exit", (code, signal) => {
-      finish({
-        id: expectedId,
-        message: describe(`worker exited before reporting (code=${code}, signal=${signal})`),
-        status: "CRASH",
-      });
+      const crash = () =>
+        finish({
+          id: expectedId,
+          message: describe(`worker exited before reporting (code=${code}, signal=${signal})`),
+          status: "CRASH",
+        });
+      if (worker.connected) worker.once("disconnect", crash);
+      else crash();
     });
   });
 }
@@ -224,4 +228,9 @@ export async function listenOnRandomPort(server) {
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("server has no port");
   return address.port;
+}
+
+// https://websockets.spec.whatwg.org/#feedback-from-the-protocol — every message is a task of its own, but Node runs the listeners for all frames of one read in one go, so code that waits for a reply would miss the event right after it.
+export function inOwnTask(listener) {
+  return (event) => { setImmediate(listener, event); };
 }

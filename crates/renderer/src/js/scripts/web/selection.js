@@ -1,3 +1,6 @@
+import { __tbIDLDescriptor, __tbInstallGlobal } from '../bindings.js';
+import { TypeError, __tbApply, __tbDefineProperty } from '../primordials.js';
+
 // https://w3c.github.io/selection-api/#selection-interface
 // https://w3c.github.io/selection-api/#dom-selection-getrangeat
 {

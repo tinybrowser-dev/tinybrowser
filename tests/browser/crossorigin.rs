@@ -1,7 +1,8 @@
 use serde_json::json;
 
 use crate::fixture::{
-    PIXEL, TestServer, evaluate, ok, open_page, poll_until, request_header, server,
+    PIXEL, TestServer, attach, create_target, evaluate, ok, open_page, poll_until, request_header,
+    server, start_daemon,
 };
 
 const COUNT_SETTLEMENTS: &str = "
@@ -651,7 +652,6 @@ fn a_referrerpolicy_state_change_dials_the_in_flight_request_again() {
 const image = document.createElement('img');
 image.referrerPolicy = 'no-referrer';
 image.src = 'http://{}/slow.png';
-image.referrerPolicy = 'unsafe-url';
 document.body.append(image);
 </script>",
         foreign.address()
@@ -661,9 +661,14 @@ document.body.append(image);
         listener,
         vec![("/page/index.html", ok("text/html", page.as_bytes()))],
     );
-    let (_fixture, _client, _session) = open_page(
-        "tinybrowser-referrer-restart",
-        &format!("http://{origin}/page/index.html"),
+    let (_fixture, mut client) = start_daemon("tinybrowser-referrer-restart", &[]);
+    let target = create_target(&mut client, &format!("http://{origin}/page/index.html"));
+    let session = attach(&mut client, &target);
+    foreign.wait("/slow.png");
+    evaluate(
+        &mut client,
+        &session,
+        "document.querySelector('img').referrerPolicy = 'unsafe-url'",
     );
 
     let requests = foreign.wait_count("/slow.png", 2);

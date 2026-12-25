@@ -1,6 +1,6 @@
 use super::super::{
-    WebIdlCodeUnits, document_base_url_string, dom_string, host, schedule_mutation_delivery,
-    set_attribute_sync, world, world_for_node,
+    WebIdlCodeUnits, destroy_child_navigables, document_base_url_string, dom_string, host,
+    schedule_mutation_delivery, set_attribute_sync, world, world_for_node, wrap_node,
 };
 
 use markup5ever::{LocalName, QualName};
@@ -84,6 +84,94 @@ impl<'js> htmlo_list_element_generated::HTMLOListElement<'js> for JsNode {
     // https://html.spec.whatwg.org/multipage/grouping-content.html#dom-ol-start
     fn set_start(&self, ctx: &Ctx<'js>, value: i32) -> Result<()> {
         set_attribute_sync(ctx, self.handle.get().0, "start", &value.to_string())
+    }
+}
+
+fn assigned_nodes(
+    ctx: &Ctx<'_>,
+    slot: NodeId,
+    options: &html_slot_element_generated::AssignedNodesOptions,
+) -> Result<Vec<NodeId>> {
+    let owner = world_for_node(ctx, slot)?;
+    let owner = owner.borrow();
+    let nodes = owner.document(slot).map_or_default(|parsed| {
+        let base = &parsed.document.base;
+        if options.flatten {
+            crate::dom::slots::flattened_slottables(base, slot.node)
+        } else {
+            base.get_node(slot.node)
+                .map_or_default(blitz_dom::Node::assigned_slottables)
+        }
+    });
+    Ok(nodes
+        .into_iter()
+        .map(|node| NodeId {
+            document: slot.document,
+            node,
+        })
+        .collect())
+}
+
+impl<'js> html_slot_element_generated::HTMLSlotElement<'js> for JsNode {
+    // https://html.spec.whatwg.org/multipage/scripting.html#dom-slot-assignednodes
+    fn assigned_nodes(
+        &self,
+        ctx: Ctx<'js>,
+        options: html_slot_element_generated::AssignedNodesOptions,
+    ) -> Result<Vec<Value<'js>>> {
+        assigned_nodes(&ctx, self.handle.get().0, &options)?
+            .into_iter()
+            .map(|node| wrap_node(&ctx, node))
+            .collect()
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#dom-slot-assignedelements
+    fn assigned_elements(
+        &self,
+        ctx: Ctx<'js>,
+        options: html_slot_element_generated::AssignedNodesOptions,
+    ) -> Result<Vec<Value<'js>>> {
+        let slot = self.handle.get().0;
+        let nodes = assigned_nodes(&ctx, slot, &options)?;
+        let owner = world_for_node(&ctx, slot)?;
+        nodes
+            .into_iter()
+            .filter(|node| {
+                owner.borrow().document(*node).is_some_and(|parsed| {
+                    parsed
+                        .document
+                        .base
+                        .get_node(node.node)
+                        .is_some_and(blitz_dom::Node::is_element)
+                })
+            })
+            .map(|node| wrap_node(&ctx, node))
+            .collect()
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#dom-slot-assign
+    fn assign(
+        &self,
+        ctx: Ctx<'js>,
+        nodes: Vec<html_slot_element_generated::ElementOrText>,
+    ) -> Result<()> {
+        use html_slot_element_generated::ElementOrText;
+        let nodes: Vec<_> = nodes
+            .into_iter()
+            .filter_map(|node| match node {
+                ElementOrText::Element(host::NodeReference::Tree(id))
+                | ElementOrText::Text(host::NodeReference::Tree(id)) => Some(id),
+                ElementOrText::Element(host::NodeReference::Attribute { .. })
+                | ElementOrText::Text(host::NodeReference::Attribute { .. }) => None,
+            })
+            .collect();
+        world(&ctx)?
+            .borrow()
+            .runtime
+            .documents
+            .borrow_mut()
+            .assign_slot_nodes(self.handle.get().0, &nodes);
+        schedule_mutation_delivery(&ctx)
     }
 }
 
@@ -409,8 +497,8 @@ impl JsNode {
         };
         let iframes = replace_all_journaled(&mut parsed, title, added);
         drop(parsed);
-        world.destroy_child_navigables(&iframes);
         drop(world);
+        destroy_child_navigables(ctx, &iframes)?;
         schedule_mutation_delivery(ctx)
     }
 }

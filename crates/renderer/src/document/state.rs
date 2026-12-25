@@ -83,6 +83,7 @@ impl CspState {
 }
 
 pub(super) struct ResponseStage {
+    pub(super) container_timing: Option<Box<super::ContainerTiming>>,
     pub(super) character_set: &'static encoding_rs::Encoding,
     pub(super) content_type: Option<String>,
     pub(super) policy: Option<PolicyContainer>,
@@ -97,6 +98,7 @@ pub(super) struct ResponseStage {
 impl Default for ResponseStage {
     fn default() -> Self {
         Self {
+            container_timing: None,
             character_set: encoding_rs::UTF_8,
             content_type: None,
             policy: None,
@@ -194,5 +196,24 @@ impl ResponseStage {
             self.mime_guard.no_sniff,
             apache,
         ));
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/browsers.html#creating-a-new-browsing-context
+pub(super) struct InitialBlank {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — false once a navigation starts, even while the initial about:blank is still the active document.
+    pub(super) active: bool,
+    pub(super) origin: Option<super::InheritedOrigin>,
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+    pub(super) window: crate::js::world::WindowObject,
+}
+
+impl InitialBlank {
+    pub(super) const fn new() -> Self {
+        Self {
+            active: true,
+            origin: None,
+            window: crate::js::world::WindowObject::New,
+        }
     }
 }

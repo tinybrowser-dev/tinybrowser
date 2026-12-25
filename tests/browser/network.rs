@@ -1,6 +1,6 @@
 use std::io::Write as _;
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::mpsc;
+use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 
 use crate::extensions::restart_daemon;
 use crate::fixture::{
-    TestServer, attach, create_target, evaluate, load_page, navigate, ok, open_browser_context,
-    open_page, poll_until, read_request_head, redirect, request_header, server, start_daemon,
-    wait_for_load,
+    PIXEL, TestServer, attach, create_target, evaluate, load_page, navigate, ok,
+    open_browser_context, open_page, poll_until, read_request_head, redirect, redirect_status,
+    request_header, server, start_daemon, wait_for_load,
 };
 
 const LOAD: Duration = Duration::from_secs(10);
@@ -201,6 +201,55 @@ fn the_http_cache_is_split_by_site_and_context_and_ends_with_the_browser() {
     expect(&mut client, &restarted, 6, "a new browser process");
 }
 
+// https://w3c.github.io/webappsec-clear-site-data/#clear-cache
+#[test]
+fn clear_site_data_empties_the_cache_of_its_origin() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/page",
+                ok("text/html", b"<!doctype html><title>page</title>"),
+            ),
+            (
+                "/cached",
+                ok("text/plain", b"cached").header("Cache-Control", "max-age=3600"),
+            ),
+            (
+                "/cookies",
+                ok("text/plain", b"").header("Clear-Site-Data", "\"cookies\""),
+            ),
+            (
+                "/cache",
+                ok("text/plain", b"").header("Clear-Site-Data", "\"cookies\", \"cache\""),
+            ),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (_fixture, mut client) = start_daemon("tinybrowser-clear-site-data", &[]);
+    let session = load_page(&mut client, &format!("{origin}/page"), LOAD);
+    let mut request = |path: &str, init: Value| {
+        assert_ne!(
+            fetch_outcome(&mut client, &session, &format!("{origin}{path}"), &init),
+            json!("failed"),
+            "{path}"
+        );
+        server.history("/cached").len()
+    };
+    request("/cached", json!({}));
+    assert_eq!(request("/cached", json!({})), 1, "a fresh stored response");
+    request("/cookies", json!({}));
+    assert_eq!(request("/cached", json!({})), 1, "another data type");
+    request("/cache", json!({"credentials": "omit"}));
+    assert_eq!(
+        request("/cached", json!({})),
+        1,
+        "a request without credentials"
+    );
+    request("/cache", json!({}));
+    assert_eq!(request("/cached", json!({})), 2, "a cleared cache");
+}
+
 // https://wicg.github.io/private-network-access/#integration-with-fetch
 #[test]
 fn a_public_document_reaches_no_loopback_server() {
@@ -366,4 +415,253 @@ fn a_server_cannot_redirect_a_page_to_a_local_scheme() {
     for url in &targets {
         assert_new_tab_navigation_fails(&mut client, url);
     }
+}
+
+// https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+#[test]
+fn every_loader_shares_one_http_cache_and_a_stored_response_still_needs_cors() {
+    let server = TestServer::start_without_cors(vec![
+        ("/", ok("text/html", b"<!doctype html><title>page</title>")),
+        (
+            "/moved",
+            redirect_status(301, "Moved Permanently", "/pixel.png")
+                .header("Cache-Control", "max-age=3600"),
+        ),
+        (
+            "/pixel.png",
+            ok("image/png", PIXEL).header("Cache-Control", "max-age=3600"),
+        ),
+    ]);
+    let port = server.address().port();
+    let moved = format!("http://cdn.test:{port}/moved");
+    let load_image = format!(
+        "new Promise(done => {{ const image = new Image(); image.onload = () => done(image.naturalWidth); image.onerror = () => done('failed'); image.src = {moved:?}; }})"
+    );
+    let (_fixture, mut client) = start_daemon("tinybrowser-cache-loaders", RESOLVE_TEST_HOSTS);
+    let expect_one_request = |context: &str| {
+        for path in ["/moved", "/pixel.png"] {
+            assert_eq!(server.history(path).len(), 1, "{path}: {context}");
+        }
+    };
+
+    let first = load_page(&mut client, &format!("http://page.test:{port}/"), LOAD);
+    assert_eq!(evaluate(&mut client, &first, &load_image), json!(1));
+    expect_one_request("the first image load");
+
+    let same_site = load_page(&mut client, &format!("http://sub.page.test:{port}/"), LOAD);
+    assert_eq!(evaluate(&mut client, &same_site, &load_image), json!(1));
+    expect_one_request("an image in another tab on the same site");
+
+    assert_eq!(
+        fetch_outcome(
+            &mut client,
+            &first,
+            &moved,
+            &json!({"mode": "no-cors", "credentials": "include"}),
+        ),
+        json!("opaque")
+    );
+    assert_eq!(
+        fetch_outcome(
+            &mut client,
+            &first,
+            &moved,
+            &json!({"mode": "cors", "credentials": "include"}),
+        ),
+        json!("failed"),
+        "the stored response names no allowed origin"
+    );
+    expect_one_request("a fetch of the stored image");
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-reload
+#[test]
+fn a_reload_that_ignores_the_cache_fetches_the_document_and_its_resources() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/page",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script src=/count.js></script>",
+                )
+                .header("Cache-Control", "max-age=3600"),
+            ),
+            (
+                "/count.js",
+                ok("text/javascript", b"window.ran = true").header("Cache-Control", "max-age=3600"),
+            ),
+        ],
+        None,
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-hard-reload",
+        &format!("http://{}/page", server.address()),
+    );
+    let mut reload = |ignore_cache: bool, scripts: usize| {
+        evaluate(&mut client, &session, "window.ran = 'before'");
+        client
+            .call(
+                "Page.reload",
+                &json!({"ignoreCache": ignore_cache}),
+                Some(&session),
+            )
+            .expect("Page.reload");
+        poll_until("the reloaded script", || {
+            (evaluate(&mut client, &session, "[window.ran, document.readyState]")
+                == json!([true, "complete"]))
+            .then_some(())
+        });
+        assert_eq!(server.history("/count.js").len(), scripts);
+    };
+    reload(false, 1);
+    reload(true, 2);
+    reload(false, 2);
+    assert_eq!(server.history("/page").len(), 4);
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
+#[test]
+fn a_navigation_uses_the_http_cache_and_a_reload_revalidates_it() {
+    let server = TestServer::start_with(|head| {
+        let page = ok("text/html", b"<!doctype html><title>stored</title>");
+        let response = if request_header(head, "if-none-match").is_some() {
+            ok("text/html", b"").status(304, "Not Modified")
+        } else {
+            page
+        };
+        response
+            .header("Cache-Control", "max-age=3600")
+            .header("ETag", "W/\"one\"")
+    });
+    let page = format!("http://{}/page", server.address());
+    let (_fixture, mut client, first) = open_page("tinybrowser-cache-navigation", &page);
+    assert_eq!(server.history("/page").len(), 1);
+
+    let second = load_page(&mut client, &page, LOAD);
+    assert_eq!(
+        evaluate(&mut client, &second, "document.title"),
+        json!("stored")
+    );
+    assert_eq!(
+        server.history("/page").len(),
+        1,
+        "a second tab loads the stored document"
+    );
+
+    evaluate(&mut client, &first, "window.beforeReload = true");
+    client
+        .call("Page.reload", &json!({}), Some(&first))
+        .expect("Page.reload");
+    let heads = server.wait_count("/page", 2);
+    assert_eq!(
+        request_header(&heads[1], "if-none-match"),
+        Some("W/\"one\"")
+    );
+    poll_until("the reloaded document", || {
+        (evaluate(
+            &mut client,
+            &first,
+            "[window.beforeReload ?? null, document.title, document.readyState]",
+        ) == json!([null, "stored", "complete"]))
+        .then_some(())
+    });
+}
+
+const HELD_REQUESTS: usize = 40;
+
+// https://www.rfc-editor.org/rfc/rfc9112#section-9.4 — answers `/held` with a body that ends only on release, and reports each request it reads.
+fn start_holding_server() -> (SocketAddr, mpsc::Receiver<String>, Arc<Barrier>) {
+    let (listener, address) = server();
+    let (sender, receiver) = mpsc::channel();
+    let release = Arc::new(Barrier::new(2));
+    let released = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate = Arc::clone(&released);
+    let opened = Arc::clone(&release);
+    thread::spawn(move || {
+        opened.wait();
+        *gate.0.lock().expect("the gate") = true;
+        gate.1.notify_all();
+    });
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let sender = sender.clone();
+            let released = Arc::clone(&released);
+            thread::spawn(move || {
+                while let Some(head) = read_request_head(&mut stream) {
+                    let held = head.starts_with("GET /held");
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n\
+                          Access-Control-Allow-Origin: *\r\nContent-Length: 4\r\n\r\nbo",
+                    );
+                    if held {
+                        let _ = sender.send(head);
+                        let open = released.0.lock().expect("the gate");
+                        drop(
+                            released
+                                .1
+                                .wait_while(open, |open| !*open)
+                                .expect("the gate"),
+                        );
+                    }
+                    if stream.write_all(b"dy").is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (address, receiver, release)
+}
+
+// https://www.rfc-editor.org/rfc/rfc9112#section-9.4
+#[test]
+fn a_host_gets_six_http1_connections_and_a_busy_one_blocks_no_other_host() {
+    let (address, held, release) = start_holding_server();
+    let (_fixture, mut client) = start_daemon("tinybrowser-connection-limit", RESOLVE_TEST_HOSTS);
+    let busy = format!("http://busy.test:{}", address.port());
+    let other = format!("http://other.test:{}", address.port());
+    let session = load_page(&mut client, &format!("{busy}/page"), LOAD);
+    evaluate(
+        &mut client,
+        &session,
+        &format!(
+            "void (window.held = Promise.all(Array.from({{length: {HELD_REQUESTS}}}, (_, index) => \
+             fetch('/held?' + index).then(response => response.text()))))"
+        ),
+    );
+    for _ in 0..6 {
+        held.recv_timeout(LOAD).expect("a held request");
+    }
+    assert!(
+        held.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a seventh connection to one host"
+    );
+
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            &format!("fetch('{other}/plain').then(response => response.text())"),
+        ),
+        json!("body"),
+        "the same tab reaches another host"
+    );
+    let second = load_page(&mut client, &format!("{other}/page"), LOAD);
+    assert_eq!(
+        evaluate(&mut client, &second, "document.body.textContent"),
+        json!("body"),
+        "another tab reaches another host"
+    );
+
+    release.wait();
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "window.held.then(bodies => bodies.filter(body => body === 'body').length)",
+        ),
+        json!(HELD_REQUESTS),
+        "a freed connection serves the next request"
+    );
 }

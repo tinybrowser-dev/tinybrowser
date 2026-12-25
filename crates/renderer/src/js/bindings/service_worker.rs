@@ -94,33 +94,10 @@ fn install_container(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) ->
     let client_world = Rc::downgrade(world);
     host.set(
         "__tbServiceWorkerClient",
-        rquickjs::prelude::Func::from(
-            move |focused: bool, visibility_state: String| -> Option<String> {
-                let client_world = client_world.upgrade()?;
-                let (frame, client_url, services) = {
-                    let world = client_world.borrow();
-                    (
-                        world.frame()?,
-                        world.doc().document_url.to_string(),
-                        Arc::clone(&world.runtime.services),
-                    )
-                };
-                let frame_type = if frame == crate::protocol::FrameId::MAIN {
-                    "top-level"
-                } else {
-                    "nested"
-                };
-                services
-                    .service_worker_client(
-                        frame,
-                        &client_url,
-                        frame_type,
-                        focused,
-                        &visibility_state,
-                    )
-                    .and_then(|client| serde_json::to_string(&client).ok())
-            },
-        ),
+        rquickjs::prelude::Func::from(move || -> Option<String> {
+            let client = World::service_worker_client(&client_world.upgrade()?)?;
+            serde_json::to_string(&client).ok()
+        }),
     )?;
 
     Ok(())

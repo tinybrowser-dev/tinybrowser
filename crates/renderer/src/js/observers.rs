@@ -20,6 +20,8 @@ pub(crate) struct MutationObservers {
     pending: Vec<u64>,
     pending_ids: HashSet<u64>,
     pub(crate) scheduled: bool,
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-reactions
+    custom_element_changes: Option<Vec<JournalEntry>>,
 }
 
 impl MutationObservers {
@@ -112,25 +114,58 @@ impl MutationObservers {
         self.refresh_recording(documents);
     }
 
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-reactions
+    pub(crate) fn record_custom_element_changes(
+        &mut self,
+        wanted: bool,
+        documents: &mut DocumentStore,
+    ) {
+        if wanted == self.custom_element_changes.is_some() {
+            return;
+        }
+        self.drain(documents);
+        self.custom_element_changes = wanted.then(Vec::new);
+        documents.set_recording_all(wanted);
+        self.refresh_recording(documents);
+    }
+
+    pub(crate) fn take_custom_element_changes(
+        &mut self,
+        documents: &mut DocumentStore,
+    ) -> Vec<JournalEntry> {
+        self.drain(documents);
+        self.custom_element_changes
+            .as_mut()
+            .map_or_default(std::mem::take)
+    }
+
+    pub(crate) fn has_custom_element_changes(&self) -> bool {
+        self.custom_element_changes
+            .as_ref()
+            .is_some_and(|changes| !changes.is_empty())
+    }
+
     fn refresh_recording(&self, documents: &mut DocumentStore) {
         for parsed in documents.values_mut() {
             let id = parsed.id;
-            let watched = self.observers.values().any(|observer| {
-                observer
-                    .observations
-                    .keys()
-                    .any(|target| target.scope().document_id() == id)
-            });
+            let watched = self.custom_element_changes.is_some()
+                || self.observers.values().any(|observer| {
+                    observer
+                        .observations
+                        .keys()
+                        .any(|target| target.scope().document_id() == id)
+                });
             parsed.document.set_recording(watched);
         }
     }
 
     // https://dom.spec.whatwg.org/#queue-a-mutation-record — notifies interested observers in ancestor/registration order per DOM rather than Chromium's creation-priority sort
     pub(crate) fn drain(&mut self, documents: &mut DocumentStore) -> (usize, bool) {
-        if !self
-            .observers
-            .values()
-            .any(|observer| !observer.observations.is_empty() || !observer.transient.is_empty())
+        if self.custom_element_changes.is_none()
+            && !self
+                .observers
+                .values()
+                .any(|observer| !observer.observations.is_empty() || !observer.transient.is_empty())
         {
             return (0, false);
         }
@@ -175,6 +210,11 @@ impl MutationObservers {
                     }
                 }
                 self.register_transients(&parsed.document.base, document, &entry);
+            }
+            if let Some(changes) = &mut self.custom_element_changes
+                && !matches!(entry, JournalEntry::CharacterData { .. })
+            {
+                changes.push(entry);
             }
         }
         (queued, observed)

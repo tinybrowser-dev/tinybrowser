@@ -1,3 +1,5 @@
+import { Object, TypeError, __tbConstruct, __tbDefineProperty } from '../primordials.js';
+
 (function() {
   const Native = globalThis.Event;
   const isTrustedGet = Object.getOwnPropertyDescriptor(Native.prototype, 'isTrusted').get;

@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::actor::TabId;
 use crate::browser::{BrowserHandle, BrowserLifecycleEvent};
@@ -111,11 +111,6 @@ impl AutomationSession {
         self.browser.prompt_broker().clear_owner_tab(self.id, tab);
     }
 
-    pub fn clear_tab(&self, tab: TabId) {
-        self.browser.network_broker().clear_owner_tab(self.id, tab);
-        self.browser.prompt_broker().clear_owner_tab(self.id, tab);
-    }
-
     pub fn clear_intercepts(&self) {
         self.browser
             .network_broker()
@@ -133,14 +128,28 @@ impl AutomationSession {
     }
 
     #[must_use]
+    pub fn subscribe_tab_network(&self, tab: TabId) -> mpsc::Receiver<NetworkEvent> {
+        self.browser.network_broker().subscribe_tab(tab)
+    }
+
+    #[must_use]
+    pub fn subscribe_tab_prompts(&self, tab: TabId) -> mpsc::Receiver<PromptEvent> {
+        self.browser.prompt_broker().subscribe_tab(tab)
+    }
+
+    #[must_use]
     pub fn subscribe_prompts(&self) -> broadcast::Receiver<PromptEvent> {
         self.browser.prompt_broker().subscribe()
+    }
+
+    pub fn release(&self) {
+        self.browser.network_broker().clear_owner(self.id);
+        self.browser.prompt_broker().clear_owner(self.id);
     }
 }
 
 impl Drop for AutomationSession {
     fn drop(&mut self) {
-        self.browser.network_broker().clear_owner(self.id);
-        self.browser.prompt_broker().clear_owner(self.id);
+        self.release();
     }
 }

@@ -3,22 +3,15 @@ use cdp_protocol::css as cdp;
 use cdp_protocol::dom::StyleSheetId;
 use cdp_protocol::page::FrameId;
 
-use crate::core::dispatch::{
-    DispatchError, DispatchResult, Request, Target, dom_request, engine_id, reply,
-};
-use crate::core::session::Session;
+use crate::core::dispatch::{DispatchError, Outcome, dom_request, engine_id, reply};
+use crate::core::session::PageSession;
 
-impl Session {
-    pub(super) async fn css(
-        &mut self,
-        command: cdp::Command,
-        target: &Target,
-        request: Request<'_>,
-    ) -> Result<DispatchResult, DispatchError> {
-        let tab = target.page()?;
+impl PageSession {
+    pub(super) async fn css(&self, command: cdp::Command) -> Outcome {
+        let tab = &self.tab;
         match command {
             cdp::Command::Enable(_) => {
-                self.css_enable(tab, request.session).await?;
+                self.css_enable().await?;
                 reply::<cdp::EnableParams>(cdp::EnableResult {})
             }
             cdp::Command::Disable(_) => reply::<cdp::DisableParams>(cdp::DisableResult {}),
@@ -29,12 +22,8 @@ impl Session {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/CSS/#method-enable
-    async fn css_enable(
-        &mut self,
-        tab: &TabHandle,
-        session: Option<&str>,
-    ) -> Result<(), DispatchError> {
-        let reply = dom_request(tab, DomRequest::GetStyleSheets).await?;
+    async fn css_enable(&self) -> Result<(), DispatchError> {
+        let reply = dom_request(&self.tab, DomRequest::GetStyleSheets).await?;
         let DomReply::StyleSheets { sheets } = reply else {
             return Err(DispatchError::BadHelperReply("CSS.enable"));
         };
@@ -47,7 +36,7 @@ impl Session {
             })?;
             let header = cdp::CssStyleSheetHeader {
                 style_sheet_id: StyleSheetId(sheet.style_sheet_id),
-                frame_id: FrameId(tab.id().to_string()),
+                frame_id: FrameId(self.tab.id().to_string()),
                 source_url: sheet.source_url,
                 source_map_url: None,
                 origin: cdp::StyleSheetOrigin::Regular,
@@ -65,7 +54,8 @@ impl Session {
                 end_column: 0.0,
                 loading_failed: None,
             };
-            self.push_event(session, &cdp::StyleSheetAddedEvent { header });
+            self.state()
+                .push_event(&cdp::StyleSheetAddedEvent { header });
         }
         Ok(())
     }

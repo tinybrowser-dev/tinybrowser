@@ -1,39 +1,48 @@
-const {
+export const {
   Object, Function, String, Number, Boolean, Array, ArrayBuffer, Uint8Array,
   Date, JSON, Promise, RegExp, Proxy, Reflect, Symbol, Map, Set, WeakMap, WeakSet,
   Error, TypeError, RangeError,
 } = globalThis;
-const __tbApply = Reflect.apply;
-const __tbConstruct = Reflect.construct;
-const __tbDefineProperty = Object.defineProperty;
-const __tbGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-const __tbGetOwnPropertyNames = Object.getOwnPropertyNames;
-const __tbGetOwnPropertySymbols = Object.getOwnPropertySymbols;
-const __tbGetPrototypeOf = Object.getPrototypeOf;
-const __tbIsArray = Array.isArray;
-const __tbSymbolToString = Symbol.prototype.toString;
-const __tbNumberIsFinite = Number.isFinite;
-const __tbNumberIsNaN = Number.isNaN;
-const __tbSetConstructor = Set;
-const __tbSetHas = Set.prototype.has;
-const __tbSetAdd = Set.prototype.add;
-const __tbOwnKeys = Reflect.ownKeys;
-const __tbSetPrototypeOf = Object.setPrototypeOf;
-const __tbObjectCreate = Object.create;
-const __tbObjectPrototype = Object.prototype;
-const __tbStringCtor = String;
-const __tbNumberCtor = Number;
-const __tbRegExpTest = RegExp.prototype.test;
-const __tbHasOwnProperty = Object.prototype.hasOwnProperty;
-const __tbJsonParse = JSON.parse;
-const __tbJsonStringify = JSON.stringify;
-const __tbIteratorSymbol = Symbol.iterator;
-const __tbPrivateArray = () => {
+export const __tbApply = Reflect.apply;
+export const __tbConstruct = Reflect.construct;
+export const __tbDefineProperty = Object.defineProperty;
+export const __tbGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+export const __tbGetOwnPropertyNames = Object.getOwnPropertyNames;
+export const __tbGetOwnPropertySymbols = Object.getOwnPropertySymbols;
+export const __tbGetPrototypeOf = Object.getPrototypeOf;
+export const __tbIsArray = Array.isArray;
+export const __tbSymbolToString = Symbol.prototype.toString;
+export const __tbNumberIsFinite = Number.isFinite;
+export const __tbNumberIsNaN = Number.isNaN;
+export const __tbMathFloor = Math.floor;
+export const __tbMathTrunc = Math.trunc;
+export const __tbMath = Object.assign(Object.create(null), {
+  atan: Math.atan, cos: Math.cos, sin: Math.sin, tan: Math.tan, round: Math.round, abs: Math.abs,
+  floor: Math.floor, random: Math.random, PI: Math.PI,
+});
+export const __tbDateNow = Date.now;
+export const __tbMaxSafeInteger = Number.MAX_SAFE_INTEGER;
+export const __tbSetConstructor = Set;
+export const __tbSetHas = Set.prototype.has;
+export const __tbSetAdd = Set.prototype.add;
+export const __tbOwnKeys = Reflect.ownKeys;
+export const __tbSetPrototypeOf = Object.setPrototypeOf;
+export const __tbObjectCreate = Object.create;
+export const __tbObjectPrototype = Object.prototype;
+export const __tbStringCtor = String;
+export const __tbNumberCtor = Number;
+export const __tbRegExpExec = RegExp.prototype.exec;
+export const __tbRegExpTest = RegExp.prototype.test;
+export const __tbHasOwnProperty = Object.prototype.hasOwnProperty;
+export const __tbJsonParse = JSON.parse;
+export const __tbJsonStringify = JSON.stringify;
+export const __tbIteratorSymbol = Symbol.iterator;
+export const __tbPrivateArray = () => {
   const array = [];
   __tbSetPrototypeOf(array, null);
   return array;
 };
-const __tbEventEntry = (event, data, fresh) => {
+export const __tbEventEntry = (event, data, fresh) => {
   const entry = data.get(event);
   if (entry !== undefined) return entry;
   if (!host.__tbIsEvent(event)) throw new TypeError('Illegal invocation');
@@ -41,7 +50,7 @@ const __tbEventEntry = (event, data, fresh) => {
   data.set(event, initialized);
   return initialized;
 };
-const __tbArray = Object.create(null);
+export const __tbArray = Object.create(null);
 for (const name of ['some', 'sort', 'join', 'indexOf', 'concat']) {
   const method = Array.prototype[name];
   __tbArray[name] = (array, ...args) => __tbApply(method, array, args);
@@ -79,39 +88,39 @@ __tbArray.iterator = array => {
     [__tbIteratorSymbol]() { return this; },
   };
 };
-const __tbUint8Array = Uint8Array;
-const __tbArrayFrom = Array.from;
-const __tbObjectKeys = Object.keys;
-const __tbIsArrayBufferView = ArrayBuffer.isView;
-const __tbStringSlice = String.prototype.slice;
-const __tbStringSplit = String.prototype.split;
-const __tbStringTrim = String.prototype.trim;
-const __tbStringIncludes = String.prototype.includes;
-const __tbStringStartsWith = String.prototype.startsWith;
-const __tbStringEndsWith = String.prototype.endsWith;
-const __tbStringToLowerCase = String.prototype.toLowerCase;
+export const __tbUint8Array = Uint8Array;
+export const __tbArrayFrom = Array.from;
+export const __tbObjectKeys = Object.keys;
+export const __tbIsArrayBufferView = ArrayBuffer.isView;
+export const __tbStringSlice = String.prototype.slice;
+export const __tbStringSplit = String.prototype.split;
+export const __tbStringTrim = String.prototype.trim;
+export const __tbStringIncludes = String.prototype.includes;
+export const __tbStringStartsWith = String.prototype.startsWith;
+export const __tbStringEndsWith = String.prototype.endsWith;
+export const __tbStringToLowerCase = String.prototype.toLowerCase;
 // https://infra.spec.whatwg.org/#ascii-lowercase
-const __tbAsciiLower = value => __tbStringCtor(value).replace(/[A-Z]/g, c => c.toLowerCase());
+export const __tbAsciiLower = value => __tbStringCtor(value).replace(/[A-Z]/g, c => c.toLowerCase());
 // https://webidl.spec.whatwg.org/#es-DOMString
-const __tbToDOMString = value => {
+export const __tbToDOMString = value => {
   if (typeof value === 'symbol') {
     throw new TypeError('Cannot convert a Symbol value to a string');
   }
   return __tbStringCtor(value);
 };
-const __tbMapConstructor = Map;
-const __tbMapGet = Map.prototype.get;
-const __tbMapSet = Map.prototype.set;
+export const __tbMapConstructor = Map;
+export const __tbMapGet = Map.prototype.get;
+export const __tbMapSet = Map.prototype.set;
 const __tbMapHas = Map.prototype.has;
 const __tbMapDelete = Map.prototype.delete;
 const __tbMapClear = Map.prototype.clear;
 const __tbMapKeys = Map.prototype.keys;
 const __tbMapValues = Map.prototype.values;
-const __tbMapEntries = Map.prototype.entries;
+export const __tbMapEntries = Map.prototype.entries;
 const __tbMapSize = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
-const __tbMapNext = Object.getPrototypeOf(new Map().entries()).next;
-const __tbFreeze = Object.freeze;
-const __tbPrivateMap = function() {
+export const __tbMapNext = Object.getPrototypeOf(new Map().entries()).next;
+export const __tbFreeze = Object.freeze;
+export const __tbPrivateMap = function() {
   const map = new __tbMapConstructor();
   const iterator = method => {
     const inner = __tbApply(method, map, []);
@@ -143,7 +152,7 @@ const __tbPrivateMap = function() {
   };
   return __tbFreeze(facade);
 };
-const __tbPrivateSet = function() {
+export const __tbPrivateSet = function() {
   const map = new __tbPrivateMap();
   const facade = {
     __proto__: null,
@@ -157,12 +166,31 @@ const __tbPrivateSet = function() {
   };
   return __tbFreeze(facade);
 };
-const __tbBytesCopy = (bytes, start = 0, end = bytes.length) => {
+const __tbTypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const __tbTypedArraySet = __tbTypedArrayPrototype.set;
+const __tbTypedArrayBuffer = Object.getOwnPropertyDescriptor(__tbTypedArrayPrototype, 'buffer').get;
+const __tbTypedArrayByteOffset = Object.getOwnPropertyDescriptor(__tbTypedArrayPrototype, 'byteOffset').get;
+export const __tbBytesCopy = (bytes, start = 0, end = bytes.length) => {
   if (end > bytes.length) end = bytes.length;
   if (start > end) start = end;
   const result = new __tbUint8Array(end - start);
-  for (let index = start; index < end; index++) result[index - start] = bytes[index];
+  __tbApply(__tbTypedArraySet, result, [new __tbUint8Array(
+    __tbApply(__tbTypedArrayBuffer, bytes, []),
+    __tbApply(__tbTypedArrayByteOffset, bytes, []) + start,
+    end - start,
+  )]);
   return result;
+};
+export const __tbBytesConcat = chunks => {
+  let length = 0;
+  for (let index = 0; index < chunks.length; index++) length += chunks[index].length;
+  const bytes = new __tbUint8Array(length);
+  let offset = 0;
+  for (let index = 0; index < chunks.length; index++) {
+    __tbApply(__tbTypedArraySet, bytes, [chunks[index], offset]);
+    offset += chunks[index].length;
+  }
+  return bytes;
 };
 __tbArray.map = (array, callback) => {
   const result = [];

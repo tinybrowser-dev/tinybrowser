@@ -1,3 +1,16 @@
+import {
+  __tbBrand, __tbDefineInterface, __tbDefineReplaceableGlobalAttribute, __tbDefineWindowInterface,
+} from '../bindings.js';
+import {
+  Number, Promise, String, Symbol, TypeError, __tbArray, __tbDefineProperty, __tbFreeze,
+  __tbIteratorSymbol, __tbMath, __tbObjectCreate,
+} from '../primordials.js';
+import {
+  __tbDOMException, __tbEventConstructor, __tbEventTargetConstructor,
+} from './constructors.js';
+import { __tbStructuredClone } from './messaging.js';
+import { __tbSetTimeout } from './timers.js';
+
 // https://w3c.github.io/hr-time/#the-performance-interface
 // https://w3c.github.io/performance-timeline/
 // https://w3c.github.io/user-timing/
@@ -7,7 +20,7 @@
   // https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
   const __tbNow = () => host.__tbPerformanceNow();
   // https://w3c.github.io/hr-time/#dfn-time-origin
-  const __tbTimeOrigin = host.__tbWallNow() - __tbNow();
+  const __tbTimeOrigin = host.__tbTimeOrigin;
 
   const __tbEntryData = host.slots('tinybrowser.performanceentry');
   const __tbObserverData = host.slots('tinybrowser.performanceobserver');
@@ -16,9 +29,7 @@
   const __tbInternal = __tbObjectCreate(null);
 
   // https://w3c.github.io/navigation-timing/#sec-PerformanceNavigationTiming
-  const __tbIsWindow = typeof globalThis.document === 'object'
-    && globalThis.document !== null
-    && typeof globalThis.document.createElement === 'function';
+  const __tbIsWindow = host.__tbIsWorker !== true;
 
   // https://w3c.github.io/performance-timeline/#performance-entry-buffer-map
   const __tbBuffers = __tbObjectCreate(null);
@@ -79,13 +90,13 @@
     return number;
   };
   const __tbCloneDetail = value =>
-    value === undefined || value === null ? null : structuredClone(value);
+    value === undefined || value === null ? null : __tbStructuredClone(value);
   // https://webidl.spec.whatwg.org/#es-sequence
   const __tbIsIterable = value =>
     __tbIsObject(value) && typeof value[__tbIteratorSymbol] === 'function';
 
   // https://w3c.github.io/performance-timeline/#generate-an-id
-  let __tbLastEntryId = 100 + Math.floor(Math.random() * 9900);
+  let __tbLastEntryId = 100 + __tbMath.floor(__tbMath.random() * 9900);
   const __tbNextId = () => (__tbLastEntryId += 1);
   // https://w3c.github.io/performance-timeline/#queue-a-performanceentry
   let __tbNavigationId = 0;
@@ -169,11 +180,11 @@
     __tbArray.push(tuple.secondary, entry);
     if (tuple.bufferFullPending) return;
     tuple.bufferFullPending = true;
-    setTimeout(() => {
+    __tbSetTimeout(() => {
       while (tuple.secondary.length > 0) {
         const before = tuple.secondary.length;
         if (tuple.buffer.length >= tuple.maxBufferSize) {
-          const event = new Event('resourcetimingbufferfull');
+          const event = new __tbEventConstructor('resourcetimingbufferfull');
           __tbPerformanceObject.dispatchEvent(event);
           const handler = __tbHandlerData.get(__tbPerformanceObject);
           if (typeof handler === 'function') handler.call(__tbPerformanceObject, event);
@@ -233,7 +244,7 @@
       const name = String(markName);
       // https://w3c.github.io/user-timing/#dom-performancemark-performancemark
       if (__tbIsWindow && __tbIsTimingName(name)) {
-        throw new DOMException("'" + name + "' is a PerformanceTiming attribute", 'SyntaxError');
+        throw new __tbDOMException("'" + name + "' is a PerformanceTiming attribute", 'SyntaxError');
       }
       super(__tbInternal);
       const options = __tbDictionary(markOptions, 'PerformanceMarkOptions');
@@ -362,7 +373,7 @@
         if (entry.name === mark) found = entry;
       }
       if (found === undefined) {
-        throw new DOMException("'" + mark + "' is not a mark", 'SyntaxError');
+        throw new __tbDOMException("'" + mark + "' is not a mark", 'SyntaxError');
       }
       return found.startTime;
     }
@@ -381,7 +392,7 @@
   };
 
   // https://w3c.github.io/navigation-timing/#sec-PerformanceTiming
-  const __tbNavigationStart = Math.floor(__tbTimeOrigin);
+  const __tbNavigationStart = __tbMath.floor(__tbTimeOrigin);
   const __tbTimingValue = name => {
     void name;
     return 0;
@@ -486,7 +497,7 @@
     return entries;
   };
 
-  class Performance extends EventTarget {
+  class Performance extends __tbEventTargetConstructor {
     constructor(token) {
       if (token !== __tbInternal) throw new TypeError('Illegal constructor');
       super();
@@ -597,7 +608,7 @@
     }
     // https://www.w3.org/TR/navigation-timing/#sec-navigation-timing-interface
     get timing() {
-      const t = Math.floor(__tbTimeOrigin);
+      const t = __tbMath.floor(__tbTimeOrigin);
       return {
         navigationStart: t,
         unloadEventStart: 0,
@@ -705,7 +716,7 @@
       // https://w3c.github.io/performance-timeline/#dom-performanceobserver-observe
       if (data.multiple === undefined) data.multiple = hasEntryTypes;
       if (data.multiple !== hasEntryTypes) {
-        throw new DOMException(
+        throw new __tbDOMException(
           hasEntryTypes ? 'observer is already observing a type' : 'observer is already observing entryTypes',
           'InvalidModificationError',
         );
@@ -776,7 +787,7 @@
   if (__tbIsWindow) {
     __tbNavigationEntry = new PerformanceNavigationTiming(__tbInternal, {
       id: 0,
-      name: String(globalThis.location.href),
+      name: host.__tbNavigationURL,
       entryType: 'navigation',
       startTime: 0,
       duration: 0,
@@ -827,11 +838,11 @@
     __tbNavigationId = navigationData.id;
     __tbArray.push(__tbBuffers.navigation.buffer, __tbNavigationEntry);
   }
-  host.__tbQueueNavigationTiming = () => {
+  host.__tbQueueNavigationTiming = loadEventEnd => {
     if (__tbNavigationEntry === null) return;
     const navigationData = __tbEntryData.get(__tbNavigationEntry);
     // https://w3c.github.io/navigation-timing/#performancenavigationtiming
-    navigationData.loadEventEnd = __tbNow();
+    navigationData.loadEventEnd = loadEventEnd;
     navigationData.loadEventStart = navigationData.loadEventEnd;
     navigationData.domComplete = navigationData.loadEventEnd;
     navigationData.duration = navigationData.loadEventEnd;
@@ -849,38 +860,33 @@
     __tbQueueEntry(entry, false);
   };
 
-  for (const [name, value] of [
-    ['PerformanceEntry', PerformanceEntry],
-    ['PerformanceMark', PerformanceMark],
-    ['PerformanceMeasure', PerformanceMeasure],
-    ['PerformanceResourceTiming', PerformanceResourceTiming],
-    ['PerformanceObserverEntryList', PerformanceObserverEntryList],
-    ['PerformanceObserver', PerformanceObserver],
-    ['Performance', Performance],
-  ]) {
-    __tbDefineProperty(globalThis, name, {
-      value, writable: true, enumerable: false, configurable: true,
-    });
-  }
+  // https://w3c.github.io/performance-timeline/#queue-a-performanceentry — the entries that ended before script first read the timeline.
+  host.__tbTakePendingTimings(
+    host.__tbQueueNavigationTiming,
+    host.__tbQueueResourceTiming,
+    dropped => { __tbBuffers.resource.dropped += dropped; },
+  );
+
+  __tbDefineInterface('PerformanceEntry', PerformanceEntry);
+  __tbDefineInterface('PerformanceMark', PerformanceMark);
+  __tbDefineInterface('PerformanceMeasure', PerformanceMeasure);
+  __tbDefineInterface('PerformanceResourceTiming', PerformanceResourceTiming);
+  __tbDefineInterface('PerformanceObserverEntryList', PerformanceObserverEntryList);
+  __tbDefineInterface('PerformanceObserver', PerformanceObserver);
+  __tbDefineInterface('Performance', Performance);
+  // https://w3c.github.io/navigation-timing/#sec-PerformanceNavigationTiming
+  __tbDefineWindowInterface('PerformanceTiming', PerformanceTiming);
+  __tbDefineWindowInterface('PerformanceNavigation', PerformanceNavigation);
+  __tbDefineWindowInterface('PerformanceNavigationTiming', PerformanceNavigationTiming);
   if (__tbIsWindow) {
-    // https://w3c.github.io/navigation-timing/#sec-PerformanceNavigationTiming
+    // https://w3c.github.io/navigation-timing/#sec-window.performance-attribute
     __tbDefineProperty(Performance.prototype, 'timing', {
       get() { return __tbTiming; }, enumerable: true, configurable: true,
     });
     __tbDefineProperty(Performance.prototype, 'navigation', {
       get() { return __tbNavigation; }, enumerable: true, configurable: true,
     });
-    __tbDefineProperty(globalThis, 'PerformanceTiming', {
-      value: PerformanceTiming, writable: true, enumerable: false, configurable: true,
-    });
-    __tbDefineProperty(globalThis, 'PerformanceNavigation', {
-      value: PerformanceNavigation, writable: true, enumerable: false, configurable: true,
-    });
-    __tbDefineProperty(globalThis, 'PerformanceNavigationTiming', {
-      value: PerformanceNavigationTiming, writable: true, enumerable: false, configurable: true,
-    });
   }
-  __tbDefineProperty(globalThis, 'performance', {
-    value: __tbPerformanceObject, writable: true, enumerable: true, configurable: true,
-  });
+  // https://w3c.github.io/hr-time/#the-performance-attribute
+  __tbDefineReplaceableGlobalAttribute('performance', () => __tbPerformanceObject);
 }

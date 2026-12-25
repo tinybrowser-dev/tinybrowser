@@ -6,9 +6,9 @@ use std::path::PathBuf;
 
 use browser::{
     AgentOptions, BrowserConfig, FontConfig, IdentitySpec, InvalidCa, InvalidIdentity,
-    InvalidProxy, InvalidResolveRule, NativeOptions, Profile, ProfileError, Proxy, ProxyConfig,
-    RendererCallPolicy, RendererSandbox, ServiceWorkerIdleTimeout, TrustedCa, UserAgent,
-    ValidIdentity,
+    InvalidJsHeapLimit, InvalidProxy, InvalidResolveRule, JsHeapLimit, NativeOptions, Profile,
+    ProfileError, Proxy, ProxyConfig, RendererCallPolicy, RendererSandbox,
+    ServiceWorkerIdleTimeout, TrustedCa, UserAgent, ValidIdentity,
 };
 use logging::Level;
 
@@ -150,6 +150,11 @@ pub(crate) enum CliError {
     UnexpectedArgument(String),
     #[error("invalid value '{0}' for '--port <PORT>'")]
     InvalidPort(String),
+    #[error("invalid value '{value}' for '--js-heap-limit <MIB>'; {reason}")]
+    InvalidJsHeapLimit {
+        value: String,
+        reason: InvalidJsHeapLimit,
+    },
     #[error(transparent)]
     InvalidProfile(#[from] ProfileError),
     #[error(transparent)]
@@ -352,6 +357,13 @@ const DAEMON_RUN_OPTIONS: &[OptionGroup] = &[OptionGroup {
             short: None,
             long: "--tls-ca <PATH>",
             description: &["Trust an additional PEM CA certificate file (repeatable)"],
+        },
+        OptionSpec {
+            short: None,
+            long: "--js-heap-limit <MIB>",
+            description: &[
+                "Cap the JS heap the pages of one renderer share, in MiB (`32..=4095`; default `1024`)",
+            ],
         },
         OptionSpec {
             short: None,
@@ -731,6 +743,7 @@ struct Scanner<I: Iterator<Item = OsString>> {
     sandbox: Option<RendererSandbox>,
     profile: Option<Profile>,
     port: Option<u16>,
+    js_heap_limit: Option<JsHeapLimit>,
     identity: Option<IdentitySpec>,
     identity_flag: Option<&'static str>,
     network: AgentOptions,
@@ -852,6 +865,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             sandbox: None,
             profile: None,
             port: None,
+            js_heap_limit: None,
             identity: None,
             identity_flag: None,
             network: AgentOptions::default(),
@@ -1208,6 +1222,21 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
         Ok(None)
     }
 
+    fn js_heap_limit_flag(&mut self, inline: Option<&str>) -> Result<&'static str, CliError> {
+        let raw = self.value("js-heap-limit", "<MIB>", inline)?;
+        let limit = raw
+            .parse()
+            .map_err(|_| InvalidJsHeapLimit)
+            .and_then(JsHeapLimit::from_mebibytes)
+            .map_err(|reason| CliError::InvalidJsHeapLimit { value: raw, reason })?;
+        if self.js_heap_limit.replace(limit).is_some() {
+            return Err(CliError::Repeated {
+                spelling: "--js-heap-limit <MIB>",
+            });
+        }
+        Ok("js-heap-limit")
+    }
+
     fn daemon_run_flag(
         &mut self,
         name: &str,
@@ -1239,6 +1268,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 self.port = Some(port);
                 "port"
             }
+            "js-heap-limit" => self.js_heap_limit_flag(inline)?,
             "resolve" => {
                 let raw = self.value("resolve", "<PATTERN=ADDR>", inline)?;
                 let rule = raw.parse()?;
@@ -1536,6 +1566,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 log_level: log.level,
                 renderer_call_policy,
                 service_worker_idle_timeout: service_worker_idle_timeout_from_env()?,
+                js_heap_limit: self.js_heap_limit.unwrap_or_default(),
                 allow_user_scripts: self.daemon_extensions.allow_user_scripts,
             },
             data_home: default_data_home()?,

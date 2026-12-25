@@ -88,14 +88,11 @@ fn install_frame_functions(globals: &Object<'_>) -> Result<()> {
             ("__tbFrameRegistered", 1, wrap_frame_registered),
             ("__tbFrameName", 1, wrap_frame_name),
             ("__tbFrameSameOrigin", 1, wrap_frame_same_origin),
-            ("__tbFrameLocation", 1, wrap_frame_location),
             ("__tbFrameSetLocation", 2, wrap_frame_set_location),
             ("__tbSetFrameName", 2, wrap_set_frame_name),
             ("__tbBroadcastChannelId", 0, wrap_broadcast_channel_id),
             ("__tbBroadcastPost", 3, wrap_broadcast_post),
             ("__tbIsOutOfBoundsView", 1, wrap_is_out_of_bounds_view),
-            ("__tbCloseFrame", 1, wrap_close_frame),
-            ("__tbFrameAwaitingReplay", 1, wrap_frame_awaiting_replay),
             (
                 "__tbFrameAddEventListener",
                 3,
@@ -108,9 +105,6 @@ fn install_frame_functions(globals: &Object<'_>) -> Result<()> {
             ),
             ("__tbFrameDispatchEvent", 2, wrap_frame_dispatch_event),
             ("__tbFrameElement", 0, wrap_frame_element),
-            ("__tbFrameViewportSize", 1, wrap_frame_viewport_size),
-            ("__tbFrameViewportScroll", 1, wrap_frame_viewport_scroll),
-            ("__tbFrameScrollViewport", 4, wrap_frame_scroll_viewport),
         ],
     );
     Ok(())
@@ -190,29 +184,6 @@ fn is_out_of_bounds_view(value: rquickjs::Value<'_>) -> bool {
     rquickjs::is_out_of_bounds_view(&value)
 }
 
-// https://html.spec.whatwg.org/multipage/browsers.html#crossoriginproperties-(-o-
-// https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
-fn close_frame(ctx: Ctx<'_>, frame: f64) {
-    let Some(frame) = protocol_id(frame) else {
-        return;
-    };
-    let Ok(world) = world(&ctx) else {
-        return;
-    };
-    let Some(caller) = world.borrow().frame() else {
-        return;
-    };
-    let frame = FrameId::new(frame);
-    {
-        let shared = world.borrow().shared();
-        if shared.lock().tree.opener(frame) != Some(caller) {
-            return;
-        }
-    }
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload
-    world.borrow().close_auxiliary(frame);
-}
-
 // https://html.spec.whatwg.org/multipage/window-object.html#the-windowproxy-exotic-object
 // https://dom.spec.whatwg.org/#interface-eventtarget
 fn frame_event_target(ctx: &Ctx<'_>, frame: u64) -> Result<Rc<RefCell<World>>> {
@@ -224,19 +195,8 @@ fn frame_event_target(ctx: &Ctx<'_>, frame: u64) -> Result<Rc<RefCell<World>>> {
     if !same_origin {
         return Err(Exception::throw_type(ctx, "incompatible receiver"));
     }
+    super::realm_window(ctx, &target)?;
     Ok(target)
-}
-
-// https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-fn frame_awaiting_replay(ctx: Ctx<'_>, frame: f64) -> Result<bool> {
-    let Some(frame) = protocol_id(frame) else {
-        return Ok(false);
-    };
-    let current = world(&ctx)?;
-    Ok(current
-        .borrow()
-        .frame_world(FrameId::new(frame))
-        .is_some_and(|target| target.borrow().needs_proxy_sets_replay()))
 }
 
 // https://dom.spec.whatwg.org/#dom-eventtarget-addeventlistener
@@ -643,6 +603,18 @@ fn frame_world_with_origin(
     Ok(Some((target, same_origin)))
 }
 
+// https://html.spec.whatwg.org/multipage/browsers.html#crossoriginset-(-o,-p,-v,-receiver-)
+fn frame_set_location(ctx: Ctx<'_>, frame: f64, value: Value<'_>) -> Result<()> {
+    let Some(frame) = protocol_id(frame) else {
+        return Ok(());
+    };
+    let target = world(&ctx)?.borrow().frame_world(FrameId::new(frame));
+    match target {
+        Some(target) => super::window::set_cross_origin_location(&ctx, &target, value),
+        None => Ok(()),
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
 fn frame_global(ctx: Ctx<'_>, frame: f64) -> Result<Option<Object<'_>>> {
     let Some(frame) = protocol_id(frame) else {
@@ -659,10 +631,7 @@ fn frame_global(ctx: Ctx<'_>, frame: f64) -> Result<Option<Object<'_>>> {
     if !same_origin {
         return Ok(None);
     }
-    let Some(window) = target.borrow().window_object() else {
-        return Ok(None);
-    };
-    Ok(Some(window.restore(&ctx)?))
+    super::realm_window(&ctx, &target)
 }
 
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentdocument
@@ -779,87 +748,6 @@ fn same_origin_frame(ctx: &Ctx<'_>, frame: f64) -> Result<Option<Rc<RefCell<Worl
 // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get
 fn frame_same_origin(ctx: Ctx<'_>, frame: f64) -> Result<bool> {
     Ok(same_origin_frame(&ctx, frame)?.is_some())
-}
-
-// https://drafts.csswg.org/cssom-view/#the-visualviewport-interface
-fn frame_viewport_size(ctx: Ctx<'_>, frame: f64) -> Vec<f64> {
-    let Ok(Some(target)) = same_origin_frame(&ctx, frame) else {
-        return vec![0.0, 0.0];
-    };
-    let viewport = target.borrow().win().viewport.get();
-    vec![f64::from(viewport.width), f64::from(viewport.height)]
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-visualviewport-pageleft
-fn frame_viewport_scroll(ctx: Ctx<'_>, frame: f64) -> Vec<f64> {
-    let Ok(Some(target)) = same_origin_frame(&ctx, frame) else {
-        return vec![0.0, 0.0];
-    };
-    let world = target.borrow();
-    let Some(document) = world.main_document_id() else {
-        return vec![0.0, 0.0];
-    };
-    let Some(mut parsed) = world.document_mut_by_id(document) else {
-        return vec![0.0, 0.0];
-    };
-    parsed
-        .document
-        .base
-        .resolve_if_needed(world.runtime.animation_seconds());
-    let scroll = parsed.document.base.viewport_scroll();
-    vec![scroll.x, scroll.y]
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-window-scrollto
-fn frame_scroll_viewport<'js>(
-    ctx: Ctx<'js>,
-    frame: f64,
-    x: f64,
-    y: f64,
-    behavior: Value<'js>,
-) -> Result<()> {
-    let behavior =
-        super::node::element::element_generated::ScrollBehavior::from_value(&ctx, behavior)?;
-    let behavior = blitz_dom::ScrollBehavior::from(behavior);
-    let Ok(Some(target)) = same_origin_frame(&ctx, frame) else {
-        return Ok(());
-    };
-    let world = target.borrow();
-    let Some(document) = world.main_document_id() else {
-        return Ok(());
-    };
-    let Some(mut parsed) = world.document_mut_by_id(document) else {
-        return Ok(());
-    };
-    parsed
-        .document
-        .base
-        .resolve_if_needed(world.runtime.animation_seconds());
-    let Some(root) = super::node::scrolling::root_element(&parsed) else {
-        return Ok(());
-    };
-    parsed.document.base.scroll_to(root.node, x, y, behavior);
-    Ok(())
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-location-interface
-fn frame_location(ctx: Ctx<'_>, frame: f64) -> Result<Option<Object<'_>>> {
-    let Some(target) = same_origin_frame(&ctx, frame)? else {
-        return Ok(None);
-    };
-    Ok(Some(super::window::build_location(&ctx, &target)?))
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
-fn frame_set_location(ctx: Ctx<'_>, frame: f64, value: Value<'_>) -> Result<()> {
-    let Some(target) = same_origin_frame(&ctx, frame)? else {
-        return Err(throw_dom(
-            &ctx,
-            "SecurityError",
-            "Blocked a frame from accessing a cross-origin frame.",
-        ));
-    };
-    super::window::set_location_href(&target, value)
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
@@ -1064,7 +952,7 @@ pub(crate) fn set_window_reflecting_handler<'js>(
     if let Some(world) = super::owning_world(&ctx, id)
         && world.borrow().main_document_id() == Some(id.document_id())
     {
-        set_handler_in(&world, None, &name, value, &ctx);
+        set_handler_in(&world, None, &name, value, &ctx)?;
     }
     Ok(())
 }
@@ -1080,8 +968,7 @@ pub(crate) fn set_window_handler<'js>(
     value: Value<'js>,
 ) -> Result<()> {
     let world = world(&ctx)?;
-    set_handler_in(&world, None, &name, value, &ctx);
-    Ok(())
+    set_handler_in(&world, None, &name, value, &ctx)
 }
 
 fn get_handler<'js>(ctx: &Ctx<'js>, target: Option<NodeId>, name: &str) -> Result<Value<'js>> {
@@ -1098,7 +985,8 @@ fn get_handler_in<'js>(
     name: &str,
     ctx: &Ctx<'js>,
 ) -> Result<Value<'js>> {
-    crate::js::events::current_handler_value(ctx, world, target, name)
+    let script_world = self::world(ctx)?.borrow().script_world();
+    crate::js::events::current_handler_value(ctx, world, script_world, target, name)
 }
 
 // https://webidl.spec.whatwg.org/#LegacyTreatNonObjectAsNull
@@ -1112,8 +1000,7 @@ fn set_handler<'js>(
         Some(id) => world_for_node(ctx, id)?,
         None => world(ctx)?,
     };
-    set_handler_in(&world, target, name, value, ctx);
-    Ok(())
+    set_handler_in(&world, target, name, value, ctx)
 }
 
 fn set_handler_in<'js>(
@@ -1122,19 +1009,22 @@ fn set_handler_in<'js>(
     name: &str,
     value: Value<'js>,
     ctx: &Ctx<'js>,
-) {
+) -> Result<()> {
     // https://webidl.spec.whatwg.org/#LegacyTreatNonObjectAsNull
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
+    let script_world = self::world(ctx)?.borrow().script_world();
     if value.is_object() {
         world.borrow_mut().set_handler_value(
+            script_world,
             target,
             name,
             crate::js::world::HandlerValue::Value(Persistent::save(ctx, value)),
         );
-        crate::js::events::activate_handler(&mut world.borrow_mut(), target, name);
+        crate::js::events::activate_handler(&mut world.borrow_mut(), script_world, target, name);
     } else {
-        crate::js::events::deactivate_handler(world, target, name);
+        crate::js::events::deactivate_handler(world, script_world, target, name);
     }
+    Ok(())
 }
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
@@ -1177,19 +1067,13 @@ crate::js::host_fn::host_fn!(wrap_frame_global = frame_global(ctx, frame: f64) -
 crate::js::host_fn::host_fn!(wrap_frame_document = frame_document(ctx, frame: f64) -> try Value<'_>);
 crate::js::host_fn::host_fn!(wrap_frame_registered = frame_registered(ctx, frame: f64) -> try bool);
 crate::js::host_fn::host_fn!(wrap_frame_name = frame_name(ctx, frame: f64) -> try String);
-crate::js::host_fn::host_fn!(wrap_frame_same_origin = frame_same_origin(ctx, frame: f64) -> try bool);
-crate::js::host_fn::host_fn!(wrap_frame_location = frame_location(ctx, frame: f64) -> try Option<Object<'_>>);
 crate::js::host_fn::host_fn!(wrap_frame_set_location = frame_set_location(ctx, frame: f64, value: Value<'_>) -> try ());
+crate::js::host_fn::host_fn!(wrap_frame_same_origin = frame_same_origin(ctx, frame: f64) -> try bool);
 crate::js::host_fn::host_fn!(wrap_set_frame_name = set_frame_name(ctx, frame: f64, name: String) -> try ());
 crate::js::host_fn::host_fn!(wrap_broadcast_channel_id = broadcast_channel_id(ctx, ) -> try f64);
 crate::js::host_fn::host_fn!(wrap_broadcast_post = broadcast_post(ctx, name: String, payload: String, channel: u64) -> ());
 crate::js::host_fn::host_fn!(wrap_is_out_of_bounds_view = is_out_of_bounds_view(value: rquickjs::Value<'_>) -> bool);
-crate::js::host_fn::host_fn!(wrap_close_frame = close_frame(ctx, frame: f64) -> ());
-crate::js::host_fn::host_fn!(wrap_frame_awaiting_replay = frame_awaiting_replay(ctx, frame: f64) -> try bool);
 crate::js::host_fn::host_fn!(wrap_frame_add_event_listener = frame_add_event_listener(ctx, frame: f64, typ: Value<'js>, callback: Value<'js>, options: rquickjs::function::Opt<Value<'js>>) -> try ());
 crate::js::host_fn::host_fn!(wrap_frame_remove_event_listener = frame_remove_event_listener(ctx, frame: f64, typ: Value<'js>, callback: Value<'js>, options: rquickjs::function::Opt<Value<'js>>) -> try ());
 crate::js::host_fn::host_fn!(wrap_frame_dispatch_event = frame_dispatch_event(ctx, frame: f64, event: rquickjs::Class<'js, crate::js::events::JsEvent>) -> try bool);
 crate::js::host_fn::host_fn!(wrap_frame_element = frame_element(ctx, ) -> try Value<'_>);
-crate::js::host_fn::host_fn!(wrap_frame_viewport_size = frame_viewport_size(ctx, frame: f64) -> Vec<f64>);
-crate::js::host_fn::host_fn!(wrap_frame_viewport_scroll = frame_viewport_scroll(ctx, frame: f64) -> Vec<f64>);
-crate::js::host_fn::host_fn!(wrap_frame_scroll_viewport = frame_scroll_viewport(ctx, frame: f64, x: f64, y: f64, behavior: Value<'js>) -> try ());

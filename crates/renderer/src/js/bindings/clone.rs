@@ -1,6 +1,7 @@
 use super::{throw_dom, throw_dom_error, world, world_for_node, wrap_new_document};
 
 use crate::dom::adoption::{ShadowRoots, adopt_across_store, import_snapshot, materialize_import};
+use crate::dom::custom_element_registry::Registries;
 use crate::dom::tree::NodeId;
 
 use crate::dom::adoption::CloneDepth;
@@ -21,7 +22,7 @@ pub(crate) fn adopt_across_documents(
         .map_err(|err| throw_dom_error(ctx, err))?;
     retarget_adopted_subtree(ctx, node, fresh)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
-    super::install_parsed_handlers(ctx, fresh)?;
+    super::install_parsed_handlers(ctx, fresh, super::HandlerUpdate::IfAbsent)?;
     Ok(fresh)
 }
 
@@ -143,6 +144,8 @@ fn retarget_adopted_subtree(ctx: &Ctx<'_>, from: NodeId, to: NodeId) -> Result<(
         let store = owner.borrow().runtime.documents.clone();
         if let Ok(mut documents) = store.try_borrow_mut() {
             documents.retarget_element_references(&adopted);
+            // https://dom.spec.whatwg.org/#shadow-tree-slots
+            documents.retarget_slots(&adopted);
         }
     }
     Ok(())
@@ -227,7 +230,7 @@ pub(crate) fn clone_document<'js>(
     depth: CloneDepth,
 ) -> Result<Value<'js>> {
     let world_rc = world(ctx)?;
-    let (content_type, xml_document, quirks_mode, snapshots) = {
+    let (content_type, xml_document, quirks_mode, registry, snapshots) = {
         let world = world_rc.borrow();
         let Some(parsed) = world.document(id) else {
             return Err(Exception::throw_type(ctx, "no document"));
@@ -257,6 +260,7 @@ pub(crate) fn clone_document<'js>(
             parsed.content_type,
             parsed.xml_document,
             parsed.quirks_mode,
+            parsed.document.base.custom_element_registry(),
             snapshots,
         )
     };
@@ -264,9 +268,10 @@ pub(crate) fn clone_document<'js>(
     let mut parsed = crate::Parsed::script(content_type, font_ctx);
     parsed.xml_document = xml_document;
     parsed.quirks_mode = quirks_mode;
+    parsed.document.base.set_custom_element_registry(registry);
     let root = parsed.document.base.root_node().id;
     for child in &snapshots {
-        let child_id = materialize_import(&mut parsed.document, 0, child)
+        let child_id = materialize_import(&mut parsed.document, 0, child, Registries::Copy)
             .map_err(|err| throw_dom_error(ctx, err))?;
         parsed
             .document
@@ -274,5 +279,10 @@ pub(crate) fn clone_document<'js>(
             .mutate()
             .append_children(root, &[child_id.node]);
     }
-    wrap_new_document(ctx, parsed)
+    let clone = wrap_new_document(ctx, parsed)?;
+    // https://dom.spec.whatwg.org/#clone-a-single-node
+    if let Some(document) = super::host_node_id(ctx, &clone) {
+        super::custom_elements::upgrade(ctx, &[document])?;
+    }
+    Ok(clone)
 }

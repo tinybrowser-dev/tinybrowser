@@ -1,20 +1,21 @@
 use super::super::{
     CollectionKind, NodeOrString, WebIdlString, adopt_across_documents, attr_owner, attr_state,
     character_data, character_data_offset, child_value, clone_document,
-    convert_union_nodes_into_node, copy_nonce_subtree, deref_weak, document_name_case, dom_string,
-    drain_mutation_journal, element_sibling_value, fixup_focus_after_removal, live_collection,
-    make_weak, node_is_shadow_root, replace_character_data, schedule_mutation_delivery,
-    select_error, selector_matching_elements, set_character_data, set_pi_attributes, sibling_value,
-    string_value, throw_dom, throw_dom_error, valid_attribute_local_name, with_node_data, world,
-    world_for_node, wrap_node,
+    convert_union_nodes_into_node, copy_nonce_subtree, deref_weak, destroy_child_navigables,
+    document_name_case, dom_string, drain_mutation_journal, element_sibling_value,
+    fixup_focus_after_removal, live_collection, make_weak, node_is_shadow_root,
+    replace_character_data, schedule_mutation_delivery, select_error, selector_matching_elements,
+    set_character_data, set_pi_attributes, sibling_value, string_value, throw_dom, throw_dom_error,
+    valid_attribute_local_name, with_node_data, world, world_for_node, wrap_node,
 };
 use crate::dom::adoption::{ShadowRoots, clone_within_document, materialize_import};
+use crate::dom::custom_element_registry::Registries;
 
 use blitz_dom::NodeData;
 
 use crate::dom_string::DomString;
 
-use rquickjs::{Ctx, Exception, Function, Persistent, Result, Value};
+use rquickjs::{Ctx, Exception, Persistent, Result, Value};
 
 use crate::js::world::World;
 
@@ -50,6 +51,7 @@ include!(concat!(env!("OUT_DIR"), "/DocumentType.rs"));
 include!(concat!(env!("OUT_DIR"), "/ParentNode.rs"));
 include!(concat!(env!("OUT_DIR"), "/ChildNode.rs"));
 include!(concat!(env!("OUT_DIR"), "/NonDocumentTypeChildNode.rs"));
+include!(concat!(env!("OUT_DIR"), "/Slottable.rs"));
 
 impl<'js> node_generated::Node<'js> for JsNode {
     // https://dom.spec.whatwg.org/#dom-node-nodetype
@@ -652,8 +654,8 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         let iframes = replace_all_with_node(&mut parsed, parent, node);
         let added = child_ids(&parsed.document.base, parent.document, parent.node);
         drop(parsed);
-        world.destroy_child_navigables(&iframes);
         drop(world);
+        destroy_child_navigables(&ctx, &iframes)?;
         apply_inserted(&ctx, parent, &added, true)
     }
 
@@ -905,8 +907,8 @@ pub(in crate::js::bindings) fn remove_tree_node(ctx: &Ctx<'_>, node: NodeId) -> 
     let iframes = iframe_containers_in_subtrees(&parsed, &[node]);
     unlink_journaled(&mut parsed, node);
     drop(parsed);
-    world.destroy_child_navigables(&iframes);
     drop(world);
+    destroy_child_navigables(ctx, &iframes)?;
     fixup_focus_after_removal(ctx, node)?;
     schedule_mutation_delivery(ctx)
 }
@@ -920,6 +922,29 @@ fn notify_node_iterator_pre_remove(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
         let _: Value = hook.call((wrapped,))?;
     }
     Ok(())
+}
+
+impl<'js> slottable_generated::Slottable<'js> for JsNode {
+    // https://dom.spec.whatwg.org/#dom-slotable-assignedslot
+    fn get_assigned_slot(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        let id = self.handle.get().0;
+        let slot = world_for_node(ctx, id)?
+            .borrow()
+            .document(id)
+            .and_then(|parsed| {
+                crate::dom::slots::open_assigned_slot(&parsed.document.base, id.node)
+            });
+        match slot {
+            Some(node) => wrap_node(
+                ctx,
+                NodeId {
+                    document: id.document,
+                    node,
+                },
+            ),
+            None => Ok(Value::new_null(ctx.clone())),
+        }
+    }
 }
 
 impl<'js> non_document_type_child_node_generated::NonDocumentTypeChildNode<'js> for JsNode {
@@ -1272,8 +1297,8 @@ impl JsNode {
             "script",
         );
         drop(parsed);
-        world.destroy_child_navigables(&iframes);
         drop(world);
+        destroy_child_navigables(ctx, &iframes)?;
         // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model
         if is_script {
             prepare_classic_script(ctx, self.handle.get().0)?;
@@ -1638,6 +1663,7 @@ impl JsNode {
                 &mut parsed.document,
                 self.handle.get().0.document,
                 &snapshot,
+                Registries::Copy,
             )
             .map_err(|err| throw_dom_error(&ctx, err))?;
             // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:cloning-steps
@@ -1648,6 +1674,7 @@ impl JsNode {
             drop(world);
             // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#nonce-attributes — clears nonce content attribute on browsing-context connection regardless of CSP header, matching Chromium and WPT
             copy_nonce_subtree(&owner, self.handle.get().0, clone);
+            schedule_mutation_delivery(&ctx)?;
             clone
         } else {
             let world = world_rc.borrow();
@@ -1665,7 +1692,9 @@ impl JsNode {
             clone
         };
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
-        super::super::install_parsed_handlers(&ctx, clone)?;
+        super::super::install_parsed_handlers(&ctx, clone, super::super::HandlerUpdate::IfAbsent)?;
+        // https://dom.spec.whatwg.org/#clone-a-single-node
+        super::super::custom_elements::upgrade(&ctx, &[clone])?;
         wrap_node(&ctx, clone)
     }
 
@@ -2149,7 +2178,7 @@ pub(super) fn move_before_node(
     if connected {
         // https://dom.spec.whatwg.org/#move
         // https://html.spec.whatwg.org/multipage/custom-elements.html#enqueue-a-custom-element-callback-reaction
-        note_connected_move(ctx, node)?;
+        super::super::custom_elements::note_connected_move(ctx, node)?;
     }
     schedule_mutation_delivery(ctx)
 }
@@ -2213,67 +2242,6 @@ pub(super) fn reposition_moved_frame(ctx: &Ctx<'_>, moved: NodeId) -> Result<()>
         .tree
         .reposition(frame, before);
     Ok(())
-}
-
-pub(super) fn note_connected_move(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
-    let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbNoteConnectedMove")
-    else {
-        return Ok(());
-    };
-    let wrapped = wrap_node(ctx, node)?;
-    hook.call((wrapped,))
-}
-
-// https://dom.spec.whatwg.org/#concept-create-element
-pub(super) fn upgrade_parsed_trees(ctx: &Ctx<'_>, roots: &[NodeId]) -> Result<()> {
-    if !crate::js::reactions::any_defined(ctx)? {
-        return Ok(());
-    }
-    let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbUpgradeParsedTree")
-    else {
-        return Ok(());
-    };
-    for root in roots {
-        hook.call::<_, ()>((wrap_node(ctx, *root)?,))?;
-    }
-    Ok(())
-}
-
-// https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
-pub(crate) fn has_custom_element(ctx: &Ctx<'_>, name: &str) -> bool {
-    let Ok(hook) = crate::js::bridge::object(ctx)
-        .and_then(|obj| obj.get::<_, Function>("__tbHasCustomElement"))
-    else {
-        return false;
-    };
-    hook.call::<_, bool>((name,)).unwrap_or(false)
-}
-
-pub(crate) fn construct_parsed_element(ctx: &Ctx<'_>, node: NodeId) -> Result<bool> {
-    let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbConstructParsedElement")
-    else {
-        return Ok(false);
-    };
-    let wrapped = wrap_node(ctx, node)?;
-    hook.call((wrapped,))
-}
-
-pub(crate) fn finish_parsed_element(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
-    let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbFinishParsedElement")
-    else {
-        return Ok(());
-    };
-    let wrapped = wrap_node(ctx, node)?;
-    hook.call((wrapped,))
-}
-
-pub(crate) fn notify_parsed_connected(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
-    let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbNotifyParsedConnected")
-    else {
-        return Ok(());
-    };
-    let wrapped = wrap_node(ctx, node)?;
-    hook.call((wrapped,))
 }
 
 pub(in crate::js::bindings) fn insert_converted_node(
@@ -2779,5 +2747,6 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     parent_node_generated::install(ctx)?;
     child_node_generated::install(ctx)?;
     non_document_type_child_node_generated::install(ctx)?;
+    slottable_generated::install(ctx)?;
     Ok(())
 }

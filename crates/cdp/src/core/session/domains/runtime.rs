@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -8,12 +9,13 @@ use browser::{
 use cdp_protocol::Method;
 use cdp_protocol::runtime as cdp;
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use crate::core::dispatch::{
-    DispatchError, DispatchResult, Request, Target, evaluation_reply, isolated_world_of_handle,
+    DispatchError, DispatchResult, evaluation_reply, immediate, isolated_world_of_handle,
     json_string, reply,
 };
-use crate::core::session::{Session, next_tab_event};
+use crate::core::session::PageSession;
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate
 const AWAIT_PROMISE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -23,23 +25,23 @@ const MISSING_HANDLE: &str = "Could not find object with given id";
 
 const MAX_COMPILED_SCRIPTS: usize = 256;
 
-impl Session {
+impl PageSession {
     pub(super) async fn runtime(
-        &mut self,
+        &self,
         command: cdp::Command,
-        target: &Target,
-        request: Request<'_>,
     ) -> Result<DispatchResult, DispatchError> {
-        let tab = target.page()?;
+        let tab = &self.tab;
         match command {
             cdp::Command::Enable(_) => {
-                self.runtime_enable(tab, request.session).await?;
-                reply::<cdp::EnableParams>(cdp::EnableResult {})
+                self.runtime_enable().await?;
+                immediate::<cdp::EnableParams>(cdp::EnableResult {})
             }
-            cdp::Command::Disable(_) => reply::<cdp::DisableParams>(cdp::DisableResult {}),
+            cdp::Command::Disable(_) => immediate::<cdp::DisableParams>(cdp::DisableResult {}),
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-runIfWaitingForDebugger — no target ever waits for a debugger
             cdp::Command::RunIfWaitingForDebugger(_) => {
-                reply::<cdp::RunIfWaitingForDebuggerParams>(cdp::RunIfWaitingForDebuggerResult {})
+                immediate::<cdp::RunIfWaitingForDebuggerParams>(
+                    cdp::RunIfWaitingForDebuggerResult {},
+                )
             }
             cdp::Command::Evaluate(params) => {
                 let options = RuntimeOptions {
@@ -53,8 +55,7 @@ impl Session {
                 let source = RuntimeSource::Evaluate {
                     expression: params.expression,
                 };
-                self.evaluate::<cdp::EvaluateParams>(tab, source, options, request)
-                    .await
+                self.evaluate::<cdp::EvaluateParams>(source, options).await
             }
             cdp::Command::CallFunctionOn(params) => {
                 let options = RuntimeOptions {
@@ -70,15 +71,16 @@ impl Session {
                     object_id: params.object_id.map(|id| id.0),
                     arguments: params.arguments.unwrap_or_default(),
                 };
-                self.evaluate::<cdp::CallFunctionOnParams>(tab, source, options, request)
+                self.evaluate::<cdp::CallFunctionOnParams>(source, options)
                     .await
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-runScript
             cdp::Command::RunScript(params) => {
-                let expression = match self.compiled_scripts.get(&params.script_id.0) {
-                    Some((owner, expression)) if *owner == tab.id() => expression.clone(),
-                    _ => return Err(DispatchError::Failed("unknown scriptId".to_owned())),
-                };
+                let expression = self
+                    .state()
+                    .compiled_scripts
+                    .get(&params.script_id)
+                    .ok_or_else(|| DispatchError::Failed("unknown scriptId".to_owned()))?;
                 let options = RuntimeOptions {
                     return_by_value: params.return_by_value.unwrap_or(false),
                     await_promise: params.await_promise.unwrap_or(false),
@@ -87,26 +89,21 @@ impl Session {
                     timeout: None,
                     allow_unsafe_eval: true,
                 };
-                self.evaluate::<cdp::RunScriptParams>(
-                    tab,
-                    RuntimeSource::Evaluate { expression },
-                    options,
-                    request,
-                )
-                .await
+                let source = RuntimeSource::Evaluate { expression };
+                self.evaluate::<cdp::RunScriptParams>(source, options).await
             }
             cdp::Command::CompileScript(params) => {
-                reply::<cdp::CompileScriptParams>(self.compile_script(tab, params).await?)
+                immediate::<cdp::CompileScriptParams>(self.compile_script(params).await?)
             }
             cdp::Command::GetProperties(params) => {
-                reply::<cdp::GetPropertiesParams>(properties(tab, &params).await?)
+                immediate::<cdp::GetPropertiesParams>(properties(tab, &params).await?)
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
             cdp::Command::AddBinding(params) => {
                 tab.add_binding(&params.name, ScriptInstallTiming::AlsoCurrentDocument)
                     .await
                     .map_err(|error| DispatchError::Failed(error.to_string()))?;
-                reply::<cdp::AddBindingParams>(cdp::AddBindingResult {})
+                immediate::<cdp::AddBindingParams>(cdp::AddBindingResult {})
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-releaseObject
             cdp::Command::ReleaseObject(params) => {
@@ -115,7 +112,7 @@ impl Session {
                     &json!({"objectId": params.object_id.0}).to_string(),
                 );
                 execute_in(tab, isolated_world_of_handle(&params.object_id.0), &script).await?;
-                reply::<cdp::ReleaseObjectParams>(cdp::ReleaseObjectResult {})
+                immediate::<cdp::ReleaseObjectParams>(cdp::ReleaseObjectResult {})
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-releaseObjectGroup
             cdp::Command::ReleaseObjectGroup(params) => {
@@ -124,44 +121,39 @@ impl Session {
                     &json!({"objectGroup": params.object_group}).to_string(),
                 );
                 execute_in(tab, None, &script).await?;
-                reply::<cdp::ReleaseObjectGroupParams>(cdp::ReleaseObjectGroupResult {})
+                immediate::<cdp::ReleaseObjectGroupParams>(cdp::ReleaseObjectGroupResult {})
             }
         }
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-enable
-    async fn runtime_enable(
-        &mut self,
-        tab: &TabHandle,
-        session: Option<&str>,
-    ) -> Result<(), DispatchError> {
-        self.subscribe_tab(tab, session)?;
-        let url = tab.document_url(FrameId::MAIN).await.unwrap_or_default();
-        let mut events = Vec::new();
-        self.frame_urls
-            .insert((tab.id(), FrameId::MAIN), url.clone());
-        self.replace_frame_contexts(&mut events, tab, FrameId::MAIN, &url, session);
-        let frames = tab.frames().await.unwrap_or_default();
-        for frame in frames.into_iter().filter(|frame| frame.id != FrameId::MAIN) {
-            self.frame_urls
-                .insert((tab.id(), frame.id), frame.url.clone());
-            self.replace_frame_contexts(&mut events, tab, frame.id, &frame.url, session);
+    async fn runtime_enable(&self) -> Result<(), DispatchError> {
+        self.state().subscribe()?;
+        let url = self
+            .tab
+            .document_url(FrameId::MAIN)
+            .await
+            .unwrap_or_default();
+        self.state().report_frame_contexts(FrameId::MAIN, &url);
+        let frames = self.tab.frames().await.unwrap_or_default();
+        let mut state = self.state();
+        for frame in frames.iter().filter(|frame| frame.id != FrameId::MAIN) {
+            state.report_frame_contexts(frame.id, &frame.url);
         }
-        self.events.extend(events);
         Ok(())
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-compileScript
     async fn compile_script(
-        &mut self,
-        tab: &TabHandle,
+        &self,
         params: cdp::CompileScriptParams,
     ) -> Result<cdp::CompileScriptResult, DispatchError> {
         let check = format!(
             "(() => {{ try {{ new Function({}); return ''; }} catch (e) {{ return String(e && e.message ? e.message : e); }} }})()",
             json_string(&format!("{}\n", params.expression))
         );
-        let error = match tab
+        let error = match self
+            .tab
             .execute_script(ExecuteScriptOptions {
                 target: ExecutionTarget::MAIN,
                 source: browser::ScriptSource::DriverEval(browser::DriverScript::new(&check)),
@@ -171,24 +163,11 @@ impl Session {
         {
             Ok(RemoteValue::String(error)) if !error.is_empty() => error,
             Ok(_) => {
-                if !params.persist_script {
-                    return Ok(cdp::CompileScriptResult {
-                        script_id: None,
-                        exception_details: None,
-                    });
-                }
-                while self.compiled_script_order.len() >= MAX_COMPILED_SCRIPTS {
-                    if let Some(oldest) = self.compiled_script_order.pop_front() {
-                        self.compiled_scripts.remove(&oldest);
-                    }
-                }
-                self.next_script = self.next_script.saturating_add(1);
-                let id = format!("script-{}", self.next_script);
-                self.compiled_scripts
-                    .insert(id.clone(), (tab.id(), params.expression));
-                self.compiled_script_order.push_back(id.clone());
+                let script_id = params
+                    .persist_script
+                    .then(|| self.state().compiled_scripts.insert(params.expression));
                 return Ok(cdp::CompileScriptResult {
-                    script_id: Some(cdp::ScriptId(id)),
+                    script_id,
                     exception_details: None,
                 });
             }
@@ -203,38 +182,19 @@ impl Session {
         })
     }
 
-    fn resolve_runtime_target(
-        &self,
-        tab: &TabHandle,
-        context: Option<cdp::ExecutionContextId>,
-    ) -> (FrameId, Option<String>) {
-        let Some(id) = context else {
-            return (FrameId::MAIN, None);
-        };
-        if let Some((_, frame, name)) = self
-            .isolated_contexts
-            .get(&id)
-            .filter(|(owner, _, _)| *owner == tab.id())
-        {
-            return (*frame, Some(name.clone()));
-        }
-        let frame = self
-            .frame_contexts
-            .iter()
-            .find(|((owner, _), context)| *owner == tab.id() && **context == id)
-            .map_or(FrameId::MAIN, |((_, frame), _)| *frame);
-        (frame, None)
-    }
-
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate
     async fn evaluate<M: EvaluationMethod>(
-        &mut self,
-        tab: &TabHandle,
+        &self,
         source: RuntimeSource,
         options: RuntimeOptions,
-        request: Request<'_>,
     ) -> Result<DispatchResult, DispatchError> {
-        let (frame, context_world) = self.resolve_runtime_target(tab, options.context);
+        let tab = &self.tab;
+        let (frame, context_world) = {
+            let mut state = self.state();
+            let resolved = state.contexts.resolve(options.context);
+            state.begin_evaluation(resolved.0);
+            resolved
+        };
         let await_timeout = match options.timeout.filter(|millis| *millis > 0.0) {
             Some(millis) => Duration::try_from_secs_f64(millis / 1000.0)
                 .map_err(|_| DispatchError::InvalidParams("timeout".to_owned()))?,
@@ -250,7 +210,6 @@ impl Session {
         };
         if !options.return_by_value && !options.await_promise {
             return evaluation_reply::<M>(
-                tab.id(),
                 frame,
                 M::result(runtime_handle(&target, &script, &options.object_group).await?),
             );
@@ -271,31 +230,57 @@ impl Session {
             Ok(RuntimeSchedule::MissingHandle) => {
                 return Err(DispatchError::Failed(MISSING_HANDLE.to_owned()));
             }
-            Err(thrown) => return evaluation_reply::<M>(tab.id(), frame, M::result(thrown.into())),
+            Err(thrown) => return evaluation_reply::<M>(frame, M::result(thrown.into())),
         }
         match try_read_runtime_slot(tab, frame, &eval_id).await {
             Ok(Some(settled)) => {
                 return evaluation_reply::<M>(
-                    tab.id(),
                     frame,
                     M::result(settled_evaluation(settled, return_by_value)?),
                 );
             }
-            Err(thrown) => return evaluation_reply::<M>(tab.id(), frame, M::result(thrown.into())),
+            Err(thrown) => return evaluation_reply::<M>(frame, M::result(thrown.into())),
             Ok(None) => {}
         }
-        let tab_id = tab.id();
         let tab = tab.clone();
-        let request = request.to_owned();
-        self.defer_evaluation(tab_id, frame, async move {
+        let outcome = async move {
             let evaluation =
                 match wait_and_read_runtime_slot(&tab, frame, await_timeout, &eval_id).await {
-                    Ok(settled) => settled_evaluation(settled, return_by_value),
-                    Err(thrown) => Ok(thrown.into()),
+                    Ok(settled) => settled_evaluation(settled, return_by_value)?,
+                    Err(thrown) => thrown.into(),
                 };
-            request.reply_result::<M>(evaluation.map(M::result))
-        });
-        Ok(DispatchResult::Deferred)
+            reply::<M>(M::result(evaluation))
+        };
+        Ok(DispatchResult::DeferredEvaluation {
+            frame,
+            outcome: Box::pin(outcome),
+        })
+    }
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-compileScript
+#[derive(Default)]
+pub(in crate::core::session) struct CompiledScripts {
+    expressions: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl CompiledScripts {
+    fn get(&self, id: &cdp::ScriptId) -> Option<String> {
+        self.expressions.get(&id.0).cloned()
+    }
+
+    fn insert(&mut self, expression: String) -> cdp::ScriptId {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if self.order.len() >= MAX_COMPILED_SCRIPTS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.expressions.remove(&oldest);
+        }
+        let id = format!("script-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        self.expressions.insert(id.clone(), expression);
+        self.order.push_back(id.clone());
+        cdp::ScriptId(id)
     }
 }
 
@@ -640,6 +625,13 @@ async fn wait_and_read_runtime_slot(
     match try_read_runtime_slot(tab, frame, id).await? {
         Some(parsed) => Ok(parsed),
         None => Err(Thrown("unexpected script result".to_owned())),
+    }
+}
+
+async fn next_tab_event(receiver: &mut Option<mpsc::Receiver<TabEvent>>) -> Option<TabEvent> {
+    match receiver {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
     }
 }
 

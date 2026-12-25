@@ -79,6 +79,19 @@ describe("browser options", () => {
       },
     },
     {
+      name: "a JS heap limit",
+      options: { jsHeapLimitMib: 256 },
+      expected: {
+        profile: "default",
+        resolve: [],
+        tlsCa: [],
+        logLevel: "info",
+        jsHeapLimitMib: 256,
+        extensionTestApi: false,
+        allowUserScripts: false,
+      },
+    },
+    {
       name: "the user scripts toggle",
       options: { allowUserScripts: true },
       expected: {

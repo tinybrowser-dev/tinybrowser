@@ -252,7 +252,8 @@ pub(crate) struct PartitionServices {
     pub(crate) cookies: Arc<CookieStore>,
     pub(crate) local_storage: Arc<StorageAreas>,
     pub(crate) indexed_db: Arc<StorageAreas>,
-    pub(crate) object_urls: Arc<webstorage::ObjectUrlStore<crate::wire::RendererAssignmentId>>,
+    pub(crate) object_urls:
+        Arc<webstorage::ObjectUrlStore<crate::wire::RendererAssignmentId, crate::site::Site>>,
     pub(crate) events: Arc<RendererEventHub>,
     pub(crate) init_scripts: Arc<ContextInitScripts>,
     pub(crate) emulation: Arc<ContextEmulation>,

@@ -1,3 +1,7 @@
+import {
+  Map, Number, Object, String, __tbApply, __tbArray, __tbPrivateArray, __tbSetPrototypeOf,
+} from '../primordials.js';
+
 host.array = __tbPrivateArray;
 host.push = __tbArray.push;
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout — slot 0 stays unused so the first setTimeout handle is 1, matching Chromium and WPT
@@ -80,9 +84,7 @@ globalThis.clearInterval = globalThis.clearTimeout;
 if (typeof globalThis.console === 'undefined') {
   // https://console.spec.whatwg.org/#console-namespace
   // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
-  const now = () => (globalThis.performance && typeof globalThis.performance.now === 'function')
-    ? globalThis.performance.now()
-    : Date.now();
+  const now = () => host.__tbPerformanceNow();
   // https://console.spec.whatwg.org/#logger
   const emit = (type, parts) => {
     const args = [];
@@ -178,3 +180,4 @@ if (globalThis.document && globalThis.Document) {
     configurable: true,
   });
 }
+export const __tbSetTimeout = globalThis.setTimeout;

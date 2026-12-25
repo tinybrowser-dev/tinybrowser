@@ -3,6 +3,7 @@ mod database;
 mod emit;
 mod javascript;
 mod model;
+mod modules;
 mod names;
 
 pub struct Source<'source> {
@@ -36,13 +37,50 @@ pub fn compile_contracts_with_reflection(
     contracts::compile(idl, rust, reflected)
 }
 
+// https://tc39.es/ecma262/#sec-modules
+pub struct Module<'a> {
+    pub name: &'a str,
+    pub text: &'a str,
+    // https://tc39.es/proposal-defer-import-eval/
+    pub deferred: bool,
+}
+
+pub struct Import {
+    pub module: String,
+    pub names: Vec<String>,
+    pub deferred: bool,
+}
+
+// https://webidl.spec.whatwg.org/#define-the-global-property-references
+pub struct Global {
+    pub name: String,
+    pub enumerable: bool,
+    pub secure_context: bool,
+    pub window_only: bool,
+}
+
+// https://webidl.spec.whatwg.org/#interface-prototype-object
+pub struct Member {
+    pub interface: String,
+    pub name: String,
+}
+
 pub struct Javascript {
     pub source: String,
     pub interfaces: Vec<String>,
+    pub imports: Vec<Import>,
+    pub exports: Vec<String>,
+    pub idl_helpers: Vec<String>,
+    pub globals: Vec<Global>,
+    pub members: Vec<Member>,
+    pub host: Vec<String>,
 }
 
-pub fn compile_javascript(idl: &[Source<'_>], source: &Source<'_>) -> Result<Javascript, Error> {
-    javascript::compile(idl, source)
+pub fn compile_javascript(
+    idl: &[Source<'_>],
+    modules: &[Module<'_>],
+) -> Result<Vec<Javascript>, Error> {
+    javascript::compile(idl, modules)
 }
 
 use std::fmt;

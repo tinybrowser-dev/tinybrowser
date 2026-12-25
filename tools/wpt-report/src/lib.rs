@@ -48,7 +48,9 @@ pub enum SubtestStatus {
     Pass,
     Fail,
     Timeout,
+    #[serde(rename = "NOTRUN")]
     NotRun,
+    Error,
     PreconditionFailed,
     Skip,
 }
@@ -61,7 +63,24 @@ impl SubtestStatus {
             Self::Fail => "FAIL",
             Self::Timeout => "TIMEOUT",
             Self::NotRun => "NOTRUN",
-            Self::PreconditionFailed | Self::Skip => "SKIP",
+            Self::Error => "ERROR",
+            Self::PreconditionFailed => "PRECONDITION_FAILED",
+            Self::Skip => "SKIP",
+        }
+    }
+
+    pub fn of(subtest: &Value) -> Result<Self, String> {
+        let status = subtest.get("status").unwrap_or(&Value::Null);
+        Self::deserialize(status).map_err(|error| format!("subtest status {status}: {error}"))
+    }
+
+    #[must_use]
+    pub fn is_failure(self) -> bool {
+        match self {
+            Self::Fail | Self::Timeout | Self::NotRun | Self::Error | Self::PreconditionFailed => {
+                true
+            }
+            Self::Pass | Self::Skip => false,
         }
     }
 
@@ -218,24 +237,20 @@ pub fn verdict(result: &Value) -> &str {
     }
     let subtests = result.get("subtests").and_then(Value::as_array);
     if let Some(subtests) = subtests
-        && subtests.iter().any(|subtest| {
-            !matches!(
-                subtest.get("status").and_then(Value::as_str),
-                Some("PASS" | "SKIP")
-            )
-        })
+        && subtests
+            .iter()
+            .any(|subtest| SubtestStatus::of(subtest).map_or(true, SubtestStatus::is_failure))
     {
         return "FAIL";
     }
     match status {
         Some("OK" | "PASS") => "PASS",
-        Some("FAIL") => "FAIL",
         Some(other) => other,
         None => {
             if subtests.is_some_and(|subtests| {
                 subtests
                     .iter()
-                    .any(|subtest| subtest.get("status").and_then(Value::as_str) == Some("PASS"))
+                    .any(|subtest| SubtestStatus::of(subtest) == Ok(SubtestStatus::Pass))
             }) {
                 "PASS"
             } else {

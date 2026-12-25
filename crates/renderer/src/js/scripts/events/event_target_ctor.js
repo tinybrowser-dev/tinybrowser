@@ -1,3 +1,5 @@
+import { Object, TypeError, __tbConstruct } from '../primordials.js';
+
 (function() {
   // https://dom.spec.whatwg.org/#concept-event-relatedtarget — a realm without pointer or focus events has no relatedTarget slots; `ui_events.js` replaces these with the slot-aware versions.
   host.__tbRelatedTargetGet = () => null;

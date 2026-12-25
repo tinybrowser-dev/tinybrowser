@@ -200,7 +200,7 @@ function runOne(test, input) {
       corpus: test.corpus,
       expectedFile: test.expectedFile,
       id: test.id,
-      protocolTimeout: Math.max(100, Math.floor(input.timeoutMs * 0.8)),
+      deadline: Date.now() + Math.floor(input.timeoutMs * 0.9),
       testFile: test.testFile,
       testPath: test.path,
     },

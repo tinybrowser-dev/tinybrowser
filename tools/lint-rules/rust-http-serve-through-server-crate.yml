@@ -7,9 +7,11 @@ files:
   - crates/**/*.rs
   - src/**/*.rs
 ignores:
+  - crates/net/tests/net/streamed_body.rs
   - crates/server/src/lib.rs
 metadata:
   ignore-reasons:
+    crates/net/tests/net/streamed_body.rs: "a test origin that speaks HTTP/2 to the client under test, not a protocol endpoint"
     crates/server/src/lib.rs: "server::serve owns the hyper connection and applies LoopbackGuard to every request"
 rule:
   any:

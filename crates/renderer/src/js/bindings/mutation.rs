@@ -230,15 +230,31 @@ pub(crate) fn deliver_mutations(ctx: Ctx<'_>) -> Result<()> {
             Rc::clone(&world.runtime.documents),
         )
     };
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#backup-element-queue
+    if registry.borrow().observers.has_custom_element_changes() {
+        crate::js::reactions::flush(&ctx)?;
+    }
     let pending = registry
         .borrow_mut()
         .observers
         .begin_notification(&mut documents.borrow_mut());
+    let signaled = documents.borrow_mut().take_slot_signals();
     for id in pending {
         let ready = registry.borrow_mut().observers.delivery(id);
         if let Some(observer) = ready {
             deliver_observer(&ctx, observer);
         }
+    }
+    // https://html.spec.whatwg.org/multipage/scripting.html#shadow-tree-slots
+    for slot in signaled {
+        let realm = registry.borrow_mut().live_node_id(slot);
+        crate::js::events::fire_trusted(
+            &ctx,
+            crate::js::world::EventTargetKey::Node(realm),
+            "slotchange",
+            true,
+            false,
+        )?;
     }
     Ok(())
 }
@@ -338,7 +354,14 @@ pub(crate) fn schedule_mutation_delivery(ctx: &Ctx<'_>) -> Result<()> {
     {
         let mut registry = registry.borrow_mut();
         let (_, observed) = registry.observers.drain(&mut documents.borrow_mut());
-        if !registry.observers.needs_notification() && !observed {
+        // https://html.spec.whatwg.org/multipage/custom-elements.html#backup-element-queue
+        let reacts =
+            registry.observers.has_custom_element_changes() && !registry.reactions.is_queueing();
+        if !registry.observers.needs_notification()
+            && !observed
+            && !reacts
+            && !documents.borrow().has_slot_signals()
+        {
             return Ok(());
         }
         if registry.observers.scheduled {

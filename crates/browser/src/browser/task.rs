@@ -763,13 +763,12 @@ impl TabRegistry {
         tab: TabId,
         frame: renderer::FrameId,
         parent: renderer::FrameId,
-        kind: renderer::FrameKind,
         reported: renderer::SandboxFlags,
         host: crate::wire::RendererAssignmentId,
     ) -> Result<bool, RegistryError> {
         Ok(record_mut(&mut self.lock(), tab)?
             .frames
-            .register(frame, parent, kind, reported, host))
+            .register(frame, parent, reported, host))
     }
 
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — an adopted renderer inherits the host of the blank document it already runs.
@@ -1826,10 +1825,9 @@ mod tests {
         tab: TabId,
         frame: renderer::FrameId,
         parent: renderer::FrameId,
-        kind: renderer::FrameKind,
         sandbox: renderer::SandboxFlags,
     ) -> bool {
-        tabs.register_frame(tab, frame, parent, kind, sandbox, host())
+        tabs.register_frame(tab, frame, parent, sandbox, host())
             .expect("a fixture tab registers frames")
     }
 
@@ -1839,14 +1837,7 @@ mod tests {
         frame: renderer::FrameId,
         parent: renderer::FrameId,
     ) -> bool {
-        register(
-            tabs,
-            tab,
-            frame,
-            parent,
-            renderer::FrameKind::Child,
-            renderer::SandboxFlags::empty(),
-        )
+        register(tabs, tab, frame, parent, renderer::SandboxFlags::empty())
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
@@ -2042,7 +2033,6 @@ mod tests {
             tab,
             child,
             main,
-            renderer::FrameKind::Child,
             renderer::SandboxFlags::parse(Some("")),
         ));
         assert!(
@@ -2054,14 +2044,7 @@ mod tests {
         let sandboxed =
             renderer::SandboxFlags::parse(Some("allow-scripts allow-popups allow-same-origin"));
         let restricted = renderer::FrameId::new(11);
-        assert!(register(
-            &tabs,
-            tab,
-            restricted,
-            main,
-            renderer::FrameKind::Child,
-            sandboxed,
-        ));
+        assert!(register(&tabs, tab, restricted, main, sandboxed,));
         let active = tabs.frame_sandbox(tab, restricted).expect("restricted");
         assert!(active.blocks_navigation());
         assert!(
@@ -2086,41 +2069,13 @@ mod tests {
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
     #[tokio::test]
-    async fn an_escaping_popup_starts_unsandboxed_and_clear_frames_keeps_main() {
+    async fn clear_frames_keeps_main() {
         let (tabs, tab) = new_task(1);
         let main = renderer::FrameId::MAIN;
         let child = renderer::FrameId::new(7);
         tabs.set_sandbox(tab, renderer::SandboxFlags::empty())
             .expect("a fixture tab accepts a sandbox");
         assert!(register_with(&tabs, tab, child, main));
-
-        let escaping = renderer::SandboxFlags::parse(Some(
-            "allow-scripts allow-popups allow-popups-to-escape-sandbox",
-        ));
-        let opener = renderer::FrameId::new(9);
-        assert!(register(
-            &tabs,
-            tab,
-            opener,
-            main,
-            renderer::FrameKind::Child,
-            escaping,
-        ));
-        let auxiliary = renderer::FrameId::new(10);
-        assert!(register(
-            &tabs,
-            tab,
-            auxiliary,
-            opener,
-            renderer::FrameKind::Auxiliary,
-            renderer::SandboxFlags::empty(),
-        ));
-        assert!(
-            tabs.frame_sandbox(tab, auxiliary)
-                .expect("auxiliary")
-                .is_empty(),
-            "the escaping popup starts unsandboxed"
-        );
 
         tabs.reset_main_sandbox(tab, renderer::SandboxFlags::parse(Some("allow-scripts")))
             .expect("a fixture tab resets its main sandbox");
@@ -2154,7 +2109,6 @@ mod tests {
             tab,
             grandchild,
             child,
-            renderer::FrameKind::Child,
             renderer::SandboxFlags::parse(Some("allow-scripts")),
         ));
         tabs.commit_child_frame(
@@ -2295,7 +2249,6 @@ mod tests {
             tab,
             frame,
             renderer::FrameId::MAIN,
-            renderer::FrameKind::Child,
             renderer::SandboxFlags::empty(),
         ));
         assert_eq!(

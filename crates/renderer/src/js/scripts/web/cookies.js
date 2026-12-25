@@ -1,11 +1,14 @@
-// https://cookiestore.spec.whatwg.org/#cookie-store-interface
-(function() {
-  'use strict';
-  // https://cookiestore.spec.whatwg.org/#cookie-store-interface
-  if (host.__tbSecureContext !== true) {
-    return;
-  }
+import { __tbDefineSecureGlobalAttribute, __tbDefineSecureInterface } from '../bindings.js';
+import {
+  Array, Boolean, JSON, Map, Number, Promise, Symbol, TypeError, __tbDefineProperty, __tbFreeze,
+} from '../primordials.js';
+import {
+  __tbDOMException, __tbEventConstructor, __tbEventTargetConstructor,
+} from './constructors.js';
+import { __tbURLConstructor } from './url.js';
 
+// https://cookiestore.spec.whatwg.org/#cookie-store-interface
+{
   // https://cookiestore.spec.whatwg.org/#normalize-a-cookie-name-or-value
   const kNormalizeEdges = /^[\t ]+|[\t ]+$/g;
   // https://cookiestore.spec.whatwg.org/#set-a-cookie
@@ -15,8 +18,8 @@
   const kLongMin = -(2 ** 63);
   const kLongExclusiveMax = 2 ** 63;
 
-  const kCreationUrl = new URL(host.__tbCookieStoreCreationUrl());
-  const kApiBaseUrl = new URL(host.__tbCookieStoreApiBaseUrl());
+  const kCreationUrl = new __tbURLConstructor(host.__tbCookieStoreCreationUrl());
+  const kApiBaseUrl = new __tbURLConstructor(host.__tbCookieStoreApiBaseUrl());
   const kOpaqueOrigin = host.__tbOpaqueOrigin === true;
 
   function normalize(value) {
@@ -80,13 +83,13 @@
     }
     let parsed;
     try {
-      parsed = new URL(usv(options.url), kApiBaseUrl);
+      parsed = new __tbURLConstructor(usv(options.url), kApiBaseUrl);
     } catch (error) {
       throw new TypeError('invalid url');
     }
-    const creation = new URL(kCreationUrl.href);
+    const creation = new __tbURLConstructor(kCreationUrl.href);
     creation.hash = '';
-    const candidate = new URL(parsed.href);
+    const candidate = new __tbURLConstructor(parsed.href);
     candidate.hash = '';
     if (creation.href !== candidate.href) {
       throw new TypeError('url does not match the creation URL');
@@ -245,19 +248,19 @@
   }
 
   // https://cookiestore.spec.whatwg.org/#observable-changes
-  class CookieChangeEvent extends Event {
+  class CookieChangeEvent extends __tbEventConstructor {
     constructor(type, init = {}) {
       super(usv(type), init);
-      this.__changed = Object.freeze([]);
-      this.__deleted = Object.freeze([]);
+      this.__changed = __tbFreeze([]);
+      this.__deleted = __tbFreeze([]);
       if (init.changed !== undefined) {
         // https://cookiestore.spec.whatwg.org/#cookiechangeevent
-        this.__changed = Object.freeze(Array.from(
+        this.__changed = __tbFreeze(Array.from(
             init.changed,
             item => ({name: usv(item.name), value: usv(item.value)})));
       }
       if (init.deleted !== undefined) {
-        this.__deleted = Object.freeze(Array.from(
+        this.__deleted = __tbFreeze(Array.from(
             init.deleted,
             item => ({
               name: usv(item.name),
@@ -309,7 +312,7 @@
     // https://cookiestore.spec.whatwg.org/#process-cookie-changes
     Promise.resolve().then(() => {
       host.__tbDispatchTargetTrusted(
-          globalThis.cookieStore,
+          store,
           new CookieChangeEvent('change', lists));
     });
   }
@@ -318,7 +321,7 @@
     if (kOpaqueOrigin) {
       // https://cookiestore.spec.whatwg.org/#dom-cookiestore-get
       return Promise.reject(
-          new DOMException('opaque origin', 'SecurityError'));
+          new __tbDOMException('opaque origin', 'SecurityError'));
     }
     try {
       return Promise.resolve(steps());
@@ -327,7 +330,7 @@
     }
   }
 
-  class CookieStore extends EventTarget {
+  class CookieStore extends __tbEventTargetConstructor {
     // https://cookiestore.spec.whatwg.org/#window-cookiestore
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes
     get onchange() {
@@ -424,28 +427,25 @@
     }
   }
 
-  Object.defineProperty(CookieStore.prototype, Symbol.toStringTag, {
+  __tbDefineProperty(CookieStore.prototype, Symbol.toStringTag, {
+    __proto__: null,
     value: 'CookieStore',
     configurable: true,
   });
-  Object.defineProperty(CookieChangeEvent.prototype, Symbol.toStringTag, {
+  __tbDefineProperty(CookieChangeEvent.prototype, Symbol.toStringTag, {
+    __proto__: null,
     value: 'CookieChangeEvent',
     configurable: true,
   });
 
-  globalThis.CookieStore = CookieStore;
-  globalThis.CookieChangeEvent = CookieChangeEvent;
+  __tbDefineSecureInterface('CookieStore', CookieStore);
+  __tbDefineSecureInterface('CookieChangeEvent', CookieChangeEvent);
 
   // https://cookiestore.spec.whatwg.org/#window-cookiestore
   const store = new CookieStore();
-  Object.defineProperty(globalThis, 'cookieStore', {
-    value: store,
-    enumerable: true,
-    configurable: true,
-    writable: false,
-  });
+  __tbDefineSecureGlobalAttribute('cookieStore', () => store);
 
   if (!kOpaqueOrigin) {
     host.__tbCookieStoreProcessChanges = processCookieChanges;
   }
-})();
+}

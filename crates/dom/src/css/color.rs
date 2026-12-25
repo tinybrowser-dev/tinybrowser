@@ -3,6 +3,7 @@
 
 use style::color::{AbsoluteColor, ColorSpace};
 use style::device::Device;
+use style::stylesheets::CssRuleType;
 use style::values::Parser;
 use style::values::specified::Color as SpecifiedColor;
 use style_traits::ToCss;
@@ -21,7 +22,7 @@ fn parse_absolute(
     current: &AbsoluteColor,
 ) -> Option<AbsoluteColor> {
     let url_data = crate::css::url_data();
-    let context = crate::css::parser_context(&url_data);
+    let context = crate::css::parser_context(&url_data, CssRuleType::Style);
     let mut parser = Parser::new(input);
     let computed = SpecifiedColor::parse_and_compute(&context, &mut parser, device).ok()?;
     Some(computed.resolve_to_absolute(current))
@@ -70,7 +71,7 @@ pub fn to_bytes([r, g, b, a]: [f32; 4]) -> [u8; 4] {
 #[must_use]
 pub fn parse_rgba(input: &str) -> Option<[u8; 4]> {
     let url_data = crate::css::url_data();
-    let context = crate::css::parser_context(&url_data);
+    let context = crate::css::parser_context(&url_data, CssRuleType::Style);
     let mut parser = Parser::new(input);
     let computed = SpecifiedColor::parse_and_compute(&context, &mut parser, None).ok()?;
     if parser.expect_exhausted().is_err() || computed.is_currentcolor() {

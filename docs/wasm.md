@@ -138,7 +138,7 @@ Reference relay implementations live in [`apps/website/src/pages/api/hop.ts`](..
 
 ### Options & surface checks
 
-Engine options (`profile`, `identity`, `userAgent`, `logLevel`, `rendererRequestTimeoutMs`, `serviceWorkerIdleTimeoutMs`, `allowUserScripts`) share validation with the native daemon. `identity` is `"tinybrowser"`, `"chrome"`, or `{ userAgent }`. Because the Wasm surface has no native socket, `proxy`, `resolve`, and `tlsCa` are rejected with an error naming the option and the `wasm` surface.
+Engine options (`profile`, `identity`, `userAgent`, `logLevel`, `rendererRequestTimeoutMs`, `serviceWorkerIdleTimeoutMs`, `jsHeapLimitMib`, `allowUserScripts`) share validation with the native daemon. `identity` is `"tinybrowser"`, `"chrome"`, or `{ userAgent }`. `jsHeapLimitMib` (32 to 4095, default 1024) caps the JS heap that all windows of one renderer share; it reserves nothing. Because the Wasm surface has no native socket, `proxy`, `resolve`, and `tlsCa` are rejected with an error naming the option and the `wasm` surface.
 
 ## Source pointers
 

@@ -29,8 +29,8 @@ impl SharedHandle {
         shared.keepalive_fetches = shared.keepalive_fetches.saturating_sub(1);
     }
 
-    pub(crate) fn has_keepalive_fetches(&self) -> bool {
-        self.lock().keepalive_fetches > 0
+    pub(crate) fn keepalive_fetches(&self) -> usize {
+        self.lock().keepalive_fetches
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#port-message-queue
@@ -104,18 +104,10 @@ impl SerializedMessage {
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#child-navigable
-// https://html.spec.whatwg.org/multipage/document-sequences.html#auxiliary-browsing-context
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum FrameOrigin {
-    Container {
-        parent: FrameId,
-        container: NodeId,
-    },
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-open
-    Auxiliary {
-        opener: FrameId,
-        opener_visible: bool,
-    },
+pub(crate) struct FrameOrigin {
+    parent: FrameId,
+    container: NodeId,
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-length
@@ -148,7 +140,7 @@ impl FrameTree {
         before: Option<FrameId>,
     ) {
         self.origins
-            .insert(child, FrameOrigin::Container { parent, container });
+            .insert(child, FrameOrigin { parent, container });
         self.owners.insert(container, child);
         let siblings = self.children.entry(parent).or_default();
         match before.and_then(|target| siblings.iter().position(|frame| *frame == target)) {
@@ -156,26 +148,6 @@ impl FrameTree {
             None => siblings.push(child),
         }
         self.names.entry(child).or_default();
-    }
-
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-    // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
-    pub(crate) fn add_auxiliary(
-        &mut self,
-        opener: FrameId,
-        child: FrameId,
-        opener_visible: bool,
-        sandbox: SandboxFlags,
-    ) {
-        self.origins.insert(
-            child,
-            FrameOrigin::Auxiliary {
-                opener,
-                opener_visible,
-            },
-        );
-        self.names.entry(child).or_default();
-        self.set_popup_sandbox(child, sandbox);
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
@@ -245,7 +217,7 @@ impl FrameTree {
         frame: FrameId,
         same_origin: bool,
     ) -> bool {
-        if same_origin || self.keeps_name_across_origins(frame) {
+        if same_origin || self.contains(frame) || self.main_auxiliary_with_opener {
             return false;
         }
         self.names
@@ -253,26 +225,12 @@ impl FrameTree {
             .is_some_and(|name| !name.is_empty())
     }
 
-    fn keeps_name_across_origins(&self, frame: FrameId) -> bool {
-        match self.origins.get(&frame) {
-            Some(FrameOrigin::Container { .. }) => true,
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
-            Some(FrameOrigin::Auxiliary {
-                opener,
-                opener_visible,
-            }) => *opener_visible && self.is_alive(*opener),
-            None => self.main_auxiliary_with_opener,
-        }
-    }
-
     pub(crate) fn remove(&mut self, child: FrameId) -> Option<FrameOrigin> {
         let origin = self.origins.remove(&child)?;
-        if let FrameOrigin::Container { parent, container } = origin {
-            if let Some(siblings) = self.children.get_mut(&parent) {
-                siblings.retain(|frame| *frame != child);
-            }
-            self.owners.remove(&container);
+        if let Some(siblings) = self.children.get_mut(&origin.parent) {
+            siblings.retain(|frame| *frame != child);
         }
+        self.owners.remove(&origin.container);
         self.children.remove(&child);
         self.names.remove(&child);
         self.popup_sandbox.remove(&child);
@@ -289,27 +247,7 @@ impl FrameTree {
     }
 
     pub(crate) fn parent(&self, frame: FrameId) -> Option<FrameId> {
-        match self.origins.get(&frame) {
-            Some(FrameOrigin::Container { parent, .. }) => Some(*parent),
-            Some(FrameOrigin::Auxiliary { .. }) | None => None,
-        }
-    }
-
-    pub(crate) fn opener(&self, frame: FrameId) -> Option<FrameId> {
-        match self.origins.get(&frame) {
-            Some(FrameOrigin::Auxiliary {
-                opener,
-                opener_visible: true,
-            }) => Some(*opener),
-            Some(FrameOrigin::Auxiliary { .. } | FrameOrigin::Container { .. }) | None => None,
-        }
-    }
-
-    pub(crate) fn auxiliary_opener(&self, frame: FrameId) -> Option<FrameId> {
-        match self.origins.get(&frame) {
-            Some(FrameOrigin::Auxiliary { opener, .. }) => Some(*opener),
-            Some(FrameOrigin::Container { .. }) | None => None,
-        }
+        self.origins.get(&frame).map(|origin| origin.parent)
     }
 
     pub(crate) fn children(&self, frame: FrameId) -> &[FrameId] {
@@ -317,10 +255,7 @@ impl FrameTree {
     }
 
     pub(crate) fn container(&self, frame: FrameId) -> Option<NodeId> {
-        match self.origins.get(&frame) {
-            Some(FrameOrigin::Container { container, .. }) => Some(*container),
-            Some(FrameOrigin::Auxiliary { .. }) | None => None,
-        }
+        self.origins.get(&frame).map(|origin| origin.container)
     }
 
     pub(crate) fn frame_for_container(&self, container: NodeId) -> Option<FrameId> {
@@ -343,7 +278,6 @@ impl FrameTree {
                 [current, top]
                     .into_iter()
                     .find_map(|subtree| self.find_by_target_name(subtree, name.as_str()))
-                    .or_else(|| self.find_by_auxiliary_name(top, name.as_str()))
             }
         }
     }
@@ -377,22 +311,6 @@ impl FrameTree {
         self.children(subtree)
             .iter()
             .find_map(|child| self.find_by_target_name(*child, target))
-    }
-
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#familiar
-    fn find_by_auxiliary_name(&self, current: FrameId, target: &str) -> Option<FrameId> {
-        let mut auxiliaries: Vec<FrameId> = self
-            .origins
-            .iter()
-            .filter_map(|(frame, origin)| {
-                matches!(origin, FrameOrigin::Auxiliary { .. }).then_some(*frame)
-            })
-            .collect();
-        auxiliaries.sort();
-        auxiliaries
-            .into_iter()
-            .filter(|frame| *frame != current)
-            .find_map(|frame| self.find_by_target_name(frame, target))
     }
 }
 
@@ -759,10 +677,7 @@ impl Shared {
             removed.push(child);
         }
         for child in &removed {
-            let container = self.tree.remove(*child).and_then(|origin| match origin {
-                FrameOrigin::Container { container, .. } => Some(container),
-                FrameOrigin::Auxiliary { .. } => None,
-            });
+            let container = self.tree.remove(*child).map(|origin| origin.container);
             self.forget_document(*child);
             self.close_target_ports((*child).into());
             self.removed_frames.push((*child, container));
@@ -775,17 +690,6 @@ impl Shared {
         self.forget_document(frame);
         self.close_target_ports(frame.into());
         self.removed_frames.push((frame, Some(container)));
-    }
-
-    pub(crate) fn close_auxiliary(&mut self, frame: FrameId) {
-        if self.tree.opener(frame).is_none() {
-            return;
-        }
-        self.detach_child_frames(frame);
-        self.tree.remove(frame);
-        self.forget_document(frame);
-        self.close_target_ports(frame.into());
-        self.removed_frames.push((frame, None));
     }
 
     pub(crate) fn take_removed_frames(&mut self) -> Vec<(FrameId, Option<NodeId>)> {

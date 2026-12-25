@@ -80,6 +80,7 @@ pub enum HostNotice {
     // https://wicg.github.io/ua-client-hints/#http-ua-hints
     Hello {
         identity: Box<net::ValidIdentity>,
+        js_heap_limit: renderer::JsHeapLimit,
     },
     Shutdown,
     Release {

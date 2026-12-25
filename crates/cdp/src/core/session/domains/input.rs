@@ -1,13 +1,9 @@
 use browser::{FrameId, InputEvent, PointerActionProps, TabHandle};
 use cdp_protocol::input as cdp;
 
-use crate::core::dispatch::{DispatchError, DispatchResult, Target, reply};
+use crate::core::dispatch::{DispatchError, Outcome, reply};
 
-pub(super) async fn execute(
-    command: cdp::Command,
-    target: &Target,
-) -> Result<DispatchResult, DispatchError> {
-    let tab = target.page()?;
+pub(super) async fn execute(command: cdp::Command, tab: &TabHandle) -> Outcome {
     match command {
         cdp::Command::DispatchMouseEvent(params) => {
             mouse_event(tab, &params).await?;

@@ -127,7 +127,8 @@ pub struct HistoryTraverseFrame {
     pub url: String,
     pub history: renderer::HistorySnapshot,
     pub same_document: bool,
-    pub reload: bool,
+    // https://fetch.spec.whatwg.org/#concept-request-cache-mode — the cache mode of a reload, None for a traversal
+    pub cache: Option<net::RequestCache>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

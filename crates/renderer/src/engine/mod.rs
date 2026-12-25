@@ -45,7 +45,7 @@ use crate::worker::{
 };
 
 struct SharedRealm {
-    id: WorkerId,
+    key: SharedWorkerKey,
     // https://html.spec.whatwg.org/multipage/workers.html#shared-worker-creation-steps
     options: SharedWorkerOptions,
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
@@ -63,7 +63,6 @@ struct PendingWork {
     navigations: Vec<(FrameId, FrameNavigation)>,
     traversals: Vec<(FrameId, i32)>,
     streams: Vec<(FrameId, bool)>,
-    ran_scripts: bool,
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
@@ -98,6 +97,20 @@ impl EngineGroup {
             fonts: fonts.clone(),
             worker_hosting,
         }
+    }
+
+    pub fn set_js_heap_limit(&self, limit: crate::protocol::JsHeapLimit) {
+        self.js_runtime.set_window_heap_limit(limit);
+    }
+
+    #[must_use]
+    pub fn has_released_realms(&self) -> bool {
+        self.registry.borrow().has_released_realms()
+    }
+
+    pub fn collect_released_realms(&self) {
+        self.registry.borrow_mut().forget_released_realms();
+        self.js_runtime.collect();
     }
 
     #[must_use]
@@ -137,7 +150,7 @@ pub struct Engine {
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate — a worker's event loop polls its own waiters; the engine keeps which worker owns each.
     worker_js_waiters: HashMap<u64, WorkerId>,
     // https://html.spec.whatwg.org/multipage/workers.html#shared-worker-creation-steps
-    shared_workers: HashMap<SharedWorkerKey, SharedRealm>,
+    shared_workers: HashMap<WorkerId, SharedRealm>,
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
     worker_documents: HashMap<WorkerId, FrameId>,
     // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
@@ -271,6 +284,8 @@ impl Engine {
             wrappers: Rc::clone(&group.wrappers),
             pending_windows: Rc::downgrade(&group.pending_windows),
             pending_storage: Rc::new(RefCell::new(Vec::new())),
+            scheduler_tasks: Rc::default(),
+            task_order: crate::task_queue::TaskOrder::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,
@@ -353,6 +368,8 @@ impl Engine {
             wrappers,
             pending_windows,
             pending_storage: Rc::new(RefCell::new(Vec::new())),
+            scheduler_tasks: Rc::default(),
+            task_order: crate::task_queue::TaskOrder::default(),
             turn_deadline: Rc::new(std::cell::Cell::new(None)),
             event_seq: Rc::new(std::cell::Cell::new(0)),
             worker_dir,
@@ -387,10 +404,8 @@ impl Engine {
     }
 
     fn adopt_worker_requests(&mut self) -> bool {
-        if !self.runtime.has_worker_requests() {
-            self.prune_shared_workers();
-            return false;
-        }
+        // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model — a worker reports its load failure before it ends, so the report of a worker that is seen to have ended here is in the requests read next.
+        let ended = self.ended_shared_workers();
         let requests = self.runtime.take_worker_requests();
         let mut applied = false;
         for request in requests {
@@ -453,7 +468,9 @@ impl Engine {
                 }
             }
         }
-        self.prune_shared_workers();
+        for worker in ended {
+            self.forget_shared_worker(worker);
+        }
         applied
     }
 
@@ -588,80 +605,67 @@ impl Engine {
         };
         let existing = self
             .shared_workers
-            .get(&key)
-            .map(|realm| (realm.id, realm.options));
-        match existing {
-            Some((id, existing)) if self.runtime.worker_dir.is_live(id) => {
-                if existing != options {
-                    self.runtime.shared.lock().forget_endpoints(&[endpoint]);
-                    self.push_worker_load_failed(created.parent, created.id);
-                    return;
-                }
-                let mut newly_owned = false;
-                if let Some(realm) = self.shared_workers.get_mut(&key) {
-                    newly_owned = !realm
-                        .owners
-                        .iter()
-                        .any(|(frame, _)| *frame == created.parent);
-                    realm.owners.push((created.parent, created.id));
-                }
-                if newly_owned {
-                    // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
-                    self.record_worker_owner_added(id, created.parent);
-                }
-                // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
-                Self::route_endpoints(
-                    &self.runtime.shared,
-                    &[endpoint],
-                    ExecutionTarget::Worker(id),
-                );
-                if !self
-                    .runtime
-                    .worker_dir
-                    .send(id, WorkerCommand::Connect { endpoint })
-                {
-                    self.runtime.shared.lock().forget_endpoints(&[endpoint]);
-                }
+            .iter_mut()
+            .find(|(id, realm)| realm.key == key && self.runtime.worker_dir.is_live(**id))
+            .map(|(id, realm)| (*id, realm));
+        if let Some((id, realm)) = existing {
+            if realm.options != options {
+                self.runtime.shared.lock().forget_endpoints(&[endpoint]);
+                self.push_worker_load_failed(created.parent, created.id);
+                return;
             }
-            Some(_) | None => {
-                self.shared_workers.remove(&key);
-                let id = created.id;
-                let parent = created.parent;
-                Self::route_endpoints(
-                    &self.runtime.shared,
-                    &[endpoint],
-                    ExecutionTarget::Worker(id),
-                );
-                self.shared_workers.insert(
-                    key,
-                    SharedRealm {
-                        id,
-                        options,
-                        owners: vec![(parent, id)],
-                    },
-                );
-                self.runtime.worker_dir.spawn_worker(created);
-                if !self
-                    .runtime
-                    .worker_dir
-                    .send(id, WorkerCommand::Connect { endpoint })
-                {
-                    self.runtime.shared.lock().forget_endpoints(&[endpoint]);
-                }
+            let newly_owned = !realm
+                .owners
+                .iter()
+                .any(|(frame, _)| *frame == created.parent);
+            realm.owners.push((created.parent, created.id));
+            if newly_owned {
+                // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-owner-set
+                self.record_worker_owner_added(id, created.parent);
             }
+            // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
+            Self::route_endpoints(
+                &self.runtime.shared,
+                &[endpoint],
+                ExecutionTarget::Worker(id),
+            );
+            if !self
+                .runtime
+                .worker_dir
+                .send(id, WorkerCommand::Connect { endpoint })
+            {
+                self.runtime.shared.lock().forget_endpoints(&[endpoint]);
+            }
+            return;
+        }
+        let id = created.id;
+        let parent = created.parent;
+        Self::route_endpoints(
+            &self.runtime.shared,
+            &[endpoint],
+            ExecutionTarget::Worker(id),
+        );
+        self.shared_workers.insert(
+            id,
+            SharedRealm {
+                key,
+                options,
+                owners: vec![(parent, id)],
+            },
+        );
+        self.runtime.worker_dir.spawn_worker(created);
+        if !self
+            .runtime
+            .worker_dir
+            .send(id, WorkerCommand::Connect { endpoint })
+        {
+            self.runtime.shared.lock().forget_endpoints(&[endpoint]);
         }
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
     fn fail_shared_realm(&mut self, id: WorkerId) {
-        let Some(key) = self
-            .shared_workers
-            .iter()
-            .find_map(|(key, realm)| (realm.id == id).then(|| key.clone()))
-        else {
-            return;
-        };
-        let Some(realm) = self.shared_workers.remove(&key) else {
+        let Some(realm) = self.shared_workers.remove(&id) else {
             return;
         };
         self.runtime
@@ -673,23 +677,21 @@ impl Engine {
         }
     }
 
-    fn prune_shared_workers(&mut self) {
-        if self.shared_workers.is_empty() {
-            return;
-        }
-        let dead: Vec<WorkerId> = self
-            .shared_workers
-            .values()
-            .filter(|realm| !self.runtime.worker_dir.is_live(realm.id))
-            .map(|realm| realm.id)
-            .collect();
-        for id in dead {
-            self.shared_workers.retain(|_, realm| realm.id != id);
-            // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworkerglobalscope-close
+    fn ended_shared_workers(&self) -> Vec<WorkerId> {
+        self.shared_workers
+            .keys()
+            .copied()
+            .filter(|worker| !self.runtime.worker_dir.is_live(*worker))
+            .collect()
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworkerglobalscope-close
+    fn forget_shared_worker(&mut self, worker: WorkerId) {
+        if self.shared_workers.remove(&worker).is_some() {
             self.runtime
                 .shared
                 .lock()
-                .close_target_ports(ExecutionTarget::Worker(id));
+                .close_target_ports(ExecutionTarget::Worker(worker));
         }
     }
 
@@ -718,17 +720,17 @@ impl Engine {
     // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworkerglobalscope-close
     fn release_shared_owners(&mut self, frame: FrameId) {
         let mut doomed = Vec::new();
-        for (key, realm) in &mut self.shared_workers {
+        for (worker, realm) in &mut self.shared_workers {
             realm
                 .owners
                 .retain(|(owner, _)| *owner != ExecutionTarget::Frame(frame));
             if realm.owners.is_empty() && !realm.options.extended_lifetime {
-                doomed.push((key.clone(), realm.id));
+                doomed.push(*worker);
             }
         }
-        for (key, id) in doomed {
-            self.shared_workers.remove(&key);
-            self.runtime.worker_dir.terminate(id);
+        for worker in doomed {
+            self.shared_workers.remove(&worker);
+            self.runtime.worker_dir.terminate(worker);
         }
     }
 
@@ -928,29 +930,13 @@ impl Engine {
             }
             adopted = true;
             for (parent, created) in batch.drain(..) {
-                let (frame, container, document) = match created {
-                    CreatedFrame::Child {
-                        frame,
-                        container,
-                        document,
-                    } => (frame, container, document),
-                    CreatedFrame::Auxiliary { frame, document } => {
-                        // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
-                        self.runtime.services.frame_created(
-                            frame,
-                            parent,
-                            crate::FrameKind::Auxiliary,
-                            document.world().borrow().doc().sandbox,
-                        );
-                        self.frames.insert(frame, document);
-                        if let Some(document) = self.frames.get_mut(&frame) {
-                            document.ensure_js_ok();
-                        }
-                        self.seed_frame_history(frame);
-                        continue;
-                    }
-                };
+                let CreatedFrame {
+                    frame,
+                    container,
+                    mut document,
+                } = created;
                 if !self.runtime.shared.lock().tree.is_alive(frame) {
+                    document.flush_keepalive_fetches();
                     continue;
                 }
                 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
@@ -960,12 +946,7 @@ impl Engine {
                     .map_or_else(crate::protocol::SandboxFlags::default, |document| {
                         crate::document::sandboxing_flags(&document.world(), container)
                     });
-                self.runtime.services.frame_created(
-                    frame,
-                    parent,
-                    crate::FrameKind::Child,
-                    sandbox,
-                );
+                self.runtime.services.frame_created(frame, parent, sandbox);
                 self.frames.insert(frame, document);
                 self.seed_frame_history(frame);
                 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
@@ -997,7 +978,6 @@ impl Engine {
                 }
                 if let Some(document) = self.frames.get_mut(&parent) {
                     document.mark_frame_load_pending(container);
-                    document.flush_frame_proxy_sets(frame);
                 }
                 self.publish_frame_document(container, frame);
             }
@@ -1298,7 +1278,7 @@ impl Engine {
         url: &str,
         history: &crate::protocol::HistorySnapshot,
         same_document: bool,
-        reload: bool,
+        reload: Option<net::RequestCache>,
     ) {
         if frame == FrameId::MAIN {
             return;
@@ -1307,13 +1287,16 @@ impl Engine {
         if let Some(document) = self.frames.get_mut(&frame) {
             document.cancel_frame_navigation();
         }
-        if same_document && !reload {
+        if same_document && reload.is_none() {
             let Some(document) = self.frames.get_mut(&frame) else {
                 return;
             };
             let _ = document.traverse_history(url, history);
             return;
         }
+        // https://fetch.spec.whatwg.org/#concept-request-reload-navigation-flag
+        // https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag
+        let cache = reload.unwrap_or(net::RequestCache::ForceCache);
         let cached = self
             .entry_cache
             .get(&entry)
@@ -1327,7 +1310,9 @@ impl Engine {
                 && let Ok(parsed) = Url::parse(url)
                 && matches!(parsed.scheme(), "http" | "https" | "about")
             {
-                let navigation = FrameNavigation::get(NavigationTarget::Frame(frame), url.into());
+                let mut navigation =
+                    FrameNavigation::get(NavigationTarget::Frame(frame), url.into());
+                navigation.cache = cache;
                 self.navigate_frame(frame, embedder.unwrap_or(frame), &navigation);
                 return;
             }
@@ -1356,6 +1341,7 @@ impl Engine {
             if let NavigationReferrer::Client { policy } = &mut navigation.referrer {
                 *policy = None;
             }
+            navigation.cache = cache;
             self.navigate_frame(frame, embedder.unwrap_or(frame), &navigation);
         } else if let Some(document) = self.frames.get_mut(&frame) {
             document.set_history(history);
@@ -1732,7 +1718,7 @@ impl Engine {
     #[must_use]
     pub fn schedule_state(&self) -> crate::ScheduleState {
         let now = self.runtime.now();
-        let pending_dials = self.has_pending_dials();
+        let pending_dials = self.pending_dials();
         let active_workers = self.has_active_workers();
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a page turn reports only the task and worker work it can run now, so a continuously animating page does not look like a busy task queue.
         let next_task_nanos = if self.has_ready_task_work() {
@@ -1759,7 +1745,6 @@ impl Engine {
         let now = self.runtime.now();
         let epoch = self.runtime.animation_epoch;
         self.frames.values().any(Document::has_ready_work)
-            || self.frames.values().any(Document::flushable_proxy_replay)
             || self.runtime.worker_dir.has_pending_inline()
             || self
                 .inline_workers
@@ -2184,13 +2169,18 @@ impl Engine {
     }
 
     #[must_use]
-    pub fn has_pending_dials(&self) -> bool {
-        self.frames.values().any(Document::has_pending_dials)
-            || self.runtime.shared.has_keepalive_fetches()
-            || self
-                .runtime
-                .worker_dir
-                .with_workers(|workers| workers.values().any(WorkerHandle::has_pending_dials))
+    pub fn pending_dials(&self) -> usize {
+        self.frames
+            .values()
+            .map(Document::pending_dials)
+            .sum::<usize>()
+            + self.runtime.shared.keepalive_fetches()
+            + self.runtime.worker_dir.with_workers(|workers| {
+                workers
+                    .values()
+                    .map(WorkerHandle::pending_dials)
+                    .sum::<usize>()
+            })
     }
 
     #[must_use]
@@ -2263,7 +2253,7 @@ impl Engine {
         url: &str,
         history: &crate::protocol::HistorySnapshot,
         same_document: bool,
-        reload: bool,
+        reload: Option<net::RequestCache>,
     ) -> Result<(), TabError> {
         if !self.frames.contains_key(&frame) {
             return Err(TabError::UnknownFrame { frame: frame.get() });
@@ -2285,7 +2275,16 @@ impl Engine {
                 script_url,
                 scope,
                 worker_type,
-            } => self.start_service_worker(worker, &script_url, &scope, worker_type),
+                script_fetch,
+            } => self.start_service_worker(
+                &script_url,
+                worker_type,
+                crate::worker::ServiceWorkerContext {
+                    worker,
+                    scope,
+                    script_fetch,
+                },
+            ),
             ServiceWorkerEvent::Install { worker, .. }
             | ServiceWorkerEvent::Activate { worker, .. }
             | ServiceWorkerEvent::Message { worker, .. } => {
@@ -2358,11 +2357,11 @@ impl Engine {
     // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — the browser starts a worker with no document, so the script URL alone builds its global.
     fn start_service_worker(
         &mut self,
-        worker: u64,
         script_url: &str,
-        scope: &str,
         worker_type: service_workers::WorkerType,
+        context: crate::worker::ServiceWorkerContext,
     ) {
+        let worker = context.worker;
         if self.service_workers.contains_key(&worker) {
             return;
         }
@@ -2375,10 +2374,9 @@ impl Engine {
         let id = self.runtime.next_worker_id();
         let created = crate::worker::CreatedWorker::service_worker(
             id,
-            worker,
             &url,
-            scope.to_owned(),
             worker_type == service_workers::WorkerType::Module,
+            context,
         );
         self.service_workers.insert(worker, id);
         self.runtime.worker_dir.spawn_worker(created);
@@ -2652,13 +2650,11 @@ impl Engine {
                 navigations,
                 traversals,
                 streams,
-                ran_scripts,
             } = self.take_pending_work();
             let deliveries = self.runtime.shared.lock().take_deliveries();
             let had_work = workers
                 || inline
                 || adopted
-                || ran_scripts
                 || !removed_containers.is_empty()
                 || !navigations.is_empty()
                 || !traversals.is_empty()
@@ -2668,8 +2664,6 @@ impl Engine {
                 self.remove_subtree(container);
             }
             self.apply_navigations(navigations);
-            // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-            let replayed = self.flush_pending_proxy_sets();
             self.deferred_events.extend(
                 traversals
                     .into_iter()
@@ -2678,8 +2672,9 @@ impl Engine {
             self.publish_streams(streams);
             self.apply_deliveries(deliveries);
             self.flush_embedder_csp();
+            self.report_frame_timings();
             let fired_load = self.fire_ready_frame_loads();
-            if !had_work && !fired_load && !replayed {
+            if !had_work && !fired_load {
                 break;
             }
             applied = true;
@@ -2689,14 +2684,13 @@ impl Engine {
 
     fn take_pending_work(&mut self) -> PendingWork {
         let mut work = PendingWork::default();
+        let oldest_task = self.frames.values().filter_map(Document::oldest_task).min();
         for (&frame, document) in &mut self.frames {
-            work.ran_scripts |= document.run_deferred_scripts();
-            work.ran_scripts |= document.resume_parser_awaiting_realm();
             work.removed_containers
                 .extend(document.take_removed_containers());
             work.navigations.extend(
                 document
-                    .take_frame_navigations()
+                    .take_frame_navigations(oldest_task)
                     .into_iter()
                     .map(|navigation| (frame, navigation)),
             );
@@ -2711,41 +2705,6 @@ impl Engine {
             }
         }
         work
-    }
-
-    // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-    fn flush_pending_proxy_sets(&mut self) -> bool {
-        if !self.frames.values().any(Document::needs_proxy_sets_replay) {
-            return false;
-        }
-        let pending: Vec<FrameId> = self
-            .frames
-            .iter()
-            .filter(|(_, document)| document.needs_proxy_sets_replay())
-            .map(|(&frame, _)| frame)
-            .collect();
-        let mut replayed = false;
-        for frame in pending {
-            if !self.frames.get(&frame).is_some_and(Document::has_realm) {
-                continue;
-            }
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-            if self
-                .frames
-                .get(&frame)
-                .is_some_and(Document::has_pending_frame_load)
-            {
-                continue;
-            }
-            for document in self.frames.values_mut() {
-                document.flush_frame_proxy_sets(frame);
-            }
-            if let Some(document) = self.frames.get_mut(&frame) {
-                document.mark_proxy_sets_replayed();
-            }
-            replayed = true;
-        }
-        replayed
     }
 
     // https://fetch.spec.whatwg.org/#keepalive-flag
@@ -2869,6 +2828,10 @@ impl Engine {
         if !self.load_frame_url(child, &url, initiator, navigation, required_csp) {
             return NavOutcome::KeptDocument;
         }
+        // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps — a local document can finish parsing here, and its load is the load of this navigation.
+        if let Some(document) = self.frames.get_mut(&child) {
+            document.take_stream_publish();
+        }
         if let (Some(embedder), Some(container)) = (embedder, container) {
             self.mark_frame_load_pending(container, embedder);
         }
@@ -2890,9 +2853,7 @@ impl Engine {
         };
         let shared = self.runtime.shared.lock();
         let tree = &shared.tree;
-        if tree.is_inclusive_descendant(initiator, chosen)
-            || tree.auxiliary_opener(chosen) == Some(initiator)
-        {
+        if tree.is_inclusive_descendant(initiator, chosen) {
             return true;
         }
         if tree.top_level(initiator) == chosen {
@@ -3188,6 +3149,26 @@ impl Engine {
         }
     }
 
+    // https://w3c.github.io/resource-timing/#resources-included-in-the-performanceresourcetiming-interface
+    fn report_frame_timings(&mut self) {
+        let timings: Vec<_> = self
+            .frames
+            .iter_mut()
+            .filter_map(|(frame, document)| Some((*frame, document.take_container_timing()?)))
+            .collect();
+        for (frame, timing) in timings {
+            let (parent, container) = {
+                let shared = self.runtime.shared.lock();
+                (shared.tree.parent(frame), shared.tree.container(frame))
+            };
+            if let (Some(parent), Some(container)) = (parent, container)
+                && let Some(document) = self.frames.get_mut(&parent)
+            {
+                document.queue_frame_timing(container, &timing);
+            }
+        }
+    }
+
     // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
     fn navigation_partition_key(
         &self,
@@ -3338,13 +3319,14 @@ impl Engine {
         request.method.clone_from(&navigation.method);
         request.body.clone_from(&navigation.body);
         request.content_type.clone_from(&navigation.content_type);
+        request.cache = navigation.cache;
         request.csp = gate.map(Box::new);
         request.referrer_policy = referrer_policy;
         request.required_csp = required_csp;
         if let Some(document) = self.frames.get_mut(&child) {
             document.set_creator_secure_context(creator_secure);
             document.set_creator_cross_origin_isolated(creator_isolated);
-            document.navigate(embedder, request, ancestors, navigation.sandbox);
+            document.navigate(embedder, request, ancestors, navigation);
         }
         true
     }
@@ -3372,10 +3354,12 @@ impl Engine {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
     fn load_javascript_frame_url(&mut self, child: FrameId, initiator: FrameId, url: &Url) {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
         let same_origin = match (self.frames.get(&initiator), self.frames.get(&child)) {
-            (Some(source), Some(target)) => {
-                source.world().borrow().doc().origin == target.world().borrow().doc().origin
-            }
+            (Some(source), Some(target)) => source
+                .world()
+                .borrow()
+                .same_origin_domain_with(&target.world().borrow()),
             _ => false,
         };
         if !same_origin {
@@ -3523,36 +3507,27 @@ impl Engine {
         navigation: &FrameNavigation,
         required_csp: Option<String>,
     ) {
-        let mut key = url.clone();
-        key.set_fragment(None);
-        let loaded = self.frames.get(&parent).and_then(|document| {
-            let key = key.as_str();
-            Some((
-                document.object_url_bytes(key)?,
-                document.object_url_type(key),
-                document.object_url_origin(key)?,
-            ))
-        });
-        let Some((contents, content_type, origin)) = loaded else {
+        // https://fetch.spec.whatwg.org/#scheme-fetch
+        let Some(blob) = self
+            .frames
+            .get(&parent)
+            .and_then(|document| document.object_url(url.as_str()))
+        else {
+            if let Some(document) = self.frames.get_mut(&child) {
+                document.load_error_document(url);
+            }
             return;
         };
-        let policy_origin = origin.clone();
-        let policy = Self::policy_with_required_csp(
-            self.inherited_policy(parent),
-            required_csp,
-            &policy_origin,
-        );
+        let origin = self.frame_origin(parent);
+        let policy =
+            Self::policy_with_required_csp(self.inherited_policy(parent), required_csp, &origin);
         let referrer = self.local_frame_referrer(parent, navigation, url);
         if let Some(document) = self.frames.get_mut(&child) {
             // https://html.spec.whatwg.org/multipage/browsers.html#determining-navigation-params-policy-container
-            let head = ResponseHead::local(
-                url.clone(),
-                content_type.as_deref().map(String::from),
-                Some(policy),
-            );
+            let head = ResponseHead::local(url.clone(), Some(blob.content_type), Some(policy));
             document.record_navigated(url);
             document.set_document_referrer(referrer);
-            document.install_frame_response(&head, &contents, Some(origin));
+            document.install_frame_response(&head, &blob.contents, Some(origin));
         }
     }
 
@@ -3813,18 +3788,7 @@ impl Engine {
     }
 
     fn fire_ready_frame_loads(&mut self) -> bool {
-        // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
-        const EAGER_FRAME_REALM_CAP: usize = 8;
-        let total_pending: usize = self
-            .frames
-            .values()
-            .map(Document::pending_frame_load_count)
-            .sum();
-        if total_pending == 0 {
-            return false;
-        }
         let frame_ids: Vec<FrameId> = self.frames.keys().copied().collect();
-        let eager_realm = total_pending <= EAGER_FRAME_REALM_CAP;
         let mut fired = false;
         for parent in frame_ids {
             let Some(document) = self.frames.get(&parent) else {
@@ -3849,23 +3813,7 @@ impl Engine {
                     .get(&child)
                     .is_none_or(Document::waiting_for_load);
                 if waiting {
-                    // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
-                    let awaiting_replay = self.frames.get(&child).is_some_and(|document| {
-                        document.awaits_proxy_replay() && !document.has_pending_frame_load()
-                    });
-                    if awaiting_replay && let Some(document) = self.frames.get_mut(&child) {
-                        document.ensure_js_ok();
-                    }
                     continue;
-                }
-                let navigated = self
-                    .frames
-                    .get(&child)
-                    .is_some_and(|document| !document.is_initial_blank());
-                if (eager_realm || navigated)
-                    && let Some(document) = self.frames.get_mut(&child)
-                {
-                    document.ensure_js_ok();
                 }
                 self.publish_frame_document(container, child);
                 if let Some(document) = self.frames.get_mut(&parent) {
@@ -5032,7 +4980,7 @@ mod messaging_tests {
             state: None,
         };
         engine
-            .traverse_frame_history(child, child_entries[2], "about:blank", &blank, false, false)
+            .traverse_frame_history(child, child_entries[2], "about:blank", &blank, false, None)
             .expect("traverse");
         let _ready = engine.drain_ready();
         assert_eq!(
@@ -7101,6 +7049,7 @@ mod messaging_tests {
                 script_url: script_url.clone(),
                 scope: scope.to_owned(),
                 worker_type: service_workers::WorkerType::Classic,
+                script_fetch: service_workers::ScriptFetch::Restart,
             },
             None,
         );

@@ -1,3 +1,10 @@
+import { __tbIDLUSVString } from '../bindings.js';
+import {
+  Array, Boolean, Date, Number, Object, Proxy, Reflect, RegExp, Set, String, Symbol, TypeError,
+  WeakMap, __tbArray, __tbAsciiLower, __tbBytesConcat, __tbPrivateArray, __tbToDOMString, __tbUint8Array,
+} from '../primordials.js';
+import { __tbMultipartFormData } from './multipart.js';
+
 (function() {
   // https://infra.spec.whatwg.org/#rules-for-parsing-non-negative-integers
   const parseNonNegative = value => host.__tbParseNonNegativeInteger(String(value));
@@ -460,6 +467,9 @@
     }
   };
 
+  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#selectionmode
+  const SELECTION_MODES = new Set(['select', 'start', 'end', 'preserve']);
+
   const selectionMethods = {
     setSelectionRange: {
       value: function(start, end, direction) {
@@ -479,11 +489,15 @@
     setRangeText: {
       value: function(replacement, start, end, selectionMode) {
         // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext
-        if (arguments.length === 0) {
-          throw new TypeError('setRangeText: at least 1 argument required');
+        if (arguments.length === 0 || arguments.length === 2) {
+          throw new TypeError('setRangeText: 1, 3 or 4 arguments required');
+        }
+        replacement = String(replacement);
+        const mode = selectionMode === undefined ? 'preserve' : String(selectionMode);
+        if (!SELECTION_MODES.has(mode)) {
+          throw new TypeError('setRangeText: invalid selection mode');
         }
         requireSelection(this);
-        replacement = String(replacement);
         let rangeStart;
         let rangeEnd;
         if (arguments.length === 1) {
@@ -501,9 +515,8 @@
         rangeEnd = Math.min(rangeEnd, length);
         const selectionStart = this.selectionStart;
         const selectionEnd = this.selectionEnd;
-        const mode = selectionMode === undefined ? 'preserve' : String(selectionMode);
-        this.value =
-          this.value.slice(0, rangeStart) + replacement + this.value.slice(rangeEnd);
+        host.__tbSetRelevantValue(
+          this, this.value.slice(0, rangeStart) + replacement + this.value.slice(rangeEnd));
         const newEnd = rangeStart + replacement.length;
         // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext
         if (mode === 'select') {
@@ -556,8 +569,8 @@
     });
   }
 
-  const SUBMITTER = host.slots('tb-submit-submitter');
-  const FORMDATA = host.slots('tb-formdata-event-data');
+  const SUBMITTER = host.slots.event('tinybrowser.submitevent.data');
+  const FORMDATA = host.slots.event('tinybrowser.formdataevent.data');
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submitevent
   function SubmitEvent(_type) {
@@ -572,7 +585,7 @@
     if (submitter !== null && !(submitter instanceof globalThis.HTMLElement)) {
       throw new TypeError('The submitter member must be an HTMLElement or null');
     }
-    SUBMITTER.set(event, submitter);
+    SUBMITTER.set(event, { submitter });
     return event;
   }
   const submitProto = Object.create(globalThis.Event.prototype);
@@ -580,7 +593,7 @@
     value: SubmitEvent, writable: true, configurable: true,
   });
   Object.defineProperty(submitProto, 'submitter', {
-    get() { return SUBMITTER.get(this); }, enumerable: true, configurable: true,
+    get() { return SUBMITTER.get(this)?.submitter; }, enumerable: true, configurable: true,
   });
   Object.defineProperty(submitProto, Symbol.toStringTag, {
     value: 'SubmitEvent', writable: false, enumerable: false, configurable: true,
@@ -605,7 +618,7 @@
       throw new TypeError('The formData member must be a FormData');
     }
     const event = Reflect.construct(globalThis.Event, arguments, new.target);
-    FORMDATA.set(event, init.formData);
+    FORMDATA.set(event, { formData: init.formData });
     return event;
   }
   const formDataProto = Object.create(globalThis.Event.prototype);
@@ -613,7 +626,7 @@
     value: FormDataEvent, writable: true, configurable: true,
   });
   Object.defineProperty(formDataProto, 'formData', {
-    get() { return FORMDATA.get(this); }, enumerable: true, configurable: true,
+    get() { return FORMDATA.get(this)?.formData; }, enumerable: true, configurable: true,
   });
   Object.defineProperty(formDataProto, Symbol.toStringTag, {
     value: 'FormDataEvent', writable: false, enumerable: false, configurable: true,
@@ -693,18 +706,6 @@
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data
   let __tbFormEncoder;
   const encodeUtf8 = text => (__tbFormEncoder || (__tbFormEncoder = new TextEncoder())).encode(text);
-  const concatBytes = chunks => {
-    let total = 0;
-    for (let index = 0; index < chunks.length; index++) total += chunks[index].length;
-    const out = new __tbUint8Array(total);
-    let offset = 0;
-    for (let index = 0; index < chunks.length; index++) {
-      const chunk = chunks[index];
-      for (let byte = 0; byte < chunk.length; byte++) out[offset + byte] = chunk[byte];
-      offset += chunk.length;
-    }
-    return out;
-  };
 
   const encodeTextPlain = (formData, label) => {
     const chunks = __tbPrivateArray();
@@ -719,7 +720,7 @@
       __tbArray.push(chunks, value);
       __tbArray.push(chunks, encodeUtf8('\r\n'));
     }
-    return concatBytes(chunks);
+    return __tbBytesConcat(chunks);
   };
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fs-method

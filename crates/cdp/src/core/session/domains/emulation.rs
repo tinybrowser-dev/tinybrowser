@@ -1,48 +1,44 @@
 use browser::{DEFAULT_VIEWPORT, DeviceScaleFactor, Override, TabHandle, Viewport};
 use cdp_protocol::emulation as cdp;
 
-use crate::core::dispatch::{DispatchError, DispatchResult, MAX_SCREENSHOT_DIM, Target, reply};
-use crate::core::session::Session;
+use crate::core::dispatch::{DispatchError, MAX_SCREENSHOT_DIM, Outcome, reply};
+use crate::core::session::PageSession;
 
-impl Session {
-    pub(super) async fn emulation(
-        &mut self,
-        command: cdp::Command,
-        target: &Target,
-    ) -> Result<DispatchResult, DispatchError> {
+impl PageSession {
+    pub(super) async fn emulation(&self, command: cdp::Command) -> Outcome {
+        let tab = &self.tab;
         match command {
             // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setFocusEmulationEnabled — focus is page state the engine already reports as focused
             cdp::Command::SetFocusEmulationEnabled(_) => {
                 reply::<cdp::SetFocusEmulationEnabledParams>(cdp::SetFocusEmulationEnabledResult {})
             }
             cdp::Command::SetDefaultBackgroundColorOverride(params) => {
-                let tab = target.page()?;
-                self.set_default_background_color_override(tab, &params);
+                // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDefaultBackgroundColorOverride
+                self.state().omit_background = params
+                    .color
+                    .and_then(|color| color.a)
+                    .is_some_and(|alpha| alpha == 0.0);
                 reply::<cdp::SetDefaultBackgroundColorOverrideParams>(
                     cdp::SetDefaultBackgroundColorOverrideResult {},
                 )
             }
             cdp::Command::SetDeviceMetricsOverride(params) => {
-                let tab = target.page()?;
                 set_device_metrics_override(tab, &params).await?;
                 reply::<cdp::SetDeviceMetricsOverrideParams>(cdp::SetDeviceMetricsOverrideResult {})
             }
             cdp::Command::ClearDeviceMetricsOverride(_) => {
-                let tab = target.page()?;
                 set_viewport(tab, DEFAULT_VIEWPORT).await?;
                 reply::<cdp::ClearDeviceMetricsOverrideParams>(
                     cdp::ClearDeviceMetricsOverrideResult {},
                 )
             }
             cdp::Command::SetEmulatedMedia(params) => {
-                target.page()?;
                 if !emulated_media_is_default(&params) {
                     return Err(DispatchError::MethodNotFound);
                 }
                 reply::<cdp::SetEmulatedMediaParams>(cdp::SetEmulatedMediaResult {})
             }
             cdp::Command::SetUserAgentOverride(params) => {
-                let tab = target.page()?;
                 user_agent_override(
                     tab,
                     UserAgentOverride {
@@ -56,42 +52,20 @@ impl Session {
                 reply::<cdp::SetUserAgentOverrideParams>(cdp::SetUserAgentOverrideResult {})
             }
             cdp::Command::SetTimezoneOverride(params) => {
-                let tab = target.page()?;
                 set_timezone_override(tab, &params).await?;
                 reply::<cdp::SetTimezoneOverrideParams>(cdp::SetTimezoneOverrideResult {})
             }
             // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setLocaleOverride — the engine formats with its built-in locale
             cdp::Command::SetLocaleOverride(_) => {
-                target.page()?;
                 reply::<cdp::SetLocaleOverrideParams>(cdp::SetLocaleOverrideResult {})
             }
             cdp::Command::SetGeolocationOverride(params) => {
-                target.page()?;
                 validate_geolocation(&params)?;
                 reply::<cdp::SetGeolocationOverrideParams>(cdp::SetGeolocationOverrideResult {})
             }
             cdp::Command::ClearGeolocationOverride(_) => {
-                target.page()?;
                 reply::<cdp::ClearGeolocationOverrideParams>(cdp::ClearGeolocationOverrideResult {})
             }
-        }
-    }
-
-    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setDefaultBackgroundColorOverride
-    fn set_default_background_color_override(
-        &mut self,
-        tab: &TabHandle,
-        params: &cdp::SetDefaultBackgroundColorOverrideParams,
-    ) {
-        let transparent = params
-            .color
-            .as_ref()
-            .and_then(|color| color.a)
-            .is_some_and(|alpha| alpha == 0.0);
-        if transparent {
-            self.omit_background.insert(tab.id(), true);
-        } else {
-            self.omit_background.remove(&tab.id());
         }
     }
 }

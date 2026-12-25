@@ -2,7 +2,7 @@ use super::host::NodeReference;
 use super::node::core::{
     apply_inserted, insert_tree_node, insertion_tree_nodes, remove_tree_node, replace_tree_node,
 };
-use super::{COLLECTIONS_SHIM, live_collection, world, world_for_node, wrap_node};
+use super::{live_collection, world, world_for_node, wrap_node};
 
 use rquickjs::{
     Atom, Ctx, Exception, Function, Object, Result, Value,
@@ -1482,7 +1482,7 @@ pub(crate) fn install_collection_brand(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbWindowNamedHas", 1, wrap_window_named_has),
         ],
     );
-    crate::js::bridge::evaluate_shim(ctx, &COLLECTIONS_SHIM)?;
+    crate::js::bridge::evaluate_shim(ctx, &crate::js::shims::COLLECTIONS)?;
     Ok(())
 }
 

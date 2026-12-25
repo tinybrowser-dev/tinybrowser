@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::core::files::{FileReadError, FileReader};
-use crate::{Session, page_targets};
+use crate::{Session, SessionOutput, page_targets};
 
 // https://developer.chrome.com/docs/extensions/reference/api/debugger — the extension-facing session is one CDP client session on one tab; the browser supplies no filesystem to it.
 #[must_use]
@@ -50,7 +50,7 @@ struct Command {
 enum Step {
     Control(Option<Control>),
     Command(Option<Command>),
-    Messages(Vec<String>),
+    Output(Option<SessionOutput>),
     Lifecycle(Result<BrowserLifecycleEvent, tokio::sync::broadcast::error::RecvError>),
     Closed,
 }
@@ -293,8 +293,8 @@ async fn session_loop(
             biased;
             control = control.recv() => Step::Control(control),
             command = commands.recv() => Step::Command(command),
-            messages = session.wait() => Step::Messages(messages),
             event = lifecycle.recv() => Step::Lifecycle(event),
+            output = session.next() => Step::Output(output),
             () = browser.wait_closed() => Step::Closed,
         };
         match step {
@@ -330,21 +330,15 @@ async fn session_loop(
                         String::new()
                     }
                 };
-                let reply = session.handle(&text).await;
-                forward(sink, outstanding, reply.messages);
-                if session.is_done() {
-                    return Ending::DetachEvent {
-                        reason: DetachReason::TargetClosed,
-                    };
-                }
+                session.send(&text);
             }
-            Step::Messages(messages) => {
-                forward(sink, outstanding, messages);
-                if session.is_done() {
-                    return Ending::DetachEvent {
-                        reason: DetachReason::TargetClosed,
-                    };
-                }
+            Step::Output(Some(SessionOutput::Message(message))) => {
+                forward(sink, outstanding, &message);
+            }
+            Step::Output(None | Some(SessionOutput::CloseBrowser)) => {
+                return Ending::DetachEvent {
+                    reason: DetachReason::TargetClosed,
+                };
             }
             Step::Lifecycle(Ok(BrowserLifecycleEvent::TabClosed { tab: closed, .. }))
                 if closed == tab =>
@@ -369,28 +363,26 @@ async fn session_loop(
     }
 }
 
-fn forward(sink: &Arc<dyn DebuggerSink>, outstanding: &mut BTreeSet<u64>, messages: Vec<String>) {
-    for message in messages {
-        let Ok(message) = serde_json::from_str::<Value>(&message) else {
-            continue;
-        };
-        if let Some(method) = message.get("method").and_then(Value::as_str) {
-            let params = message.get("params").cloned();
-            let session_id = message.get("sessionId").and_then(Value::as_str);
-            sink.debugger_event(method, params, session_id);
-            continue;
-        }
-        let Some(id) = message.get("id").and_then(Value::as_u64) else {
-            continue;
-        };
-        outstanding.remove(&id);
-        // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/debugger/debugger_api.cc — DebuggerSendCommandFunction::SendResponseBody reports the whole error object as JSON.
-        if let Some(error) = message.get("error") {
-            sink.command_result(id, None, Some(error.to_string()));
-        } else {
-            let result = message.get("result").cloned();
-            sink.command_result(id, result, None);
-        }
+fn forward(sink: &Arc<dyn DebuggerSink>, outstanding: &mut BTreeSet<u64>, message: &str) {
+    let Ok(message) = serde_json::from_str::<Value>(message) else {
+        return;
+    };
+    if let Some(method) = message.get("method").and_then(Value::as_str) {
+        let params = message.get("params").cloned();
+        let session_id = message.get("sessionId").and_then(Value::as_str);
+        sink.debugger_event(method, params, session_id);
+        return;
+    }
+    let Some(id) = message.get("id").and_then(Value::as_u64) else {
+        return;
+    };
+    outstanding.remove(&id);
+    // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/extensions/api/debugger/debugger_api.cc — DebuggerSendCommandFunction::SendResponseBody reports the whole error object as JSON.
+    if let Some(error) = message.get("error") {
+        sink.command_result(id, None, Some(error.to_string()));
+    } else {
+        let result = message.get("result").cloned();
+        sink.command_result(id, result, None);
     }
 }
 

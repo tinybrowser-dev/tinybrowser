@@ -1,3 +1,6 @@
+import { __tbBrand } from '../bindings.js';
+import { Object } from '../primordials.js';
+
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-domparser-parsefromstring
 (function() {
   const Native = globalThis.DOMParser;

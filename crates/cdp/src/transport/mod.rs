@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use tungstenite::protocol::{Message, WebSocket as ClientSocket};
 
 use crate::core::files::BoxFuture;
 use crate::core::targets::create_page_target;
-use crate::core::{FileReadError, FileReader, Flow, Session, TargetEntry, page_targets};
+use crate::core::{FileReadError, FileReader, Session, SessionOutput, TargetEntry, page_targets};
 
 #[derive(Clone)]
 pub struct Router {
@@ -227,6 +227,7 @@ pub struct Client {
     socket: ClientSocket<TcpStream>,
     next_id: i64,
     events: VecDeque<Value>,
+    replies: HashMap<i64, Value>,
 }
 
 impl Client {
@@ -244,6 +245,17 @@ impl Client {
         params: &Value,
         session_id: Option<&str>,
     ) -> io::Result<Value> {
+        let id = self.send(method, params, session_id)?;
+        self.read_reply(id)
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/ — the returned id names the reply for `read_reply`; replies of different targets come in any order.
+    pub fn send(
+        &mut self,
+        method: &str,
+        params: &Value,
+        session_id: Option<&str>,
+    ) -> io::Result<i64> {
         self.next_id += 1;
         let id = self.next_id;
         let message = cdp_protocol::CommandMessage {
@@ -257,21 +269,35 @@ impl Client {
         self.socket
             .send(Message::Text(text.into()))
             .map_err(ws_io)?;
+        Ok(id)
+    }
+
+    pub fn read_reply(&mut self, id: i64) -> io::Result<Value> {
         loop {
+            if let Some(reply) = self.replies.remove(&id) {
+                if let Some(error) = reply.get("error") {
+                    return Err(io::Error::other(error.to_string()));
+                }
+                return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
+            }
             let incoming = self.socket.read().map_err(ws_io)?;
             let Message::Text(text) = incoming else {
                 continue;
             };
-            let parsed: Value = serde_json::from_str(&text).map_err(json_io)?;
-            if parsed.get("id").and_then(Value::as_i64) == Some(id) {
-                if let Some(error) = parsed.get("error") {
-                    return Err(io::Error::other(error.to_string()));
-                }
-                return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
+            let message: Value = serde_json::from_str(&text).map_err(json_io)?;
+            if let Some(event) = self.keep_reply(message) {
+                self.events.push_back(event);
             }
-            if parsed.get("method").is_some() {
-                self.events.push_back(parsed);
+        }
+    }
+
+    fn keep_reply(&mut self, message: Value) -> Option<Value> {
+        match message.get("id").and_then(Value::as_i64) {
+            Some(id) => {
+                self.replies.insert(id, message);
+                None
             }
+            None => Some(message),
         }
     }
 
@@ -287,8 +313,8 @@ impl Client {
                         Ok(parsed) => parsed,
                         Err(error) => break Err(error),
                     };
-                    if parsed.get("method").is_some() {
-                        break Ok(ClientEvent::Event(parsed));
+                    if let Some(event) = self.keep_reply(parsed) {
+                        break Ok(ClientEvent::Event(event));
                     }
                 }
                 Ok(Message::Ping(payload)) => {
@@ -344,59 +370,46 @@ fn connect_ws(addr: SocketAddr, path: &str) -> io::Result<Client> {
         socket,
         next_id: 0,
         events: VecDeque::new(),
+        replies: HashMap::new(),
     })
 }
 
 enum Wake {
     Stop,
-    Session(Vec<String>),
+    Session(Option<SessionOutput>),
     Socket(Option<Result<WsMessage, WsError>>),
 }
 
 async fn run_socket(mut socket: WebSocket, state: AppState, tab: Option<TabHandle>) {
     let mut session = Session::new(state.browser.clone(), tab, Arc::new(HostFiles));
     loop {
-        if session.is_done() {
-            break;
-        }
         let wake = tokio::select! {
             biased;
             () = state.stop.wait() => Wake::Stop,
-            messages = session.wait() => Wake::Session(messages),
+            output = session.next() => Wake::Session(output),
             incoming = socket.next() => Wake::Socket(incoming),
         };
         match wake {
-            Wake::Stop | Wake::Socket(None | Some(Ok(WsMessage::Close(_)) | Err(_))) => break,
-            Wake::Session(messages) => {
-                if send_messages(&mut socket, messages).await.is_err() {
+            Wake::Stop
+            | Wake::Session(None)
+            | Wake::Socket(None | Some(Ok(WsMessage::Close(_)) | Err(_))) => break,
+            Wake::Session(Some(SessionOutput::Message(message))) => {
+                if socket.send(WsMessage::text(message)).await.is_err() {
                     break;
                 }
             }
-            Wake::Socket(Some(Ok(WsMessage::Text(text)))) => {
-                let reply = session.handle(text.as_str()).await;
-                if send_messages(&mut socket, reply.messages).await.is_err() {
-                    break;
-                }
-                if reply.flow == Flow::CloseBrowser {
-                    state.stop.request();
-                    break;
-                }
+            Wake::Session(Some(SessionOutput::CloseBrowser)) => {
+                state.stop.request();
+                break;
             }
+            Wake::Socket(Some(Ok(WsMessage::Text(text)))) => session.send(text.as_str()),
             Wake::Socket(Some(Ok(WsMessage::Ping(payload)))) => {
                 let _result = socket.send(WsMessage::Pong(payload)).await;
             }
             Wake::Socket(Some(Ok(_))) => {}
         }
     }
-    session.shutdown().await;
     let _result = socket.send(WsMessage::Close(None)).await;
-}
-
-async fn send_messages(socket: &mut WebSocket, messages: Vec<String>) -> Result<(), WsError> {
-    for message in messages {
-        socket.send(WsMessage::text(message)).await?;
-    }
-    Ok(())
 }
 
 struct HostFiles;

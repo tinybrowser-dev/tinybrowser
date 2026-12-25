@@ -1,3 +1,13 @@
+import {
+  ArrayBuffer, Date, Error, Map, Number, Object, Promise, RegExp, Set, String, WeakMap, WeakSet,
+  __tbApply, __tbDefineProperty, __tbFreeze, __tbGetOwnPropertyDescriptor, __tbGetOwnPropertyNames,
+  __tbGetOwnPropertySymbols, __tbGetPrototypeOf, __tbIsArray, __tbIsArrayBufferView,
+  __tbJsonStringify, __tbMapConstructor, __tbMapEntries, __tbMapGet, __tbMapNext, __tbMapSet,
+  __tbNumberCtor, __tbNumberIsFinite, __tbNumberIsNaN, __tbObjectCreate, __tbObjectKeys,
+  __tbRegExpTest, __tbSetAdd, __tbSetConstructor, __tbSetHas, __tbSetPrototypeOf, __tbStringCtor,
+  __tbStringSlice, __tbStringToLowerCase, __tbSymbolToString,
+} from './primordials.js';
+
 host.__tb_getOwnPropertyNames = __tbGetOwnPropertyNames;
 host.__tb_getOwnPropertySymbols = __tbGetOwnPropertySymbols;
 host.__tb_getOwnPropertyDescriptor = __tbGetOwnPropertyDescriptor;
@@ -47,7 +57,11 @@ const __tbSafeStringify = (value, depth = 0) => {
 };
 host.stringify = value => __tbSafeStringify(value, 0);
 
+// https://html.spec.whatwg.org/multipage/browsers.html#crossoriginpropertyfallback-(-p-) — reading an unknown property of these throws when they are cross-origin
+const __tbWindows = host.slots('tinybrowser.window.data');
+const __tbCrossOriginLocations = host.slots('tinybrowser.location.cross-origin');
 const __tbIsNode = value => typeof value === 'object' && value !== null &&
+  !__tbWindows.has(value) && !__tbCrossOriginLocations.has(value) &&
   typeof value.nodeType === 'number' && typeof value.nodeName === 'string';
 
 const __tbClassName = value => {

@@ -476,6 +476,16 @@ impl Destination {
         matches!(self, Self::Document { .. })
     }
 
+    // https://wicg.github.io/private-network-access/#integration-with-fetch — a top-level navigation may load any address space
+    #[must_use]
+    pub(crate) fn required_space(self, initiator: AddressSpace) -> AddressSpace {
+        if self.is_top_level_navigation() {
+            AddressSpace::Local
+        } else {
+            initiator
+        }
+    }
+
     // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
     #[must_use]
     pub fn user_activated(self) -> bool {
@@ -638,6 +648,8 @@ pub struct DialRequest {
     pub method: crate::Method,
     #[serde(with = "crate::wire_bytes::vec_u8")]
     pub body: Vec<u8>,
+    // https://fetch.spec.whatwg.org/#concept-body-source — a body with a null source arrives through this upload, chunk by chunk, and `body` stays empty.
+    pub upload: Option<UploadId>,
     pub content_type: Option<String>,
     pub headers: Vec<(String, String)>,
     // https://fetch.spec.whatwg.org/#concept-request-referrer
@@ -755,6 +767,7 @@ impl DialRequest {
             user_prompts: true,
             method: crate::Method::GET,
             body: Vec::new(),
+            upload: None,
             content_type: None,
             headers: Vec::new(),
             referrer: ReferrerRequest::NoReferrer,
@@ -1009,6 +1022,31 @@ impl StreamId {
     pub const fn from_page(id: u64) -> Self {
         Self(id)
     }
+}
+
+// https://fetch.spec.whatwg.org/#concept-request-transmit-body
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UploadId(u64);
+
+impl UploadId {
+    #[must_use]
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+// https://fetch.spec.whatwg.org/#concept-request-transmit-body
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum UploadPart {
+    Chunk(#[serde(with = "crate::wire_bytes::vec_u8")] Vec<u8>),
+    End,
+    Abort,
 }
 
 // https://fetch.spec.whatwg.org/#concept-response-body

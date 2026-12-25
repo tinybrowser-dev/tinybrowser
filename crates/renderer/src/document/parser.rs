@@ -6,6 +6,7 @@ use crate::html_parse::{DocumentHandle, HtmlParser, ParseChunk};
 use crate::js::Script;
 use crate::js::ScriptElementSource;
 use crate::js::world::World;
+use crate::js::{custom_elements, host};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Drive {
@@ -14,6 +15,23 @@ pub(crate) enum Drive {
     Finished,
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — the parser created the document element, so document_start scripts run before it prepares a page script.
     DocumentElement,
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+    Script,
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ParserStops {
+    pub(crate) document_element: bool,
+    pub(crate) script: bool,
+}
+
+// https://tc39.es/ecma262/#execution-context-stack — whether a script called the parser, as `document.write` does, or the event loop did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CallingScript {
+    #[default]
+    Running,
+    None,
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
@@ -46,101 +64,23 @@ impl Drop for ParserGuard<'_> {
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
-fn attach_element_created_hook(world: &Rc<RefCell<World>>, document: u32, handle: &DocumentHandle) {
-    let weak = Rc::downgrade(world);
-    handle.set_element_created_hook(move |node| {
-        if let Some(world) = weak.upgrade() {
-            on_parsed_element_created(&world, document, node);
-        }
-    });
-}
-
-fn on_parsed_element_created(
+fn attach_custom_element_constructor(
     world: &Rc<RefCell<World>>,
     document: u32,
-    node: blitz_traits::node_id::NodeId,
+    handle: &DocumentHandle,
 ) {
-    let (context, local_name) = {
-        let world_ref = world.borrow();
-        let Some(context) = world_ref.realm_context.clone() else {
-            return;
-        };
-        let Some(parsed) = world_ref.document(NodeId::from_raw((document, 0))) else {
-            return;
-        };
-        let Some(name) = parsed
-            .document
-            .base
-            .get_node(node)
-            .and_then(|n| n.data.downcast_element())
-            .map(|el| el.name.local.to_string())
-        else {
-            return;
-        };
-        (context, name)
-    };
-    let defined = context.with(|ctx| crate::js::has_custom_element(&ctx, &local_name));
-    if !defined {
-        return;
-    }
-    let id = NodeId { document, node };
-    // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
-    let token_attrs = {
-        let world_ref = world.borrow();
-        world_ref
-            .document_mut_by_id(document)
-            .and_then(|mut parsed| {
-                parsed
-                    .document
-                    .base
-                    .get_node_mut(node)
-                    .and_then(|n| n.data.downcast_element_mut())
-                    .map(|el| {
-                        std::mem::replace(
-                            &mut el.attrs,
-                            blitz_dom::node::Attributes::new(Vec::new()),
-                        )
-                    })
-            })
-    };
-    world
-        .borrow()
-        .doc_mut()
-        .state
-        .throw_on_dynamic_markup_insertion += 1;
-    let constructed =
-        context.with(|ctx| crate::js::construct_parsed_element(&ctx, id).unwrap_or(false));
-    if let Some(token_attrs) = token_attrs {
-        let world_ref = world.borrow();
-        if let Some(mut parsed) = world_ref.document_mut_by_id(document)
-            && let Some(element) = parsed
-                .document
-                .base
-                .get_node_mut(node)
-                .and_then(|n| n.data.downcast_element_mut())
-        {
-            for attr in token_attrs.iter() {
-                if !element
-                    .attrs
-                    .iter()
-                    .any(|existing| existing.name == attr.name)
-                {
-                    element.attrs.push(attr.clone());
-                }
-            }
-        }
-    }
-    if constructed {
+    let weak = Rc::downgrade(world);
+    handle.set_custom_element_constructor(move |name, attributes, registry| {
+        let context = weak.upgrade()?.borrow().realm_context.clone()?;
         context.with(|ctx| {
-            let _ = crate::js::finish_parsed_element(&ctx, id);
-        });
-    }
-    let world_ref = world.borrow();
-    let mut doc = world_ref.doc_mut();
-    doc.state.throw_on_dynamic_markup_insertion = doc
-        .state
-        .throw_on_dynamic_markup_insertion
-        .saturating_sub(1);
+            custom_elements::construct_for_token(&ctx, document, name, attributes, registry)
+                .unwrap_or_else(|error| {
+                    host::report_callback_error(&ctx, &error);
+                    None
+                })
+                .map(|element| element.node)
+        })
+    });
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
@@ -149,7 +89,7 @@ pub(crate) fn start(world: &Rc<RefCell<World>>, document: u32) {
     // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
     let scripting_enabled = world.borrow().scripting_enabled_in(document);
     let handle = DocumentHandle::new(store, document);
-    attach_element_created_hook(world, document, &handle);
+    attach_custom_element_constructor(world, document, &handle);
     let parser = HtmlParser::new(handle, scripting_enabled);
     world
         .borrow()
@@ -165,7 +105,7 @@ fn start_script_created(world: &Rc<RefCell<World>>, document: u32) {
     // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
     let scripting_enabled = world.borrow().scripting_enabled_in(document);
     let handle = DocumentHandle::new(store, document);
-    attach_element_created_hook(world, document, &handle);
+    attach_custom_element_constructor(world, document, &handle);
     let parser = HtmlParser::script_created(handle, scripting_enabled);
     world
         .borrow()
@@ -302,7 +242,6 @@ pub(crate) fn open(
             doc.base_url = None;
             doc.parser_active = true;
             doc.stream_closed = false;
-            doc.deferred_scripts.clear();
             doc.import_map.clear();
         }
     }
@@ -399,14 +338,20 @@ pub(crate) fn close(world: &Rc<RefCell<World>>, document: u32) -> Result<Drive, 
             return Ok(Drive::Blocked);
         }
     }
-    Ok(close_input(world, document, false))
+    Ok(close_input(
+        world,
+        document,
+        ParserStops::default(),
+        CallingScript::Running,
+    ))
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#the-end
 pub(crate) fn close_input(
     world: &Rc<RefCell<World>>,
     document: u32,
-    document_start_pending: bool,
+    stops: ParserStops,
+    calling_script: CallingScript,
 ) -> Drive {
     {
         let world_ref = world.borrow();
@@ -416,22 +361,41 @@ pub(crate) fn close_input(
         };
         parser.close_network();
     }
-    drive(world, document, document_start_pending)
+    drive(world, document, stops, calling_script)
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
 pub(crate) fn drive(
     world: &Rc<RefCell<World>>,
     document: u32,
-    document_start_pending: bool,
+    stops: ParserStops,
+    calling_script: CallingScript,
 ) -> Drive {
-    drive_input(world, document, Feed::All, document_start_pending)
+    with_calling_script(world, calling_script, || {
+        drive_input(world, document, Feed::All, stops)
+    })
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
 pub(crate) fn drive_script(world: &Rc<RefCell<World>>, document: u32) -> Drive {
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — document_start scripts have already run for any document a page script can call `document.write` on.
-    drive_input(world, document, Feed::ScriptOnly, false)
+    with_calling_script(world, CallingScript::Running, || {
+        drive_input(world, document, Feed::ScriptOnly, ParserStops::default())
+    })
+}
+
+fn with_calling_script(
+    world: &Rc<RefCell<World>>,
+    calling_script: CallingScript,
+    operation: impl FnOnce() -> Drive,
+) -> Drive {
+    let outer = std::mem::replace(
+        &mut world.borrow().doc_mut().state.parser_calling_script,
+        calling_script,
+    );
+    let outcome = operation();
+    world.borrow().doc_mut().state.parser_calling_script = outer;
+    outcome
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -440,15 +404,13 @@ enum Feed {
     ScriptOnly,
 }
 
-fn drive_input(
-    world: &Rc<RefCell<World>>,
-    document: u32,
-    feed: Feed,
-    document_start_pending: bool,
-) -> Drive {
+fn drive_input(world: &Rc<RefCell<World>>, document: u32, feed: Feed, stops: ParserStops) -> Drive {
     loop {
         // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes — handlers, base, meta and option selectedness must exist before a parser-inserted script runs.
         drain_inserted(world, document);
+        if stops.script && awaits_script(world, document) {
+            return Drive::Script;
+        }
         if let Some((pending, started)) = take_pending_parser_script(world, document) {
             deliver_parser_mutations(world, document);
             if !prepare(world, document, pending, started) {
@@ -488,16 +450,19 @@ fn drive_input(
         match chunk {
             ParseChunk::DocumentElement => {
                 // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run-time — document_start runs as soon as the tree builder inserted the document element, before the parser reads a page script.
-                if document_start_pending {
+                if stops.document_element {
                     return Drive::DocumentElement;
                 }
             }
             ParseChunk::Script(node) => {
-                if document_start_pending {
+                if stops != ParserStops::default() {
                     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — the page script waits one drive so document_start scripts run before it.
                     world.borrow().doc_mut().state.pending_parser_script =
                         Some((document, node, false));
-                    return Drive::DocumentElement;
+                    if stops.document_element {
+                        return Drive::DocumentElement;
+                    }
+                    continue;
                 }
                 deliver_parser_mutations(world, document);
                 if !prepare(world, document, node, false) {
@@ -521,7 +486,8 @@ fn deliver_parser_mutations(world: &Rc<RefCell<World>>, document: u32) {
         let world_ref = world.borrow();
         let recorded = world_ref
             .document(NodeId::from_raw((document, 0)))
-            .is_some_and(|parsed| !parsed.document.side.journal.is_empty());
+            .is_some_and(|parsed| !parsed.document.side.journal.is_empty())
+            || world_ref.runtime.documents.borrow().has_slot_signals();
         if !recorded || world_ref.doc().state.script_nesting_level > 0 {
             return;
         }
@@ -530,6 +496,17 @@ fn deliver_parser_mutations(world: &Rc<RefCell<World>>, document: u32) {
     if let Some(context) = context {
         context.with(|ctx| crate::js::deliver_parser_mutations(&ctx));
     }
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+fn awaits_script(world: &Rc<RefCell<World>>, document: u32) -> bool {
+    let world = world.borrow();
+    !world.scripting_disabled()
+        && world
+            .doc()
+            .state
+            .pending_parser_script
+            .is_some_and(|(pending, _, _)| pending == document)
 }
 
 fn take_pending_parser_script(
@@ -584,10 +561,13 @@ fn prepare_inline_classic_script(
         world_ref.doc_mut().state.pending_parser_script = Some((document, node.node, true));
         return false;
     }
-    let Some(realm_context) = world.borrow().realm_context.clone() else {
-        world.borrow().doc_mut().state.pending_parser_script =
-            Some((document, node.node, already_started_by_parser));
-        return false;
+    let realm_context = match World::realm(world) {
+        Ok(Some(realm_context)) => realm_context,
+        Ok(None) => return true,
+        Err(error) => {
+            logging::error!(target: "renderer::realm", "could not build the realm of a parsed script: {error}");
+            return true;
+        }
     };
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
     realm_context.with(|ctx| {
@@ -781,7 +761,6 @@ enum InsertedKind {
 struct InsertedNode {
     id: NodeId,
     handler: bool,
-    custom: bool,
     kind: InsertedKind,
     parser_blocking: bool,
 }
@@ -839,13 +818,9 @@ fn collect_inserted(
         } else {
             InsertedKind::Other
         };
-        let custom = element.name.ns == markup5ever::ns!(html)
-            && element.name.local.contains('-')
-            && crate::dom::tree::is_connected(base, node);
         inserted.push(InsertedNode {
             id,
             handler,
-            custom,
             kind,
             parser_blocking: parser_blocking(base, node),
         });
@@ -870,19 +845,32 @@ fn process_inserted(
             world_ref.mark_parser_inserted(node.id);
         }
     }
-    // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
-    let context = world.borrow().realm_context.clone();
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes — an inserted body element sets its handlers also on a window that a script already gave some.
+    let context = if inserted.iter().any(|node| node.handler)
+        && !world.borrow().scripting_disabled()
+    {
+        World::realm(world).unwrap_or_else(|error| {
+            logging::error!(target: "renderer::realm", "could not build the realm of a parsed handler: {error}");
+            None
+        })
+    } else {
+        world.borrow().realm_context.clone()
+    };
     if let Some(context) = context {
         for node in inserted.iter().filter(|node| node.handler) {
             context.with(|ctx| {
-                let _ = crate::js::install_parsed_handlers(&ctx, node.id);
+                let _ = crate::js::install_parsed_handlers(
+                    &ctx,
+                    node.id,
+                    crate::js::HandlerUpdate::Set,
+                );
             });
         }
-        for node in inserted.iter().filter(|node| node.custom) {
-            context.with(|ctx| {
-                let _ = crate::js::notify_parsed_connected(&ctx, node.id);
-            });
-        }
+        context.with(|ctx| {
+            if let Err(error) = custom_elements::react_to_parsed(&ctx) {
+                host::report_callback_error(&ctx, &error);
+            }
+        });
     }
     // https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
     let inputs: Vec<blitz_traits::node_id::NodeId> = inserted

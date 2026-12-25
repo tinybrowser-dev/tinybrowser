@@ -1,3 +1,5 @@
+import { Number, Object, Set, String, Symbol, TypeError } from '../primordials.js';
+
 // https://drafts.csswg.org/cssom-view/#the-geometryutils-interface
 // https://drafts.fxtf.org/geometry/#DOMQuad
 {

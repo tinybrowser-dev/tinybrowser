@@ -1,3 +1,11 @@
+import {
+  Boolean, Map, Object, Promise, String, Symbol, TypeError, WeakMap, __tbArray,
+} from '../primordials.js';
+import {
+  __tbDecode, __tbDiscardPorts, __tbEncode, __tbFirePortCloses, __tbMaterializePort,
+  __tbMaterializePorts, __tbPostMessageTransfer,
+} from './messaging.js';
+
 // https://html.spec.whatwg.org/multipage/workers.html#dedicated-workers-and-the-dedicatedworkerglobalscope-interface
 (function() {
   const __tbWorkerIsGlobal = host.__tbIsWorker === true;
@@ -13,12 +21,6 @@
   };
 
   if (__tbWorkerIsGlobal) {
-    for (const name of ['window', 'localStorage', 'sessionStorage', 'frameElement', 'length', 'parent', 'top', 'open', 'opener']) {
-      try {
-        delete globalThis[name];
-      } catch (error) {}
-    }
-
     const __tbWorkerLocationURLs = new WeakMap();
     class WorkerLocation {
       constructor(href) {
@@ -177,19 +179,6 @@
       enumerable: true,
       configurable: true,
     });
-
-    // https://w3c.github.io/hr-time/#the-performance-interface
-    if (globalThis.performance === undefined) {
-      const origin = Date.now();
-      Object.defineProperty(globalThis, 'performance', {
-        value: {
-          now() { return Date.now() - origin; },
-          timeOrigin: origin,
-        },
-        writable: false,
-        configurable: true,
-      });
-    }
 
     host.__tbWorkerDeliverMessage = function(payload, portIds) {
       const materialized = __tbMaterializePorts(portIds);

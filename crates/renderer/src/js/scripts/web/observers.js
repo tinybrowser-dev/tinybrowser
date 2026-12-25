@@ -1,3 +1,8 @@
+import {
+  Array, Boolean, Map, Number, Object, RangeError, String, Symbol, TypeError, __tbApply,
+  __tbDefineProperty, __tbFreeze, __tbPrivateSet,
+} from '../primordials.js';
+
 // https://w3c.github.io/IntersectionObserver/#intersection-observer-interface
 {
   const observers = host.slots('IntersectionObserver');

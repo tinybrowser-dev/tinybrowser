@@ -1,8 +1,18 @@
+import {
+  Array, Object, Set, String, TypeError, Uint8Array, __tbApply, __tbMath, __tbPrivateMap,
+  __tbPrivateSet,
+} from '../primordials.js';
+import { __tbEventConstructor } from './constructors.js';
+import { __tbDataTransferConstructor } from './file.js';
+import {
+  __tbInputEventConstructor, __tbKeyboardEventConstructor, __tbMouseEventConstructor,
+  __tbNodeAddEventListener, __tbPointerEventConstructor, __tbStaticRange,
+  __tbWheelEventConstructor,
+} from './ui_events.js';
+
 // https://w3c.github.io/webdriver/#perform-actions
-(function() {
-  const { Event, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, WheelEvent, DataTransfer, StaticRange } = globalThis;
-  const addEventListener = Node.prototype.addEventListener;
-  const { atan, cos, sin, tan, round, abs, PI } = Math;
+{
+  const { atan, cos, sin, tan, round, abs, PI } = __tbMath;
   const changeState = host.slots('input change state');
   const uploadPaths = host.slots('input upload paths');
   const pointerStates = new __tbPrivateMap();
@@ -114,12 +124,12 @@
   // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
   const hovers = state => state.pointerType !== 'touch';
   const enter = (state, node, x, y, props) => {
-    fire(node, new PointerEvent('pointerover', pointerInit(state, x, y, props)));
-    fire(node, new PointerEvent('pointerenter', pointerInit(state, x, y, props)));
+    fire(node, new __tbPointerEventConstructor('pointerover', pointerInit(state, x, y, props)));
+    fire(node, new __tbPointerEventConstructor('pointerenter', pointerInit(state, x, y, props)));
   };
   const leave = (state, node, x, y, props) => {
-    fire(node, new PointerEvent('pointerout', pointerInit(state, x, y, props)));
-    fire(node, new PointerEvent('pointerleave', pointerInit(state, x, y, props)));
+    fire(node, new __tbPointerEventConstructor('pointerout', pointerInit(state, x, y, props)));
+    fire(node, new __tbPointerEventConstructor('pointerleave', pointerInit(state, x, y, props)));
   };
   // https://w3c.github.io/uievents/#dom-uievent-detail — UA-defined: a click within 500 ms and 4 CSS px of the last one increments the detail
   const DOUBLE_CLICK_MS = 500;
@@ -147,20 +157,20 @@
       if (state.target !== next) {
         if (state.target) {
           leave(state, state.target, fromX, fromY, props);
-          fire(state.target, new MouseEvent('mouseout', mouseInit(fromX, fromY, state.buttons)));
-          fire(state.target, new MouseEvent('mouseleave', mouseInit(fromX, fromY, state.buttons)));
+          fire(state.target, new __tbMouseEventConstructor('mouseout', mouseInit(fromX, fromY, state.buttons)));
+          fire(state.target, new __tbMouseEventConstructor('mouseleave', mouseInit(fromX, fromY, state.buttons)));
         }
         if (state.target || !hovers(state)) {
           enter(state, next, x, y, props);
-          fire(next, new MouseEvent('mouseover', mouseInit(x, y, state.buttons)));
-          fire(next, new MouseEvent('mouseenter', mouseInit(x, y, state.buttons)));
+          fire(next, new __tbMouseEventConstructor('mouseover', mouseInit(x, y, state.buttons)));
+          fire(next, new __tbMouseEventConstructor('mouseenter', mouseInit(x, y, state.buttons)));
         }
       }
       state.target = next;
       const moveExtra = Object.assign(props, item.modifiers ? { modifiers: item.modifiers } : null);
-      fire(next, new PointerEvent('pointermove', pointerInit(state, x, y, moveExtra)));
+      fire(next, new __tbPointerEventConstructor('pointermove', pointerInit(state, x, y, moveExtra)));
       if (!preventMouseEvents.has(state.pointerType)) {
-        fire(next, new MouseEvent('mousemove', mouseInit(x, y, state.buttons, moveExtra)));
+        fire(next, new __tbMouseEventConstructor('mousemove', mouseInit(x, y, state.buttons, moveExtra)));
       }
     } else if (item.type === 'pointerDown') {
       if (item.x !== undefined) state.x = item.x;
@@ -178,11 +188,11 @@
       if (node && typeof node.focus === 'function') node.focus();
       setActive(node);
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
-      if (!fire(node, new PointerEvent('pointerdown', pointerInit(state, state.x, state.y, extra)))) {
+      if (!fire(node, new __tbPointerEventConstructor('pointerdown', pointerInit(state, state.x, state.y, extra)))) {
         preventMouseEvents.add(state.pointerType);
       }
       if (!preventMouseEvents.has(state.pointerType)) {
-        const accepted = fire(node, new MouseEvent('mousedown', mouseInit(state.x, state.y, state.buttons, extra)));
+        const accepted = fire(node, new __tbMouseEventConstructor('mousedown', mouseInit(state.x, state.y, state.buttons, extra)));
         // https://w3c.github.io/selection-api/#selectstart-event — UA-defined: a triple click selects the target's contents
         if (accepted && button === 0 && detail === 3 && node && node.nodeType === 1
             && !textControl(node.ownerDocument || document)) {
@@ -191,7 +201,7 @@
         }
       }
       if (button === 2) {
-        fire(node, new PointerEvent('contextmenu', pointerInit(state, state.x, state.y, extra)));
+        fire(node, new __tbPointerEventConstructor('contextmenu', pointerInit(state, state.x, state.y, extra)));
       }
     } else if (item.type === 'pointerUp') {
       if (item.x !== undefined) state.x = item.x;
@@ -209,17 +219,17 @@
       extra.pressure = item.pressure === undefined ? 0 : item.pressure;
       clearActive();
       const node = at(state.x, state.y);
-      fire(node, new PointerEvent('pointerup', pointerInit(state, state.x, state.y, extra)));
+      fire(node, new __tbPointerEventConstructor('pointerup', pointerInit(state, state.x, state.y, extra)));
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
       if (!preventMouseEvents.has(state.pointerType)) {
-        fire(node, new MouseEvent('mouseup', mouseInit(state.x, state.y, state.buttons, extra)));
+        fire(node, new __tbMouseEventConstructor('mouseup', mouseInit(state.x, state.y, state.buttons, extra)));
       }
       preventMouseEvents.delete(state.pointerType);
       if (button === 0) {
         // https://html.spec.whatwg.org/multipage/interaction.html#activation-behavior
-        fire(node, new PointerEvent('click', pointerInit(state, state.x, state.y, extra)));
+        fire(node, new __tbPointerEventConstructor('click', pointerInit(state, state.x, state.y, extra)));
         if (detail === 2) {
-          fire(node, new MouseEvent('dblclick', mouseInit(state.x, state.y, 0, extra)));
+          fire(node, new __tbMouseEventConstructor('dblclick', mouseInit(state.x, state.y, 0, extra)));
         }
       }
       if (!hovers(state) && !state.buttons) {
@@ -227,9 +237,9 @@
         state.target = null;
       }
     } else if (item.type === 'pointerCancel') {
-      fire(at(state.x, state.y), new PointerEvent('pointercancel', pointerInit(state, state.x, state.y)));
+      fire(at(state.x, state.y), new __tbPointerEventConstructor('pointercancel', pointerInit(state, state.x, state.y)));
       if (!preventMouseEvents.has(state.pointerType)) {
-        host.__tbDispatchTrusted(new MouseEvent('mouseup', mouseInit(state.x, state.y, state.buttons)));
+        host.__tbDispatchTrusted(new __tbMouseEventConstructor('mouseup', mouseInit(state.x, state.y, state.buttons)));
       }
       preventMouseEvents.delete(state.pointerType);
       state.buttons = 0;
@@ -344,7 +354,7 @@
     const button = defaultButton(form);
     if (button !== null) {
       if (button.matches(':disabled')) return;
-      fire(button, new MouseEvent('click', {
+      fire(button, new __tbMouseEventConstructor('click', {
         bubbles: true, cancelable: true, composed: true, view: globalThis,
       }));
       return;
@@ -393,14 +403,14 @@
   const NUMBER_TRAILING_DOT = 4;
   // https://w3c.github.io/input-events/#interface-InputEvent-Attributes
   const fireInput = (element, inputType, data, dataTransfer = null) => {
-    fire(element, new InputEvent('input', {
+    fire(element, new __tbInputEventConstructor('input', {
       bubbles: true, composed: true, inputType: inputType, data: data,
       dataTransfer: dataTransfer,
     }));
   };
   // https://w3c.github.io/uievents/#events-inputevents
   const replaceRange = (element, text, start, end, inputType, data) => {
-    const before = new InputEvent('beforeinput', {
+    const before = new __tbInputEventConstructor('beforeinput', {
       bubbles: true, cancelable: true, composed: true, inputType: inputType, data: data,
     });
     if (!fire(element, before)) return;
@@ -478,11 +488,11 @@
     const selected = selectedRange(element);
     const range = selected === null ? endOfContents(element) : selected.cloneRange();
     extendDeletion(range, text, inputType);
-    return new StaticRange(range);
+    return new __tbStaticRange(range);
   };
   const replaceContentEditable = (element, text, inputType, data, dataTransfer = null) => {
     const owner = element.ownerDocument || document;
-    const before = new InputEvent('beforeinput', {
+    const before = new __tbInputEventConstructor('beforeinput', {
       bubbles: true, cancelable: true, composed: true, inputType: inputType, data: data,
       dataTransfer: dataTransfer, targetRanges: [targetRange(element, text, inputType)],
     });
@@ -604,7 +614,7 @@
     }
     if (key === 'v') {
       if (editable === null) return false;
-      const dataTransfer = new DataTransfer();
+      const dataTransfer = new __tbDataTransferConstructor();
       dataTransfer.setData('text/plain', clipboardText);
       replaceContentEditable(editable, clipboardText, 'insertFromPaste', null, dataTransfer);
       return true;
@@ -656,7 +666,7 @@
         ? (resolvedKey === 'Enter' ? 13 : resolvedKey.charCodeAt(0))
         : 0;
       const keyCode = type === 'keypress' ? charCode : info.keyCode;
-      return new KeyboardEvent(type, Object.assign({
+      return new __tbKeyboardEventConstructor(type, Object.assign({
         bubbles: true,
         cancelable: true,
         key: resolvedKey,
@@ -755,7 +765,7 @@
     const node = at(x, y);
     if (!node) return;
     // https://w3c.github.io/uievents/#events-wheel
-    const accepted = fire(node, new WheelEvent('wheel', mouseInit(x, y, 0, {
+    const accepted = fire(node, new __tbWheelEventConstructor('wheel', mouseInit(x, y, 0, {
       deltaX: dx, deltaY: dy,
     })));
     if (!accepted) return;
@@ -827,9 +837,6 @@
     pointerItem(state, { type: 'pointerUp', button: 0, clickCount: 1 });
     return 'ok';
   };
-  Object.defineProperty(host, '__tbWebDriverElementClick', {
-    writable: false, configurable: false, enumerable: false,
-  });
   const activeDocument = (doc = document) => {
     const element = doc.activeElement;
     if (element && (element.localName === 'iframe' || element.localName === 'frame')
@@ -873,23 +880,20 @@
     element.files = host.__tbCreateFileList(selected);
     uploadPaths.set(element, nextPaths);
     if (sameSelection) {
-      fire(element, new Event('cancel', { bubbles: true }));
+      fire(element, new __tbEventConstructor('cancel', { bubbles: true }));
     } else {
-      fire(element, new Event('input', { bubbles: true }));
-      fire(element, new Event('change', { bubbles: true }));
+      fire(element, new __tbEventConstructor('input', { bubbles: true }));
+      fire(element, new __tbEventConstructor('change', { bubbles: true }));
     }
     return 'ok';
   };
-  Object.defineProperty(host, '__tbWebDriverUpload', {
-    writable: false, configurable: false, enumerable: false,
-  });
   // https://w3c.github.io/webdriver/#element-send-keys
   const hookChangeOnBlur = element => {
     if (changeState.has(element)) return;
     changeState.set(element, { baseline: element.value });
-    __tbApply(addEventListener, element, ['blur', () => {
+    __tbApply(__tbNodeAddEventListener, element, ['blur', () => {
       if (element.value !== changeState.get(element).baseline) {
-        fire(element, new Event('change', { bubbles: true }));
+        fire(element, new __tbEventConstructor('change', { bubbles: true }));
       }
     }]);
   };
@@ -951,9 +955,6 @@
     }
     return 'ok';
   };
-  Object.defineProperty(host, '__tbWebDriverSendKeys', {
-    writable: false, configurable: false, enumerable: false,
-  });
   // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
   const dispatchAction = (source, item) => {
     if (!item || item.type === 'pause') return;
@@ -1011,9 +1012,6 @@
     const state = pointerStates.get(id);
     return state ? [state.x, state.y] : [0, 0];
   };
-  Object.defineProperty(host, '__tbWebDriverPointerPos', {
-    writable: false, configurable: false, enumerable: false,
-  });
   host.__tbWebDriverDispatchInput = entries => {
     for (const entry of entries) {
       if (entry.kind === 'clearClickChain') clearClickChain();
@@ -1021,7 +1019,4 @@
       else dispatchAction(entry.source, entry.item);
     }
   };
-  Object.defineProperty(host, '__tbWebDriverDispatchInput', {
-    writable: false, configurable: false, enumerable: false,
-  });
-})();
+}

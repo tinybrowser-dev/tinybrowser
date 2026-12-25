@@ -1,5 +1,11 @@
+import { __tbBrand, __tbIDLString } from '../bindings.js';
+import {
+  Array, Number, Proxy, Reflect, String, Symbol, TypeError, __tbApply, __tbArray, __tbAsciiLower,
+  __tbDefineProperty, __tbGetOwnPropertyNames, __tbObjectCreate, __tbPrivateMap, __tbSetPrototypeOf,
+} from '../primordials.js';
+
 // https://drafts.csswg.org/cssom/#the-cssstyledeclaration-interface
-const __tbCreateDeclaration = (() => {
+export const __tbCreateDeclaration = (() => {
   const blocks = host.slots('tinybrowser.declaration');
   const blockOf = declaration => __tbBrand(declaration, blocks);
   const requireWritable = block => {

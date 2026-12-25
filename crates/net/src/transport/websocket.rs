@@ -14,7 +14,8 @@ use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 use url::Url;
 
 use super::HopBudget;
-use super::native::{HostResolver, HttpEngine};
+use super::native::{HostResolver, HttpEngine, origin_key, within};
+use super::sockets::SocketSlot;
 use crate::config::{Proxy, SocksProxy, SocksVersion};
 use crate::error::{NetError, TimeoutKind, TransportError};
 use crate::protocol::HeaderMap;
@@ -31,6 +32,7 @@ type BoxedStream = Box<dyn Stream>;
 pub(crate) struct NativeWebSocket {
     stream: WebSocketStream<BoxedStream>,
     closed: bool,
+    _slot: SocketSlot,
 }
 
 impl NativeWebSocket {
@@ -210,6 +212,13 @@ impl HttpEngine {
         let deadline = budget
             .remaining()
             .map(|left| tokio::time::Instant::now() + left);
+        let key = origin_key(&request.url);
+        let slot = within(
+            budget,
+            TimeoutKind::PerCall,
+            self.sockets.websocket.acquire(&key),
+        )
+        .await?;
         let stream = self
             .open_websocket_stream(&request.url, request.initiator_space, deadline)
             .await?;
@@ -248,6 +257,7 @@ impl HttpEngine {
             Box::new(NativeWebSocket {
                 stream,
                 closed: false,
+                _slot: slot,
             }),
         ))
     }

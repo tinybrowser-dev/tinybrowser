@@ -445,7 +445,7 @@ impl DownloadJob {
             tokio::select! {
                 biased;
                 () = canceled(&mut self.control) => Err(Interrupted::Canceled),
-                response = network.navigate(url, Some(initiator), &payload) => {
+                response = network.navigate(url, Some(initiator), &payload, net::RequestCache::Default) => {
                     response.map_err(|failure| Interrupted::Network(format!("{failure:?}")))
                 }
             }

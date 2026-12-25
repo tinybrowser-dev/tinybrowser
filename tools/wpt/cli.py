@@ -224,7 +224,7 @@ class Options:
     """
 
     binary: str | None = None
-    fast_binary: str | None = None
+    runner_binary: str | None = None
     wpt_root: str | None = None
     venv: str | None = None
     log_level: str | None = None
@@ -238,7 +238,7 @@ class Options:
         out: list[str] = []
         for name, value in (
             ("--binary", self.binary),
-            ("--fast-binary", self.fast_binary),
+            ("--runner-binary", self.runner_binary),
             ("--wpt-root", self.wpt_root),
             ("--venv", self.venv),
             ("--log-level", self.log_level),
@@ -257,7 +257,7 @@ class Options:
 
 HARNESS_FLAGS: dict[str, tuple[str, str]] = {
     "--binary": ("binary", "value"),
-    "--fast-binary": ("fast_binary", "value"),
+    "--runner-binary": ("runner_binary", "value"),
     "--wpt-root": ("wpt_root", "value"),
     "--venv": ("venv", "value"),
     "--log-level": ("log_level", "value"),
@@ -870,14 +870,14 @@ def build_binary(options: Options) -> Path:
     return build_profile_binary("tinybrowser")
 
 
-def fast_binary(options: Options, name: str) -> Path:
-    """The in-process runner, prebuilt when the caller passed `--fast-binary`."""
-    override = options.fast_binary
+def runner_binary(options: Options, name: str, label: str) -> Path:
+    """The in-process runner, prebuilt when the caller passed `--runner-binary`."""
+    override = options.runner_binary
     if override:
         binary = Path(override)
         if not (binary.is_file() and os.access(binary, os.X_OK)):
-            raise SystemExit(die("fast", f"{name} binary not found at {binary}"))
-        eprint(f"wpt: using the --fast-binary override: {binary}")
+            raise SystemExit(die(label, f"{name} binary not found at {binary}"))
+        eprint(f"wpt: using the --runner-binary override: {binary}")
         return Path(os.path.realpath(binary))
     return build_profile_binary(name)
 
@@ -1377,7 +1377,7 @@ def test262_main(options: Options, argv: list[str]) -> int:
     test262 = wpt / "third_party" / "test262"
     if not test262.is_dir():
         return die("run test262", f"no test262 suite at {test262}", 1)
-    binary = fast_binary(options, "wpt-fast")
+    binary = runner_binary(options, "wpt-fast", "run test262")
     command = [str(binary), "--test262-root", str(test262), *argv]
     eprint("wpt: " + " ".join(command))
     try:
@@ -1761,7 +1761,6 @@ def in_process_main(options: Options, argv: list[str]) -> int:
     argv, history, error = extract_retry_history(argv)
     if error:
         return die("run in-process", error, 2)
-    argv = [arg for arg in argv if arg != "--exclude-testdriver"]
     if "--score" in argv:
         return die(
             "run in-process",
@@ -1781,7 +1780,7 @@ def in_process_main(options: Options, argv: list[str]) -> int:
     wpt = Path(os.path.realpath(wpt))
     if check_pin(wpt, options) != 0:
         return 1
-    binary = fast_binary(options, "wpt-harness")
+    binary = runner_binary(options, "wpt-harness", "run in-process")
     if ensure_manifest(wpt, options) != 0:
         return 1
     venv = Path(options.venv) if options.venv else wpt / "_venv3"
@@ -1795,7 +1794,6 @@ def in_process_main(options: Options, argv: list[str]) -> int:
     try:
         policy = [
             *harness_budget_flags(),
-            "--exclude-testdriver",
             "--content-types",
             content_types,
             "--sidecar",
@@ -2027,7 +2025,7 @@ def harness_budget_flags() -> list[str]:
 def ensure_manifest(wpt: Path, options: Options) -> int:
     """Builds `MANIFEST.json` when the checkout has none.
 
-    The fast lanes select tests from the manifest. It is a generated file, not
+    The in-process lanes select tests from the manifest. It is a generated file, not
     a cache: once it exists it is used as-is, so the lanes never spend a tree
     walk per run. `cli.py manifest` is the explicit rebuild after editing the
     WPT checkout. Building it here keeps the walk in the venv python, where
@@ -2493,7 +2491,7 @@ def manifest_main(options: Options, argv: list[str]) -> int:
     chunk walks the whole test tree to rebuild the manifest. The plan job
     runs this and uploads the file; each chunk drops it into place and passes
     --no-manifest-update, so the walk happens once. Locally, run this after
-    editing the WPT checkout; the fast lanes use an existing manifest as-is.
+    editing the WPT checkout; the in-process lanes use an existing manifest as-is.
     """
     if argv:
         return die("manifest", "manifest takes no arguments", 2)
@@ -3227,8 +3225,10 @@ def _selftest() -> None:
     _selftest_failures()
     _selftest_baseline()
     _selftest_corpus()
+    _selftest_verdicts()
     _selftest_merge()
     _selftest_publish()
+    _selftest_rebroken()
     _selftest_retry()
     _selftest_summary()
     _selftest_shards()
@@ -3500,6 +3500,46 @@ def _selftest_corpus() -> None:
             )
 
 
+VERDICT_COUNTERS: dict[str, tuple[str, ...]] = {
+    "PASS": ("pass",),
+    "FAIL": ("unexpected", "expected_fail"),
+    "TIMEOUT": ("timeout",),
+    "ERROR": ("error",),
+    "CRASH": ("crash",),
+    "SKIP": ("skip",),
+    "INFRA": ("infra",),
+    "FLAKY": ("flaky",),
+}
+
+
+def _selftest_verdicts() -> None:
+    """The record counts each verdict case under the verdict the case names."""
+    cases = json.loads(
+        Path(__file__).with_name("verdict-cases.json").read_text(encoding="utf-8")
+    )["cases"]
+    areas = [f"verdict-{index}" for index in range(len(cases))]
+    results = [
+        case["result"] | {"test": f"/{area}/a.html"}
+        for area, case in zip(areas, cases, strict=True)
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        report, record = Path(tmp) / "report.json", Path(tmp) / "run.json"
+        report.write_text(json.dumps({"results": results}))
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            assert merge_main([str(report), "--summary-out", str(record)]) == 0
+        counted = json.loads(record.read_text())["areas"]
+    for area, case in zip(areas, cases, strict=True):
+        verdicts = [
+            verdict
+            for verdict, counters in VERDICT_COUNTERS.items()
+            if any(counted[area][counter] for counter in counters)
+        ]
+        assert verdicts == [case["verdict"]], f"{case['why']}: {verdicts}"
+
+
 def _selftest_merge() -> None:
     """Fabricated chunk reports: merge survives the failure modes CI has."""
     info = {"product": "tinybrowser", "os": "linux"}
@@ -3724,18 +3764,102 @@ def _read_failures_gz(path: Path) -> list[dict]:
         return []
 
 
+RECORD_COUNTERS = (
+    "tests",
+    "pass",
+    "expected_fail",
+    "unexpected",
+    "timeout",
+    "crash",
+    "error",
+    "skip",
+    "infra",
+    "flaky",
+    "subtests",
+    "subfail",
+    "time_ms",
+)
+
+
+def _selftest_rebroken() -> None:
+    """A test that was fixed and fails again is a regression; one that flips is flaky."""
+    timelines = {
+        "/dom/rebroken.html": ("FAIL", "FAIL", "PASS", "FAIL"),
+        "/dom/rebroken-timeout.html": ("TIMEOUT", "PASS", "PASS", "TIMEOUT"),
+        "/dom/flips.html": ("FAIL", "PASS", "FAIL", "PASS", "FAIL"),
+        "/dom/retry-disagreed.html": ("FLAKY", "PASS", "PASS", "TIMEOUT"),
+        "/dom/still-broken.html": ("PASS", "FAIL", "FAIL", "FAIL"),
+    }
+    runs = max(len(statuses) for statuses in timelines.values())
+    with tempfile.TemporaryDirectory() as tmp:
+        data, path = Path(tmp) / "data", Path(tmp) / "record.json"
+        for run in range(runs):
+            now = {
+                test: statuses[run - runs]
+                for test, statuses in timelines.items()
+                if runs - run <= len(statuses)
+            }
+            failures = [
+                {"test": test, "subtest": subtest, "status": status}
+                for test, status in now.items()
+                if status != "PASS"
+                for subtest in (("",) if status == "FLAKY" else ("", "s"))
+            ]
+            record = {
+                "schema": 2,
+                "product_revision": f"run-{run}",
+                "wpt_revision": "w1",
+                "time_end": 1_800_000_000 + run,
+                "totals": dict.fromkeys(RECORD_COUNTERS, 0),
+                "areas": {},
+                "measured": sorted(now),
+                "failures": failures,
+            }
+            path.write_text(json.dumps(record))
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                assert publish_main(["--record", str(path), "--data", str(data)]) == 0
+        diff = json.loads((data / "regressions.json").read_text())
+    verdicts = {
+        kind: [(entry["test"], entry["subtest"]) for entry in diff[kind]]
+        for kind in ("regressions", "new_timeouts", "flaky", "newly_measured")
+    }
+    assert verdicts == {
+        "regressions": [("/dom/rebroken.html", ""), ("/dom/rebroken.html", "s")],
+        "new_timeouts": [
+            ("/dom/rebroken-timeout.html", ""),
+            ("/dom/rebroken-timeout.html", "s"),
+        ],
+        "flaky": [
+            ("/dom/flips.html", ""),
+            ("/dom/flips.html", "s"),
+            ("/dom/retry-disagreed.html", ""),
+        ],
+        "newly_measured": [("/dom/retry-disagreed.html", "s")],
+    }, verdicts
+
+
 def _selftest_publish() -> None:
     """Two records: one point, then a diff, then a pin change kills the diff.
 
     The failure list lives in a gzipped sidecar, so the assertions read it
     back from that file.
     """
+    counters = dict.fromkeys(RECORD_COUNTERS, 0) | {
+        "tests": 3,
+        "unexpected": 4,
+        "timeout": 3,
+        "subtests": 10,
+        "subfail": 1,
+    }
     record = {
         "schema": 2,
         "product_revision": "aaa",
         "wpt_revision": "w1",
         "time_end": 1_800_000_000,
-        "totals": {"tests": 3, "subtests": 10},
+        "totals": counters,
         "areas": {},
         "measured": [
             "/dom/a.html",
@@ -3744,7 +3868,10 @@ def _selftest_publish() -> None:
             "/dom/d.html",
             "/dom/e.html",
             "/dom/f.html",
+            "/dom/g.html",
+            "/dom/h.html",
         ],
+        "passes": {"/dom/g.html": 2, "/dom/h.html": 1},
         "failures": [
             {"test": "/dom/a.html", "subtest": "", "status": "TIMEOUT"},
             {"test": "/dom/b.html", "subtest": "", "status": "FAIL"},
@@ -3814,7 +3941,10 @@ def _selftest_publish() -> None:
             "/dom/d.html",
             "/dom/e.html",
             "/dom/f.html",
+            "/dom/g.html",
+            "/dom/h.html",
         ]
+        updated["passes"] = {"/dom/h.html": 1}
         updated["failures"] = [
             {"test": "/dom/b.html", "subtest": "", "status": "TIMEOUT"},
             {"test": "/dom/c.html", "subtest": "s", "status": "FAIL"},
@@ -3822,6 +3952,9 @@ def _selftest_publish() -> None:
             {"test": "/dom/d.html", "subtest": "y", "status": "FAIL"},
             {"test": "/dom/e.html", "subtest": "", "status": "FAIL"},
             {"test": "/dom/f.html", "subtest": "", "status": "TIMEOUT"},
+            {"test": "/dom/g.html", "subtest": "s", "status": "FAIL"},
+            {"test": "/dom/g.html", "subtest": "t", "status": "TIMEOUT"},
+            {"test": "/dom/h.html", "subtest": "new", "status": "FAIL"},
         ]
         second.write_text(json.dumps(updated))
         with (
@@ -3832,14 +3965,19 @@ def _selftest_publish() -> None:
         diff = json.loads((data / "regressions.json").read_text())
         assert diff["previous_sha"] == "aaa" and diff["comparable"]
         assert [(e["test"], e["status"]) for e in diff["regressions"]] == [
-            ("/dom/e.html", "FAIL")
+            ("/dom/e.html", "FAIL"),
+            ("/dom/g.html", "FAIL"),
         ]
-        assert [e["test"] for e in diff["new_timeouts"]] == ["/dom/f.html"]
+        assert [(e["test"], e.get("subtest")) for e in diff["new_timeouts"]] == [
+            ("/dom/f.html", ""),
+            ("/dom/g.html", "t"),
+        ]
         assert [(e["test"], e.get("subtest")) for e in diff["newly_measured"]] == [
             ("/dom/b.html", ""),
             ("/dom/c.html", "s"),
             ("/dom/d.html", "x"),
             ("/dom/d.html", "y"),
+            ("/dom/h.html", "new"),
         ]
         assert [e["test"] for e in diff["fixes"]] == ["/dom/a.html"]
         assert not (data / "previous.json").exists()
@@ -3889,6 +4027,32 @@ def _selftest_publish() -> None:
             contextlib.redirect_stderr(io.StringIO()),
         ):
             assert publish_main(["--record", str(path), "--data", str(data)]) == 2
+
+        broken = []
+        for name, change in (
+            ("no-end", {"time_end": None}),
+            ("no-failures", {"failures": None}),
+            ("no-measured", {"measured": None}),
+            ("unknown-counter", {"totals": {**counters, "subtest_paused": 1}}),
+        ):
+            path = tmp / f"{name}.json"
+            kept = {k: v for k, v in (record | change).items() if v is not None}
+            path.write_text(json.dumps(kept))
+            broken.append((path, tmp / f"{name}-data"))
+        bad_index = tmp / "bad-index-data"
+        bad_index.mkdir()
+        (bad_index / "index.json").write_text("[{")
+        broken.append((first, bad_index))
+        for path, target in broken:
+            before = sorted(target.glob("*")) if target.exists() else []
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                code = publish_main(["--record", str(path), "--data", str(target)])
+            assert code == 2, path.name
+            after = sorted(target.glob("*")) if target.exists() else []
+            assert after == before, path.name
 
 
 def _selftest_retry() -> None:
@@ -4373,7 +4537,7 @@ Shard flags (`run in-process`, `run webdriver`):
 
 Harness flags (any subcommand, before `--`):
   --binary PATH          use a prebuilt browser binary as-is
-  --fast-binary PATH     use a prebuilt wpt-fast/wpt-harness runner
+  --runner-binary PATH   use a prebuilt wpt-fast/wpt-harness runner
   --wpt-root PATH        WPT checkout to use
   --venv PATH            WPT virtualenv to use
   --log-level LEVEL      browser log level (e.g. trace)

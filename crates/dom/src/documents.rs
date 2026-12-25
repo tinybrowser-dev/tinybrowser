@@ -1,12 +1,15 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Parsed;
 use crate::dom::tree::NodeId;
 use crate::dom_string::DomString;
 
 use blitz_dom::NodeData;
+
+static NEXT_JOURNAL_POSITION: AtomicU64 = AtomicU64::new(0);
 
 pub struct BlitzDocument {
     pub base: blitz_dom::BaseDocument,
@@ -15,12 +18,13 @@ pub struct BlitzDocument {
     without_browsing_context: bool,
     // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
     selectedcontent_queued: Rc<Cell<bool>>,
+    // https://dom.spec.whatwg.org/#signal-slot-list
+    pub(crate) slots_signaled: Rc<Cell<bool>>,
 }
 
 #[derive(Default)]
 pub struct SideTables {
     pub journal: Vec<(u64, JournalEntry)>,
-    next_journal_position: u64,
     recording: bool,
     // https://dom.spec.whatwg.org/#dom-xpathresult-invaliditeratorstate
     pub mutation_generation: u64,
@@ -55,6 +59,11 @@ pub struct SideTables {
     text_selections: HashMap<blitz_traits::node_id::NodeId, TextSelection>,
     // https://w3c.github.io/selection-api/#selection-interface
     selection: Option<DocumentSelection>,
+    // https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
+    scheduled_selectionchange: HashSet<blitz_traits::node_id::NodeId>,
+    selectionchange_targets: Vec<blitz_traits::node_id::NodeId>,
+    // https://dom.spec.whatwg.org/#shadow-tree-slots
+    pub(crate) slots: crate::dom::slots::SlotTable,
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
@@ -162,6 +171,7 @@ impl BlitzDocument {
             side: SideTables::default(),
             without_browsing_context: false,
             selectedcontent_queued: Rc::default(),
+            slots_signaled: Rc::default(),
         }
     }
 
@@ -225,19 +235,26 @@ impl BlitzDocument {
                     .extend(removed.iter().map(|node| node.node));
             }
         }
+        self.run_slot_steps(&entry);
         self.journal(entry);
     }
 
     fn journal(&mut self, entry: JournalEntry) {
         if self.side.recording {
-            let position = self.side.next_journal_position;
-            self.side.next_journal_position = self.side.next_journal_position.wrapping_add(1);
+            // https://dom.spec.whatwg.org/#concept-node-adopt — an adoption changes two documents, so their journals share one order.
+            let position = NEXT_JOURNAL_POSITION.fetch_add(1, Ordering::Relaxed);
             self.side.journal.push((position, entry));
         }
     }
 
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    pub(crate) fn journal_adoption(&mut self, node: NodeId, old_document: NodeId) {
+        self.journal(JournalEntry::Adopted { node, old_document });
+    }
+
     // https://dom.spec.whatwg.org/#concept-node-insert
     pub fn journal_parser_insertion(&mut self, node: NodeId) {
+        self.slot_insertion_steps(node.node);
         if let Some((target, previous, next)) = self.recorded_position(node) {
             self.journal(JournalEntry::ChildList {
                 target,
@@ -269,6 +286,9 @@ impl BlitzDocument {
         new_parent: NodeId,
         children: &[NodeId],
     ) {
+        for child in children {
+            self.slot_insertion_steps(child.node);
+        }
         let Some(&first) = children.first() else {
             return;
         };
@@ -556,7 +576,58 @@ impl BlitzDocument {
         id: blitz_traits::node_id::NodeId,
         selection: TextSelection,
     ) {
-        self.side.text_selections.insert(id, selection);
+        let previous = self.side.text_selections.insert(id, selection);
+        if previous.unwrap_or_default() != selection {
+            self.schedule_selectionchange(id);
+        }
+    }
+
+    // https://w3c.github.io/selection-api/#dfn-schedule-a-selectionchange-event
+    fn schedule_selectionchange(&mut self, target: blitz_traits::node_id::NodeId) {
+        if self.side.scheduled_selectionchange.insert(target) {
+            self.side.selectionchange_targets.push(target);
+        }
+    }
+
+    // https://w3c.github.io/selection-api/#selectionchange-event
+    fn replace_selection(&mut self, selection: Option<DocumentSelection>) {
+        let boundaries = |document: &Self| {
+            document
+                .side
+                .selection
+                .and_then(|selection| document.side.ranges.get(selection.range_slot))
+        };
+        let before = boundaries(self);
+        let moved = self.side.ranges.take_watched_move();
+        let previous = std::mem::replace(&mut self.side.selection, selection);
+        let after = boundaries(self);
+        self.side
+            .ranges
+            .watch(selection.map(|selection| selection.range_slot));
+        let unchanged = match (before, after) {
+            (Some(before), Some(after)) => before.same_boundaries(&after),
+            (before, after) => before.is_none() && after.is_none(),
+        };
+        if moved || !unchanged {
+            self.schedule_selectionchange(self.base.root_node().id);
+        }
+        if let Some(previous) = previous {
+            self.side.ranges.free(previous.range_slot);
+        }
+    }
+
+    // https://w3c.github.io/selection-api/#dfn-schedule-a-selectionchange-event
+    #[must_use]
+    pub fn take_selectionchange_targets(&mut self) -> Vec<blitz_traits::node_id::NodeId> {
+        if self.side.ranges.take_watched_move() {
+            self.schedule_selectionchange(self.base.root_node().id);
+        }
+        std::mem::take(&mut self.side.selectionchange_targets)
+    }
+
+    // https://w3c.github.io/selection-api/#dfn-fire-a-selectionchange-event
+    pub fn unschedule_selectionchange(&mut self, target: blitz_traits::node_id::NodeId) {
+        self.side.scheduled_selectionchange.remove(&target);
     }
 
     // https://w3c.github.io/selection-api/#selection-interface
@@ -584,13 +655,11 @@ impl BlitzDocument {
         if !self.side.ranges.retain(range_slot) {
             return false;
         }
-        if let Some(previous) = self.side.selection.replace(DocumentSelection {
+        self.replace_selection(Some(DocumentSelection {
             range_slot,
             direction,
             caret: None,
-        }) {
-            self.side.ranges.free(previous.range_slot);
-        }
+        }));
         true
     }
 
@@ -601,13 +670,11 @@ impl BlitzDocument {
         direction: SelectionDirection,
     ) -> usize {
         let range_slot = self.side.ranges.alloc(state);
-        if let Some(previous) = self.side.selection.replace(DocumentSelection {
+        self.replace_selection(Some(DocumentSelection {
             range_slot,
             direction,
             caret: None,
-        }) {
-            self.side.ranges.free(previous.range_slot);
-        }
+        }));
         range_slot
     }
 
@@ -620,9 +687,7 @@ impl BlitzDocument {
 
     // https://w3c.github.io/selection-api/#selection-interface
     pub fn clear_document_selection(&mut self) {
-        if let Some(previous) = self.side.selection.take() {
-            self.side.ranges.free(previous.range_slot);
-        }
+        self.replace_selection(None);
     }
 
     // https://dom.spec.whatwg.org/#characterdata
@@ -721,6 +786,12 @@ pub struct DocumentStore {
     // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
     selectedcontent_queued: Rc<Cell<bool>>,
     selectedcontent_microtask: bool,
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-reactions — the mutations of every document can queue a reaction once an element is defined.
+    recording_all: bool,
+    // https://dom.spec.whatwg.org/#signal-slot-list
+    pub(crate) slots_signaled: Rc<Cell<bool>>,
+    // https://html.spec.whatwg.org/multipage/scripting.html#manually-assigned-nodes
+    pub(crate) manual_slots: crate::dom::slots::ManualSlots,
 }
 
 impl DocumentStore {
@@ -740,6 +811,11 @@ impl DocumentStore {
                 crate::dom::forms::perform_selectedcontent_update(parsed, select);
             }
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-reactions
+    pub fn set_recording_all(&mut self, recording: bool) {
+        self.recording_all = recording;
     }
 
     fn index(id: u32) -> Option<usize> {
@@ -812,6 +888,11 @@ impl DocumentStore {
             self.selectedcontent_queued.set(true);
         }
         parsed.document.selectedcontent_queued = Rc::clone(&self.selectedcontent_queued);
+        if parsed.document.side.slots.has_signals() {
+            self.slots_signaled.set(true);
+        }
+        parsed.document.slots_signaled = Rc::clone(&self.slots_signaled);
+        parsed.document.side.recording |= self.recording_all;
         if let Some(slot) = self.slot_mut(id) {
             *slot = Some(parsed);
         }
@@ -863,5 +944,10 @@ pub enum JournalEntry {
     CharacterData {
         target: NodeId,
         old_value: DomString,
+    },
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    Adopted {
+        node: NodeId,
+        old_document: NodeId,
     },
 }

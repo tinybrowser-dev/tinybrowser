@@ -33,6 +33,7 @@ pub(crate) struct SharedRuntime {
     pending_worker_requests: AtomicUsize,
     pub(crate) next_worker: Arc<AtomicU64>,
     pub(crate) next_broadcast: Arc<AtomicU64>,
+    next_upload: AtomicU64,
     pub(crate) next_blob_scope: Arc<AtomicU64>,
     pub(crate) font_ctx: parley::FontContext,
 }
@@ -62,6 +63,7 @@ impl SharedRuntime {
             pending_worker_requests: AtomicUsize::new(0),
             next_worker: Arc::new(AtomicU64::new(1)),
             next_broadcast: Arc::new(AtomicU64::new(1)),
+            next_upload: AtomicU64::new(1),
             next_blob_scope: Arc::new(AtomicU64::new(1)),
             font_ctx,
         }
@@ -166,6 +168,9 @@ pub(crate) struct FrameRuntime {
     pub(crate) wrappers: Rc<super::node_wrappers::NodeWrappers>,
     pub(crate) pending_windows: Weak<RefCell<Vec<(u64, crate::Engine)>>>,
     pub(crate) pending_storage: Rc<RefCell<Vec<crate::storage::PendingStorageEvent>>>,
+    // https://wicg.github.io/scheduling-apis/#sec-scheduler
+    pub(crate) scheduler_tasks: Rc<RefCell<crate::scheduler::SchedulerTasks>>,
+    pub(crate) task_order: crate::task_queue::TaskOrder,
     pub(crate) turn_deadline: Rc<Cell<Option<Instant>>>,
     pub(crate) event_seq: Rc<Cell<u64>>,
     pub(crate) worker_dir: Arc<WorkerDirectory>,
@@ -189,6 +194,11 @@ impl FrameRuntime {
 
     pub(crate) fn next_worker_id(&self) -> WorkerId {
         WorkerId::new(self.next_worker.fetch_add(1, Ordering::Relaxed))
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+    pub(crate) fn next_upload_id(&self) -> crate::protocol::UploadId {
+        crate::protocol::UploadId::new(self.next_upload.fetch_add(1, Ordering::Relaxed))
     }
 
     pub(crate) fn next_broadcast_id(&self) -> u64 {

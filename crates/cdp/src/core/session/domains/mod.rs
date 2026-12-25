@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use cdp_protocol as protocol;
 
-use crate::core::dispatch::{DispatchError, DispatchResult, Request, Target};
-use crate::core::session::Session;
+use crate::core::dispatch::{DispatchError, DispatchResult, Request, Target, reply};
+use crate::core::session::PageSession;
+use crate::core::session::browser_target::{BrowserReply, BrowserTarget};
 
 mod accessibility;
 mod browser;
@@ -23,38 +24,89 @@ mod storage;
 mod target;
 mod tracing;
 
-impl Session {
+pub(super) use page::stop_screencast;
+
+impl PageSession {
     // https://chromedevtools.github.io/devtools-protocol/
+    pub(super) async fn execute(
+        &self,
+        command: protocol::Command,
+    ) -> Result<DispatchResult, DispatchError> {
+        let tab = &self.tab;
+        let browser = &self.connection.browser;
+        let result = match command {
+            protocol::Command::Page(command) => return self.page(command).await,
+            protocol::Command::Runtime(command) => return self.runtime(command).await,
+            protocol::Command::Accessibility(command) => accessibility::execute(command, tab).await,
+            protocol::Command::Css(command) => self.css(command).await,
+            protocol::Command::Dom(command) => self.dom(command).await,
+            protocol::Command::Emulation(command) => self.emulation(command).await,
+            protocol::Command::Extensions(command) => {
+                extensions::execute(command, browser, Arc::clone(&self.connection.files)).await
+            }
+            protocol::Command::Fetch(command) => self.fetch(command),
+            protocol::Command::Input(command) => input::execute(command, tab).await,
+            protocol::Command::Inspector(command) => self.inspector(command).await,
+            protocol::Command::Log(command) => log::execute(&command),
+            protocol::Command::Network(command) => self.network(command).await,
+            protocol::Command::Overlay(command) => overlay::execute(&command),
+            protocol::Command::Storage(command) => {
+                storage::execute(command, browser, &Target::Page(tab.clone())).await
+            }
+            protocol::Command::Tracing(command) => self.tracing(&command),
+            // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/devtools_session.cc — the session routes both domains to the browser target.
+            protocol::Command::Browser(_) | protocol::Command::Target(_) => {
+                Err(DispatchError::MethodNotFound)
+            }
+        };
+        result.map(DispatchResult::Immediate)
+    }
+}
+
+impl BrowserTarget {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Target/#type-TargetInfo — a target type without the command's domain answers as if the method did not exist
     pub(super) async fn execute(
         &mut self,
         command: protocol::Command,
         target: &Target,
-        request: Request<'_>,
-    ) -> Result<DispatchResult, DispatchError> {
-        match command {
-            protocol::Command::Accessibility(command) => {
-                accessibility::execute(command, target).await
-            }
+        request: &Request,
+    ) -> Result<BrowserReply, DispatchError> {
+        let outcome = match command {
             protocol::Command::Browser(command) => {
-                self.browser_domain(command, target, request).await
+                target.browser()?;
+                return self.browser_domain(command, request).await;
             }
-            protocol::Command::Css(command) => self.css(command, target, request).await,
-            protocol::Command::Dom(command) => self.dom(command, target).await,
-            protocol::Command::Emulation(command) => self.emulation(command, target).await,
+            protocol::Command::Target(command) => {
+                return self.target_domain(command, target, request).await;
+            }
+            protocol::Command::Emulation(
+                protocol::emulation::Command::SetFocusEmulationEnabled(_),
+            ) => reply::<protocol::emulation::SetFocusEmulationEnabledParams>(
+                protocol::emulation::SetFocusEmulationEnabledResult {},
+            ),
             protocol::Command::Extensions(command) => {
-                extensions::execute(command, &self.browser, Arc::clone(&self.files)).await
+                let files = Arc::clone(&self.connection.files);
+                extensions::execute(command, &self.connection.browser, files).await
             }
-            protocol::Command::Fetch(command) => self.fetch(command, target),
-            protocol::Command::Input(command) => input::execute(command, target).await,
-            protocol::Command::Inspector(command) => self.inspector(command, target, request).await,
             protocol::Command::Log(command) => log::execute(&command),
-            protocol::Command::Network(command) => self.network(command, target, request).await,
+            protocol::Command::Network(command) => {
+                network::execute(command, &self.connection.browser, target).await
+            }
             protocol::Command::Overlay(command) => overlay::execute(&command),
-            protocol::Command::Page(command) => self.page(command, target, request).await,
-            protocol::Command::Runtime(command) => self.runtime(command, target, request).await,
-            protocol::Command::Storage(command) => self.storage(command, target).await,
-            protocol::Command::Target(command) => self.target(command, target, request).await,
-            protocol::Command::Tracing(command) => self.tracing(&command, target, request),
-        }
+            protocol::Command::Storage(command) => {
+                storage::execute(command, &self.connection.browser, target).await
+            }
+            protocol::Command::Accessibility(_)
+            | protocol::Command::Css(_)
+            | protocol::Command::Dom(_)
+            | protocol::Command::Emulation(_)
+            | protocol::Command::Fetch(_)
+            | protocol::Command::Input(_)
+            | protocol::Command::Inspector(_)
+            | protocol::Command::Page(_)
+            | protocol::Command::Runtime(_)
+            | protocol::Command::Tracing(_) => Err(DispatchError::MethodNotFound),
+        };
+        outcome.map(BrowserReply::Immediate)
     }
 }

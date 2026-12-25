@@ -34,7 +34,8 @@ which clones each submodule's object store again.
 - blitz at third_party/blitz, branch master (main tracks upstream).
   [patch.crates-io] blitz-dom, blitz-html, blitz-paint, blitz-traits.
 - html5ever at third_party/html5ever, branch master.
-  [patch.crates-io] xml5ever only; builds against registry markup5ever.
+  [patch.crates-io] html5ever, xml5ever, markup5ever, tendril and web_atoms.
+  They share types, so all of them come from the fork.
 - Update: pull upstream in the submodule, push the fork branch, bump
   the pointer here. Check pins with git submodule status. Fresh clones
   (canonical checkout): git submodule update --init --recursive.

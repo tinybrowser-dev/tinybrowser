@@ -1,3 +1,5 @@
+import { Array, Object, Proxy, Reflect, Symbol, TypeError, __tbApply } from './primordials.js';
+
 (function() {
   const windowNamedValue = host.__tbWindowNamedValue;
   const windowNamedHas = host.__tbWindowNamedHas;
@@ -182,8 +184,7 @@
   }
   // https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
   {
-    const originalProto = Object.getPrototypeOf(globalThis);
-    const target = Object.create(originalProto);
+    const target = Object.create(globalThis.EventTarget.prototype);
     Object.setPrototypeOf(globalThis, new Proxy(target, {
       get: function(inner, property, receiver) {
         if (typeof property === 'string' && !Reflect.has(inner, property)) {

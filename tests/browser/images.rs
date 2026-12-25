@@ -1,6 +1,8 @@
 use serde_json::json;
 
-use crate::fixture::{PIXEL, TestServer, evaluate, ok, open_page, poll_until, redirect, server};
+use crate::fixture::{
+    PIXEL, TestServer, evaluate, ok, open_page, poll_until, redirect, request_header, server,
+};
 
 // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
 #[test]
@@ -390,4 +392,71 @@ document.body.append(image);
         json!("load"),
         "the malformed source's failure must not fail the request that replaced it"
     );
+}
+
+// https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
+#[test]
+fn a_source_replaced_in_the_same_task_is_not_requested() {
+    let images = TestServer::start(vec![("/pixel.png", ok("image/png", PIXEL))], None);
+    let (listener, origin) = server();
+    TestServer::serve_on(
+        listener,
+        vec![("/", ok("text/html", b"<!doctype html><body>"))],
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-image-replaced-request",
+        &format!("http://{origin}/"),
+    );
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            &format!(
+                "new Promise((resolve, reject) => {{
+                  const image = new Image();
+                  image.onload = () => resolve('loaded');
+                  image.onerror = () => reject(new Error('image failed'));
+                  image.src = 'http://{}/pixel.png';
+                  image.crossOrigin = 'anonymous';
+                  document.body.append(image);
+                }})",
+                images.address()
+            ),
+        ),
+        json!("loaded")
+    );
+    let requests = images.history("/pixel.png");
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(
+        request_header(&requests[0], "origin"),
+        Some(format!("http://{origin}").as_str())
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
+#[test]
+fn a_loading_image_that_becomes_lazy_and_far_away_releases_the_document_load() {
+    let page = br"<!doctype html><body><div style='height: 20000px'></div>
+<img id=img src='/slow.png'>
+<script>
+setTimeout(() => {
+  img.loading = 'lazy';
+  img.src = '/far.png';
+}, 100);
+</script>";
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", page)),
+            ("/slow.png", ok("image/png", PIXEL)),
+            ("/far.png", ok("image/png", PIXEL)),
+        ],
+        Some("/slow.png"),
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-image-becomes-lazy",
+        &format!("http://{}/", server.address()),
+    );
+    assert!(!server.requested("/far.png"), "the image is far away");
+    evaluate(&mut client, &session, "img.scrollIntoView()");
+    server.wait("/far.png");
 }
