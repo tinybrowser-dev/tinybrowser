@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::fixture::{TestServer, evaluate, ok, open_page, server};
+use crate::fixture::{Page, Screenshot, TestServer, evaluate, ok, open_page, server};
 
 const PAGE: &[u8] = b"<!doctype html><meta charset=utf-8><body></body>";
 
@@ -183,4 +183,278 @@ fn a_task_queued_before_a_submit_runs_before_the_navigation() {
         json!("after")
     );
     assert_eq!(server.history("/submitted"), Vec::<String>::new());
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#interactively-validate-the-constraints
+const REPORT: &[u8] = b"<!doctype html>\
+    <form id=form><input id=hidden required style='display: none'><input id=first required>\
+    <input id=second required><button id=submit>x</button></form>\
+    <input id=lone required><x-field id=custom tabindex=0></x-field>\
+    <script>\
+    customElements.define('x-field', class extends HTMLElement {\
+      static formAssociated = true;\
+      constructor() {\
+        super();\
+        this.internals = this.attachInternals();\
+        this.internals.setValidity({ customError: true }, 'bad');\
+      }\
+    });\
+    </script>";
+
+#[test]
+fn interactive_validation_focuses_the_first_unhandled_invalid_control() {
+    let mut page = Page::open("tinybrowser-report-validity", REPORT);
+    let mut focused = |action: &str| {
+        page.evaluate(&format!(
+            "document.activeElement.blur(); {action}; document.activeElement.id"
+        ))
+    };
+    assert_eq!(focused("form.requestSubmit()"), json!("first"));
+    assert_eq!(focused("submit.focus(); submit.click()"), json!("first"));
+    assert_eq!(focused("form.reportValidity()"), json!("first"));
+    assert_eq!(focused("lone.reportValidity()"), json!("lone"));
+    assert_eq!(
+        focused("custom.internals.reportValidity()"),
+        json!("custom")
+    );
+    assert_eq!(focused("form.checkValidity()"), json!(""));
+    assert_eq!(focused("lone.checkValidity()"), json!(""));
+    assert_eq!(
+        focused("first.oninvalid = event => event.preventDefault(); form.requestSubmit()"),
+        json!("second")
+    );
+    assert_eq!(
+        focused("second.oninvalid = first.oninvalid; form.reportValidity()"),
+        json!("")
+    );
+}
+
+const PLACEHOLDERS: &[u8] = b"<!doctype html><style>\
+    body { margin: 0 }\
+    input, textarea { position: absolute; left: 0; width: 200px; border: 0; padding: 0;\
+        font: 30px/40px sans-serif; background: #fff; caret-color: transparent; outline: 0 }\
+    input { height: 40px }\
+    textarea { height: 80px; resize: none }\
+    #plain { top: 0 }\
+    #faded { top: 100px }\
+    #area { top: 200px }\
+    #joined { top: 300px }\
+    #split { top: 400px }\
+    #grey { top: 500px }\
+    ::placeholder { color: rgb(255, 0, 0) }\
+    #faded::placeholder { opacity: 0.5; font-style: italic }\
+    #grey::placeholder { color: revert }\
+    </style>\
+    <input id=plain placeholder=HHHH>\
+    <input id=faded placeholder=HHHH>\
+    <textarea id=area placeholder='HHHH&#13;&#10;HHHH'></textarea>\
+    <input id=joined placeholder='HH&#13;&#10;HH'>\
+    <input id=split placeholder=HHHH>\
+    <input id=grey placeholder=HHHH>";
+
+// https://html.spec.whatwg.org/multipage/input.html#the-placeholder-attribute
+// https://drafts.csswg.org/css-pseudo-4/#placeholder-pseudo
+#[test]
+fn a_placeholder_paints_while_the_value_is_empty() {
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    let has = |shot: &Screenshot, top: u32, height: u32, color: [u8; 4]| {
+        shot.region(0, top, 200, height).contains(&color)
+    };
+    let mut page = Page::open("tinybrowser-placeholder", PLACEHOLDERS);
+    let shot = page.screenshot();
+    assert!(has(&shot, 0, 40, RED), "a shown placeholder");
+    assert!(has(&shot, 100, 40, [255, 127, 127, 255]), "half opacity");
+    assert!(!has(&shot, 100, 40, RED), "half opacity is not solid");
+    assert!(has(&shot, 200, 40, RED), "the first line of a textarea");
+    assert!(has(&shot, 240, 40, RED), "the second line of a textarea");
+    assert_eq!(
+        shot.region(0, 300, 200, 40),
+        shot.region(0, 400, 200, 40),
+        "an input drops newlines"
+    );
+    assert!(has(&shot, 500, 40, [117, 117, 117, 255]), "the UA grey");
+
+    let color = |id: &str| {
+        format!("getComputedStyle(document.getElementById('{id}'), '::placeholder').color")
+    };
+    assert_eq!(page.evaluate(&color("plain")), json!("rgb(255, 0, 0)"));
+    assert_eq!(page.evaluate(&color("grey")), json!("rgb(117, 117, 117)"));
+
+    let shown = "document.getElementById('plain').matches(':placeholder-shown')";
+    page.evaluate("document.getElementById('plain').focus()");
+    assert!(has(&page.screenshot(), 0, 40, RED), "shown while focused");
+    assert_eq!(page.evaluate(shown), json!(true));
+
+    page.input("Input.insertText", &json!({"text": "x"}));
+    assert!(!has(&page.screenshot(), 0, 40, RED), "gone after typing");
+    assert_eq!(page.evaluate(shown), json!(false));
+
+    page.evaluate("document.getElementById('plain').value = ''");
+    assert!(has(&page.screenshot(), 0, 40, RED), "back when cleared");
+    assert_eq!(page.evaluate(shown), json!(true));
+
+    page.evaluate("document.getElementById('plain').placeholder = ''");
+    assert!(!has(&page.screenshot(), 0, 40, RED), "an empty attribute");
+}
+
+const TEXT_FIELD_SIZES: &[u8] = b"<!doctype html>\
+    <input id=plain><input id=twenty size=20><input id=thirty size=30><input id=forty size=40>\
+    <input id=zero size=0><input id=junk size=x><input id=unknown type=nonsense size=30>\
+    <input id=number type=number size=40>\
+    <textarea id=area></textarea><textarea id=twentycols cols=20 rows=2></textarea>\
+    <textarea id=wide cols=40></textarea><textarea id=tall rows=6></textarea>\
+    <button id=button>b</button><select id=select><option>o</option></select>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-text-entry-widget
+// https://html.spec.whatwg.org/multipage/rendering.html#the-textarea-element-2
+#[test]
+fn text_fields_are_sized_by_character_width_and_control_font() {
+    let mut page = Page::open("tinybrowser-text-field-sizes", TEXT_FIELD_SIZES);
+    let mut size = |id: &str, side: &str| {
+        page.evaluate(&format!(
+            "document.getElementById('{id}').getBoundingClientRect().{side}"
+        ))
+        .as_f64()
+        .expect("a length")
+    };
+
+    let twenty = size("twenty", "width");
+    assert!(twenty < 250.0, "20 characters of 13px text, got {twenty}");
+    for id in ["plain", "junk", "number"] {
+        assert!((size(id, "width") - twenty).abs() < 1.0, "{id}");
+    }
+    assert!((size("zero", "width") - twenty).abs() < 1.0);
+    let ten = size("thirty", "width") - twenty;
+    assert!(ten > 40.0, "size widens the field, got {ten}");
+    assert!((size("forty", "width") - twenty - 2.0 * ten).abs() < 1.0);
+    assert!((size("unknown", "width") - size("thirty", "width")).abs() < 1.0);
+
+    let area = size("area", "width");
+    assert!((size("twentycols", "width") - area).abs() < 1.0);
+    assert!(size("wide", "width") - area > 100.0, "cols widens it");
+    let height = size("area", "height");
+    assert!((size("twentycols", "height") - height).abs() < 1.0);
+    assert!(size("tall", "height") - height > 50.0, "rows heightens it");
+
+    for id in ["plain", "area", "button", "select"] {
+        let font = page.evaluate(&format!(
+            "getComputedStyle(document.getElementById('{id}')).fontSize"
+        ));
+        assert_eq!(font, json!("13.3333px"), "{id}");
+    }
+
+    assert_eq!(
+        page.evaluate("getComputedStyle(document.getElementById('area')).whiteSpace"),
+        json!("pre-wrap")
+    );
+
+    page.evaluate("document.getElementById('plain').size = 30");
+    let resized = page.evaluate("document.getElementById('plain').offsetWidth");
+    let thirty = page.evaluate("document.getElementById('thirty').offsetWidth");
+    assert_eq!(resized, thirty, "a new size relays out");
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
+#[test]
+fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
+    let mut page = Page::open("tinybrowser-early-value", EARLY_VALUES);
+    let shot = page.screenshot();
+    for (top, what) in [(0, "an input"), (100, "a textarea"), (200, "a kept value")] {
+        let text = shot.region(0, top, 200, 40);
+        assert!(text.contains(&[0, 0, 255, 255]), "{what} shows its value");
+        assert!(
+            !text.contains(&[255, 0, 0, 255]),
+            "{what} hides its placeholder"
+        );
+    }
+}
+
+const EARLY_VALUES: &[u8] = b"<!doctype html><style>\
+    body { margin: 0 }\
+    input, textarea { position: absolute; left: 0; width: 200px; height: 40px; border: 0;\
+        padding: 0; font: 30px/40px sans-serif; color: rgb(0, 0, 255); background: #fff }\
+    ::placeholder { color: rgb(255, 0, 0) }\
+    </style><body><script>\
+    for (const [tag, top] of [['input', 0], ['textarea', 100], ['input', 200]]) {\
+      const field = document.createElement(tag);\
+      field.style.top = top + 'px';\
+      field.placeholder = 'HHHH';\
+      field.value = 'HHHH';\
+      document.body.append(field);\
+      if (top === 200) { field.setAttribute('value', 'x'); field.removeAttribute('value'); }\
+    }\
+    </script>";
+
+const DISABLED: &[u8] = b"<!doctype html><style>\
+    button, input, fieldset, x-control, label, p { display: block; margin: 0; height: 30px; width: 200px }\
+    span { display: inline-block; width: 100px; height: 20px }\
+    </style>\
+    <div id=outer><form id=form>\
+    <button id=button disabled><span id=child>child</span></button>\
+    <fieldset disabled style='height: 90px'><legend><input type=checkbox id=legend></legend>\
+    <input type=checkbox id=fieldset><label for=fieldset id=label>label</label></fieldset>\
+    <x-control id=custom disabled>custom</x-control>\
+    <input type=submit id=submit disabled>\
+    </form><p id=text>text</p></div>\
+    <script>\
+    customElements.define('x-control', class extends HTMLElement { static formAssociated = true; });\
+    globalThis.log = [];\
+    const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick', 'change', 'submit'];\
+    const outer = document.getElementById('outer');\
+    for (const element of [outer, ...outer.querySelectorAll('[id]')])\
+      for (const type of types)\
+        element.addEventListener(type, event => {\
+          if (type === 'submit') event.preventDefault();\
+          log.push(`${type}@${element.id}`);\
+        });\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#enabling-and-disabling-form-controls:-the-disabled-attribute
+#[test]
+fn a_disabled_form_control_gets_no_mouse_events_and_passes_none_on() {
+    let mut page = Page::open("tinybrowser-disabled-controls", DISABLED);
+    let heard = |page: &mut Page, id: &str| {
+        let point = page.evaluate(&format!(
+            "(() => {{ log.length = 0; const r = document.getElementById('{id}').getBoundingClientRect(); \
+             return [r.x + 3, r.y + 3]; }})()"
+        ));
+        for kind in ["mousePressed", "mouseReleased"] {
+            page.mouse_at(kind, &point, 1);
+        }
+        page.evaluate("log.join(' ')")
+    };
+    for id in ["button", "fieldset", "custom", "submit"] {
+        let expected = ["pointerdown", "pointerup"]
+            .map(|kind| format!("{kind}@{id} {kind}@form {kind}@outer"))
+            .join(" ");
+        assert_eq!(heard(&mut page, id), json!(expected), "#{id}");
+    }
+    assert_eq!(
+        heard(&mut page, "child"),
+        json!(
+            "pointerdown@child pointerdown@button pointerdown@form pointerdown@outer \
+             mousedown@child pointerup@child pointerup@button pointerup@form pointerup@outer \
+             mouseup@child click@child"
+        )
+    );
+    for id in ["legend", "label", "text"] {
+        let events = heard(&mut page, id);
+        assert!(
+            events
+                .as_str()
+                .is_some_and(|events| events.contains(&format!("click@{id}"))),
+            "#{id}: {events}"
+        );
+    }
+    assert_eq!(
+        page.evaluate("['legend', 'fieldset'].map(id => document.getElementById(id).checked)"),
+        json!([true, false])
+    );
+    assert_eq!(
+        page.evaluate(
+            "log.length = 0; for (const e of document.querySelectorAll('#button, #fieldset, #custom, #submit')) e.click(); \
+             document.querySelector('fieldset').click(); log.join(' ')"
+        ),
+        json!("click@form click@outer")
+    );
 }

@@ -1,6 +1,7 @@
 import {
-  Boolean, Number, Object, String, Symbol, __tbDefineProperty, __tbEventEntry,
+  Boolean, Object, String, Symbol, __tbDefineProperty, __tbEventEntry,
 } from '../primordials.js';
+import { __tbIDLLong } from '../bindings.js';
 import { __tbDecode, __tbEncode } from './messaging.js';
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-history-interface
@@ -46,7 +47,7 @@ import { __tbDecode, __tbEncode } from './messaging.js';
     },
     pushState(data, unused, url) { update(data, url, false); },
     replaceState(data, unused, url) { update(data, url, true); },
-    go(delta = 0) { host.__tbHistoryTraverse(Number(delta) | 0); },
+    go(delta = 0) { host.__tbHistoryTraverse(__tbIDLLong(delta)); },
     back() { this.go(-1); },
     forward() { this.go(1); },
   };

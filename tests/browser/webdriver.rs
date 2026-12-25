@@ -763,6 +763,43 @@ fn element_roundtrip() {
     );
 }
 
+// https://w3c.github.io/webdriver/#element-click
+#[test]
+fn an_element_click_in_a_frame_leaves_the_tab_pointer_there() {
+    let page = spawn_page(
+        "<!doctype html><body style=\"margin:0\">\
+         <iframe id=child style=\"display:block;border:0;width:300px;height:100px\" \
+         srcdoc=\"<button id=b onclick='parent.log.push(&quot;click&quot;)' \
+         onmouseout='parent.log.push(&quot;mouseout&quot;)'>B</button>\"></iframe>\
+         <script>globalThis.log = [];</script>",
+    );
+    let page_port = page.address().port();
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    navigate(&addr, &id, &format!("http://127.0.0.1:{page_port}/"));
+    let post = |command: &str, body: &str| {
+        request(
+            &addr,
+            "POST",
+            &format!("/session/{id}/{command}"),
+            Some(body),
+        )
+    };
+
+    post("frame", r#"{"id":0}"#);
+    let button = find(&addr, &id, "#b");
+    let clicked = post(&format!("element/{button}/click"), "{}");
+    assert_eq!(clicked["value"], Value::Null);
+    post("frame/parent", "{}");
+    post(
+        "actions",
+        r#"{"actions":[{"type":"pointer","id":"mouse","actions":[{"type":"pointerMove","x":200,"y":200}]}]}"#,
+    );
+
+    let log = post("execute/sync", r#"{"script":"return log","args":[]}"#);
+    assert_eq!(log["value"], json!(["click", "mouseout"]));
+}
+
 #[test]
 fn cookie_roundtrip() {
     let page = spawn_page("<!doctype html><title>cookies</title>");

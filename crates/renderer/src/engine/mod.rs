@@ -1,4 +1,5 @@
 mod history;
+pub(crate) mod input;
 mod paint;
 mod rendering;
 mod screencast;
@@ -147,6 +148,7 @@ pub struct Engine {
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
     bindings: Rc<RefCell<Vec<String>>>,
     entry_cache: HashMap<EntryId, FrameHistoryEntry>,
+    pointer_routes: Vec<input::PointerRoute>,
     pending_entries: HashMap<FrameId, (EntryId, FrameHistoryEntry)>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     pending_unloads: Vec<ChosenNavigation>,
@@ -238,6 +240,7 @@ impl Engine {
             init_scripts,
             bindings,
             entry_cache: HashMap::new(),
+            pointer_routes: Vec::new(),
             pending_entries: HashMap::new(),
             pending_unloads: Vec::new(),
             next_history_entry: 1,
@@ -1927,18 +1930,6 @@ impl Engine {
     ) -> Result<Result<crate::ResolvedActionOrigin, crate::ActionOriginError>, TabError> {
         self.frame_mut(frame)?
             .resolve_action_origin(origin, offset, pointer_id)
-    }
-
-    // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
-    pub fn dispatch_input(
-        &mut self,
-        frame: FrameId,
-        events: &[crate::InputEvent],
-        timeout: Option<Duration>,
-    ) -> Result<(), TabError> {
-        let result = self.frame_mut(frame)?.dispatch_input(events, timeout);
-        self.reconcile_frames();
-        result
     }
 
     pub fn screenshot_frame(
@@ -6460,7 +6451,7 @@ mod messaging_tests {
 
     // https://w3c.github.io/webappsec-csp/#can-compile-strings
     #[test]
-    fn a_driver_input_helper_does_not_lend_its_csp_bypass_to_page_handlers() {
+    fn driver_input_does_not_lend_its_csp_bypass_to_page_handlers() {
         let mut engine = engine();
         engine
             .mount_frame(
@@ -6494,16 +6485,25 @@ mod messaging_tests {
                 },
             )
             .expect("render");
-        let clicked = engine
-            .execute_remote_in(
-                FrameId::MAIN,
-                crate::ScriptSource::BrowserStrict(
-                    "host.__tbWebDriverElementClick(document.getElementById('b'))",
-                ),
-                None,
-            )
+        let press = crate::InputEvent::PointerDown {
+            id: "mouse".into(),
+            pointer_type: Some("mouse".into()),
+            button: 0,
+            at: Some([60.0, 20.0]),
+            click_count: Some(1),
+            props: crate::PointerActionProps::default(),
+        };
+        let release = crate::InputEvent::PointerUp {
+            id: "mouse".into(),
+            pointer_type: Some("mouse".into()),
+            button: 0,
+            at: Some([60.0, 20.0]),
+            click_count: Some(1),
+            props: crate::PointerActionProps::default(),
+        };
+        engine
+            .dispatch_input(FrameId::MAIN, &[press, release], None)
             .expect("click");
-        assert_eq!(clicked, crate::RemoteValue::String("ok".into()));
         for _ in 0..20 {
             let _ready = engine.drain_ready();
             let state = engine

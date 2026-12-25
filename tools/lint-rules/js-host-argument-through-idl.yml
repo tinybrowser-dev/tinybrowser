@@ -1,0 +1,16 @@
+id: js-host-argument-through-idl
+language: JavaScript
+severity: error
+message: "`Number(x)` is not a Web IDL integer conversion, and a Rust integer parameter rejects what it lets through (-1, 1e10, NaN)."
+note: Convert with `__tbIDLUnsignedLong`, `__tbIDLLong` or `__tbIDLDouble` from `bindings.js`.
+files:
+  - crates/renderer/src/js/scripts/**/*.js
+rule:
+  pattern: Number($VALUE)
+  inside:
+    pattern: host.$FUNCTION($$$ARGUMENTS)
+    stopBy:
+      any:
+        - kind: statement_block
+        - kind: arrow_function
+        - kind: object

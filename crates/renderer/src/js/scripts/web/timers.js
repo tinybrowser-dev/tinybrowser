@@ -1,3 +1,4 @@
+import { __tbIDLLong } from '../bindings.js';
 import {
   Map, Number, Object, String, __tbApply, __tbArray, __tbPrivateArray, __tbSetPrototypeOf,
 } from '../primordials.js';
@@ -15,10 +16,13 @@ let __tbTimerNesting = 0;
 host.__tbCanvasBlobTask = (callback, blob) => () => {
   __tbApply(callback, undefined, [blob]);
 };
-globalThis.clearTimeout = function(id) {
-  host.__tb_timeouts[id] = function() {};
-  delete host.__tb_intervals[id];
-  host.__cancelTimeout(Number(id));
+// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-cleartimeout
+globalThis.clearTimeout = function(id = 0) {
+  const handle = __tbIDLLong(id);
+  if (handle <= 0 || handle >= host.__tb_timeouts.length) return;
+  host.__tb_timeouts[handle] = function() {};
+  delete host.__tb_intervals[handle];
+  host.__cancelTimeout(handle);
 };
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
 const __tbTimer = (handler, ms, args, repeat) => {

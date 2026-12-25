@@ -1706,6 +1706,7 @@ pub(crate) enum ScriptRunMode {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ControlState {
     pub(crate) user_edited: bool,
+    pub(crate) value_before_user_edit: Option<String>,
     pub(crate) bad_input: bool,
     pub(crate) custom_validity: Vec<u16>,
     pub(crate) number_buffer: Option<String>,
@@ -2622,10 +2623,66 @@ impl World {
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-document-hasfocus
     pub(crate) fn has_focus(&self) -> bool {
-        let focused_frame = self.runtime.shared.lock().focused_frame;
         self.frame()
-            .is_some_and(|frame| frame == FrameId::MAIN || frame == focused_frame)
+            .is_some_and(|frame| self.focus_chain_includes(frame))
             && !self.runtime.page_state.borrow().unfocused
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
+    pub(crate) fn frame_container(&self, frame: FrameId) -> Option<NodeId> {
+        self.runtime.shared.lock().tree.container(frame)
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree
+    pub(crate) fn frame_chain(&self, frame: FrameId) -> Vec<FrameId> {
+        let shared = self.runtime.shared.lock();
+        let mut chain = vec![frame];
+        let mut current = frame;
+        while let Some(parent) = shared.tree.parent(current) {
+            chain.push(parent);
+            current = parent;
+        }
+        chain.reverse();
+        chain
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#focus-chain
+    pub(crate) fn focus_chain_includes(&self, frame: FrameId) -> bool {
+        let mut current = frame;
+        loop {
+            let (parent, container) = {
+                let shared = self.runtime.shared.lock();
+                (shared.tree.parent(current), shared.tree.container(current))
+            };
+            let (Some(parent), Some(container)) = (parent, container) else {
+                return current == FrameId::MAIN;
+            };
+            let holds = self
+                .frame_world(parent)
+                .is_some_and(|world| world.borrow().focused_area() == Some(container));
+            if !holds {
+                return false;
+            }
+            current = parent;
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
+    pub(crate) fn focused_area(&self) -> Option<NodeId> {
+        self.active_element(self.main_document_id()?)
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
+    pub(crate) fn focused_frame_from(&self, frame: FrameId) -> FrameId {
+        let mut current = frame;
+        while let Some(child) = self
+            .frame_world(current)
+            .and_then(|world| world.borrow().focused_area())
+            .and_then(|area| self.frame_for_container(area))
+        {
+            current = child;
+        }
+        current
     }
 
     // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — a document is a client from its creation, so its controller is the worker that is active then and not the one that is active when script first asks.
@@ -3682,10 +3739,12 @@ impl World {
 
     pub(crate) fn queue_script(&mut self, element: NodeId, run: ScriptRunMode) {
         self.block_rendering_on_script(element);
+        // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — the URL is parsed at insertion, before the inserting script can change or revoke it.
+        let prepared = super::script_at(self, element).filter(super::Script::has_url);
         self.outbox.borrow_mut().push_back(RealmRequest::Script {
             element,
             run,
-            prepared: None,
+            prepared,
         });
     }
 

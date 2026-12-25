@@ -6,6 +6,7 @@ pub mod caret;
 pub mod custom_element_registry;
 pub mod equality;
 pub mod forms;
+pub mod grapheme;
 pub mod input;
 pub mod insertion;
 pub mod microsyntaxes;

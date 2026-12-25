@@ -1,0 +1,15 @@
+id: js-host-argument-through-idl
+valid:
+  - |
+    host.__tbCancelAnimationFrame(__tbIDLUnsignedLong(handle));
+  - |
+    const delay = Number(value);
+  - |
+    host.run(() => Number(value));
+  - |
+    host.dispatch(new CloseEvent("close", { code: Number(code) }));
+invalid:
+  - |
+    host.__tbCancelAnimationFrame(Number(handle));
+  - |
+    host.__tbHistoryTraverse(Number(delta) | 0);

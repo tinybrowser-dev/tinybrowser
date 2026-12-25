@@ -66,6 +66,15 @@ pub struct SideTables {
     selectionchange_targets: Vec<blitz_traits::node_id::NodeId>,
     // https://dom.spec.whatwg.org/#shadow-tree-slots
     pub(crate) slots: crate::dom::slots::SlotTable,
+    // https://w3c.github.io/pointerevents/#dfn-active-pointer
+    pub pointers: HashMap<i32, ActivePointer>,
+}
+
+// https://w3c.github.io/pointerevents/#dfn-pending-pointer-capture-target-override
+#[derive(Clone, Copy, Debug)]
+pub struct ActivePointer {
+    pub buttons_down: bool,
+    pub pending_capture: Option<blitz_traits::node_id::NodeId>,
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
@@ -811,6 +820,15 @@ pub struct DocumentStore {
 }
 
 impl DocumentStore {
+    // https://w3c.github.io/pointerevents/#dfn-active-pointer
+    #[must_use]
+    pub fn has_active_pointer(&self, pointer_id: i32) -> bool {
+        self.documents
+            .iter()
+            .flatten()
+            .any(|parsed| parsed.document.side.pointers.contains_key(&pointer_id))
+    }
+
     // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
     pub fn claim_selectedcontent_microtask(&mut self) -> bool {
         let needed = !self.selectedcontent_microtask && self.selectedcontent_queued.get();

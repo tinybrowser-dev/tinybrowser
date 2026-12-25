@@ -32,6 +32,7 @@ mod pseudo_attributes;
 mod renderer_process;
 mod scheduler;
 mod script_worlds;
+mod scripts;
 mod secure_context;
 mod stylesheets;
 mod user_input;

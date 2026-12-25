@@ -1,4 +1,4 @@
-import { __tbIDLUSVString } from '../bindings.js';
+import { __tbIDLUSVString, __tbIDLUnsignedLong } from '../bindings.js';
 import {
   Array, Boolean, Date, Number, Object, Proxy, Reflect, RegExp, Set, String, Symbol, TypeError,
   WeakMap, __tbArray, __tbAsciiLower, __tbBytesConcat, __tbPrivateArray, __tbToDOMString, __tbUint8Array,
@@ -355,15 +355,27 @@ import { __tbMultipartFormData } from './multipart.js';
     return isValid(element) ? '' : 'Constraints not satisfied';
   };
 
-  const fireInvalid = element => {
+  const fireInvalid = element =>
     element.dispatchEvent(new Event('invalid', { bubbles: false, cancelable: true }));
-  };
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#check-validity-steps
   const checkValidity = element => {
     if (barredFromValidation(element) || isValid(element)) return true;
     fireInvalid(element);
     return false;
+  };
+
+  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#interactively-validate-the-constraints
+  const interactivelyValidate = controls => {
+    const invalid = controls.filter(control => !barredFromValidation(control) && !isValid(control));
+    const unhandled = invalid.filter(fireInvalid);
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#interactively-validate-the-constraints — Chromium and Firefox focus the first unhandled control that can take focus
+    for (const control of unhandled) {
+      if (!host.__tbFocusIfFocusable(control)) continue;
+      control.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      break;
+    }
+    return invalid.length === 0;
   };
 
   const validationMember = {
@@ -389,7 +401,7 @@ import { __tbMultipartFormData } from './multipart.js';
       configurable: true,
     },
     reportValidity: {
-      value: function() { return checkValidity(this); },
+      value: function() { return interactivelyValidate([this]); },
       writable: true,
       enumerable: true,
       configurable: true,
@@ -831,11 +843,10 @@ import { __tbMultipartFormData } from './multipart.js';
 
   // https://html.spec.whatwg.org/multipage/forms.html#dom-form-checkvalidity
   const formValidation = form => {
-    let valid = true;
-    for (const control of listedElements(form)) {
-      if (!checkValidity(control)) valid = false;
-    }
-    return valid;
+    const invalid = listedElements(form)
+      .filter(control => !barredFromValidation(control) && !isValid(control));
+    invalid.forEach(fireInvalid);
+    return invalid.length === 0;
   };
   Object.defineProperties(globalThis.HTMLFormElement.prototype, {
     checkValidity: {
@@ -843,7 +854,7 @@ import { __tbMultipartFormData } from './multipart.js';
       writable: true, enumerable: true, configurable: true,
     },
     reportValidity: {
-      value: function() { return formValidation(this); },
+      value: function() { return interactivelyValidate(listedElements(this)); },
       writable: true, enumerable: true, configurable: true,
     },
   });
@@ -872,7 +883,7 @@ import { __tbMultipartFormData } from './multipart.js';
       || (submitter !== undefined && submitter !== null && submitter.formNoValidate);
     formsFiringSubmission.add(form);
     try {
-      if (!noValidate && !form.checkValidity()) return;
+      if (!noValidate && !interactivelyValidate(listedElements(form))) return;
       // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm
       const event = new SubmitEvent('submit', {
         submitter: submitter === undefined ? null : submitter,
@@ -1035,7 +1046,7 @@ import { __tbMultipartFormData } from './multipart.js';
   };
 
   // https://html.spec.whatwg.org/multipage/input.html#dom-input-stepup
-  const stepBy = (element, count, direction) => {
+  const steppedValue = (element, count, direction) => {
     const type = inputType(element);
     // https://html.spec.whatwg.org/multipage/input.html#the-step-attribute
     const fallback = host.__tbDefaultStep(type);
@@ -1079,7 +1090,12 @@ import { __tbMultipartFormData } from './multipart.js';
       const scale = host.__tbDecimalScale(text);
       if (scale === null || scale <= 20) value = Number(value.toFixed(scale ?? 0));
     }
-    element.value = host.__tbFormatValueInUnits(type, value);
+    return host.__tbFormatValueInUnits(type, value);
+  };
+  host.__tbSteppedValue = steppedValue;
+  const stepBy = (element, count, direction) => {
+    const value = steppedValue(element, count, direction);
+    if (value !== undefined) element.value = value;
   };
 
   // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#autofill-field
@@ -1436,7 +1452,7 @@ import { __tbMultipartFormData } from './multipart.js';
       get(target, property, receiver) {
         const list = getList();
         if (property === 'length') return list.length;
-        if (property === 'item') return index => list[Number(index)] ?? null;
+        if (property === 'item') return index => list[__tbIDLUnsignedLong(index)] ?? null;
         if (property === 'namedItem') return name => namedItemIn(getList(), String(name), getList);
         if (property === 'value' && radioList) {
           const checked = list.find(element => element.type === 'radio' && element.checked);
@@ -1518,7 +1534,8 @@ import { __tbMultipartFormData } from './multipart.js';
   );
 
   host.__tbFormControls = {
-    willValidate: element => !barredFromValidation(element), checkValidity, createValidity, createLabels,
+    willValidate: element => !barredFromValidation(element), checkValidity,
+    reportValidity: element => interactivelyValidate([element]), createValidity, createLabels,
   };
 
   // https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-forms

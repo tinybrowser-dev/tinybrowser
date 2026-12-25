@@ -2394,7 +2394,7 @@ fn prepare_classic_script_inner(
                 source,
                 line,
             })) => Kind::Inline(source, line),
-            Some(crate::js::Script::Classic(crate::js::ScriptElementSource::Src(_))) => {
+            Some(crate::js::Script::Classic(crate::js::ScriptElementSource::Src(..))) => {
                 Kind::External
             }
             // https://html.spec.whatwg.org/multipage/scripting.html#attr-script-type-module

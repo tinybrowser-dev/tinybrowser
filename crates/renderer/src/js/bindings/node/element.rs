@@ -15,6 +15,7 @@ use super::forms::fixup_controls_on_insert;
 use super::offset::cssom_round;
 use crate::dom::adoption::materialize_children;
 use crate::dom::custom_element_registry::Registries;
+use crate::js::bindings::focus::{focus_container, select_start_of_editing_host};
 use std::collections::HashSet;
 
 use blitz_dom::NodeData;
@@ -556,6 +557,21 @@ fn insert_html_unsafe(
 }
 
 impl<'js> element_generated::Element<'js> for JsNode {
+    // https://w3c.github.io/pointerevents/#dom-element-setpointercapture
+    fn set_pointer_capture(&self, ctx: Ctx<'js>, arg_0: i32) -> Result<()> {
+        super::super::pointer::capture(&ctx, self.node_id(), arg_0)
+    }
+
+    // https://w3c.github.io/pointerevents/#dom-element-releasepointercapture
+    fn release_pointer_capture(&self, ctx: Ctx<'js>, arg_0: i32) -> Result<()> {
+        super::super::pointer::release(&ctx, self.node_id(), arg_0)
+    }
+
+    // https://w3c.github.io/pointerevents/#dom-element-haspointercapture
+    fn has_pointer_capture(&self, ctx: Ctx<'js>, arg_0: i32) -> Result<bool> {
+        super::super::pointer::has_capture(&ctx, self.node_id(), arg_0)
+    }
+
     // https://dom.spec.whatwg.org/#dom-element-getelementsbytagname
     fn get_elements_by_tag_name(
         &self,
@@ -3033,8 +3049,12 @@ pub(super) fn sibling_not_in(
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
 // https://html.spec.whatwg.org/multipage/forms.html#the-label-element
 pub(super) fn focus_element(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
+    if focus_container(ctx, id)? {
+        return Ok(());
+    }
     if focusable_area_of(ctx, id)?.is_some() {
-        return focus_node(ctx, id);
+        focus_node(ctx, id)?;
+        return select_start_of_editing_host(ctx, id);
     }
     let control = {
         let owner = world_for_node(ctx, id)?;

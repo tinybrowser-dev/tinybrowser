@@ -539,3 +539,746 @@ fn input_reaches_a_document_that_was_reopened_under_the_pointer() {
         json!("pointerover mousedown click")
     );
 }
+
+const SELECTION: &[u8] = b"<!doctype html><style>\
+    body { margin: 0; font: 20px/30px monospace }\
+    p, div, input, textarea { margin: 0; border: 0; padding: 0; width: 400px; height: 30px }\
+    textarea { display: block; height: 90px; font: inherit } input { display: block; font: inherit }\
+    .none { user-select: none }\
+    </style>\
+    <p id=first><span id=hello>hello</span> <b><span id=big>big</span></b> <span id=world>world</span></p>\
+    <p id=second><span id=next>next</span> <span class=none>skip</span> <span id=line>line</span></p>\
+    <p id=kept class=none>unselectable</p>\
+    <p><span id=refused>refused</span></p>\
+    <div contenteditable><span id=edit>editable</span> <span id=text>text</span></div>\
+    <input id=field value='alpha beta gamma'>\
+    <textarea id=area>one two\nthree four</textarea>\
+    <div id=blank></div>\
+    <script>\
+    globalThis.log = [];\
+    for (const type of ['selectstart', 'selectionchange']) document.addEventListener(type, () => log.push(type));\
+    refused.addEventListener('selectstart', event => event.preventDefault());\
+    globalThis.selected = () => String(getSelection());\
+    globalThis.picked = element => element.value.slice(element.selectionStart, element.selectionEnd);\
+    </script>";
+
+fn point(page: &mut Page, id: &str, fraction: f64) -> Value {
+    page.evaluate(&format!(
+        "(() => {{ const r = document.getElementById('{id}').getBoundingClientRect(); \
+         return [r.x + r.width * {fraction}, r.y + Math.min(r.height, 30) / 2]; }})()"
+    ))
+}
+
+fn drag(page: &mut Page, from: &Value, to: &Value) {
+    page.mouse_at("mousePressed", from, 1);
+    page.mouse_at("mouseMoved", to, 1);
+    page.mouse_at("mouseReleased", to, 1);
+}
+
+fn multi_click(page: &mut Page, at: &Value, count: u32) {
+    for click in 1..=count {
+        page.mouse_at("mousePressed", at, click);
+        page.mouse_at("mouseReleased", at, click);
+    }
+}
+
+// https://w3c.github.io/selection-api/#user-interactions
+#[test]
+fn the_mouse_selects_page_text() {
+    let mut page = Page::open("tinybrowser-mouse-selection", SELECTION);
+    let start = point(&mut page, "hello", 0.02);
+    let end = point(&mut page, "world", 0.98);
+    let next = point(&mut page, "next", 0.98);
+    drag(&mut page, &start, &end);
+    assert_eq!(page.evaluate("selected()"), json!("hello big world"));
+    assert_eq!(
+        page.evaluate("[log.includes('selectstart'), log.includes('selectionchange')]"),
+        json!([true, true])
+    );
+    drag(&mut page, &end, &start);
+    assert_eq!(
+        page.evaluate("[selected(), getSelection().direction]"),
+        json!(["hello big world", "backward"])
+    );
+    drag(&mut page, &start, &next);
+    assert_eq!(page.evaluate("selected()"), json!("hello big worldnext"));
+    let line = point(&mut page, "line", 0.98);
+    let second = point(&mut page, "next", 0.02);
+    drag(&mut page, &second, &line);
+    assert_eq!(page.evaluate("selected()"), json!("next  line"));
+
+    let big = point(&mut page, "big", 0.7);
+    multi_click(&mut page, &big, 2);
+    assert_eq!(page.evaluate("selected()"), json!("big"));
+    multi_click(&mut page, &big, 3);
+    assert_eq!(page.evaluate("selected()"), json!("hello big world"));
+    page.mouse_at("mousePressed", &big, 2);
+    page.mouse_at("mouseMoved", &end, 2);
+    page.mouse_at("mouseReleased", &end, 2);
+    assert_eq!(page.evaluate("selected()"), json!("big world"));
+
+    multi_click(&mut page, &start, 1);
+    assert_eq!(
+        page.evaluate("[selected(), getSelection().type]"),
+        json!(["", "Caret"])
+    );
+    page.input(
+        "Input.dispatchMouseEvent",
+        &json!({"type": "mousePressed", "x": end[0], "y": end[1], "button": "left", "clickCount": 1, "modifiers": 8}),
+    );
+    page.mouse_at("mouseReleased", &end, 1);
+    assert_eq!(page.evaluate("selected()"), json!("hello big world"));
+
+    page.click("#kept");
+    assert_eq!(page.evaluate("selected()"), json!("hello big world"));
+    page.click("#blank");
+    assert_eq!(page.evaluate("selected()"), json!(""));
+    let refused = point(&mut page, "refused", 0.5);
+    multi_click(&mut page, &refused, 2);
+    assert_eq!(page.evaluate("selected()"), json!(""));
+
+    let edit = point(&mut page, "edit", 0.5);
+    multi_click(&mut page, &edit, 2);
+    assert_eq!(page.evaluate("selected()"), json!("editable"));
+    let text = point(&mut page, "text", 0.98);
+    drag(&mut page, &edit, &text);
+    assert_eq!(
+        page.evaluate("selected().endsWith('able text')"),
+        json!(true)
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
+#[test]
+fn the_mouse_selects_text_in_fields() {
+    let mut page = Page::open("tinybrowser-field-selection", SELECTION);
+    let left = json!([1, page.center("field")[1]]);
+    let right = json!([399, left[1]]);
+    drag(&mut page, &left, &right);
+    assert_eq!(page.evaluate("picked(field)"), json!("alpha beta gamma"));
+    let beta = json!([page.evaluate("(() => { const c = document.createElement('canvas').getContext('2d'); c.font = '20px monospace'; return c.measureText('alpha be').width; })()"), left[1]]);
+    multi_click(&mut page, &beta, 1);
+    assert_eq!(
+        page.evaluate("[field.selectionStart, field.selectionEnd]"),
+        json!([8, 8])
+    );
+    multi_click(&mut page, &beta, 2);
+    assert_eq!(page.evaluate("picked(field)"), json!("beta"));
+    multi_click(&mut page, &beta, 3);
+    assert_eq!(page.evaluate("picked(field)"), json!("alpha beta gamma"));
+    let area = page.evaluate("[2, area.getBoundingClientRect().y + 45]");
+    multi_click(&mut page, &area, 3);
+    assert_eq!(page.evaluate("picked(area)"), json!("three four"));
+    multi_click(&mut page, &area, 2);
+    assert_eq!(page.evaluate("picked(area)"), json!("three"));
+}
+
+const CAPTURE: &[u8] = b"<!doctype html><style>\
+    body { margin: 0 } div { width: 100px; height: 100px } #box:hover { color: rgb(1, 2, 3) }\
+    </style><div id=box>box</div><div id=other>other</div>\
+    <script>\
+    globalThis.log = [];\
+    for (const type of ['gotpointercapture', 'lostpointercapture', 'pointermove', 'pointerup', 'mousemove', 'mouseup', 'click'])\
+      document.addEventListener(type, event => log.push(type + ':' + (event.target.id || event.target.nodeName)));\
+    box.addEventListener('pointerdown', event => box.setPointerCapture(event.pointerId));\
+    globalThis.thrown = run => { try { run(); return 'none'; } catch (error) { return error.name; } };\
+    </script>";
+
+// https://w3c.github.io/pointerevents/#setting-pointer-capture
+#[test]
+fn a_captured_pointer_sends_its_events_to_the_capture_target() {
+    let mut page = Page::open("tinybrowser-pointer-capture", CAPTURE);
+    assert_eq!(
+        page.evaluate(
+            "[thrown(() => box.setPointerCapture(99)), \
+             thrown(() => box.releasePointerCapture(99)), box.hasPointerCapture(99)]"
+        ),
+        json!(["NotFoundError", "NotFoundError", false])
+    );
+
+    let inside = json!([50, 50]);
+    let outside = json!([50, 150]);
+    page.mouse_at("mousePressed", &inside, 1);
+    page.mouse_at("mouseMoved", &outside, 1);
+    assert_eq!(
+        page.evaluate("[box.hasPointerCapture(1), getComputedStyle(box).color]"),
+        json!([true, "rgb(1, 2, 3)"])
+    );
+    page.mouse_at("mouseReleased", &outside, 1);
+    assert_eq!(
+        page.evaluate("log.splice(log.indexOf('gotpointercapture:box')).join(' ')"),
+        json!(
+            "gotpointercapture:box pointermove:box mousemove:box pointerup:box \
+             mouseup:box lostpointercapture:box click:box"
+        )
+    );
+    assert_eq!(
+        page.evaluate("[box.hasPointerCapture(1), getComputedStyle(box).color]"),
+        json!([false, "rgb(0, 0, 0)"])
+    );
+
+    page.mouse_at("mousePressed", &inside, 1);
+    page.mouse_at("mouseMoved", &inside, 1);
+    page.evaluate("log.length = 0; box.remove()");
+    page.mouse_at("mouseMoved", &inside, 1);
+    assert_eq!(
+        page.evaluate("log[0]"),
+        json!("lostpointercapture:#document")
+    );
+    page.mouse_at("mouseReleased", &inside, 1);
+
+    page.evaluate(
+        "const host = document.body.appendChild(document.createElement('p')); \
+         host.attachShadow({mode: 'open'}).innerHTML = '<div id=inner>x</div>'; \
+         globalThis.inner = host.shadowRoot.getElementById('inner'); \
+         inner.addEventListener('pointerdown', event => inner.setPointerCapture(event.pointerId)); \
+         inner.addEventListener('lostpointercapture', () => log.push('lost:inner')); \
+         log.length = 0; 0",
+    );
+    let shadowed = page.evaluate(
+        "(() => { const r = inner.getBoundingClientRect(); return [r.x + 10, r.y + 10]; })()",
+    );
+    page.mouse_at("mousePressed", &shadowed, 1);
+    page.mouse_at("mouseReleased", &shadowed, 1);
+    assert_eq!(page.evaluate("log.includes('lost:inner')"), json!(true));
+}
+
+// https://w3c.github.io/pointerevents/#chorded-button-interactions
+#[test]
+fn a_second_button_moves_the_pointer_and_its_release_is_an_auxclick() {
+    let mut page = Page::open(
+        "tinybrowser-chorded-buttons",
+        b"<!doctype html><div id=box style='width:100px;height:100px'></div>\
+          <script>\
+          globalThis.log = [];\
+          for (const type of ['pointerdown', 'pointermove', 'pointerup', 'click', 'auxclick'])\
+            box.addEventListener(type, event => log.push(type + ':' + event.button));\
+          </script>",
+    );
+    for (kind, button) in [
+        ("mousePressed", "left"),
+        ("mousePressed", "right"),
+        ("mouseReleased", "right"),
+        ("mouseReleased", "left"),
+    ] {
+        page.input(
+            "Input.dispatchMouseEvent",
+            &json!({"type": kind, "x": 50, "y": 50, "button": button, "clickCount": 1}),
+        );
+    }
+    assert_eq!(
+        page.evaluate("log.filter(entry => entry !== 'pointermove:-1').join(' ')"),
+        json!("pointerdown:0 pointermove:2 pointermove:2 auxclick:2 pointerup:0 click:0")
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/input.html#common-input-element-events
+const COMMIT: &[u8] = b"<!doctype html>\
+    <form id=form><input id=a><input id=b value=old><textarea id=c></textarea>\
+    <button id=submit>x</button></form>\
+    <script>\
+    globalThis.log = [];\
+    for (const type of ['input', 'change', 'blur']) {\
+      for (const id of ['a', 'b', 'c']) {\
+        document.getElementById(id).addEventListener(type, () => log.push(`${type}:${id}`));\
+      }\
+    }\
+    document.getElementById('form').addEventListener('submit', event => {\
+      event.preventDefault(); log.push('submit');\
+    });\
+    </script>";
+
+#[test]
+fn a_text_field_fires_change_when_the_user_commits_an_edit() {
+    let mut page = Page::open("tinybrowser-change-commit", COMMIT);
+    let take = "log.splice(0).join(' ')";
+
+    page.click("#a");
+    page.input("Input.insertText", &json!({"text": "x"}));
+    page.click("#b");
+    assert_eq!(page.evaluate(take), json!("input:a change:a blur:a"));
+    assert_eq!(page.press("b", "Backspace"), json!("input:b"));
+    for kind in ["keyDown", "keyUp"] {
+        page.input(
+            "Input.dispatchKeyEvent",
+            &json!({"type": kind, "key": "Tab"}),
+        );
+    }
+    assert_eq!(page.evaluate(take), json!("input:b change:b blur:b"));
+
+    page.input("Input.insertText", &json!({"text": "z"}));
+    page.evaluate("document.getElementById('c').blur(); 0");
+    assert_eq!(page.evaluate(take), json!("input:c change:c blur:c"));
+
+    assert_eq!(page.press("a", "Enter"), json!("submit"));
+    page.input("Input.insertText", &json!({"text": "q"}));
+    assert_eq!(page.press("a", "Enter"), json!("change:a submit"));
+    page.evaluate("log = []; 0");
+    page.input("Input.insertText", &json!({"text": "r"}));
+    for kind in ["keyDown", "keyUp"] {
+        page.input(
+            "Input.dispatchKeyEvent",
+            &json!({"type": kind, "key": "Enter"}),
+        );
+    }
+    assert_eq!(page.evaluate(take), json!("input:a change:a submit"));
+    page.evaluate("document.activeElement.blur(); 0");
+    assert_eq!(page.evaluate(take), json!("blur:a"));
+
+    page.evaluate("const a = document.getElementById('a'); a.focus(); a.value = 'script'; 0");
+    page.evaluate("document.activeElement.blur(); 0");
+    assert_eq!(page.evaluate(take), json!("blur:a"));
+
+    page.evaluate("const f = document.getElementById('a'); f.focus(); log = []; 0");
+    page.input("Input.insertText", &json!({"text": "!"}));
+    page.evaluate("document.activeElement.value = 'script'; document.activeElement.blur(); 0");
+    assert_eq!(page.evaluate(take), json!("input:a blur:a"));
+
+    page.evaluate("const g = document.getElementById('a'); g.focus(); log = []; 0");
+    page.input("Input.insertText", &json!({"text": "!"}));
+    page.evaluate("document.activeElement.value = 'other'; document.activeElement.blur(); 0");
+    assert_eq!(page.evaluate(take), json!("input:a change:a blur:a"));
+}
+
+// https://html.spec.whatwg.org/multipage/form-elements.html#send-select-update-notifications
+const SELECT: &[u8] = b"<!doctype html>\
+    <form id=form><select id=menu><option>apple</option><option disabled>avocado</option>\
+    <optgroup label=g disabled><option>apricot</option></optgroup>\
+    <option>banana</option><option hidden>blueberry</option><option>cherry</option>\
+    <option>apex</option></select></form>\
+    <select id=list multiple size=3><option>a</option><option>b</option>\
+    <option disabled>x</option><option>c</option><option>d</option></select>\
+    <script>\
+    globalThis.log = [];\
+    for (const select of document.querySelectorAll('select')) {\
+      for (const type of ['input', 'change']) {\
+        select.addEventListener(type, () => log.push(\
+          `${type}:${Array.from(select.selectedOptions, o => o.value).join(',')}`));\
+      }\
+    }\
+    document.getElementById('form').addEventListener('submit', event => {\
+      event.preventDefault(); log.push('submit');\
+    });\
+    </script>";
+
+#[test]
+fn a_focused_select_changes_its_selection_from_the_keyboard() {
+    const CONTROL: u32 = 2;
+    const SHIFT: u32 = 8;
+    let mut page = Page::open("tinybrowser-select-keys", SELECT);
+    let both = |value: &str| json!(format!("input:{value} change:{value}"));
+    for (key, value) in [
+        ("ArrowDown", "banana"),
+        ("ArrowDown", "cherry"),
+        ("ArrowUp", "banana"),
+        ("ArrowRight", "cherry"),
+        ("ArrowLeft", "banana"),
+        ("End", "apex"),
+        ("Home", "apple"),
+        ("PageDown", "banana"),
+        ("PageUp", "apple"),
+        ("c", "cherry"),
+    ] {
+        assert_eq!(page.press("menu", key), both(value), "{key}");
+    }
+    assert_eq!(page.press("menu", "ArrowUp"), both("banana"));
+    assert_eq!(page.press("menu", "Enter"), json!("submit"));
+    page.press("menu", "Home");
+    assert_eq!(
+        page.press("menu", "ArrowUp"),
+        json!(""),
+        "at the first option"
+    );
+
+    page.evaluate("document.getElementById('list').focus(); 0");
+    let mut key = |name: &str, modifiers: u32| {
+        page.evaluate("globalThis.log = []; 0");
+        for kind in ["keyDown", "keyUp"] {
+            page.input(
+                "Input.dispatchKeyEvent",
+                &json!({"type": kind, "key": name, "modifiers": modifiers}),
+            );
+        }
+        page.evaluate("log.join(' ')")
+    };
+    assert_eq!(key("ArrowDown", 0), both("a"));
+    assert_eq!(key("ArrowDown", SHIFT), both("a,b"));
+    assert_eq!(key("ArrowDown", SHIFT), both("a,b,c"));
+    assert_eq!(key("ArrowUp", SHIFT), both("a,b"));
+    assert_eq!(key("End", 0), both("d"));
+    assert_eq!(key("ArrowUp", CONTROL), json!(""));
+    assert_eq!(key(" ", CONTROL), both("c,d"));
+    assert_eq!(key("Home", 0), both("a"));
+}
+
+// https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range)
+const STEPPING: &[u8] = b"<!doctype html><style>\
+    input[type=range] { display: block; width: 200px; height: 20px; padding: 0; border: 0; margin: 0 }\
+    </style>\
+    <input id=number type=number min=1 max=9 step=3>\
+    <input id=range type=range>\
+    <input id=rtl type=range dir=rtl>\
+    <input id=vertical type=range style='writing-mode: vertical-lr; width: 20px; height: 200px'>\
+    <input id=fraction type=range min=0 max=1 step=0.1 value=0.2>\
+    <script>\
+    globalThis.log = [];\
+    for (const input of document.querySelectorAll('input')) {\
+      for (const type of ['input', 'change']) {\
+        input.addEventListener(type, () => log.push(`${type}:${input.value}`));\
+      }\
+    }\
+    </script>";
+
+#[test]
+fn number_and_range_inputs_step_by_keyboard_and_drag() {
+    let mut page = Page::open("tinybrowser-stepping", STEPPING);
+    let both = |value: &str| json!(format!("input:{value} change:{value}"));
+    for (id, key, expected) in [
+        ("number", "ArrowUp", both("1")),
+        ("number", "ArrowUp", both("4")),
+        ("number", "ArrowDown", both("1")),
+        ("number", "ArrowDown", json!("")),
+        ("range", "ArrowUp", both("51")),
+        ("range", "ArrowDown", both("50")),
+        ("range", "ArrowRight", both("51")),
+        ("range", "ArrowLeft", both("50")),
+        ("range", "PageUp", both("60")),
+        ("range", "PageDown", both("50")),
+        ("range", "End", both("100")),
+        ("range", "End", json!("")),
+        ("range", "Home", both("0")),
+        ("rtl", "ArrowLeft", both("51")),
+        ("rtl", "ArrowRight", both("50")),
+        ("vertical", "ArrowDown", both("51")),
+        ("vertical", "ArrowUp", both("50")),
+        ("fraction", "ArrowUp", both("0.3")),
+    ] {
+        assert_eq!(page.press(id, key), expected, "{key} on #{id}");
+    }
+
+    for (id, start, end) in [("range", "25", "75"), ("rtl", "75", "25")] {
+        page.evaluate("log = []; 0");
+        let element = format!("document.getElementById('{id}')");
+        let center = page.center(&element);
+        let at = |offset: f64| json!([center[0].as_f64().expect("x") + offset, center[1]]);
+        page.mouse_at("mousePressed", &at(-50.0), 1);
+        assert_eq!(
+            page.evaluate("log.splice(0).join(' ')"),
+            json!(format!("input:{start}"))
+        );
+        page.mouse_at("mouseMoved", &at(50.0), 1);
+        page.mouse_at("mouseMoved", &at(50.0), 1);
+        assert_eq!(
+            page.evaluate("log.splice(0).join(' ')"),
+            json!(format!("input:{end}"))
+        );
+        page.mouse_at("mouseReleased", &at(50.0), 1);
+        assert_eq!(
+            page.evaluate("log.splice(0).join(' ')"),
+            json!(format!("change:{end}"))
+        );
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fe-maxlength
+const MAXLENGTH: &[u8] = b"<!doctype html>\
+    <input id=short maxlength=2><textarea id=area maxlength=3></textarea>\
+    <input id=long maxlength=2 value=abcd><input id=number type=number maxlength=1>\
+    <script>\
+    globalThis.log = [];\
+    for (const id of ['short', 'area', 'long']) {\
+      document.getElementById(id).addEventListener('input', event => log.push(`input:${event.data}`));\
+    }\
+    </script>";
+
+#[test]
+fn typed_and_inserted_text_stops_at_maxlength() {
+    let mut page = Page::open("tinybrowser-maxlength", MAXLENGTH);
+    let mut insert = |id: &str, text: &str| {
+        page.evaluate(&format!(
+            "document.getElementById('{id}').focus(); globalThis.log = []; 0"
+        ));
+        page.input("Input.insertText", &json!({"text": text}));
+        page.evaluate(&format!(
+            "[document.getElementById('{id}').value, log.join(' ')]"
+        ))
+    };
+    assert_eq!(insert("short", "a"), json!(["a", "input:a"]));
+    assert_eq!(insert("short", "\u{1f600}"), json!(["a", ""]));
+    assert_eq!(insert("short", "bcd"), json!(["ab", "input:b"]));
+    assert_eq!(insert("short", "e"), json!(["ab", ""]));
+    assert_eq!(insert("area", "a\r\nbc"), json!(["a\nb", "input:a\nb"]));
+    assert_eq!(insert("long", "e"), json!(["abcd", ""]));
+    assert_eq!(insert("number", "12"), json!(["12", ""]));
+    page.evaluate("const s = document.getElementById('short'); s.focus(); s.select(); 0");
+    page.input("Input.insertText", &json!({"text": "xyz"}));
+    assert_eq!(
+        page.evaluate("document.getElementById('short').value"),
+        json!("xy")
+    );
+}
+
+// https://unicode.org/reports/tr29/#Grapheme_Cluster_Boundaries
+const GRAPHEMES: &[u8] = b"<!doctype html>\
+    <input id=input><textarea id=area></textarea><div id=editable contenteditable></div>\
+    <script>\
+    globalThis.family = '\\u{1F468}\\u200D\\u{1F469}\\u200D\\u{1F467}';\
+    globalThis.fill = (id, value, caret) => {\
+      const field = document.getElementById(id);\
+      field.value = value;\
+      field.focus();\
+      field.setSelectionRange(caret ?? value.length, caret ?? value.length);\
+    };\
+    </script>";
+
+#[test]
+fn deletion_and_arrows_move_by_whole_characters() {
+    const SHIFT: u32 = 8;
+    let mut page = Page::open("tinybrowser-graphemes", GRAPHEMES);
+    let press = |page: &mut Page, key: &str, modifiers: u32| {
+        for kind in ["keyDown", "keyUp"] {
+            page.input(
+                "Input.dispatchKeyEvent",
+                &json!({"type": kind, "key": key, "modifiers": modifiers}),
+            );
+        }
+    };
+    for (value, remaining) in [
+        ("a\\u{1F600}", "a"),
+        ("a' + family + '", "a"),
+        ("ae\\u0301", "ae"),
+        ("a\\u{1F1E7}\\u{1F1F7}", "a"),
+        ("a\\u{1F44D}\\u{1F3FD}", "a"),
+        ("a\\u2764\\uFE0F", "a"),
+        ("a1\\uFE0F\\u20E3", "a"),
+        ("a\\u{1F3F4}\\u{E0067}\\u{E0062}\\u{E007F}", "a"),
+        ("a\\u0915\\u094D", "a\\u0915"),
+        ("a\\n", "a"),
+    ] {
+        page.evaluate(&format!("fill('area', '{value}'); 0"));
+        press(&mut page, "Backspace", 0);
+        assert_eq!(
+            page.evaluate(&format!(
+                "area.value === '{remaining}' || JSON.stringify(area.value)"
+            )),
+            json!(true),
+            "Backspace after {value}"
+        );
+    }
+
+    page.evaluate("fill('input', 'e\\u0301' + family + 'z', 0); 0");
+    press(&mut page, "Delete", 0);
+    assert_eq!(page.evaluate("input.value === family + 'z'"), json!(true));
+    press(&mut page, "Delete", 0);
+    assert_eq!(page.evaluate("input.value"), json!("z"));
+
+    let selection = "[input.selectionStart, input.selectionEnd, input.selectionDirection]";
+    page.evaluate("fill('input', 'a' + family + 'e\\u0301b', 0); 0");
+    for (key, modifiers, start, end) in [
+        ("ArrowRight", 0, 1, 1),
+        ("ArrowRight", 0, 9, 9),
+        ("ArrowRight", 0, 11, 11),
+        ("ArrowLeft", 0, 9, 9),
+        ("ArrowLeft", SHIFT, 1, 9),
+        ("ArrowLeft", SHIFT, 0, 9),
+        ("ArrowRight", SHIFT, 1, 9),
+        ("ArrowRight", SHIFT, 9, 9),
+        ("ArrowRight", SHIFT, 9, 11),
+        ("ArrowLeft", 0, 9, 9),
+    ] {
+        press(&mut page, key, modifiers);
+        let state = page.evaluate(selection);
+        assert_eq!(
+            json!([state[0], state[1]]),
+            json!([start, end]),
+            "{key} {modifiers}"
+        );
+    }
+
+    page.evaluate(
+        "editable.innerHTML = 'a' + family + 'e<b>\\u0301</b>\\u{1F600}'; editable.focus(); \
+         getSelection().collapse(editable.firstChild, 0); 0",
+    );
+    let text = "editable.textContent";
+    let selected = "getSelection().toString()";
+    press(&mut page, "ArrowRight", 0);
+    press(&mut page, "ArrowRight", SHIFT);
+    assert_eq!(
+        page.evaluate(&format!("{selected} === family")),
+        json!(true)
+    );
+    press(&mut page, "ArrowRight", 0);
+    press(&mut page, "ArrowRight", SHIFT);
+    assert_eq!(page.evaluate(selected), json!("e\u{301}"));
+    press(&mut page, "ArrowRight", 0);
+    press(&mut page, "ArrowRight", 0);
+    press(&mut page, "ArrowLeft", SHIFT);
+    assert_eq!(page.evaluate(selected), json!("\u{1F600}"));
+
+    page.evaluate("getSelection().collapse(editable.firstChild, 9); 0");
+    press(&mut page, "Backspace", 0);
+    assert_eq!(page.evaluate(text), json!("ae\u{301}\u{1F600}"));
+    page.evaluate("getSelection().collapse(editable.lastChild, 0); 0");
+    press(&mut page, "Delete", 0);
+    assert_eq!(page.evaluate(text), json!("ae\u{301}"));
+}
+
+const SHADOW_KEYS: &[u8] = b"<!doctype html>\
+    <input id=first><div id=host></div><div id=delegating></div><div id=skipped tabindex=-1></div><input id=last>\
+    <script>\
+    const host = document.getElementById('host');\
+    host.innerHTML = '<input id=slotted slot=in><input id=unslotted slot=none>';\
+    const root = host.attachShadow({mode: 'open'});\
+    root.innerHTML = '<input id=a><slot name=in tabindex=0></slot><div id=nested></div><input id=b><input id=early tabindex=1>';\
+    root.getElementById('nested').attachShadow({mode: 'closed'}).innerHTML = '<input id=inner>';\
+    document.getElementById('delegating').attachShadow({mode: 'open', delegatesFocus: true}).innerHTML = '<input id=delegate>';\
+    document.getElementById('skipped').attachShadow({mode: 'open'}).innerHTML = '<input id=negative>';\
+    globalThis.log = [];\
+    for (const type of ['keydown', 'keypress', 'beforeinput', 'input', 'keyup'])\
+      document.addEventListener(type, event => log.push(`${type}:${event.target.id}:${event.composed}`));\
+    const deepest = () => {\
+      let element = document.activeElement;\
+      while (element.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;\
+      return element.id || element.localName;\
+    };\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-order
+// https://w3c.github.io/uievents/#events-keyboard-event-order
+#[test]
+fn keys_cross_shadow_boundaries_and_tab_walks_the_flat_tree() {
+    let mut page = Page::open("tinybrowser-shadow-keys", SHADOW_KEYS);
+    let tab = |page: &mut Page, modifiers: u32| {
+        for kind in ["keyDown", "keyUp"] {
+            page.input(
+                "Input.dispatchKeyEvent",
+                &json!({"type": kind, "key": "Tab", "modifiers": modifiers}),
+            );
+        }
+        page.evaluate("deepest()")
+    };
+    let order = [
+        "first", "early", "a", "slotted", "nested", "b", "delegate", "last",
+    ];
+    for expected in order {
+        assert_eq!(tab(&mut page, 0), json!(expected));
+    }
+    for expected in order.iter().rev().skip(1) {
+        assert_eq!(tab(&mut page, 8), json!(expected));
+    }
+    page.evaluate("skipped.shadowRoot.getElementById('negative').focus(); 0");
+    assert_eq!(tab(&mut page, 0), json!("last"));
+    page.evaluate("host.shadowRoot.getElementById('a').focus(); log.length = 0; 0");
+    for kind in ["keyDown", "keyUp"] {
+        page.input("Input.dispatchKeyEvent", &json!({"type": kind, "key": "x"}));
+    }
+    assert_eq!(
+        page.evaluate("log.join(' ')"),
+        json!(
+            "keydown:host:true keypress:host:true beforeinput:host:true input:host:true keyup:host:true"
+        )
+    );
+}
+
+const EDITING_HOSTS: &[u8] = b"<!doctype html>\
+    <input id=first><div id=plain contenteditable>abc</div>\
+    <div id=nested contenteditable>\n  <p><b>def</b></p></div>\
+    <div id=empty contenteditable></div>";
+
+// https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
+#[test]
+fn focusing_an_editing_host_without_the_pointer_puts_the_caret_at_its_start() {
+    let mut page = Page::open("tinybrowser-editing-host-caret", EDITING_HOSTS);
+    let press = |page: &mut Page, key: &str| {
+        for kind in ["keyDown", "keyUp"] {
+            page.input("Input.dispatchKeyEvent", &json!({"type": kind, "key": key}));
+        }
+    };
+    page.evaluate("first.focus(); 0");
+    for typed in ["x", "y", "z"] {
+        press(&mut page, "Tab");
+        press(&mut page, typed);
+    }
+    assert_eq!(
+        page.evaluate(
+            "[plain.textContent, nested.querySelector('b').textContent, empty.textContent]"
+        ),
+        json!(["xabc", "ydef", "z"])
+    );
+    page.evaluate("plain.focus(); 0");
+    press(&mut page, "w");
+    assert_eq!(page.evaluate("plain.textContent"), json!("wxabc"));
+    page.evaluate("getSelection().collapse(plain.lastChild, 2); first.focus(); plain.focus(); 0");
+    press(&mut page, "v");
+    assert_eq!(page.evaluate("plain.textContent"), json!("wxabvc"));
+}
+
+// https://w3c.github.io/selection-api/#user-interactions
+#[test]
+fn a_frame_takes_the_selection_and_capture_of_its_own_pointer_input() {
+    let mut page = Page::open(
+        "tinybrowser-frame-selection",
+        b"<!doctype html><style>body { margin: 0 } iframe { border: 0; width: 300px; height: 100px }</style>\
+          <iframe srcdoc=\"<style>body { margin: 0; font: 20px/30px monospace }</style><p style='margin:0'>framed</p>\
+          <script>document.addEventListener('pointerdown', e => e.target.setPointerCapture(e.pointerId));\
+          globalThis.log = []; document.addEventListener('pointermove', e => log.push(e.target.localName));</script>\"></iframe>",
+    );
+    let word = json!([20, 15]);
+    multi_click(&mut page, &word, 2);
+    assert_eq!(
+        page.evaluate("String(frames[0].getSelection())"),
+        json!("framed")
+    );
+    page.mouse_at("mousePressed", &word, 1);
+    page.mouse_at("mouseMoved", &json!([20, 300]), 1);
+    page.mouse_at("mouseReleased", &json!([20, 300]), 1);
+    assert_eq!(page.evaluate("frames[0].log.at(-1)"), json!("p"));
+}
+
+const CHECKPOINTS: &[u8] = b"<!doctype html><button id=button>b</button><button id=other>o</button><script>\
+    globalThis.log = [];\
+    const note = name => { log.push(name); Promise.resolve().then(() => log.push(`${name}:job`)); };\
+    for (const type of ['mousedown', 'focus', 'mouseup'])\
+      button.addEventListener(type, () => note(type));\
+    button.onclick = () => note('click-handler');\
+    button.addEventListener('click', () => {\
+      note('click-listener');\
+      other.click();\
+      button.dispatchEvent(new Event('custom'));\
+      log.push('nested-returned');\
+    });\
+    button.addEventListener('custom', () => note('custom'));\
+    other.addEventListener('click', () => note('other'));\
+    button.addEventListener('keydown', () => note('keydown'));\
+    button.addEventListener('keypress', () => note('keypress'));\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-script
+#[test]
+fn a_listener_of_user_input_runs_its_microtasks_before_the_next_one_is_called() {
+    let mut page = Page::open("tinybrowser-input-checkpoints", CHECKPOINTS);
+    page.mouse("mousePressed", "#button");
+    page.mouse("mouseReleased", "#button");
+    assert_eq!(
+        page.evaluate("log.splice(0).join(' ')"),
+        json!(
+            "mousedown mousedown:job focus focus:job mouseup mouseup:job \
+             click-handler click-handler:job \
+             click-listener other custom nested-returned click-listener:job other:job custom:job"
+        )
+    );
+    page.evaluate("button.focus()");
+    page.evaluate("log.length = 0");
+    page.input(
+        "Input.dispatchKeyEvent",
+        &json!({"type": "keyDown", "key": "a", "text": "a"}),
+    );
+    assert_eq!(
+        page.evaluate("log.splice(0).join(' ')"),
+        json!("keydown keydown:job keypress keypress:job")
+    );
+    assert_eq!(
+        page.evaluate("button.click(); log.join(' ')"),
+        json!("click-handler click-listener other custom nested-returned")
+    );
+}

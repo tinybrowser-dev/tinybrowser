@@ -14,6 +14,7 @@ export const __tbIsArray = Array.isArray;
 export const __tbSymbolToString = Symbol.prototype.toString;
 export const __tbNumberIsFinite = Number.isFinite;
 export const __tbNumberIsNaN = Number.isNaN;
+export const __tbNumberParseFloat = Number.parseFloat;
 export const __tbMathFloor = Math.floor;
 export const __tbMathTrunc = Math.trunc;
 export const __tbMath = Object.assign(Object.create(null), {

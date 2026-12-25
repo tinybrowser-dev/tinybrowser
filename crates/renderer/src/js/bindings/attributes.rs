@@ -1747,6 +1747,9 @@ fn apply_input_type_change(ctx: &Ctx<'_>, element: NodeId, previous: Option<&str
     apply_input_selection(&world_rc, element, old, new);
     // https://html.spec.whatwg.org/multipage/input.html#the-input-element
     world_rc.borrow_mut().clear_control_edit_state(element);
+    world_rc
+        .borrow()
+        .with_control_mut(element, |control| control.value_before_user_edit = None);
     apply_radio_group_after_type_change(&world_rc, element, new);
     Ok(())
 }
