@@ -3058,7 +3058,7 @@ impl Tab {
         }
         self.sync_outgoing_name();
         let state = self.commit_state(&history_url);
-        let commit = self.history_commit(&history_url, &state);
+        let commit = self.history_commit(&history_url, &state, false);
         let mut history = self.history.clone();
         if !history.commit(commit) {
             if let Err(error) = self.tabs.reset_main_sandbox(self.id, previous_csp) {
@@ -3438,7 +3438,8 @@ impl Tab {
             .set_subresources_bypass_cache(request.cache == net::RequestCache::Reload);
         match result {
             Ok(outcome) => {
-                Box::pin(self.handle_navigation_ok(request.id, outcome)).await;
+                let replaces = self.replaces_current_entry(&request);
+                Box::pin(self.handle_navigation_ok(request.id, outcome, replaces)).await;
             }
             Err(failure) => {
                 self.handle_navigation_err(request.url.as_url(), &failure)
@@ -3448,7 +3449,23 @@ impl Tab {
         self.committing_nav = None;
     }
 
-    async fn handle_navigation_ok(&mut self, navigation: NavigationId, outcome: NavOutcome) {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — "auto" replaces for the current URL, from the browser UI or the same origin.
+    fn replaces_current_entry(&self, request: &NavigationRequest) -> bool {
+        matches!(request.purpose, NavigationPurpose::Navigate)
+            && self.history.entry_url(self.history.current_entry()) == Some(request.url.as_url())
+            && (request.starter == NavigationStarter::Client
+                || request
+                    .initiator
+                    .as_ref()
+                    .is_some_and(|initiator| initiator.origin == self.document_origin))
+    }
+
+    async fn handle_navigation_ok(
+        &mut self,
+        navigation: NavigationId,
+        outcome: NavOutcome,
+        replaces: bool,
+    ) {
         let status = outcome.status;
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#process-a-navigate-response
         if status == 204 || status == 205 {
@@ -3479,7 +3496,7 @@ impl Tab {
         let headers = outcome.headers.clone();
         let request_meta = outcome.request_meta.clone();
         let streamed = matches!(outcome.body, NavBody::Stream(_));
-        if let Some(body) = self.commit_navigation(outcome).await {
+        if let Some(body) = self.commit_navigation(outcome, replaces).await {
             if let Some(ref req_meta) = request_meta
                 && streamed
             {
@@ -3553,7 +3570,11 @@ impl Tab {
         self.traversal = None;
     }
 
-    async fn commit_navigation(&mut self, mut outcome: NavOutcome) -> Option<Vec<u8>> {
+    async fn commit_navigation(
+        &mut self,
+        mut outcome: NavOutcome,
+        replaces: bool,
+    ) -> Option<Vec<u8>> {
         // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
         if self.emulation().bypass_csp {
             outcome.head.bypass_csp();
@@ -3576,7 +3597,7 @@ impl Tab {
         }
         self.sync_outgoing_name();
         let state = self.commit_state(&final_url);
-        let commit = self.history_commit(&navigable, &state);
+        let commit = self.history_commit(&navigable, &state, replaces);
         let mut history = self.history.clone();
         if !history.commit(commit) {
             if let Err(error) = self.tabs.reset_main_sandbox(self.id, previous_csp) {
@@ -4311,11 +4332,20 @@ impl Tab {
             .await;
     }
 
-    fn history_commit(&mut self, url: &NavigableUrl, state: &renderer::TabState) -> Commit {
+    fn history_commit(
+        &mut self,
+        url: &NavigableUrl,
+        state: &renderer::TabState,
+        replaces: bool,
+    ) -> Commit {
         match self.traversal.take() {
             Some(entry) => Commit::Traverse {
                 entry,
                 url: url.clone(),
+            },
+            None if replaces => Commit::Replace {
+                url: url.clone(),
+                name: state.name.clone(),
             },
             None => self.cross_document_commit(url, state.name.clone()),
         }

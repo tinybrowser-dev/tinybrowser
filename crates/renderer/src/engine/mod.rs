@@ -1177,6 +1177,34 @@ impl Engine {
         self.record_frame_history(frame, None, false, false, None);
     }
 
+    fn navigation_url(&self, initiator: FrameId, navigation: &FrameNavigation) -> Option<Url> {
+        if navigation.srcdoc.is_some() {
+            Url::parse("about:srcdoc").ok()
+        } else {
+            self.frames
+                .get(&initiator)
+                .and_then(|document| document.resolve_frame_url(&navigation.spec))
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — "auto" replaces for the current URL from the same origin, and a javascript: URL never adds an entry.
+    fn navigation_must_replace(
+        &self,
+        initiator: FrameId,
+        frame: FrameId,
+        navigation: &FrameNavigation,
+    ) -> bool {
+        let Some(url) = self.navigation_url(initiator, navigation) else {
+            return false;
+        };
+        url.scheme() == "javascript"
+            || self
+                .frames
+                .get(&frame)
+                .is_some_and(|document| *document.url() == url)
+                && (initiator == frame || self.frame_origin(initiator) == self.frame_origin(frame))
+    }
+
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#session-history-entry
     fn record_navigation(
         &mut self,
@@ -1192,15 +1220,8 @@ impl Engine {
         {
             return;
         }
-        let url = if navigation.srcdoc.is_some() {
-            Url::parse("about:srcdoc").ok()
-        } else {
-            self.frames
-                .get(&initiator)
-                .and_then(|document| document.resolve_frame_url(&navigation.spec))
-        };
         // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#parse-a-url
-        let Some(url) = url else {
+        let Some(url) = self.navigation_url(initiator, navigation) else {
             return;
         };
         // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
@@ -1220,6 +1241,10 @@ impl Engine {
                     history,
                 },
             ));
+            return;
+        }
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
+        if url.scheme() == "javascript" {
             return;
         }
         let snapshot = url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc");
@@ -3732,7 +3757,8 @@ impl Engine {
             || self
                 .frames
                 .get(&frame)
-                .is_some_and(Document::shows_initial_blank);
+                .is_some_and(Document::shows_initial_blank)
+            || self.navigation_must_replace(initiator, frame, &navigation);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a newer navigation replaces one still waiting on its unload check.
         self.pending_unloads
             .retain(|pending| pending.frame != frame);

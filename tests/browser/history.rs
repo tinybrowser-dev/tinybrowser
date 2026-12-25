@@ -1,7 +1,7 @@
 // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history
 
-use crate::fixture::{TestServer, evaluate, ok, open_page, poll_until};
+use crate::fixture::{TestServer, evaluate, navigate, ok, open_page, poll_until};
 
 fn wait_for_value(
     client: &mut cdp::Client,
@@ -537,6 +537,64 @@ fn a_navigation_before_the_load_event_ends_replaces_its_entry() {
         );
         wait_for_value(&mut client, &session, marker, &serde_json::json!(true));
         assert_eq!(evaluate(&mut client, &session, "history.length"), length);
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+#[test]
+fn a_navigation_to_the_current_url_replaces_its_entry() {
+    let (server, mut client, session, _fixture) = open_history_pages();
+    let done = format!("http://{}/done", server.address());
+    let arrived = "location.pathname === '/done' && window.__marker === 'done'";
+    let load = |client: &mut cdp::Client, start: &str| {
+        evaluate(
+            client,
+            &session,
+            &format!("delete window.__marker; {start}"),
+        );
+        wait_for_value(client, &session, arrived, &serde_json::json!(true));
+        assert_eq!(evaluate(client, &session, "history.length"), 2);
+    };
+    load(&mut client, "location.href = '/done'");
+    load(&mut client, "location.href = '/done'");
+    load(
+        &mut client,
+        "const form = document.body.appendChild(document.createElement('form'));\
+         form.method = 'post';\
+         form.submit()",
+    );
+    navigate(
+        &mut client,
+        &session,
+        &done,
+        std::time::Duration::from_secs(10),
+    );
+    wait_for_value(&mut client, &session, arrived, &serde_json::json!(true));
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
+
+    evaluate(
+        &mut client,
+        &session,
+        "window.frame = document.body.appendChild(document.createElement('iframe'));\
+         frame.src = '/done';",
+    );
+    let marker = "frame.contentWindow.__marker === 'done'";
+    wait_for_value(&mut client, &session, marker, &serde_json::json!(true));
+    for start in [
+        "frame.src = '/done'",
+        "frame.contentWindow.location.href = '/done'",
+        "frame.contentWindow.location.href = 'javascript:void 0';\\
+         location.href = 'javascript:void 0'",
+    ] {
+        evaluate(
+            &mut client,
+            &session,
+            &format!("delete frame.contentWindow.__marker; {start}"),
+        );
+        if !start.contains("javascript:") {
+            wait_for_value(&mut client, &session, marker, &serde_json::json!(true));
+        }
+        assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
     }
 }
 
