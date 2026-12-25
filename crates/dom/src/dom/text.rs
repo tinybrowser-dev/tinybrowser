@@ -44,21 +44,18 @@ enum Transform {
 }
 
 fn is_flex(base: &BaseDocument, node: BlitzId) -> bool {
-    base.get_node(node)
-        .and_then(|tree| tree.primary_styles())
-        .is_some_and(|styles| {
-            matches!(
-                styles.clone_display().inside(),
-                DisplayInside::Flex | DisplayInside::Grid
-            )
-        })
+    base.primary_styles(node).is_some_and(|styles| {
+        matches!(
+            styles.clone_display().inside(),
+            DisplayInside::Flex | DisplayInside::Grid
+        )
+    })
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#the-hidden-attribute
 pub fn not_rendered(base: &BaseDocument, node: BlitzId) -> bool {
     let display_none = base
-        .get_node(node)
-        .and_then(|tree| tree.primary_styles())
+        .primary_styles(node)
         .is_some_and(|styles| styles.clone_display().is_none());
     display_none || html_hidden(base, node)
 }
@@ -77,7 +74,7 @@ enum TableBox {
 }
 
 fn table_box_of(base: &BaseDocument, node: BlitzId) -> Option<TableBox> {
-    let styles = base.get_node(node)?.primary_styles()?;
+    let styles = base.primary_styles(node)?;
     let display = styles.clone_display();
     Some(match display.inside() {
         DisplayInside::Table => {
@@ -123,7 +120,7 @@ fn is_html_tag(base: &BaseDocument, node: BlitzId, tags: &[&str]) -> bool {
 }
 
 fn white_space_of(base: &BaseDocument, node: BlitzId, inherited: WhiteSpace) -> WhiteSpace {
-    if let Some(styles) = base.get_node(node).and_then(|tree| tree.primary_styles()) {
+    if let Some(styles) = base.primary_styles(node) {
         return match styles.get_inherited_text().white_space_collapse {
             WhiteSpaceCollapse::Collapse => WhiteSpace::Normal,
             WhiteSpaceCollapse::Preserve
@@ -150,7 +147,7 @@ fn level_of(base: &BaseDocument, node: BlitzId) -> Level {
     if html && (local == "template" || local == "noscript") {
         return Level::Hidden;
     }
-    if let Some(styles) = tree.primary_styles() {
+    if let Some(styles) = base.primary_styles(node) {
         let display = styles.clone_display();
         if display.is_none() {
             return Level::Hidden;
@@ -264,7 +261,7 @@ fn subtree_skipped(base: &BaseDocument, node: BlitzId) -> bool {
 }
 
 fn visibility_of(base: &BaseDocument, node: BlitzId, inherited: Visibility) -> Visibility {
-    if let Some(styles) = base.get_node(node).and_then(|tree| tree.primary_styles()) {
+    if let Some(styles) = base.primary_styles(node) {
         return match styles.get_inherited_box().visibility {
             StyloVisibility::Visible => Visibility::Visible,
             StyloVisibility::Hidden | StyloVisibility::Collapse => Visibility::Hidden,
@@ -286,7 +283,7 @@ fn turkish_lang(base: &BaseDocument, node: BlitzId) -> bool {
 }
 
 fn transform_of(base: &BaseDocument, node: BlitzId, inherited: Transform) -> Transform {
-    if let Some(styles) = base.get_node(node).and_then(|tree| tree.primary_styles()) {
+    if let Some(styles) = base.primary_styles(node) {
         let tt = styles.clone_text_transform();
         if tt.intersects(TextTransform::UPPERCASE) {
             return Transform::Upper(turkish_lang(base, node));
@@ -1047,11 +1044,7 @@ pub fn rendered_text(base: &BaseDocument, id: NodeId) -> String {
 }
 
 fn initial_styles(base: &BaseDocument, node: BlitzId) -> (WhiteSpace, Visibility, Transform) {
-    if base
-        .get_node(node)
-        .and_then(|tree| tree.primary_styles())
-        .is_some()
-    {
+    if base.primary_styles(node).is_some() {
         return (
             white_space_of(base, node, WhiteSpace::Normal),
             visibility_of(base, node, Visibility::Visible),

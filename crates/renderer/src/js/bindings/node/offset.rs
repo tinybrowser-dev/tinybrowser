@@ -11,10 +11,11 @@ pub(super) fn offset_parent<'js>(ctx: &Ctx<'js>, id: NodeId) -> Result<Value<'js
     child_value(
         ctx,
         measure(ctx, id, |base, node| {
-            node.offset_parent(base.tree()).map(|parent| NodeId {
-                document: id.document,
-                node: parent.id,
-            })
+            node.offset_parent(base.tree(), base.styles())
+                .map(|parent| NodeId {
+                    document: id.document,
+                    node: parent.id,
+                })
         }),
     )
 }
@@ -33,7 +34,7 @@ pub(super) fn offset_top(ctx: &Ctx<'_>, id: NodeId) -> i32 {
 // https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-y
 pub(super) fn image_edge(ctx: &Ctx<'_>, id: NodeId, vertical: bool) -> i32 {
     measure(ctx, id, |base, node| {
-        if !node.has_boxes(base.tree()) {
+        if !node.has_boxes(base.tree(), base.styles()) {
             return None;
         }
         let rect = base.get_layout_bounding_rect(node.id)?;
@@ -50,10 +51,10 @@ pub(super) fn image_edge(ctx: &Ctx<'_>, id: NodeId, vertical: bool) -> i32 {
 // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width — the IDL width and height report the rendered size, and an image with no layout box reports its intrinsic size instead.
 pub(super) fn rendered_image_size(ctx: &Ctx<'_>, id: NodeId) -> Option<(u32, u32)> {
     measure(ctx, id, |base, node| {
-        if !node.has_boxes(base.tree()) {
+        if !node.has_boxes(base.tree(), base.styles()) {
             return None;
         }
-        let rect = unscaled(node, base.get_layout_bounding_rect(node.id)?);
+        let rect = unscaled(base.styles(), node, base.get_layout_bounding_rect(node.id)?);
         Some((
             u32::try_from(cssom_round(rect.width)).unwrap_or(u32::MAX),
             u32::try_from(cssom_round(rect.height)).unwrap_or(u32::MAX),
@@ -74,8 +75,9 @@ pub(super) fn offset_height(ctx: &Ctx<'_>, id: NodeId) -> i32 {
 // https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsettop — static body offset stays relative to the initial containing block, matching Blink
 fn offset_rect(ctx: &Ctx<'_>, id: NodeId) -> Option<blitz_dom::BoundingRect> {
     measure(ctx, id, |base, node| {
-        if node.has_boxes(base.tree()) {
-            base.offset_rect(node.id).map(|rect| unscaled(node, rect))
+        if node.has_boxes(base.tree(), base.styles()) {
+            base.offset_rect(node.id)
+                .map(|rect| unscaled(base.styles(), node, rect))
         } else {
             None
         }
@@ -83,8 +85,12 @@ fn offset_rect(ctx: &Ctx<'_>, id: NodeId) -> Option<blitz_dom::BoundingRect> {
 }
 
 // https://drafts.csswg.org/css-viewport/#zoom-dom-cssom — `node` has boxes.
-fn unscaled(node: &blitz_dom::Node, rect: blitz_dom::BoundingRect) -> blitz_dom::BoundingRect {
-    let zoom = super::zoom::rendered_zoom(node);
+fn unscaled(
+    styles: &blitz_dom::StyleTable,
+    node: &blitz_dom::Node,
+    rect: blitz_dom::BoundingRect,
+) -> blitz_dom::BoundingRect {
+    let zoom = super::zoom::rendered_zoom(styles, node);
     blitz_dom::BoundingRect {
         x: rect.x / zoom,
         y: rect.y / zoom,
@@ -96,11 +102,11 @@ fn unscaled(node: &blitz_dom::Node, rect: blitz_dom::BoundingRect) -> blitz_dom:
 // https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsettop — static body offset stays relative to the initial containing block, matching Blink
 fn offset_origin(ctx: &Ctx<'_>, id: NodeId) -> Option<(f64, f64)> {
     measure(ctx, id, |base, node| {
-        if !node.has_boxes(base.tree()) || is_html_body(node) {
+        if !node.has_boxes(base.tree(), base.styles()) || is_html_body(node) {
             return None;
         }
         base.offset_rect(node.id)
-            .map(|rect| unscaled(node, rect))
+            .map(|rect| unscaled(base.styles(), node, rect))
             .map(|rect| (rect.x, rect.y))
     })
 }

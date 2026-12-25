@@ -14,7 +14,8 @@ use crate::shadow_host::is_valid_shadow_host;
 use crate::stylo::DeviceChanges;
 use crate::util::ImageType;
 use crate::{
-    Attribute, BaseDocument, ElementData, Node, NodeData, QualName, local_name, nsname, qual_name,
+    Attribute, BaseDocument, ElementData, FormControlState, Node, NodeData, QualName, local_name,
+    nsname, qual_name,
 };
 use blitz_traits::shell::Viewport;
 use selectors::matching::ElementSelectorFlags;
@@ -340,7 +341,7 @@ impl DocumentMutator<'_> {
         registry: CustomElementRegistry,
     ) {
         match self.doc.nodes.get_mut(node_id).map(|node| &mut node.data) {
-            Some(NodeData::Element(element)) => element.custom_element_registry = registry,
+            Some(NodeData::Element(element)) => element.set_custom_element_registry(registry),
             Some(NodeData::ShadowRoot { init, .. }) => init.custom_element_registry = registry,
             _ => {}
         }
@@ -378,7 +379,7 @@ impl DocumentMutator<'_> {
         if let Some(node) = self.doc.get_node_mut(template)
             && let Some(element) = node.data.downcast_element_mut()
         {
-            element.template_contents = Some(fragment);
+            element.set_template_contents(Some(fragment));
         }
         fragment
     }
@@ -388,7 +389,7 @@ impl DocumentMutator<'_> {
         self.doc
             .get_node(template_id)
             .and_then(|node| node.element_data())
-            .and_then(|element| element.template_contents)
+            .and_then(|element| element.template_contents())
     }
 
     // Node mutation methods
@@ -419,11 +420,11 @@ impl DocumentMutator<'_> {
             self.mutations_occurred |= node_is_in_document;
             text.content = value;
             let parent_id = node.parent;
-            self.doc.nodes.insert_damage(node_id, ALL_DAMAGE);
-            self.doc.nodes.mark_ancestors_dirty(node_id);
+            self.doc.insert_damage(node_id, ALL_DAMAGE);
+            self.doc.mark_ancestors_dirty(node_id);
 
             if let Some(parent_id) = parent_id {
-                self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
+                self.doc.insert_damage(parent_id, ALL_DAMAGE);
             }
 
             self.maybe_record_node(parent_id);
@@ -439,8 +440,8 @@ impl DocumentMutator<'_> {
         text: &str,
     ) -> Result<(), AppendTextErr> {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
-        self.doc.nodes.insert_damage(node_id, ALL_DAMAGE);
-        self.doc.nodes.mark_ancestors_dirty(node_id);
+        self.doc.insert_damage(node_id, ALL_DAMAGE);
+        self.doc.mark_ancestors_dirty(node_id);
         let node = &mut self.doc.nodes[node_id];
         let parent_id = node.parent;
         match node.text_data_mut() {
@@ -455,7 +456,7 @@ impl DocumentMutator<'_> {
                 }
                 if let Some(parent_id) = parent_id {
                     self.note_placeholder_shown(parent_id);
-                    self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
+                    self.doc.insert_damage(parent_id, ALL_DAMAGE);
                 }
                 // https://html.spec.whatwg.org/multipage/semantics.html#the-style-element
                 self.maybe_record_node(parent_id);
@@ -502,7 +503,7 @@ impl DocumentMutator<'_> {
     }
 
     pub fn add_attrs_if_missing(&mut self, node_id: NodeId, attrs: Vec<Attribute>) {
-        self.doc.nodes.insert_damage(node_id, ALL_DAMAGE);
+        self.doc.insert_damage(node_id, ALL_DAMAGE);
         let node = &mut self.doc.nodes[node_id];
         let element_data = node.element_data_mut().expect("Not an element");
 
@@ -583,7 +584,11 @@ impl DocumentMutator<'_> {
         if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
             element.flush_required_state();
         }
-        element.presentational_hints.take();
+        self.doc.styles.clear_presentational_hints(node_id);
+        let node = &mut self.doc.nodes[node_id];
+        let NodeData::Element(ref mut element) = node.data else {
+            return;
+        };
         if no_namespace && refresh_placeholder && name.local != local_name!("value") {
             element.sync_placeholder_shown(textarea_text_empty);
         }
@@ -650,7 +655,11 @@ impl DocumentMutator<'_> {
             // value flag is clear. Other elements with a `value` attribute
             // (`<li>`, `<button>`, `<data>`) have no current value
             // (<https://html.spec.whatwg.org/multipage/input.html#concept-fe-value>).
-            if !element.form_state.dirty_value() && element.name.local == local_name!("input") {
+            if !element
+                .form_state()
+                .is_some_and(FormControlState::dirty_value)
+                && element.name.local == local_name!("input")
+            {
                 element.store_value(value.to_owned(), Dirtiness::Keep);
                 if let Some(input_data) = element.text_input_data_mut()
                     && input_data.editor.raw_text() != value
@@ -682,16 +691,23 @@ impl DocumentMutator<'_> {
         // The checkedness and selectedness slots follow their attributes
         // whether or not the node is in a document: a detached input and a
         // `new Option()` both read them before insertion.
-        if checked_attribute && !element.form_state.dirty_checkedness() {
+        if checked_attribute
+            && !element
+                .form_state()
+                .is_some_and(FormControlState::dirty_checkedness)
+        {
             element.store_checkedness(true, Dirtiness::Keep);
-        } else if selected_attribute && !element.form_state.dirty_selectedness() {
+        } else if selected_attribute
+            && !element
+                .form_state()
+                .is_some_and(FormControlState::dirty_selectedness)
+        {
             element.store_selectedness(true, Dirtiness::Keep);
         }
 
         if name.expanded() == nsname!("style") {
             element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data(), quirks);
             self.doc
-                .nodes
                 .set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
             return;
         }
@@ -701,13 +717,13 @@ impl DocumentMutator<'_> {
                 || element.name.local == local_name!("select")
                 || element.name.local == local_name!("optgroup");
             self.doc.nodes.disable(node_id);
+            self.doc.mark_ancestors_dirty(node_id);
             // A control inside a disabled fieldset, an optgroup inside a disabled
             // select, and an option inside a disabled optgroup stay disabled when
             // their own attribute goes away, so the bits come from the ancestors.
             self.doc.sync_disabled_subtree(node_id);
             if disables_descendants {
                 self.doc
-                    .nodes
                     .set_restyle_hint(node_id, RestyleHint::RESTYLE_DESCENDANTS);
             }
             return;
@@ -823,7 +839,11 @@ impl DocumentMutator<'_> {
         if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
             element.flush_required_state();
         }
-        element.presentational_hints.take();
+        self.doc.styles.clear_presentational_hints(node_id);
+        let node = &mut self.doc.nodes[node_id];
+        let Some(element) = node.element_data_mut() else {
+            return;
+        };
         self.mutations_occurred |= node_is_in_document;
         if node_is_in_document {
             devtools!(
@@ -882,7 +902,9 @@ impl DocumentMutator<'_> {
         }
 
         if name.local == local_name!("value") {
-            let dirty_value = element.form_state.dirty_value();
+            let dirty_value = element
+                .form_state()
+                .is_some_and(FormControlState::dirty_value);
             if !dirty_value && element.name.local == local_name!("input") {
                 element.store_value(String::new(), Dirtiness::Keep);
             }
@@ -914,10 +936,10 @@ impl DocumentMutator<'_> {
                 || element.name.local == local_name!("select")
                 || element.name.local == local_name!("optgroup");
             self.doc.nodes.enable(node_id);
+            self.doc.mark_ancestors_dirty(node_id);
             self.doc.sync_disabled_subtree(node_id);
             if disables_descendants {
                 self.doc
-                    .nodes
                     .set_restyle_hint(node_id, RestyleHint::RESTYLE_DESCENDANTS);
             }
             return;
@@ -926,14 +948,19 @@ impl DocumentMutator<'_> {
         if name.expanded() == nsname!("style") {
             element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data(), quirks);
             self.doc
-                .nodes
                 .set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
         } else if (tag, attr) == tag_and_attr!("input", "checked") {
-            if !element.form_state.dirty_checkedness() {
+            if !element
+                .form_state()
+                .is_some_and(FormControlState::dirty_checkedness)
+            {
                 element.store_checkedness(false, Dirtiness::Keep);
             }
         } else if (tag, attr) == tag_and_attr!("option", "selected") {
-            if !element.form_state.dirty_selectedness() {
+            if !element
+                .form_state()
+                .is_some_and(FormControlState::dirty_selectedness)
+            {
                 element.store_selectedness(false, Dirtiness::Keep);
             }
         } else if (tag, attr) == tag_and_attr!("input", "type") {
@@ -952,7 +979,7 @@ impl DocumentMutator<'_> {
             self.load_linked_stylesheet(node_id);
         } else if (tag, attr) == tag_and_attr!("img", "src") && node_is_in_document {
             self.doc.remove_pending_image_waiter(node_id);
-            self.doc.nodes.clear_image_data(node_id);
+            self.doc.styles.clear_image_data(node_id);
         }
     }
 
@@ -982,7 +1009,7 @@ impl DocumentMutator<'_> {
                     element.store_value(value.clone(), dirtiness);
                 }
             });
-        self.doc.nodes.mark_ancestors_dirty(node_id);
+        self.doc.mark_ancestors_dirty(node_id);
     }
 
     /// Sets whether an element is defined, which an upgraded custom element is
@@ -1004,10 +1031,7 @@ impl DocumentMutator<'_> {
         let states = ElementState::DISABLED | ElementState::ENABLED;
         self.doc.snapshot_node_and(node_id, states, |node| {
             if let Some(element) = node.element_data_mut() {
-                element
-                    .custom_element
-                    .get_or_insert_default()
-                    .form_associated = true;
+                element.ensure_custom_element().form_associated = true;
             }
         });
         self.doc.sync_disabled_subtree(node_id);
@@ -1023,7 +1047,7 @@ impl DocumentMutator<'_> {
         let Some(element) = self.doc.nodes[node_id].element_data_mut() else {
             return;
         };
-        let states = &mut element.custom_element.get_or_insert_default().states;
+        let states = &mut element.ensure_custom_element().states;
         if states.contains(&state) == present {
             return;
         }
@@ -1033,12 +1057,15 @@ impl DocumentMutator<'_> {
             states.retain(|existing| *existing != state);
         }
         let parent = self.doc.nodes[node_id].parent.filter(|&parent| {
-            let parent = &self.doc.nodes[parent];
-            parent.element_data().is_some() && !parent.selector_flags().get().is_empty()
+            self.doc.nodes[parent].element_data().is_some()
+                && self
+                    .doc
+                    .styles
+                    .selector_flags(parent)
+                    .is_some_and(|flags| !flags.get().is_empty())
         });
         let target = parent.unwrap_or(node_id);
         self.doc
-            .nodes
             .set_restyle_hint(target, RestyleHint::restyle_subtree());
         self.doc.restyle_relative_selector_anchors(node_id);
         self.doc.has_changes = true;
@@ -1080,8 +1107,8 @@ impl DocumentMutator<'_> {
             .data
             .is_element_with_tag_name(&local_name!("optgroup"));
         if let Some(select) = self.doc.nearest_ancestor_select(node_id, is_optgroup) {
-            self.doc.nodes.insert_damage(select, ALL_DAMAGE);
-            self.doc.nodes.mark_ancestors_dirty(select);
+            self.doc.insert_damage(select, ALL_DAMAGE);
+            self.doc.mark_ancestors_dirty(select);
         }
     }
 
@@ -1134,7 +1161,7 @@ impl DocumentMutator<'_> {
 
         if let Some((parent_id, prev, next)) = self.doc.nodes.unlink_child(node_id) {
             self.mutations_occurred |= node_is_in_document;
-            self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
+            self.doc.insert_damage(parent_id, ALL_DAMAGE);
             if node_is_in_document {
                 self.restyle_for_child_list_change(parent_id, prev, next);
                 devtools!(
@@ -1172,7 +1199,7 @@ impl DocumentMutator<'_> {
         self.mutations_occurred |= node_is_in_document;
 
         if let Some((parent_id, prev, next)) = unlinked {
-            self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
+            self.doc.insert_damage(parent_id, ALL_DAMAGE);
             let parent_is_in_doc = self.doc.nodes[parent_id].flags.is_in_document();
 
             if parent_is_in_doc {
@@ -1195,7 +1222,7 @@ impl DocumentMutator<'_> {
         let parent_is_in_doc = self.doc.nodes[node_id].flags.is_in_document();
         let children = self.doc.nodes.detach_all_children(node_id);
         if !children.is_empty() {
-            self.doc.nodes.insert_damage(node_id, ALL_DAMAGE);
+            self.doc.insert_damage(node_id, ALL_DAMAGE);
         }
         self.mutations_occurred |= parent_is_in_doc && !children.is_empty();
 
@@ -1254,7 +1281,15 @@ impl DocumentMutator<'_> {
         // A table's `cellpadding` is a presentational hint on its cells, not on the table.
         let restyles_cells = *attr == local_name!("cellpadding")
             && node.data.is_element_with_tag_name(&local_name!("table"));
-        if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
+        let labels_a_select = *attr == local_name!("label")
+            && (node.data.is_element_with_tag_name(&local_name!("option"))
+                || node.data.is_element_with_tag_name(&local_name!("optgroup")));
+        if let Some(mut data) = self
+            .doc
+            .styles
+            .stylo_data_mut(node_id)
+            .and_then(|s| s.get_mut())
+        {
             data.hint |= if is_style {
                 RestyleHint::RESTYLE_STYLE_ATTRIBUTE
             } else {
@@ -1267,14 +1302,11 @@ impl DocumentMutator<'_> {
                 data.damage.insert(ALL_DAMAGE);
             }
         }
-        let labels_a_select = *attr == local_name!("label")
-            && (node.data.is_element_with_tag_name(&local_name!("option"))
-                || node.data.is_element_with_tag_name(&local_name!("optgroup")));
         if read_by_layout {
-            self.doc.nodes.mark_damaged(node_id);
+            self.doc.mark_damaged(node_id);
         }
         // Mark ancestors dirty so the style traversal visits this subtree.
-        self.doc.nodes.mark_ancestors_dirty(node_id);
+        self.doc.mark_ancestors_dirty(node_id);
         self.doc.restyle_relative_selector_anchors(node_id);
         if labels_a_select {
             self.rebuild_select_of(node_id);
@@ -1320,17 +1352,11 @@ impl DocumentMutator<'_> {
             None
         }
 
-        let flags = {
-            let parent = &self.doc.nodes[parent_id];
-            match &parent.data {
-                NodeData::Element(_) | NodeData::AnonymousBlock(_) | NodeData::Document(_) => {
-                    parent.selector_flags().get()
-                }
-                // A shadow root or a fragment has no selector flags: no selector
-                // can make it a subject, so only the dirty marking below matters.
-                _ => ElementSelectorFlags::empty(),
-            }
-        };
+        let flags = self
+            .doc
+            .styles
+            .selector_flags(parent_id)
+            .map_or_else(ElementSelectorFlags::empty, |flags| flags.get());
         let mut hint = RestyleHint::empty();
         if flags.intersects(
             ElementSelectorFlags::HAS_EMPTY_SELECTOR
@@ -1366,7 +1392,6 @@ impl DocumentMutator<'_> {
                 while let Some(id) = cur {
                     let next = self.doc.nodes[id].next_sibling;
                     self.doc
-                        .nodes
                         .set_restyle_hint(id, RestyleHint::restyle_subtree());
                     cur = next;
                 }
@@ -1379,30 +1404,29 @@ impl DocumentMutator<'_> {
                     && let Some(id) = later_element
                 {
                     self.doc
-                        .nodes
                         .set_restyle_hint(id, RestyleHint::restyle_subtree());
                 }
                 if later_element.is_none()
                     && let Some(id) = earlier_element
                 {
                     self.doc
-                        .nodes
                         .set_restyle_hint(id, RestyleHint::restyle_subtree());
                 }
             }
         }
 
-        let parent = &mut self.doc.nodes[parent_id];
         if !hint.is_empty()
-            && let Some(mut data) = parent
-                .try_stylo_element_data_mut()
+            && let Some(mut data) = self
+                .doc
+                .styles
+                .stylo_data_mut(parent_id)
                 .and_then(|s| s.get_mut())
         {
             data.hint |= hint;
         }
         // The traversal only descends into an element flagged as having dirty descendants.
-        parent.set_dirty_descendants();
-        self.doc.nodes.mark_ancestors_dirty(parent_id);
+        self.doc.styles.set_dirty_descendants(parent_id);
+        self.doc.mark_ancestors_dirty(parent_id);
     }
 
     // Tree mutation methods
@@ -1482,7 +1506,7 @@ impl DocumentMutator<'_> {
                 continue;
             };
 
-            self.doc.nodes.insert_damage(old_parent_id, ALL_DAMAGE);
+            self.doc.insert_damage(old_parent_id, ALL_DAMAGE);
 
             if child_was_in_doc {
                 self.restyle_for_child_list_change(old_parent_id, old_prev, old_next);
@@ -1506,7 +1530,7 @@ impl DocumentMutator<'_> {
             Some(anchor_id) => (self.doc.nodes[anchor_id].prev_sibling, Some(anchor_id)),
             None => (self.doc.nodes[parent_id].last_child, None),
         };
-        self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
+        self.doc.insert_damage(parent_id, ALL_DAMAGE);
         for &child_id in child_ids {
             match before_anchor {
                 Some(anchor_id) => self
@@ -1524,11 +1548,11 @@ impl DocumentMutator<'_> {
         for child_id in child_ids.iter().copied() {
             let child = &self.doc.nodes[child_id];
             let child_was_in_doc = child.flags.is_in_document();
-            let needs_restyle = new_parent_is_in_document && child.primary_styles().is_some();
+            let needs_restyle =
+                new_parent_is_in_document && self.doc.styles.has_primary_styles(child_id);
             // A moved or re-attached subtree keeps its styles, but everything above it changed.
             if needs_restyle {
                 self.doc
-                    .nodes
                     .set_restyle_hint(child_id, RestyleHint::restyle_subtree());
             }
 
@@ -1585,7 +1609,7 @@ impl DocumentMutator<'_> {
                             data.element_state.remove(ElementState::FOCUS_WITHIN);
                         }
                     });
-                self.doc.nodes.mark_ancestors_dirty(id);
+                self.doc.mark_ancestors_dirty(id);
             }
             for &id in new_chain.iter().skip(same_count) {
                 self.doc
@@ -1594,7 +1618,7 @@ impl DocumentMutator<'_> {
                             data.element_state.insert(ElementState::FOCUS_WITHIN);
                         }
                     });
-                self.doc.nodes.mark_ancestors_dirty(id);
+                self.doc.mark_ancestors_dirty(id);
             }
         }
 
@@ -1612,7 +1636,6 @@ impl DocumentMutator<'_> {
         self.doc.sync_disabled_subtree(node_id);
         if in_document {
             self.doc
-                .nodes
                 .set_restyle_hint(node_id, RestyleHint::RESTYLE_DESCENDANTS);
         }
     }
@@ -1646,7 +1669,7 @@ impl DocumentMutator<'_> {
                     element.sync_placeholder_shown(text_empty);
                 }
             });
-        self.doc.nodes.mark_ancestors_dirty(node_id);
+        self.doc.mark_ancestors_dirty(node_id);
     }
 
     // Tree mutation methods (that defer to other methods)
@@ -1887,8 +1910,9 @@ impl BaseDocument {
             return false;
         };
         if !node.flags.is_in_document()
-            || node
-                .primary_styles()
+            || self
+                .styles
+                .primary_styles(node_id)
                 .is_none_or(|styles| styles.clone_display().is_contents())
         {
             return false;
@@ -1896,8 +1920,9 @@ impl BaseDocument {
         let mut current = Some(node);
         while let Some(node) = current {
             if node.is_element()
-                && node
-                    .primary_styles()
+                && self
+                    .styles
+                    .primary_styles(node.id)
                     .is_none_or(|styles| styles.clone_display().is_none())
             {
                 return false;
@@ -1961,7 +1986,7 @@ impl<'doc> DocumentMutator<'doc> {
             doc.nodes[node_id]
                 .flags
                 .set(NodeFlags::IS_IN_DOCUMENT, true);
-            doc.nodes.insert_damage(node_id, ALL_DAMAGE);
+            doc.insert_damage(node_id, ALL_DAMAGE);
             let node = &mut doc.nodes[node_id];
 
             // If the node has an "id" attribute, store it in the ID map.
@@ -2033,15 +2058,15 @@ impl<'doc> DocumentMutator<'doc> {
             // ancestor chain, IME disable on blur of a focused input).
             doc.clear_interaction_state_for_removed_node(node_id);
 
-            let node = &mut doc.nodes[node_id];
-
             // Remove any snapshot for this node to prevent stale snapshot references
             // during style invalidation.
-            if node.has_snapshot() {
-                let opaque_id = node.opaque();
+            if doc.styles.has_snapshot(node_id) {
+                let opaque_id = doc.nodes[node_id].opaque();
                 doc.snapshots.remove(&opaque_id);
-                node.set_has_snapshot(false);
+                doc.styles.set_has_snapshot(node_id, false);
             }
+
+            let node = &mut doc.nodes[node_id];
 
             // If the node has an "id" attribute remove it from the ID map.
             if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
@@ -2098,7 +2123,7 @@ impl<'doc> DocumentMutator<'doc> {
         while let Some(id) = stack.pop() {
             if let Some(shadow) = self.doc.nodes[id]
                 .element_data()
-                .and_then(|element| element.shadow_root)
+                .and_then(|element| element.shadow_root())
             {
                 found.push(shadow);
             }
@@ -2130,15 +2155,15 @@ impl<'doc> DocumentMutator<'doc> {
         });
         self.doc.shadow_roots.push(id);
         if let Some(element) = self.doc.nodes[host].element_data_mut() {
-            element.shadow_root = Some(id);
+            element.set_shadow_root(Some(id));
         }
         if self.doc.nodes[host].flags.is_in_document() {
             self.doc.nodes[id]
                 .flags
                 .set(NodeFlags::IS_IN_DOCUMENT, true);
         }
-        self.doc.nodes.insert_damage(host, ALL_DAMAGE);
-        self.doc.nodes.mark_ancestors_dirty(host);
+        self.doc.insert_damage(host, ALL_DAMAGE);
+        self.doc.mark_ancestors_dirty(host);
         id
     }
 
@@ -2163,14 +2188,13 @@ impl<'doc> DocumentMutator<'doc> {
             if !self.doc.nodes.contains_key(id) {
                 continue;
             }
-            self.doc.nodes.insert_damage(id, ALL_DAMAGE);
+            self.doc.insert_damage(id, ALL_DAMAGE);
             self.doc
-                .nodes
                 .set_restyle_hint(id, RestyleHint::restyle_subtree());
         }
         if self.doc.nodes.contains_key(slot) {
-            self.doc.nodes.insert_damage(slot, ALL_DAMAGE);
-            self.doc.nodes.mark_ancestors_dirty(slot);
+            self.doc.insert_damage(slot, ALL_DAMAGE);
+            self.doc.mark_ancestors_dirty(slot);
         }
     }
 
@@ -2185,7 +2209,7 @@ impl<'doc> DocumentMutator<'doc> {
         init: ShadowRootInit,
     ) -> bool {
         let eligible = self.doc.nodes[host].element_data().is_some_and(|element| {
-            is_valid_shadow_host(&element.name) && element.shadow_root.is_none()
+            is_valid_shadow_host(&element.name) && element.shadow_root().is_none()
         });
         if !eligible {
             return false;
@@ -2198,7 +2222,7 @@ impl<'doc> DocumentMutator<'doc> {
             },
         );
         if let Some(element) = self.doc.nodes[template].element_data_mut() {
-            element.template_contents = Some(shadow);
+            element.set_template_contents(Some(shadow));
         }
         true
     }
@@ -2213,7 +2237,7 @@ impl<'doc> DocumentMutator<'doc> {
         let old_parent_in_document =
             old_parent.is_some_and(|id| self.doc.nodes[id].flags.is_in_document());
         if let Some((old_parent, old_prev, old_next)) = unlinked {
-            self.doc.nodes.insert_damage(old_parent, ALL_DAMAGE);
+            self.doc.insert_damage(old_parent, ALL_DAMAGE);
             if old_parent_in_document {
                 self.restyle_for_child_list_change(old_parent, old_prev, old_next);
             }
@@ -2237,9 +2261,9 @@ impl<'doc> DocumentMutator<'doc> {
                 (prev, None)
             }
         };
-        self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
-        self.doc.nodes.insert_damage(node_id, ALL_DAMAGE);
-        self.doc.nodes.mark_ancestors_dirty(node_id);
+        self.doc.insert_damage(parent_id, ALL_DAMAGE);
+        self.doc.insert_damage(node_id, ALL_DAMAGE);
+        self.doc.mark_ancestors_dirty(node_id);
         self.doc.reorder_stylesheets_in_subtree(node_id);
         self.mutations_occurred = true;
 
@@ -2252,9 +2276,8 @@ impl<'doc> DocumentMutator<'doc> {
             // A same-parent move keeps the node's existing style data, so the
             // traversal only recascades it when there is a hint: its own
             // `:first-child`/`:nth-child`/`:has()` position changed.
-            if self.doc.nodes[node_id].primary_styles().is_some() {
+            if self.doc.styles.has_primary_styles(node_id) {
                 self.doc
-                    .nodes
                     .set_restyle_hint(node_id, RestyleHint::restyle_subtree());
             }
         }
@@ -2537,7 +2560,7 @@ impl<'doc> DocumentMutator<'doc> {
                     element.special_data = SpecialElementData::None;
                 }
                 node.clear_layout_cache();
-                self.doc.nodes.insert_damage(target_id, ALL_DAMAGE);
+                self.doc.insert_damage(target_id, ALL_DAMAGE);
                 self.doc
                     .notify_image_settled(target_id, ImageOutcome::Aborted);
             }
@@ -2631,7 +2654,7 @@ impl<'doc> DocumentMutator<'doc> {
             element.special_data = SpecialElementData::None;
         }
         node.clear_layout_cache();
-        self.doc.nodes.insert_damage(target_id, ALL_DAMAGE);
+        self.doc.insert_damage(target_id, ALL_DAMAGE);
 
         // An empty attribute, a URL that cannot be resolved, and a source set
         // (`srcset`, or a `<picture>` `<source>`) this engine cannot select
@@ -2656,7 +2679,7 @@ impl<'doc> DocumentMutator<'doc> {
             let element = node.element_data_mut().unwrap();
             element.special_data = SpecialElementData::Image(Box::new(cached.image));
             node.clear_layout_cache();
-            self.doc.nodes.insert_damage(target_id, ALL_DAMAGE);
+            self.doc.insert_damage(target_id, ALL_DAMAGE);
             if let Some(request) = self.doc.image_requests.get_mut(&target_id) {
                 request.status = ImageRequestStatus::Loaded;
                 request.final_url = cached.final_url;
@@ -2924,12 +2947,12 @@ impl<'doc> DocumentMutator<'doc> {
             element.special_data = SpecialElementData::None;
         }
         node.clear_layout_cache();
-        self.doc.nodes.insert_damage(target_id, ALL_DAMAGE);
+        self.doc.insert_damage(target_id, ALL_DAMAGE);
         self.doc
             .notify_image_settled(target_id, ImageOutcome::Aborted);
         if had_image {
             self.doc.iter_subtree_mut(target_id, |id, doc| {
-                doc.nodes.insert_damage(id, ALL_DAMAGE);
+                doc.insert_damage(id, ALL_DAMAGE);
             });
         }
     }
@@ -3353,7 +3376,7 @@ mod test {
 
         document.resolve_at_time_origin();
         assert_eq!(
-            document.nodes[parent_id].damage(),
+            document.styles.damage(parent_id),
             Some(RestyleDamage::empty()),
             "resolve clears the initial damage"
         );
@@ -3362,8 +3385,9 @@ mod test {
             mutator.remove_and_drop_all_children(parent_id);
         }
 
-        let damage = document.nodes[parent_id]
-            .damage()
+        let damage = document
+            .styles
+            .damage(parent_id)
             .expect("the parent is an element");
         assert!(
             damage.contains(super::ALL_DAMAGE),
@@ -3665,9 +3689,9 @@ mod test {
                     .collect();
                 out.push((format!("{}{pseudo}", el.name.local), rect, style));
             }
-            stack.extend(node.after().map(|id| (id, "::after")));
+            stack.extend(doc.after(id).map(|id| (id, "::after")));
             stack.extend(node.children_iter(&doc.nodes).rev().map(|id| (id, "")));
-            stack.extend(node.before().map(|id| (id, "::before")));
+            stack.extend(doc.before(id).map(|id| (id, "::before")));
         }
         out
     }

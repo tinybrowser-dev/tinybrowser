@@ -17,7 +17,7 @@ use crate::{
             ConstructionTaskResultData, LayoutChildren, collect_layout_children,
         },
         damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC},
-        inline::build_inline_layout_into,
+        inline::{InlineBuildInputs, build_inline_layout_into},
     },
 };
 
@@ -167,8 +167,9 @@ impl BaseDocument {
         // reachable only through an undamaged anonymous box.
         if !resolve_all
             && !self.nodes[node_id].is_anonymous()
-            && !self.nodes[node_id]
-                .damage()
+            && !self
+                .styles
+                .damage(node_id)
                 .map(|d| d.contains(style::selector_parser::RestyleDamage::RECALCULATE_OVERFLOW))
                 .unwrap_or(false)
         {
@@ -184,7 +185,7 @@ impl BaseDocument {
             return transform.transform_rect_bbox(overflow);
         }
 
-        let transform = self.nodes[node_id].set_transform(scale as f32);
+        let transform = self.nodes[node_id].set_transform(&self.styles, scale as f32);
 
         let w = self.nodes[node_id].final_layout().size.width as f64 * scale;
         let h = self.nodes[node_id].final_layout().size.height as f64 * scale;
@@ -197,7 +198,7 @@ impl BaseDocument {
                 // Out-of-flow children are laid out relative to their containing
                 // block, not their DOM parent: they are visited (and their overflow
                 // accounted for) via the containing block's hoisted list below.
-                if self.nodes[child_id].is_out_of_flow() {
+                if self.nodes[child_id].is_out_of_flow(&self.styles) {
                     continue;
                 }
                 let child_rect_in_self = self.resolve_transforms(child_id, resolve_all);
@@ -214,9 +215,9 @@ impl BaseDocument {
             overflow = overflow.union(child_rect_in_self);
         }
         *self.nodes[node_id].hoisted_children.borrow_mut() = hoisted_children;
-        for pseudo in [self.nodes[node_id].before(), self.nodes[node_id].after()] {
+        for pseudo in [self.styles.before(node_id), self.styles.after(node_id)] {
             let Some(pseudo) = pseudo else { continue };
-            if self.nodes[pseudo].is_out_of_flow() {
+            if self.nodes[pseudo].is_out_of_flow(&self.styles) {
                 continue;
             }
             let child_rect_in_self = self.resolve_transforms(pseudo, resolve_all);
@@ -249,7 +250,7 @@ impl BaseDocument {
                 return;
             }
 
-            let mut damage = doc.nodes[node_id].damage().unwrap_or(ALL_DAMAGE);
+            let mut damage = doc.styles.damage(node_id).unwrap_or(ALL_DAMAGE);
             let _flags = doc.nodes[node_id].flags;
 
             if damage.intersects(CONSTRUCT_FC | CONSTRUCT_BOX) {
@@ -273,13 +274,10 @@ impl BaseDocument {
                 for child_id in layout_children.iter().copied() {
                     resolve_layout_children_recursive(doc, child_id);
                     doc.nodes[child_id].layout_parent.set(Some(node_id));
-                    if let Some(mut data) = doc.nodes[child_id]
-                        .try_stylo_element_data_mut()
-                        .and_then(|s| s.get_mut())
-                    {
-                        data.damage
-                            .remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                    }
+                    doc.styles.remove_damage(
+                        child_id,
+                        CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX,
+                    );
                 }
 
                 *doc.nodes[node_id].layout_children.borrow_mut() = Some(layout_children.clone());
@@ -308,7 +306,7 @@ impl BaseDocument {
                 // damage.insert(RestyleDamage::RELAYOUT | RestyleDamage::REPAINT);
             }
 
-            doc.nodes[node_id].set_damage(damage);
+            doc.styles.set_damage(node_id, damage);
         }
     }
 
@@ -356,12 +354,15 @@ impl BaseDocument {
 
                     layout.content_widths = None;
                     build_inline_layout_into(
-                        &self.nodes,
+                        InlineBuildInputs {
+                            nodes: &self.nodes,
+                            styles: &self.styles,
+                            scale: self.viewport.scale(),
+                        },
                         layout_ctx_mut,
                         font_ctx_mut,
                         inline_scratch_mut,
                         &mut layout,
-                        self.viewport.scale(),
                         task.node_id,
                     );
 

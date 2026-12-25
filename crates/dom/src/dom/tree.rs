@@ -106,7 +106,10 @@ pub fn shadow_including_inclusive_descendants(
                 continue;
             };
             pending.extend(node.children_iter(base.tree()).rev());
-            pending.extend(node.element_data().and_then(|element| element.shadow_root));
+            pending.extend(
+                node.element_data()
+                    .and_then(blitz_dom::ElementData::shadow_root),
+            );
             return Some(node);
         }
     })
@@ -114,7 +117,7 @@ pub fn shadow_including_inclusive_descendants(
 
 // https://dom.spec.whatwg.org/#concept-element-shadow-root
 pub fn shadow_root(base: &blitz_dom::BaseDocument, host: BlitzNodeId) -> Option<BlitzNodeId> {
-    base.get_node(host)?.element_data()?.shadow_root
+    base.get_node(host)?.element_data()?.shadow_root()
 }
 
 // https://dom.spec.whatwg.org/#concept-shadow-root
@@ -162,7 +165,7 @@ pub fn is_in_flat_tree(base: &blitz_dom::BaseDocument, id: BlitzNodeId) -> bool 
         if parent
             .data
             .downcast_element()
-            .is_some_and(|element| element.shadow_root.is_some())
+            .is_some_and(|element| element.shadow_root().is_some())
         {
             let Some(slot_id) = node.assigned_slot_id(base.tree()) else {
                 return false;
@@ -288,7 +291,7 @@ pub fn template_contents(base: &blitz_dom::BaseDocument, id: BlitzNodeId) -> Opt
         .data
         .downcast_element()
         .filter(|element| is_template_tag(&element.name))
-        .and_then(|element| element.template_contents)
+        .and_then(blitz_dom::ElementData::template_contents)
 }
 
 pub fn is_html_element(base: &blitz_dom::BaseDocument, id: BlitzNodeId, local: &str) -> bool {

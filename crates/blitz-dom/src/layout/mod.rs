@@ -56,10 +56,10 @@ const DEFAULT_OBJECT_SIZE: taffy::Size<f32> = taffy::Size {
 
 // Chromium aligns the border box of a native checkbox or radio button to the line. One with
 // `appearance: none` has no baseline of its own.
-fn toggle_baseline(node: &Node, height: f32) -> Option<f32> {
+fn toggle_baseline(styles: &crate::StyleTable, node: &Node, height: f32) -> Option<f32> {
     use style::values::computed::Contain;
     let element = node.element_data()?;
-    let style = node.primary_styles()?;
+    let style = styles.primary_styles(node.id)?;
     (element.name.local == local_name!("input")
         && matches!(element.input_type_keyword().as_str(), "checkbox" | "radio")
         && !style.writing_mode.is_vertical()
@@ -211,8 +211,8 @@ impl BaseDocument {
         if !node.is_anonymous() {
             for child in node
                 .children_iter(&self.nodes)
-                .chain(node.before())
-                .chain(node.after())
+                .chain(self.styles.before(node_id))
+                .chain(self.styles.after(node_id))
             {
                 self.clear_subtree_hoisted_children(child);
             }
@@ -273,9 +273,11 @@ impl LayoutPassState<'_> {
             inputs.known_dimensions.height = self.list_box_height(dom_node_id(node_id), &inputs);
         }
         let mut output = self.dispatch_child_layout(node_id, inputs, block_ctx);
-        if let Some(baseline) =
-            toggle_baseline(&self.nodes[dom_node_id(node_id)], output.size.height)
-        {
+        if let Some(baseline) = toggle_baseline(
+            &self.styles,
+            &self.nodes[dom_node_id(node_id)],
+            output.size.height,
+        ) {
             output.baselines = taffy::Baselines {
                 first: Some(baseline),
                 last: Some(baseline),
@@ -330,11 +332,12 @@ impl LayoutPassState<'_> {
         let option = self.first_option_of(node_id).map(|id| &self.nodes[id]);
         let row = match option {
             Some(option) => {
-                font_size_and_line_height(option)?.1 + inset(&self.child_layout_style(option))
+                font_size_and_line_height(&self.styles, option)?.1
+                    + inset(&self.child_layout_style(option))
             }
             None => {
-                let zoom = node.primary_styles()?.effective_zoom.value();
-                font_size_and_line_height(node)?.1 + zoom
+                let zoom = self.styles.primary_styles(node_id)?.effective_zoom.value();
+                font_size_and_line_height(&self.styles, node)?.1 + zoom
             }
         };
         let own_inset = inset(&style);
@@ -367,18 +370,18 @@ impl LayoutPassState<'_> {
     /// expressed in that node's writing mode (see `layout::writing_mode`).
     #[inline]
     pub(crate) fn child_layout_style<'a>(
-        &self,
+        &'a self,
         node: &'a Node,
     ) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'a>> {
         #[cfg(feature = "writing-mode")]
         {
-            let mut style = node.layout_style_in(self.layout_wm);
+            let mut style = node.layout_style_in(&self.styles, self.layout_wm);
             style.align_axis_is_inline = self.current_align_axis_is_inline;
             style
         }
         #[cfg(not(feature = "writing-mode"))]
         {
-            node.layout_style()
+            node.layout_style(&self.styles)
         }
     }
 
@@ -390,9 +393,11 @@ impl LayoutPassState<'_> {
     ) -> taffy::tree::LayoutOutput {
         let orthogonal_percent_basis = self.orthogonal_percent_basis_of(dom_node_id(node_id));
         let font_ctx = self.font_ctx.clone();
-        let node = &mut self.nodes[dom_node_id(node_id)];
+        let dom_id = dom_node_id(node_id);
+        let styles = &self.doc.styles;
+        let node = &mut self.doc.nodes[dom_id];
 
-        let font_styles = font_size_and_line_height(node);
+        let font_styles = font_size_and_line_height(styles, node);
         let font_size = font_styles.map(|s| s.0);
         let resolved_line_height = font_styles.map(|s| s.1);
 
@@ -419,21 +424,22 @@ impl LayoutPassState<'_> {
                             *size > 0 && element_data.input_type_keyword() != "number"
                         }),
                     );
-                    let (average, maximum) = node.primary_styles().map_or((8.0, 16.0), |style| {
-                        character_widths(
-                            &mut font_ctx.lock().unwrap(),
-                            style.get_font(),
-                            font_size.unwrap_or(16.0),
-                        )
-                    });
-                    let scrollbar = node.layout_style().scrollbar_width();
+                    let (average, maximum) =
+                        styles.primary_styles(dom_id).map_or((8.0, 16.0), |style| {
+                            character_widths(
+                                &mut font_ctx.lock().unwrap(),
+                                style.get_font(),
+                                font_size.unwrap_or(16.0),
+                            )
+                        });
+                    let scrollbar = node.layout_style(styles).scrollbar_width();
                     let line_height = resolved_line_height.unwrap_or(16.0);
                     let intrinsic = if is_range {
                         // Chromium's track length and thumb size. It has no track or thumb
                         // boxes to take them from here.
                         // https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/core/layout/layout_box.cc
-                        let zoom = node
-                            .primary_styles()
+                        let zoom = styles
+                            .primary_styles(dom_id)
                             .map_or(1.0, |style| style.effective_zoom.value());
                         taffy::Size {
                             width: 129.0 * zoom,
@@ -456,7 +462,7 @@ impl LayoutPassState<'_> {
                     // min-content contribution, per logical axis.
                     // https://drafts.csswg.org/css-sizing-3/#min-content-zero
                     let min_content = {
-                        let style = node.layout_style();
+                        let style = node.layout_style(styles);
                         let inset = if style.box_sizing() == BoxSizing::BorderBox {
                             (style
                                 .padding()
@@ -506,7 +512,7 @@ impl LayoutPassState<'_> {
 
                     let mut output = compute_leaf_layout(
                         inputs,
-                        &node.layout_style(),
+                        &node.layout_style(styles),
                         resolve_calc_value,
                         |_known_size, available_space| taffy::Size {
                             width: match available_space.width {
@@ -522,7 +528,7 @@ impl LayoutPassState<'_> {
                     // A single-line field has nothing to scroll to in the block axis: its line
                     // is centred, and end padding is not added after it.
                     if !is_textarea {
-                        let style = node.layout_style();
+                        let style = node.layout_style(styles);
                         let border = style
                             .border()
                             .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
@@ -540,13 +546,13 @@ impl LayoutPassState<'_> {
                             },
                         );
                     }
-                    let vertical = node
-                        .primary_styles()
+                    let vertical = styles
+                        .primary_styles(dom_id)
                         .is_some_and(|style| style.writing_mode.is_vertical());
                     // https://drafts.csswg.org/css-contain-2/#containment-layout
-                    let contains_layout = node.layout_style().contain().suppresses_baseline();
+                    let contains_layout = node.layout_style(styles).contain().suppresses_baseline();
                     let pb = {
-                        let style = node.layout_style();
+                        let style = node.layout_style(styles);
                         style
                             .padding()
                             .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
@@ -615,7 +621,7 @@ impl LayoutPassState<'_> {
                         }
                         // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-checkbox-and-radio-button-widgets
                         "checkbox" | "radio" => {
-                            let side = node.primary_styles().map_or(0.0, |style| {
+                            let side = styles.primary_styles(dom_id).map_or(0.0, |style| {
                                 if style.get_box().appearance == Appearance::None {
                                     0.0
                                 } else {
@@ -624,7 +630,7 @@ impl LayoutPassState<'_> {
                             });
                             return compute_leaf_layout(
                                 inputs,
-                                &node.layout_style(),
+                                &node.layout_style(styles),
                                 resolve_calc_value,
                                 |_known_size, _available_space| taffy::Size {
                                     width: side,
@@ -711,8 +717,8 @@ impl LayoutPassState<'_> {
                     // `zoom` scales it like any other used length; a `width: auto`
                     // image inside a `zoom: 4` box is four times its intrinsic size
                     // (<https://drafts.csswg.org/css-viewport/#propdef-zoom>).
-                    let zoom = node
-                        .primary_styles()
+                    let zoom = styles
+                        .primary_styles(dom_id)
                         .map_or(1.0, |style| style.effective_zoom.value());
                     let (intrinsic_sizes, default_object_size) = if zoom == 1.0 {
                         (intrinsic_sizes, default_object_size)
@@ -732,7 +738,7 @@ impl LayoutPassState<'_> {
 
                     #[cfg(feature = "writing-mode")]
                     let (intrinsic_sizes, default_object_size) =
-                        if node.writing_mode().is_vertical() {
+                        if node.writing_mode(styles).is_vertical() {
                             // Intrinsic sizes are physical; the element's algorithm runs in its own writing mode
                             (
                                 crate::layout::replaced::IntrinsicSizes {
@@ -751,7 +757,7 @@ impl LayoutPassState<'_> {
                         default_object_size,
                     };
 
-                    let mut style = node.layout_style();
+                    let mut style = node.layout_style(styles);
                     style.set_percent_basis(orthogonal_percent_basis);
                     return compute_replaced_layout(
                         inputs,
@@ -767,9 +773,9 @@ impl LayoutPassState<'_> {
                     // when negative insets would otherwise add to it
                     // (https://drafts.csswg.org/css-tables-3/#abspos).
                     let mut inputs = inputs;
-                    if self.nodes[dom_node_id(node_id)].is_out_of_flow() {
+                    if self.nodes[dom_node_id(node_id)].is_out_of_flow(&self.styles) {
                         let margin = self.nodes[dom_node_id(node_id)]
-                            .layout_style()
+                            .layout_style(&self.styles)
                             .margin()
                             .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
                         let max_available_space = inputs
@@ -868,7 +874,7 @@ impl LayoutPassState<'_> {
                 }
 
                 // The default CSS file will set
-                match node.taffy_display() {
+                match node.taffy_display(styles) {
                     display @ (Display::Block | Display::FlowRoot) => {
                         if self.is_multicol_container(node_id) {
                             compute_multicol_layout(self, node_id, inputs)
@@ -881,7 +887,8 @@ impl LayoutPassState<'_> {
                     Display::Flex => {
                         #[cfg(feature = "writing-mode")]
                         {
-                            self.current_align_axis_is_inline = node.is_column_flex_container();
+                            self.current_align_axis_is_inline =
+                                node.is_column_flex_container(styles);
                         }
                         compute_flexbox_layout(self, node_id, inputs)
                     }
@@ -945,13 +952,14 @@ impl LayoutPartialTree for LayoutPassState<'_> {
             // Container styles are read by the node's own algorithm (or, for the containing block
             // of an out-of-flow box, by that box's algorithm) and are expressed in the node's writing mode.
             let dom_id = dom_node_id(node_id);
-            let mut style = self.nodes[dom_id].layout_style_in(self.layout_wm_of(dom_id));
+            let mut style =
+                self.nodes[dom_id].layout_style_in(&self.styles, self.layout_wm_of(dom_id));
             style.set_percent_basis(self.orthogonal_percent_basis_of(dom_id));
             style
         }
         #[cfg(not(feature = "writing-mode"))]
         {
-            self.node_from_id(node_id).layout_style()
+            self.node_from_id(node_id).layout_style(&self.styles)
         }
     }
 
@@ -1140,14 +1148,16 @@ impl LayoutPassState<'_> {
     /// `column-span: all` child are not, as spanners are not supported: laying them out as a
     /// single column keeps the spanner at its full width.
     fn is_multicol_container(&self, node_id: NodeId) -> bool {
-        let node = self.node_from_id(node_id);
-        let is_multicol = node
-            .primary_styles()
+        let dom_id = dom_node_id(node_id);
+        let node = &self.nodes[dom_id];
+        let is_multicol = self
+            .styles
+            .primary_styles(dom_id)
             .is_some_and(|styles| styles.get_column().is_multicol());
         is_multicol
             && !node.layout_children.borrow().iter().flatten().any(|id| {
-                self.nodes[*id]
-                    .primary_styles()
+                self.styles
+                    .primary_styles(*id)
                     .is_some_and(|styles| styles.get_column().column_span == ColumnSpan::All)
             })
     }
@@ -1269,10 +1279,10 @@ impl Iterator for RefCellChildIter<'_> {
     }
 }
 
-fn font_size_and_line_height(node: &Node) -> Option<(f32, f32)> {
+fn font_size_and_line_height(styles: &crate::StyleTable, node: &Node) -> Option<(f32, f32)> {
     use style::values::computed::font::LineHeight;
 
-    let style = node.primary_styles()?;
+    let style = styles.primary_styles(node.id)?;
     let font_size = style.slow_clone_font_size().used_size().px();
     let line_height = match style.clone_line_height() {
         LineHeight::Normal => font_size * 1.2,

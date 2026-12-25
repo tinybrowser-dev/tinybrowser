@@ -104,7 +104,7 @@ impl BaseDocument {
         scope: NodeId,
         selector_list: &SelectorList<SelectorImpl>,
     ) -> Option<NodeId> {
-        StyleView::enter(&self.nodes, &self.guard, |view| {
+        StyleView::enter(&self.nodes, None, &self.guard, |view| {
             let mut result = None;
             query_selector::<StyleNode, QueryFirst>(
                 view.node(scope),
@@ -165,7 +165,7 @@ impl BaseDocument {
         scope: NodeId,
         selector_list: &SelectorList<SelectorImpl>,
     ) -> SmallVec<[NodeId; 32]> {
-        StyleView::enter(&self.nodes, &self.guard, |view| {
+        StyleView::enter(&self.nodes, None, &self.guard, |view| {
             let mut results = SmallVec::new();
             query_selector::<StyleNode, QueryAll>(
                 view.node(scope),
@@ -242,7 +242,7 @@ impl Node {
         guard: &SharedRwLock,
         selector_list: &SelectorList<SelectorImpl>,
     ) -> Option<NodeId> {
-        StyleView::enter(tree, guard, |view| {
+        StyleView::enter(tree, None, guard, |view| {
             let mut result = None;
             query_selector::<StyleNode, QueryFirst>(
                 view.node(self.id),
@@ -267,7 +267,7 @@ impl Node {
         guard: &SharedRwLock,
         selector_list: &SelectorList<SelectorImpl>,
     ) -> SmallVec<[NodeId; 32]> {
-        StyleView::enter(tree, guard, |view| {
+        StyleView::enter(tree, None, guard, |view| {
             let mut results = SmallVec::new();
             query_selector::<StyleNode, QueryAll>(
                 view.node(self.id),
@@ -294,7 +294,7 @@ impl Node {
         }
 
         let owner_id = self.owner_doc(tree).id;
-        StyleView::enter(tree, guard, |view| {
+        StyleView::enter(tree, None, guard, |view| {
             let quirks_mode = view.node(owner_id).quirks_mode();
             element_matches(&view.node(self.id), selector_list, quirks_mode)
         })
@@ -314,7 +314,7 @@ impl Node {
         }
 
         let owner_id = self.owner_doc(tree).id;
-        StyleView::enter(tree, guard, |view| {
+        StyleView::enter(tree, None, guard, |view| {
             let quirks_mode = view.node(owner_id).quirks_mode();
             element_closest(view.node(self.id), selector_list, quirks_mode).map(|node| node.id)
         })

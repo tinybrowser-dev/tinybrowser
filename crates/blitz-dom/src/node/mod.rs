@@ -19,13 +19,13 @@ pub use attributes::{Attribute, Attributes};
 pub(crate) use element::parse_classes;
 pub use element::{
     CanvasData, CustomElementRegistry, CustomElementState, Dirtiness, DocumentData, ElementData,
-    FormControlState, ImageData, ImageResourceData, LayoutData, ListItemLayout,
+    ElementRareData, FormControlState, ImageData, ImageResourceData, LayoutData, ListItemLayout,
     ListItemLayoutPosition, Marker, RasterImageData, SpecialElementData, SpecialElementType,
     Status,
 };
 pub use node::*;
 pub use parley_web::Affinity;
-pub use stylo_data::ComputedStyleRef;
+pub use stylo_data::{ComputedStyleRef, StyleDataRef, StyloData};
 #[cfg(feature = "svg")]
 pub use svg::{SvgError, SvgImageData, SvgIntrinsicDimensions};
 pub use text::{TextControlSelection, TextInputData};

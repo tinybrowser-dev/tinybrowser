@@ -17,7 +17,7 @@ use thin_vec::ThinVec;
 
 use crate::layout::damage::ALL_DAMAGE;
 use crate::tree::NodeTree;
-use crate::{BaseDocument, Node};
+use crate::{BaseDocument, Node, StyleTable};
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::selector_parser::RestyleDamage;
 use style::values::computed::Float;
@@ -32,7 +32,12 @@ use taffy::{Point, Rect};
 /// Walks `Node::containing_block` (the out-of-flow containing block for boxes
 /// hoisted by Taffy, otherwise `layout_parent`, which is set for every layout
 /// child by `resolve_layout_children`, anonymous blocks included).
-pub fn hoisted_child_position(tree: &NodeTree, sc_root_id: NodeId, child_id: NodeId) -> Point<f32> {
+pub fn hoisted_child_position(
+    tree: &NodeTree,
+    styles: &StyleTable,
+    sc_root_id: NodeId,
+    child_id: NodeId,
+) -> Point<f32> {
     let child = &tree[child_id];
     let mut position = Point::ZERO;
     let mut current = child.containing_block();
@@ -41,7 +46,7 @@ pub fn hoisted_child_position(tree: &NodeTree, sc_root_id: NodeId, child_id: Nod
     // positioned against the viewport and does not scroll with it: cancel the
     // scroll the walk below (or the stacking-context root itself) applies.
     // A fixed box contained by a transformed ancestor scrolls with it.
-    if child.position() == Position::Fixed
+    if child.position(styles) == Position::Fixed
         && let Some(cb) = current.and_then(|id| tree.get(id))
         && cb.is_root_element(tree)
     {
@@ -89,13 +94,13 @@ impl HoistedPaintChild {
     /// The child's offset from the border box of its stacking-context root
     /// (`sc_root_id`), excluding the child's own `final_layout().location`.
     /// Computed at most once per geometry generation.
-    pub fn position(&self, tree: &NodeTree, sc_root_id: NodeId) -> Point<f32> {
+    pub fn position(&self, tree: &NodeTree, styles: &StyleTable, sc_root_id: NodeId) -> Point<f32> {
         let generation = tree.geometry_generation();
         let (stamp, cached) = self.position.get();
         if stamp == generation {
             return cached;
         }
-        let position = hoisted_child_position(tree, sc_root_id, self.node_id);
+        let position = hoisted_child_position(tree, styles, sc_root_id, self.node_id);
         self.position.set((generation, position));
         position
     }
@@ -136,6 +141,7 @@ impl StackingContext {
     pub fn hoisted_content_bbox(
         &self,
         tree: &NodeTree,
+        styles: &StyleTable,
         sc_root_id: NodeId,
         scale: f64,
     ) -> Rect<f32> {
@@ -147,7 +153,7 @@ impl StackingContext {
 
         let child_rect = |child: &HoistedPaintChild| -> Option<Rect<f32>> {
             let node = tree.get(child.node_id)?;
-            let position = child.position(tree, sc_root_id);
+            let position = child.position(tree, styles, sc_root_id);
             let location = node.final_layout().location;
             let mut overflow = *node.scrollable_overflow();
             if let Some(transform) = node.transform().as_deref() {
@@ -240,8 +246,9 @@ impl BaseDocument {
             // this node was last built with.
             let role_unchanged = node.stacking_context.is_some() == stacking_context.is_none();
             let clean = role_unchanged
-                && !node
-                    .damage()
+                && !self
+                    .styles
+                    .damage(node_id)
                     .unwrap_or(ALL_DAMAGE)
                     .contains(RestyleDamage::REBUILD_STACKING_CONTEXT)
                 && !node.is_anonymous();
@@ -253,7 +260,7 @@ impl BaseDocument {
             }
         }
 
-        let Some(display) = self.nodes[node_id].display_style() else {
+        let Some(display) = self.nodes[node_id].display_style(&self.styles) else {
             return;
         };
 
@@ -327,7 +334,7 @@ impl BaseDocument {
             let mut next_hoisted = 0;
 
             let is_layer_root =
-                stacking_context.is_none() || self.nodes[node_id].is_paint_layer_root();
+                stacking_context.is_none() || self.nodes[node_id].is_paint_layer_root(&self.styles);
             let keyed_base = self.scratch.keyed_children.len();
 
             for (index, &child_id) in children.iter().enumerate() {
@@ -335,7 +342,8 @@ impl BaseDocument {
                 let first_entry = entries.len();
                 let mut item_order = 0;
                 if owned_here(self, child_id) {
-                    let is_sc_root = self.nodes[child_id].is_stacking_context_root(is_flex_or_grid);
+                    let is_sc_root = self.nodes[child_id]
+                        .is_stacking_context_root(&self.styles, is_flex_or_grid);
                     self.build_paint_tree_impl(
                         child_id,
                         match is_sc_root {
@@ -348,12 +356,12 @@ impl BaseDocument {
                     // out of tree order into the enclosing stacking context's
                     // z-sorted list (CSS 2.1 Appendix E).
                     let child = &self.nodes[child_id];
-                    let z_index = child.z_index();
-                    let paint_order = node_to_paint_order(child, is_flex_or_grid);
+                    let z_index = child.z_index(&self.styles);
+                    let paint_order = node_to_paint_order(&self.styles, child, is_flex_or_grid);
                     item_order = paint_order.1;
                     if is_sc_root && z_index != 0 {
                         entries.push(HoistedPaintChild::new(child_id, z_index))
-                    } else if !is_layer_root && child.is_in_flow_positioned() {
+                    } else if !is_layer_root && child.is_in_flow_positioned(&self.styles) {
                         // Positioned boxes paint above all in-flow content of
                         // the nearest positioned (or clipping) ancestor, not just
                         // of their parent: lift them out of this static box.
@@ -490,17 +498,17 @@ impl BaseDocument {
     ) {
         self.build_paint_tree_impl(
             child_id,
-            match self.nodes[child_id].is_stacking_context_root(false) {
+            match self.nodes[child_id].is_stacking_context_root(&self.styles, false) {
                 true => None,
                 false => Some(entries),
             },
         );
 
-        let z_index = self.nodes[child_id].z_index();
+        let z_index = self.nodes[child_id].z_index(&self.styles);
         if z_index != 0 {
             entries.push(HoistedPaintChild::new(child_id, z_index));
         } else {
-            let (level, _) = node_to_paint_order(&self.nodes[child_id], false);
+            let (level, _) = node_to_paint_order(&self.styles, &self.nodes[child_id], false);
             self.scratch
                 .keyed_children
                 .push(((level, item_order), child_id));
@@ -513,10 +521,10 @@ impl Node {
     /// Appendix E step 8) rather than leaving them to an ancestor: positioned
     /// boxes, and boxes that clip their contents. Stacking-context roots are
     /// handled by the caller.
-    fn is_paint_layer_root(&self) -> bool {
+    fn is_paint_layer_root(&self, styles: &StyleTable) -> bool {
         use style::values::computed::{Contain, Overflow};
 
-        let Some(style) = self.primary_styles() else {
+        let Some(style) = styles.primary_styles(self.id) else {
             return true;
         };
         let box_style = style.get_box();
@@ -530,8 +538,8 @@ impl Node {
     }
 
     /// Whether this is a `position: relative` or `sticky` box.
-    fn is_in_flow_positioned(&self) -> bool {
-        self.primary_styles().is_some_and(|style| {
+    fn is_in_flow_positioned(&self, styles: &StyleTable) -> bool {
+        styles.primary_styles(self.id).is_some_and(|style| {
             matches!(
                 style.clone_position(),
                 Position::Relative | Position::Sticky
@@ -543,11 +551,16 @@ impl Node {
     /// painted, excluding its own `final_layout().location`, when it is in the
     /// paint list of `painter_id` without being laid out relative to it (a
     /// positioned box lifted past static ancestors).
-    pub fn lifted_paint_offset(&self, tree: &NodeTree, painter_id: NodeId) -> Option<Point<f32>> {
+    pub fn lifted_paint_offset(
+        &self,
+        tree: &NodeTree,
+        styles: &StyleTable,
+        painter_id: NodeId,
+    ) -> Option<Point<f32>> {
         match self.containing_block() {
             Some(id) if id == painter_id => None,
             None => None,
-            Some(_) => Some(hoisted_child_position(tree, painter_id, self.id)),
+            Some(_) => Some(hoisted_child_position(tree, styles, painter_id, self.id)),
         }
     }
 }
@@ -575,8 +588,8 @@ fn float_to_order(pos: Float) -> i32 {
 /// Appendix E step 8); within a level the stable sort preserves
 /// (order-modified) document order.
 #[inline(always)]
-fn node_to_paint_order(node: &Node, is_flex_or_grid: bool) -> (i32, i32) {
-    let Some(style) = node.primary_styles() else {
+fn node_to_paint_order(styles: &StyleTable, node: &Node, is_flex_or_grid: bool) -> (i32, i32) {
+    let Some(style) = styles.primary_styles(node.id) else {
         return (0, 0);
     };
     let position = style.clone_position();

@@ -3,8 +3,8 @@
 use blitz_traits::node_id::NodeId;
 use std::sync::Mutex;
 
+use crate::StyleSlot;
 use crate::StyleThreading;
-use crate::node::Node;
 use style::computed_value_flags::ComputedValueFlags;
 use style::context::CascadeInputs;
 use style::global_style_data::STYLE_THREAD_POOL;
@@ -64,6 +64,9 @@ impl crate::document::BaseDocument {
             self.mark_shadow_tree_dirty(shadow_id);
         }
 
+        self.styles
+            .ensure_slots_for_tree(&self.nodes, self.root_node_id);
+
         let guard = &self.guard;
         let author = guard.read();
         let ua_or_user = guard.read();
@@ -76,7 +79,7 @@ impl crate::document::BaseDocument {
             .first_element_child(&self.nodes)
             .unwrap()
             .id;
-        StyleView::enter(&self.nodes, guard, |view| {
+        StyleView::enter(&self.nodes, Some(&self.styles), guard, |view| {
             let root = view.node(root_el_id);
             self.stylist
                 .flush(&guards)
@@ -84,7 +87,7 @@ impl crate::document::BaseDocument {
         });
 
         let mut animation_driver = AnimationDriver::new(now);
-        animation_driver.advance(&self.animations, &mut self.nodes);
+        animation_driver.advance(&self.animations, &mut self.nodes, &mut self.styles);
 
         // Build the style context used by the style traversal
         let context = SharedStyleContext {
@@ -120,9 +123,9 @@ impl crate::document::BaseDocument {
             let _traversal_lock = PARALLEL_TRAVERSAL_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            StyleView::enter_parallel(&self.nodes, &self.guard, run_traverse)
+            StyleView::enter_parallel(&self.nodes, &self.styles, &self.guard, run_traverse)
         } else {
-            StyleView::enter(&self.nodes, &self.guard, run_traverse)
+            StyleView::enter(&self.nodes, Some(&self.styles), &self.guard, run_traverse)
         };
         // A subtree that becomes `display: none` skips the out-of-flow pass.
         // Clear its hoisted lists so rounding won't visit boxes from the
@@ -137,9 +140,7 @@ impl crate::document::BaseDocument {
             let Some(id) = self.nodes.node_for_opaque(*opaque) else {
                 continue;
             };
-            if let Some(node) = self.nodes.get_mut(id) {
-                node.set_has_snapshot(false);
-            }
+            self.styles.set_has_snapshot(id, false);
         }
         self.snapshots.clear();
         drop(ua_or_user);
@@ -196,7 +197,7 @@ impl crate::document::BaseDocument {
         if !node.is_element() || !node.flags.is_in_document() {
             return None;
         }
-        self.with_style_context(|context, view| {
+        self.with_style_context(node_id, |context, view| {
             let style_node = view.node(node_id);
             let styles =
                 resolve_style(context, style_node, RuleInclusion::All, Some(&pseudo), None);
@@ -240,11 +241,11 @@ impl crate::document::BaseDocument {
         if !node.is_element() || !node.flags.is_in_document() {
             return None;
         }
-        let primary = match node.primary_styles() {
+        let primary = match self.styles.primary_styles(node_id) {
             Some(styles) => Arc::clone(&styles),
             None => self.resolve_undisplayed_style(node_id)?,
         };
-        self.with_style_context(|context, view| {
+        self.with_style_context(node_id, |context, view| {
             context.shared.stylist.lazily_compute_pseudo_element_style(
                 &context.shared.guards,
                 view.node(node_id),
@@ -279,7 +280,7 @@ impl crate::document::BaseDocument {
             return None;
         }
 
-        Some(self.with_style_context(|context, view| {
+        Some(self.with_style_context(node_id, |context, view| {
             resolve_style(
                 context,
                 view.node(node_id),
@@ -317,6 +318,7 @@ impl crate::document::BaseDocument {
     /// regular traversal.
     fn with_style_context<T>(
         &self,
+        node_id: NodeId,
         f: impl for<'view, 'ctx> FnOnce(
             &mut StyleContext<'ctx, StyleNode<'view>>,
             &'view StyleView<'view>,
@@ -325,6 +327,13 @@ impl crate::document::BaseDocument {
         style::thread_state::enter(ThreadState::LAYOUT);
 
         let guard = &self.guard;
+        let fallback_hints = super::presentational_hints::compute_for_missing_ancestors(
+            node_id,
+            &self.nodes,
+            &self.styles,
+            guard,
+        );
+        let fallback = (!fallback_hints.is_empty()).then_some(&fallback_hints);
         let guards = StylesheetGuards {
             author: &guard.read(),
             ua_or_user: &guard.read(),
@@ -341,14 +350,15 @@ impl crate::document::BaseDocument {
             registered_speculative_painters: &RegisteredPaintersImpl,
         };
         // The thread-local context's sequential task list asserts the LAYOUT state when dropped
-        let result = StyleView::enter(&self.nodes, guard, |view| {
-            let mut thread_local = ThreadLocalStyleContext::new();
-            let mut context = StyleContext {
-                shared: &shared,
-                thread_local: &mut thread_local,
-            };
-            f(&mut context, view)
-        });
+        let result =
+            StyleView::enter_with_hints(&self.nodes, Some(&self.styles), fallback, guard, |view| {
+                let mut thread_local = ThreadLocalStyleContext::new();
+                let mut context = StyleContext {
+                    shared: &shared,
+                    thread_local: &mut thread_local,
+                };
+                f(&mut context, view)
+            });
 
         style::thread_state::exit(ThreadState::LAYOUT);
 
@@ -412,14 +422,17 @@ impl<'dom> DomTraversal<StyleNode<'dom>> for RecalcStyle<'_> {
             }
 
             if !data.damage.is_empty() {
-                // Mark the ancestor chain so that the damage propagation pass
-                // visits this element.
-                el.node().mark_damaged(el.tree());
+                if let Some(styles) = el.styles() {
+                    // Mark the ancestor chain so that the damage propagation pass
+                    // visits this element.
+                    styles.mark_damaged(el.tree(), el.id);
+                }
 
-                if data
-                    .styles
-                    .get_primary()
-                    .is_some_and(|style| needs_style_image_flush(el.node(), style))
+                if let Some(slot) = el.style_slot()
+                    && data
+                        .styles
+                        .get_primary()
+                        .is_some_and(|style| needs_style_image_flush(slot, style))
                 {
                     self.nodes_needing_style_image_flush
                         .lock()
@@ -429,7 +442,9 @@ impl<'dom> DomTraversal<StyleNode<'dom>> for RecalcStyle<'_> {
             }
 
             // Gets set later on
-            el.node().unset_dirty_descendants();
+            if let Some(styles) = el.styles() {
+                styles.unset_dirty_descendants(el.id);
+            }
         }
     }
 
@@ -458,8 +473,11 @@ fn sync_pseudo_element_styles(
     nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
     newly_hidden_nodes: &Mutex<Vec<NodeId>>,
 ) {
-    let before_node_id = el.before();
-    let after_node_id = el.after();
+    let Some(styles) = el.styles() else {
+        return;
+    };
+    let before_node_id = styles.before(el.id);
+    let after_node_id = styles.after(el.id);
     if before_node_id.is_none() && after_node_id.is_none() {
         return;
     }
@@ -475,10 +493,10 @@ fn sync_pseudo_element_styles(
             continue;
         };
         let pe_node = &tree[pe_node_id];
-        let Some(stylo_data) = pe_node.try_stylo_element_data() else {
+        let Some(pe_slot) = styles.get(pe_node_id) else {
             continue;
         };
-        let mut pe_data = match stylo_data.borrow_mut() {
+        let mut pe_data = match pe_slot.stylo_element_data.borrow_mut() {
             Some(data) => data,
             None => continue,
         };
@@ -497,9 +515,9 @@ fn sync_pseudo_element_styles(
         }
         if !diff.damage.is_empty() {
             pe_data.damage.insert(diff.damage);
-            pe_node.mark_damaged(tree);
+            styles.mark_damaged(tree, pe_node_id);
 
-            if needs_style_image_flush(pe_node, &pe_style) {
+            if needs_style_image_flush(pe_slot, &pe_style) {
                 nodes_needing_style_image_flush
                     .lock()
                     .unwrap()
@@ -515,7 +533,7 @@ fn sync_pseudo_element_styles(
 /// Whether a node's `background-image`/`mask-image` layers need flushing to
 /// dedicated storage on the node: the URLs referenced by the new style differ
 /// from the image data currently stored on the node.
-fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
+fn needs_style_image_flush(slot: &StyleSlot, style: &ComputedValues) -> bool {
     use crate::node::ImageResourceData;
     use style::url::ComputedUrl;
     use style::values::computed::image::Image;
@@ -539,13 +557,11 @@ fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
         })
     }
 
-    node.data.downcast_element().is_some_and(|el| {
-        out_of_sync(
-            &style.get_background().background_image.0,
-            &el.background_images,
-        ) || out_of_sync(&style.get_svg().mask_image.0, &el.mask_images)
-            || content_out_of_sync(style, &el.content_images)
-    })
+    out_of_sync(
+        &style.get_background().background_image.0,
+        &slot.background_images,
+    ) || out_of_sync(&style.get_svg().mask_image.0, &slot.mask_images)
+        || content_out_of_sync(style, &slot.content_images)
 }
 
 /// Whether the URLs a `content` value names differ from the images currently

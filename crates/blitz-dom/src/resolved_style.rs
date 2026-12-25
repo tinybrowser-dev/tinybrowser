@@ -343,7 +343,7 @@ impl BaseDocument {
         // Elements inside a `display: none` subtree are skipped by the style
         // traversal, so their style has to be computed on demand.
         let undisplayed_styles;
-        let stored_styles = node.primary_styles();
+        let stored_styles = self.styles.primary_styles(node_id);
         let styles: &ComputedValues = match &stored_styles {
             Some(styles) => styles,
             None => match self.resolve_undisplayed_style(node_id) {
@@ -785,16 +785,16 @@ impl BaseDocument {
         // A generated `::before`/`::after` is laid out as a box of its own, so
         // its layout-dependent properties resolve to used values.
         let layout_node = if pseudo == PseudoElement::Before {
-            node.before()
+            self.styles.before(node_id)
         } else if pseudo == PseudoElement::After {
-            node.after()
+            self.styles.after(node_id)
         } else {
             None
         };
         if let Some(layout_node) = layout_node {
             return self.resolved_style_value(layout_node, property_name);
         }
-        let stored = node.try_stylo_element_data().and_then(|data| data.get());
+        let stored = self.styles.stylo_data(node_id).and_then(|data| data.get());
         let pseudo_style = if pseudo.is_lazy() {
             self.lazy_pseudo_style(node_id, pseudo)
         } else {
@@ -851,13 +851,13 @@ impl BaseDocument {
                 if pseudo.is_lazy() {
                     self.lazy_pseudo_style(node_id, pseudo)
                 } else {
-                    let stored = node.try_stylo_element_data().and_then(|data| data.get());
+                    let stored = self.styles.stylo_data(node_id).and_then(|data| data.get());
                     stored
                         .and_then(|data| data.styles.pseudos.get(&pseudo).cloned())
                         .or_else(|| self.resolve_undisplayed_pseudo_style(node_id, pseudo))
                 }
             }
-            None => match node.primary_styles() {
+            None => match self.styles.primary_styles(node_id) {
                 Some(styles) => Some(ServoArc::clone(&styles)),
                 None => self.resolve_undisplayed_style(node_id),
             },
@@ -891,7 +891,7 @@ impl BaseDocument {
     fn is_flex_or_grid_item(&self, node_id: NodeId) -> bool {
         let mut parent_id = self.get_node(node_id).and_then(|node| node.parent);
         while let Some(parent) = parent_id.and_then(|id| self.get_node(id)) {
-            let Some(parent_styles) = parent.primary_styles() else {
+            let Some(parent_styles) = self.styles.primary_styles(parent.id) else {
                 return false;
             };
             let display = parent_styles.clone_display();
@@ -922,7 +922,7 @@ impl BaseDocument {
                 break;
             }
             let Some(node) = self.get_node(id) else { break };
-            if crate::scrolling::establishes_scrolling_box(&self.nodes, node) {
+            if crate::scrolling::establishes_scrolling_box(&self.nodes, &self.styles, node) {
                 let layout = node.final_layout();
                 return (
                     (layout.size.width

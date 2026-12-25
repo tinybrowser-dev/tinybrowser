@@ -2,6 +2,9 @@
 //! `width` or `cellpadding` map to.
 //! <https://html.spec.whatwg.org/multipage/rendering.html#presentational-hints>
 
+use std::collections::HashMap;
+
+use blitz_traits::node_id::NodeId;
 use markup5ever::{local_name, ns};
 use selectors::sink::Push;
 use style::Atom;
@@ -19,8 +22,8 @@ use style::values::specified::{
     NoCalcPercentage, XLang,
 };
 
-use crate::NodeTree;
 use crate::node::{ElementData, Node, NodeData};
+use crate::{NodeTree, StyleTable};
 use crate::{matches_tag, nsname};
 
 /// One declaration per listed longhand, each set to `value`.
@@ -75,6 +78,8 @@ pub(crate) struct PresentationalHints {
 pub(crate) fn synthesize<'a, V>(
     node: &'a Node,
     tree: &'a NodeTree,
+    styles: Option<&'a StyleTable>,
+    fallback_hints: Option<&'a HashMap<NodeId, PresentationalHints>>,
     guard: &SharedRwLock,
     hints: &mut V,
 ) where
@@ -108,22 +113,24 @@ pub(crate) fn synthesize<'a, V>(
             ));
         }
     }
-    let element_hints = presentational_hints(node, elem, tree, guard);
+    let element_hints = presentational_hints(node, elem, tree, styles, fallback_hints, guard);
     let cell_padding = if matches_tag!(&elem.name.local, "td" | "th") {
         table_of_cell(node, tree)
             .and_then(|table| {
-                Some(presentational_hints(
+                presentational_hints(
                     table,
                     table.data.downcast_element()?,
                     tree,
+                    styles,
+                    fallback_hints,
                     guard,
-                ))
+                )
             })
             .and_then(|table| table.cell_padding.as_ref())
     } else {
         None
     };
-    for block in [element_hints.own.as_ref(), cell_padding]
+    for block in [element_hints.and_then(|h| h.own.as_ref()), cell_padding]
         .into_iter()
         .flatten()
     {
@@ -140,10 +147,39 @@ fn presentational_hints<'a>(
     node: &'a Node,
     elem: &'a ElementData,
     tree: &NodeTree,
+    styles: Option<&'a StyleTable>,
+    fallback_hints: Option<&'a HashMap<NodeId, PresentationalHints>>,
     guard: &SharedRwLock,
-) -> &'a PresentationalHints {
-    elem.presentational_hints
-        .get_or_init(|| compute_presentational_hints(node, elem, tree, guard))
+) -> Option<&'a PresentationalHints> {
+    if let Some(slot) = styles.and_then(|styles| styles.get(node.id)) {
+        return Some(
+            slot.presentational_hints
+                .get_or_init(|| compute_presentational_hints(node, elem, tree, guard)),
+        );
+    }
+    fallback_hints.and_then(|map| map.get(&node.id))
+}
+
+pub(crate) fn compute_for_missing_ancestors(
+    node_id: NodeId,
+    tree: &NodeTree,
+    styles: &StyleTable,
+    guard: &SharedRwLock,
+) -> HashMap<NodeId, PresentationalHints> {
+    let mut map = HashMap::new();
+    let mut current = Some(node_id);
+    while let Some(id) = current {
+        let Some(node) = tree.get(id) else {
+            break;
+        };
+        if !styles.contains_key(id)
+            && let Some(elem) = node.data.downcast_element()
+        {
+            map.insert(id, compute_presentational_hints(node, elem, tree, guard));
+        }
+        current = node.flat_parent(tree);
+    }
+    map
 }
 
 /// The table whose `cellpadding` applies to a cell: its first ancestor that isn't a row or row

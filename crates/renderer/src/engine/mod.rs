@@ -1078,12 +1078,8 @@ impl Engine {
         parsed
             .document
             .base
-            .get_node(container.node)
-            .and_then(|node| {
-                node.primary_styles()
-                    .map(|styles| styles.effective_zoom.value())
-            })
-            .unwrap_or(1.0)
+            .primary_styles(container.node)
+            .map_or(1.0, |styles| styles.effective_zoom.value())
     }
 
     // https://html.spec.whatwg.org/multipage/rendering.html#the-page — the container frame element's marginwidth and marginheight supply the body's margins when the body has no margin attribute of its own.

@@ -250,7 +250,11 @@ fn checkedness(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
 fn indeterminate(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
     base.get_node(node)
         .and_then(|target| target.data.downcast_element())
-        .is_some_and(|element| element.form_state.indeterminate())
+        .is_some_and(|element| {
+            element
+                .form_state()
+                .is_some_and(blitz_dom::FormControlState::indeterminate)
+        })
 }
 
 // https://dom.spec.whatwg.org/#concept-event-dispatch
@@ -542,7 +546,7 @@ fn mouse_focus_of(
 }
 
 fn delegating_shadow_root(base: &blitz_dom::BaseDocument, node: BlitzId) -> Option<BlitzId> {
-    let shadow = base.get_node(node)?.element_data()?.shadow_root?;
+    let shadow = base.get_node(node)?.element_data()?.shadow_root()?;
     matches!(
         &base.get_node(shadow)?.data,
         blitz_dom::NodeData::ShadowRoot { init, .. } if init.delegates_focus
@@ -1609,7 +1613,7 @@ fn webdriver_shadow_root<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Valu
             .base
             .get_node(node.node)?
             .element_data()?
-            .shadow_root
+            .shadow_root()
     });
     match shadow {
         Some(shadow) => wrap_node(
@@ -1676,7 +1680,10 @@ fn sequential_order(
         tree_positions.insert(id, tree_positions.len());
         if let Some(node) = base.get_node(id) {
             stack.extend(node.children_iter(base.tree()).rev());
-            stack.extend(node.element_data().and_then(|element| element.shadow_root));
+            stack.extend(
+                node.element_data()
+                    .and_then(blitz_dom::ElementData::shadow_root),
+            );
         }
     }
     let mut order = NavigationOrder {
@@ -1716,7 +1723,7 @@ impl NavigationOrder<'_> {
                 .map(i64::from);
             let tabbable = sequential_tabindex(base, id).is_some() && self.represents_group(node);
             let position = Position { node, tabbable };
-            if element.shadow_root.is_none() && child.is_none() && !slot {
+            if element.shadow_root().is_none() && child.is_none() && !slot {
                 let key = tab_order_key(tabindex.filter(|_| tabbable).unwrap_or(0));
                 entries.push((key, vec![position]));
                 stack.extend(tree.children_iter(base.tree()).rev());
@@ -1727,7 +1734,7 @@ impl NavigationOrder<'_> {
                 if let Some(world) = self.world.frame_world(child) {
                     contents.extend(sequential_order(&world.borrow(), self.representative_of));
                 }
-            } else if let Some(shadow) = element.shadow_root {
+            } else if let Some(shadow) = element.shadow_root() {
                 contents.extend(self.scope(&[shadow]));
             } else {
                 let assigned = tree.assigned_slottables(self.base.tree());

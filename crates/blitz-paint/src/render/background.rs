@@ -133,7 +133,7 @@ impl<'a> ImageLayerStyles<'a> {
 impl ElementCx<'_, '_> {
     pub(super) fn draw_background(&self, scene: &mut impl PaintScene) {
         let bg_styles = &self.style.get_background();
-        let image_data = &self.element.background_images;
+        let image_data = self.context.dom.styles().background_images(self.node.id);
         let layer_count = bg_styles.background_image.0.len();
 
         // The background color is clipped by the clip of the last layer in the list
@@ -284,8 +284,7 @@ impl ElementCx<'_, '_> {
         };
 
         let background_color = |node_id: NodeId| -> Option<Color> {
-            let node = self.context.dom.get_node(node_id)?;
-            let style = node.primary_styles()?;
+            let style = self.context.dom.primary_styles(node_id)?;
             let current_color = style.clone_color();
             let color = style
                 .get_background()

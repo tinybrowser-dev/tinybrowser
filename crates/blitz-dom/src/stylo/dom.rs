@@ -1,13 +1,14 @@
 //! Stylo's DOM traits, implemented for Blitz's nodes.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::NodeTree;
 use crate::layout::damage::compute_layout_damage;
 use crate::node::Node;
 use crate::node::NodeData;
+use crate::{NodeTree, StyleSlot, StyleTable};
 use blitz_traits::node_id::NodeId;
 use markup5ever::{LocalName, LocalNameStaticSet, Namespace, NamespaceStaticSet, local_name, ns};
 use selectors::bloom::BLOOM_HASH_MASK;
@@ -40,6 +41,8 @@ use style_dom::ElementState;
 
 pub(crate) struct StyleView<'a> {
     pub(crate) tree: &'a NodeTree,
+    pub(crate) styles: Option<&'a StyleTable>,
+    pub(crate) fallback_hints: Option<&'a HashMap<NodeId, super::PresentationalHints>>,
     pub(crate) guard: &'a SharedRwLock,
 }
 
@@ -70,10 +73,26 @@ impl Drop for ParallelStyleViewGuard {
 impl<'a> StyleView<'a> {
     pub(crate) fn enter<R>(
         tree: &NodeTree,
+        styles: Option<&StyleTable>,
         guard: &SharedRwLock,
         f: impl for<'view> FnOnce(&'view StyleView<'view>) -> R,
     ) -> R {
-        let view = StyleView { tree, guard };
+        Self::enter_with_hints(tree, styles, None, guard, f)
+    }
+
+    pub(crate) fn enter_with_hints<R>(
+        tree: &NodeTree,
+        styles: Option<&StyleTable>,
+        fallback_hints: Option<&HashMap<NodeId, super::PresentationalHints>>,
+        guard: &SharedRwLock,
+        f: impl for<'view> FnOnce(&'view StyleView<'view>) -> R,
+    ) -> R {
+        let view = StyleView {
+            tree,
+            styles,
+            fallback_hints,
+            guard,
+        };
         let ptr = (&raw const view).cast::<StyleView<'static>>();
         let previous = CURRENT_STYLE_VIEW.with(|slot| slot.replace(ptr));
         let _reset = LocalStyleViewGuard { previous };
@@ -82,10 +101,16 @@ impl<'a> StyleView<'a> {
 
     pub(crate) fn enter_parallel<R>(
         tree: &NodeTree,
+        styles: &StyleTable,
         guard: &SharedRwLock,
         f: impl for<'view> FnOnce(&'view StyleView<'view>) -> R,
     ) -> R {
-        let view = StyleView { tree, guard };
+        let view = StyleView {
+            tree,
+            styles: Some(styles),
+            fallback_hints: None,
+            guard,
+        };
         let ptr = (&raw const view).cast::<StyleView<'static>>();
         let previous = CURRENT_STYLE_VIEW.with(|slot| slot.replace(ptr));
         let _local_reset = LocalStyleViewGuard { previous };
@@ -146,6 +171,21 @@ impl<'a> StyleNode<'a> {
     #[inline]
     pub(crate) fn tree(&self) -> &'a NodeTree {
         self.view().tree
+    }
+
+    #[inline]
+    pub(crate) fn styles(&self) -> Option<&'a StyleTable> {
+        self.view().styles
+    }
+
+    #[inline]
+    pub(crate) fn style_slot(&self) -> Option<&'a StyleSlot> {
+        self.styles().and_then(|styles| styles.get(self.node.id))
+    }
+
+    #[inline]
+    pub(crate) fn fallback_hints(&self) -> Option<&'a HashMap<NodeId, super::PresentationalHints>> {
+        self.view().fallback_hints
     }
 
     #[inline]
@@ -478,7 +518,7 @@ impl selectors::Element for StyleNode<'_> {
         pe: &PseudoElement,
         _context: &mut MatchingContext<Self::Impl>,
     ) -> bool {
-        let pseudo = match self.try_stylo_element_data().and_then(|s| s.get()) {
+        let pseudo = match self.style_slot().and_then(|s| s.stylo_element_data.get()) {
             Some(el) => el
                 .styles
                 .get_primary()
@@ -494,10 +534,13 @@ impl selectors::Element for StyleNode<'_> {
     }
 
     fn apply_selector_flags(&self, flags: ElementSelectorFlags) {
+        let Some(styles) = self.styles() else {
+            return;
+        };
         // Handle flags that apply to the element.
         let self_flags = flags.for_self();
         if !self_flags.is_empty()
-            && let Some(slot) = self.try_selector_flags()
+            && let Some(slot) = styles.selector_flags(self.node.id)
         {
             slot.insert(self_flags);
         }
@@ -505,8 +548,8 @@ impl selectors::Element for StyleNode<'_> {
         // Handle flags that apply to the parent.
         let parent_flags = flags.for_parent();
         if !parent_flags.is_empty()
-            && let Some(parent) = self.parent_node()
-            && let Some(slot) = parent.try_selector_flags()
+            && let Some(parent_id) = self.node.parent
+            && let Some(slot) = styles.selector_flags(parent_id)
         {
             slot.insert(parent_flags);
         }
@@ -589,7 +632,7 @@ impl selectors::Element for StyleNode<'_> {
 
     fn has_custom_state(&self, name: &<Self::Impl as selectors::SelectorImpl>::Identifier) -> bool {
         self.element_data()
-            .and_then(|element| element.custom_element.as_ref())
+            .and_then(|element| element.custom_element())
             .is_some_and(|custom| custom.states.contains(name))
     }
 
@@ -646,7 +689,7 @@ impl<'a> TElement for StyleNode<'a> {
 
     fn traversal_children(&self) -> style::dom::LayoutIterator<Self::TraversalChildrenIterator> {
         let tree = self.tree();
-        let children = if let Some(sr_id) = self.element_data().and_then(|el| el.shadow_root) {
+        let children = if let Some(sr_id) = self.element_data().and_then(|el| el.shadow_root()) {
             let unslotted: Vec<_> = self
                 .node()
                 .children_iter(tree)
@@ -758,33 +801,41 @@ impl<'a> TElement for StyleNode<'a> {
     }
 
     fn has_dirty_descendants(&self) -> bool {
-        Node::has_dirty_descendants(self)
+        self.style_slot()
+            .is_some_and(|slot| slot.dirty_descendants.load(Ordering::Relaxed))
     }
 
     fn has_snapshot(&self) -> bool {
-        Node::has_snapshot(self)
+        self.style_slot().is_some_and(|slot| slot.has_snapshot)
     }
 
     fn handled_snapshot(&self) -> bool {
-        self.snapshot_handled().load(Ordering::SeqCst)
+        self.style_slot()
+            .is_some_and(|slot| slot.snapshot_handled.load(Ordering::SeqCst))
     }
 
     unsafe fn set_handled_snapshot(&self) {
-        self.snapshot_handled().store(true, Ordering::SeqCst);
+        if let Some(slot) = self.style_slot() {
+            slot.snapshot_handled.store(true, Ordering::SeqCst);
+        }
     }
 
     // Stylo calls this on elements it is already traversing (or has already
     // reached via invalidation), so the ancestor chain must not be re-marked:
     // ancestors visited earlier in the preorder traversal have had their bits
     // cleared, and re-flagging them leaves stale `dirty_descendants` bits that
-    // break the early-out invariant of `Node::mark_ancestors_dirty` (a set bit
-    // implies all ancestors are set).
+    // break the early-out invariant of `StyleTable::mark_ancestors_dirty` (a set
+    // bit implies all ancestors are set).
     unsafe fn set_dirty_descendants(&self) {
-        Node::set_dirty_descendants(self);
+        if let Some(slot) = self.style_slot() {
+            slot.dirty_descendants.store(true, Ordering::Relaxed);
+        }
     }
 
     unsafe fn unset_dirty_descendants(&self) {
-        Node::unset_dirty_descendants(self);
+        if let Some(slot) = self.style_slot() {
+            slot.dirty_descendants.store(false, Ordering::Relaxed);
+        }
     }
 
     fn store_children_to_process(&self, _n: isize) {
@@ -796,23 +847,31 @@ impl<'a> TElement for StyleNode<'a> {
     }
 
     unsafe fn ensure_data(&self) -> ElementDataMut<'_> {
-        self.stylo_element_data().ensure_init()
+        self.style_slot()
+            .expect("StyleSlot missing for element during style traversal")
+            .stylo_element_data
+            .ensure_init()
     }
 
     unsafe fn clear_data(&self) {
-        self.stylo_element_data().clear()
+        if let Some(slot) = self.style_slot() {
+            slot.stylo_element_data.clear();
+        }
     }
 
     fn has_data(&self) -> bool {
-        self.try_stylo_element_data().is_some_and(|s| s.has_data())
+        self.style_slot()
+            .is_some_and(|slot| slot.stylo_element_data.has_data())
     }
 
     fn borrow_data(&self) -> Option<ElementDataRef<'_>> {
-        self.try_stylo_element_data().and_then(|s| s.get())
+        self.style_slot()
+            .and_then(|slot| slot.stylo_element_data.get())
     }
 
     fn mutate_data(&self) -> Option<ElementDataMut<'_>> {
-        self.try_stylo_element_data().and_then(|s| s.borrow_mut())
+        self.style_slot()
+            .and_then(|slot| slot.stylo_element_data.borrow_mut())
     }
 
     fn skip_item_display_fixup(&self) -> bool {
@@ -820,13 +879,13 @@ impl<'a> TElement for StyleNode<'a> {
     }
 
     fn may_have_animations(&self) -> bool {
-        self.element_data()
-            .is_some_and(|data| data.may_have_animations.load(Ordering::Relaxed))
+        self.style_slot()
+            .is_some_and(|slot| slot.may_have_animations.load(Ordering::Relaxed))
     }
 
     fn set_may_have_animations(&self) {
-        if let Some(data) = self.element_data() {
-            data.may_have_animations.store(true, Ordering::Relaxed);
+        if let Some(slot) = self.style_slot() {
+            slot.may_have_animations.store(true, Ordering::Relaxed);
         }
     }
 
@@ -889,7 +948,7 @@ impl<'a> TElement for StyleNode<'a> {
     }
 
     fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
-        let id = self.node().data.downcast_element()?.shadow_root?;
+        let id = self.node().data.downcast_element()?.shadow_root()?;
         Some(self.with(id))
     }
 
@@ -972,7 +1031,14 @@ impl<'a> TElement for StyleNode<'a> {
         V: Push<ApplicableDeclarationBlock<'h>>,
         Self: 'h,
     {
-        super::presentational_hints::synthesize(self.node(), self.tree(), self.guard(), hints);
+        super::presentational_hints::synthesize(
+            self.node(),
+            self.tree(),
+            self.styles(),
+            self.fallback_hints(),
+            self.guard(),
+            hints,
+        );
     }
 
     fn local_name(&self) -> &LocalName {
@@ -997,18 +1063,22 @@ impl<'a> TElement for StyleNode<'a> {
     {
         if let Some(custom) = self
             .element_data()
-            .and_then(|element| element.custom_element.as_ref())
+            .and_then(|element| element.custom_element())
         {
             custom.states.iter().for_each(callback);
         }
     }
 
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {
-        self.selector_flags().get().contains(flags)
+        self.style_slot()
+            .is_some_and(|slot| slot.selector_flags.get().contains(flags))
     }
 
     fn relative_selector_search_direction(&self) -> ElementSelectorFlags {
-        let flags = self.selector_flags().get();
+        let Some(slot) = self.style_slot() else {
+            return ElementSelectorFlags::empty();
+        };
+        let flags = slot.selector_flags.get();
         if flags.contains(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING)
         {
             ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING

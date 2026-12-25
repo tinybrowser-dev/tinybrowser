@@ -161,21 +161,21 @@ impl BaseDocument {
         node_id: NodeId,
         mut cb: impl FnMut(NodeId, &mut BaseDocument),
     ) {
-        let before = self.nodes[node_id].before();
-        self.nodes[node_id].set_pe_by_index(1, None);
+        let before = self.styles.before(node_id);
+        self.styles.set_pe_by_index(node_id, 1, None);
         if let Some(before_node_id) = before {
             cb(before_node_id, self)
         }
-        self.nodes[node_id].set_pe_by_index(1, before);
+        self.styles.set_pe_by_index(node_id, 1, before);
 
         self.iter_children_mut(node_id, &mut cb);
 
-        let after = self.nodes[node_id].after();
-        self.nodes[node_id].set_pe_by_index(0, None);
+        let after = self.styles.after(node_id);
+        self.styles.set_pe_by_index(node_id, 0, None);
         if let Some(after_node_id) = after {
             cb(after_node_id, self)
         }
-        self.nodes[node_id].set_pe_by_index(0, after);
+        self.styles.set_pe_by_index(node_id, 0, after);
     }
 
     /// `node_id` and its ancestor elements in the DOM, root first. These are

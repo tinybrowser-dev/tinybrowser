@@ -109,7 +109,7 @@ impl BaseDocument {
                             .unwrap()
                             .store_checkedness(default_checked, crate::node::Dirtiness::Keep);
                     });
-                    self.nodes.mark_ancestors_dirty(id);
+                    self.mark_ancestors_dirty(id);
                     changed = true;
                 }
             }

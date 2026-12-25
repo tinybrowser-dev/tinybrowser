@@ -51,8 +51,9 @@ fn node_list_item_child(
     let node = &doc.nodes[child_id];
 
     // We only care about elements with display: list-item (li's have this automatically)
-    if !node
-        .primary_styles()
+    if !doc
+        .styles
+        .primary_styles(child_id)
         .is_some_and(|style| style.get_box().display.is_list_item())
     {
         return None;
@@ -72,7 +73,7 @@ fn node_list_item_child(
         return None;
     };
 
-    let styles = node.primary_styles().unwrap();
+    let styles = doc.styles.primary_styles(child_id).unwrap();
     let list_style_type = styles.get_list_style_type();
     let list_style_position = styles.clone_list_style_position();
     let marker = marker_for_style(list_style_type, index)?;

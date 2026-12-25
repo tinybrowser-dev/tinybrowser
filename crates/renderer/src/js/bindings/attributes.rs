@@ -1660,7 +1660,11 @@ fn apply_input_value_attribute_change(ctx: &Ctx<'_>, element: NodeId, local: &st
             .base
             .get_node(element.node)
             .and_then(|node| node.data.downcast_element())
-            .is_some_and(|input| input.form_state.dirty_value());
+            .is_some_and(|input| {
+                input
+                    .form_state()
+                    .is_some_and(blitz_dom::FormControlState::dirty_value)
+            });
         crate::dom::input::sync_sanitized_value(&mut parsed.document, element.node);
         local == "value" && !dirty
     };
@@ -1836,7 +1840,11 @@ fn input_type_store(
             crate::dom::tree::attr(base, element.node, "value").map(ToOwned::to_owned),
             base.get_node(element.node)
                 .and_then(|node| node.data.downcast_element())
-                .is_some_and(|element| element.form_state.dirty_value()),
+                .is_some_and(|element| {
+                    element
+                        .form_state()
+                        .is_some_and(blitz_dom::FormControlState::dirty_value)
+                }),
         )
     };
     let old_mode = old.value_mode();

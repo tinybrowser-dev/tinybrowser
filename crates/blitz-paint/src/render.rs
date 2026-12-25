@@ -338,11 +338,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         root: bool,
     ) {
         let node = &self.dom.as_ref().tree()[node_id];
-        let Some(styles) = node.primary_styles() else {
+        let Some(styles) = self.dom.as_ref().primary_styles(node_id) else {
             return;
         };
         if styles.clone_display().outside() == DisplayOutside::None
-            || (!root && node.is_out_of_flow())
+            || (!root && node.is_out_of_flow(self.dom.as_ref().styles()))
             || styles.get_inherited_box().visibility != StyloVisibility::Visible
             || node.element_data().is_none()
         {
@@ -420,7 +420,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let node = &self.dom.as_ref().tree()[node_id];
 
         // Only draw elements with a style
-        let Some(styles) = node.primary_styles() else {
+        let Some(styles) = self.dom.as_ref().primary_styles(node_id) else {
             return;
         };
 
@@ -744,10 +744,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         layout: Layout,
         transform: Affine,
     ) -> ElementCx<'dom, 'a> {
-        let style = node
-            .stylo_element_data()
-            .primary_styles()
+        let style = self
+            .dom
             .as_ref()
+            .primary_styles(node.id)
             .map(|styles| (*styles).clone())
             .unwrap_or_else(|| {
                 ComputedValues::initial_values_with_font_override(Font::initial_values()).to_arc()
@@ -1173,8 +1173,11 @@ impl ElementCx<'_, '_> {
 
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children() {
-                let position =
-                    hoisted_child.position(self.context.dom.as_ref().tree(), self.node.id);
+                let position = hoisted_child.position(
+                    self.context.dom.as_ref().tree(),
+                    self.context.dom.as_ref().styles(),
+                    self.node.id,
+                );
                 let pos = kurbo::Vec2 {
                     x: position.x as f64 * self.scale,
                     y: position.y as f64 * self.scale,
@@ -1196,7 +1199,8 @@ impl ElementCx<'_, '_> {
                 // scroll (applied in `paint_scene`). A fixed box contained by a
                 // transformed ancestor scrolls with it like any out-of-flow box.
                 let child = &self.context.dom.as_ref().tree()[*child_id];
-                let child_transform = if child.position() == Position::Fixed
+                let child_transform = if child.position(self.context.dom.as_ref().styles())
+                    == Position::Fixed
                     && Some(self.node.id) == self.context.root_element_id
                 {
                     let scroll = paint_scroll_offset(self.context.dom.as_ref().viewport_scroll());
@@ -1204,9 +1208,11 @@ impl ElementCx<'_, '_> {
                         x: scroll.x * self.scale,
                         y: scroll.y * self.scale,
                     })
-                } else if let Some(offset) =
-                    child.lifted_paint_offset(self.context.dom.as_ref().tree(), self.node.id)
-                {
+                } else if let Some(offset) = child.lifted_paint_offset(
+                    self.context.dom.as_ref().tree(),
+                    self.context.dom.as_ref().styles(),
+                    self.node.id,
+                ) {
                     parent_style_transform.pre_translate(kurbo::Vec2 {
                         x: offset.x as f64 * self.scale,
                         y: offset.y as f64 * self.scale,
@@ -1221,8 +1227,11 @@ impl ElementCx<'_, '_> {
         // Positive z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children() {
-                let position =
-                    hoisted_child.position(self.context.dom.as_ref().tree(), self.node.id);
+                let position = hoisted_child.position(
+                    self.context.dom.as_ref().tree(),
+                    self.context.dom.as_ref().styles(),
+                    self.node.id,
+                );
                 let pos = kurbo::Vec2 {
                     x: position.x as f64 * self.scale,
                     y: position.y as f64 * self.scale,
@@ -1460,7 +1469,7 @@ fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
 /// (<https://drafts.csswg.org/css-backgrounds-3/#body-background>).
 fn canvas_background_node(dom: &BaseDocument, root_id: Option<NodeId>) -> Option<&Node> {
     let root = dom.get_node(root_id?)?;
-    let node = if root_has_background(root) {
+    let node = if root_has_background(dom, root.id) {
         root
     } else {
         root.children_iter(dom.tree())
@@ -1472,15 +1481,15 @@ fn canvas_background_node(dom: &BaseDocument, root_id: Option<NodeId>) -> Option
     // stays transparent. `display: contents` generates no box of its own, so
     // the body's background neither propagates to the canvas nor paints
     // (<https://drafts.csswg.org/css-backgrounds-3/#special-backgrounds>).
-    node.has_boxes(dom.tree()).then_some(node)
+    node.has_boxes(dom.tree(), dom.styles()).then_some(node)
 }
 
 /// Whether `node`'s own background covers the canvas: it has a background
 /// image, or a non-transparent background colour. Only then is the `body`
 /// child's background left alone
 /// (<https://drafts.csswg.org/css-backgrounds-3/#body-background>).
-fn root_has_background(node: &Node) -> bool {
-    let Some(style) = node.primary_styles() else {
+fn root_has_background(dom: &BaseDocument, node_id: NodeId) -> bool {
+    let Some(style) = dom.primary_styles(node_id) else {
         return false;
     };
     let background = style.get_background();

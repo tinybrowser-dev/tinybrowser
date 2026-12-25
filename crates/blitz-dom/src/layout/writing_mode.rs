@@ -36,8 +36,8 @@ impl BaseDocument {
     /// css-writing-modes-3 §8 uses the `writing-mode` of its `<body>` child instead of its own.
     pub(crate) fn root_layout_wm(&self, root_id: crate::NodeId) -> WritingMode {
         let root = &self.nodes[root_id];
-        let wm = root.writing_mode();
-        if root.has_containment() {
+        let wm = root.writing_mode(&self.styles);
+        if root.has_containment(&self.styles) {
             return wm;
         }
         root.children_iter(&self.nodes)
@@ -48,8 +48,8 @@ impl BaseDocument {
                     .downcast_element()
                     .is_some_and(|el| *el.name.local == *"body")
             })
-            .filter(|body| !body.has_containment())
-            .map(|body| body.writing_mode())
+            .filter(|body| !body.has_containment(&self.styles))
+            .map(|body| body.writing_mode(&self.styles))
             .unwrap_or(wm)
     }
 }
@@ -62,7 +62,7 @@ impl LayoutPassState<'_> {
         if Some(node_id) == self.root_id {
             self.root_wm
         } else {
-            self.nodes[node_id].writing_mode()
+            self.nodes[node_id].writing_mode(&self.styles)
         }
     }
 
@@ -101,7 +101,7 @@ impl LayoutPassState<'_> {
         let mirror_x = node_block_reversed && !parent_wm.is_vertical();
         let mirror_y = (node_block_reversed && parent_wm.is_vertical()) ^ parent_block_reversed;
         if mirror_x || mirror_y {
-            let style = self.nodes[dom_node_id(node_id)].layout_style_in(parent_wm);
+            let style = self.nodes[dom_node_id(node_id)].layout_style_in(&self.styles, parent_wm);
             let border = style
                 .border()
                 .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
@@ -146,10 +146,12 @@ impl LayoutPassState<'_> {
             && node
                 .layout_parent
                 .get()
-                .map(|parent| self.nodes[parent].taffy_display() == taffy::Display::Block)
+                .map(|parent| {
+                    self.nodes[parent].taffy_display(&self.styles) == taffy::Display::Block
+                })
                 .unwrap_or(true);
         if placed_by_block_container
-            && taffy::CoreStyle::size(&node.layout_style())
+            && taffy::CoreStyle::size(&node.layout_style(&self.styles))
                 .height
                 .is_auto()
         {
@@ -167,10 +169,11 @@ impl LayoutPassState<'_> {
             && inputs.known_dimensions.width.is_none()
             && !is_intrinsic_inline_measurement
         {
-            let inline_size_is_auto =
-                taffy::CoreStyle::size(&self.nodes[dom_node_id(node_id)].layout_style())
-                    .width
-                    .is_auto();
+            let inline_size_is_auto = taffy::CoreStyle::size(
+                &self.nodes[dom_node_id(node_id)].layout_style(&self.styles),
+            )
+            .width
+            .is_auto();
             if inline_size_is_auto {
                 // css-writing-modes-3 §7.3.1: an auto inline size in an orthogonal flow is
                 // fit-content against the available space in that axis: the containing block's
@@ -242,7 +245,7 @@ impl LayoutPassState<'_> {
         scale: f32,
     ) {
         let node = &self.doc.nodes[dom_node_id(node_id)];
-        let overflow = node.layout_style().overflow();
+        let overflow = node.layout_style(&self.doc.styles).overflow();
         let is_scroll_container =
             overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
         let unrounded = physical_layout(
@@ -452,7 +455,7 @@ impl BaseDocument {
         let root_id = self.try_root_element().map(|root| root.id);
         let node = &self.nodes[node_id];
         let (mut pos, placer_wm, placer_size) = self.placer_geometry(node, node_id, root_id);
-        let overflow = node.layout_style().overflow();
+        let overflow = node.layout_style(&self.styles).overflow();
         let layout = physical_layout(
             *node.unrounded_layout(),
             placer_wm,
@@ -491,7 +494,7 @@ impl BaseDocument {
         let (mut pos, grand_wm, grand_size) = self.placer_geometry(placer, placer_id, root_id);
         let logical = placer.unrounded_layout();
         let (location, size) = if grand_wm.is_vertical() {
-            let overflow = placer.layout_style().overflow();
+            let overflow = placer.layout_style(&self.styles).overflow();
             let physical = physical_layout(
                 *logical,
                 grand_wm,

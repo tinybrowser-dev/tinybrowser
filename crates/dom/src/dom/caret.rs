@@ -118,7 +118,10 @@ pub fn is_selectable(base: &BaseDocument, id: BlitzId) -> bool {
             if *element.name.local == *"button" {
                 return false;
             }
-            match node.primary_styles().map(|style| style.clone_user_select()) {
+            match base
+                .primary_styles(node.id)
+                .map(|style| style.clone_user_select())
+            {
                 Some(UserSelect::Auto) | None => {}
                 Some(value) => return value != UserSelect::None,
             }
@@ -453,7 +456,7 @@ impl<'a> Scope<'a> {
                         range: range?,
                     });
                 }
-                if range.is_none() && !node.has_boxes(self.base.tree()) {
+                if range.is_none() && !node.has_boxes(self.base.tree(), self.base.styles()) {
                     return None;
                 }
                 Some(Leaf {
@@ -725,7 +728,7 @@ impl<'a> Scope<'a> {
     fn base_is_rtl(&self, caret: &Caret) -> bool {
         let mut current = Some(caret.leaf.root.unwrap_or(caret.leaf.node));
         while let Some(node) = current.and_then(|id| self.node(id)) {
-            if let Some(style) = node.primary_styles() {
+            if let Some(style) = self.base.primary_styles(node.id) {
                 return style.clone_direction() == Direction::Rtl;
             }
             current = node.layout_parent.get().or(node.parent);

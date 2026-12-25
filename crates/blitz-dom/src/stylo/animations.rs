@@ -13,7 +13,7 @@ use style::animation::{
 use style::invalidation::element::restyle_hints::RestyleHint;
 
 use crate::animation_events::{AnimationEventKind, PendingAnimationEvent};
-use crate::{BaseDocument, NodeTree};
+use crate::{BaseDocument, NodeTree, StyleTable};
 
 pub(super) struct AnimationDriver {
     now: f64,
@@ -30,7 +30,12 @@ impl AnimationDriver {
         }
     }
 
-    pub(super) fn advance(&mut self, animations: &DocumentAnimationSet, nodes: &mut NodeTree) {
+    pub(super) fn advance(
+        &mut self,
+        animations: &DocumentAnimationSet,
+        nodes: &mut NodeTree,
+        styles: &mut StyleTable,
+    ) {
         let Self {
             now,
             events,
@@ -57,7 +62,7 @@ impl AnimationDriver {
             }
 
             if set.needs_animation_ticks() {
-                nodes.set_restyle_hint(node_id, RestyleHint::RESTYLE_SELF);
+                styles.set_restyle_hint(nodes, node_id, RestyleHint::RESTYLE_SELF);
             }
 
             if !set.animations.is_empty() {
@@ -175,13 +180,12 @@ impl AnimationDriver {
             if sets.keys().any(|key| key.node == node) {
                 continue;
             }
-            if let Some(data) = document
+            if let Some(slot) = document
                 .nodes
                 .node_for_opaque(node)
-                .and_then(|node_id| document.nodes.get(node_id))
-                .and_then(|node| node.element_data())
+                .and_then(|node_id| document.styles.get(node_id))
             {
-                data.may_have_animations.store(false, Ordering::Relaxed);
+                slot.may_have_animations.store(false, Ordering::Relaxed);
             }
         }
         drop(sets);
@@ -212,8 +216,9 @@ impl AnimationDriver {
 fn is_rendered(document: &BaseDocument, node_id: NodeId) -> bool {
     document.nodes.get(node_id).is_some_and(|node| {
         node.flags.is_in_document()
-            && node
-                .primary_styles()
+            && document
+                .styles
+                .primary_styles(node_id)
                 .is_some_and(|style| !style.get_box().display.is_none())
     })
 }

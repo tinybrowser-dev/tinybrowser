@@ -245,7 +245,7 @@ impl LayoutPassState<'_> {
             run_mode,
             ..
         } = inputs;
-        let style = self.nodes[node_id].layout_style();
+        let style = self.nodes[node_id].layout_style(&self.styles);
 
         // Pull these out earlier to avoid borrowing issues
         let is_scroll_container =
@@ -396,7 +396,7 @@ impl LayoutPassState<'_> {
                 return flags;
             }
             let ancestor = &self.nodes[id];
-            if let Some(style) = ancestor.primary_styles() {
+            if let Some(style) = self.styles.primary_styles(id) {
                 let display = style.clone_display();
                 if display.outside() == DisplayOutside::Inline
                     && display.inside() == DisplayInside::Flow
@@ -438,7 +438,7 @@ impl LayoutPassState<'_> {
             .unwrap();
         let scale = inline_layout.layout.scale();
 
-        let style = self.nodes[node_id].layout_style();
+        let style = self.nodes[node_id].layout_style(&self.styles);
 
         // Note: both horizontal and vertical percentage padding/borders are resolved against the container's inline size (i.e. width).
         // This is not a bug, but is how CSS is specified (see: https://developer.mozilla.org/en-US/docs/Web/CSS/padding#values)
@@ -701,8 +701,9 @@ impl LayoutPassState<'_> {
             });
         }
 
-        let text_indent = self.nodes[node_id]
-            .primary_styles()
+        let text_indent = self
+            .styles
+            .primary_styles(node_id)
             .map(|s| s.slow_clone_text_indent())
             .unwrap_or_else(GenericTextIndent::zero);
         let indent_options = IndentOptions {
@@ -711,7 +712,7 @@ impl LayoutPassState<'_> {
         };
         let drop_down = inline_layout
             .labels_width
-            .zip(self.nodes[node_id].primary_styles())
+            .zip(self.styles.primary_styles(node_id))
             .map(|(labels_width, style)| DropDownBox::new(labels_width / scale, &style));
         let start_inset = drop_down.map_or(0.0, |drop_down| drop_down.start_inset);
         // Percentage indents do not contribute to intrinsic widths.
@@ -917,8 +918,9 @@ impl LayoutPassState<'_> {
         #[cfg(feature = "floats")]
         let slack = max_advance - device_width;
 
-        let (alignment, last_line_alignment) = self.nodes[node_id]
-            .primary_styles()
+        let (alignment, last_line_alignment) = self
+            .styles
+            .primary_styles(node_id)
             .map(|s| {
                 (
                     stylo_to_parley::text_align(s.clone_text_align()),
@@ -967,7 +969,7 @@ impl LayoutPassState<'_> {
         // Perform inline layout
         #[cfg(feature = "floats")]
         {
-            let wraps = self.nodes[node_id].primary_styles().is_none_or(|s| {
+            let wraps = self.styles.primary_styles(node_id).is_none_or(|s| {
                 s.clone_text_wrap_mode() == stylo_to_parley::stylo::TextWrapMode::Wrap
             });
             let mut breaker = inline_layout.layout.break_lines();
@@ -1209,12 +1211,13 @@ impl LayoutPassState<'_> {
         }
         .maybe_max(container_pb.sum_axes().map(Some));
 
-        let container_direction = self.nodes[node_id].layout_style().direction();
+        let container_direction = self.nodes[node_id].layout_style(&self.styles).direction();
 
         // `align-content` aligns the line boxes (as a single unit) within the content box in
         // the block axis. Floats are positioned relative to the formatting context and are not
         // moved. The offset is stored on the text layout for painting and hit-testing.
-        let align_content = BlockContainerStyle::align_content(&self.nodes[node_id].layout_style());
+        let align_content =
+            BlockContainerStyle::align_content(&self.nodes[node_id].layout_style(&self.styles));
         let free_space =
             final_size.height - content_box_inset.vertical_axis_sum() - measured_size.height;
         let block_offset = if align_content.keyword() != taffy::AlignContentKeyword::Normal {

@@ -1623,7 +1623,7 @@ impl JsNode {
             let element = base.get_node(id.node).and_then(|node| node.element_data());
             let valid_host =
                 element.is_some_and(|element| blitz_dom::is_valid_shadow_host(&element.name));
-            let current = element.and_then(|element| element.shadow_root);
+            let current = element.and_then(blitz_dom::ElementData::shadow_root);
             // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
             if !valid_host || !current.is_none_or(|shadow| claim_declarative(base, shadow, init)) {
                 return Err(throw_dom(
@@ -1664,7 +1664,7 @@ impl JsNode {
             let parsed = world.document(id)?;
             let node = parsed.document.base.get_node(id.node)?;
             let element = node.element_data()?;
-            let shadow = element.shadow_root?;
+            let shadow = element.shadow_root()?;
             let closed = matches!(
                 parsed.document.base.get_node(shadow).map(|node| &node.data),
                 Some(NodeData::ShadowRoot { init, .. }) if init.closed
@@ -2104,7 +2104,7 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
                     if crate::dom::tree::is_template_tag(&element.name) =>
                 {
                     element
-                        .template_contents
+                        .template_contents()
                         .and_then(|fragment| {
                             scratch
                                 .base

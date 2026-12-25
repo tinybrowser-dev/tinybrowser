@@ -33,7 +33,7 @@ pub fn range_client_rects(
                 continue;
             }
             let parent_encloses = node.parent.is_some_and(|parent| enclosed.contains(&parent));
-            let has_boxes = node.has_boxes(base.tree());
+            let has_boxes = node.has_boxes(base.tree(), base.styles());
             if has_boxes || parent_encloses {
                 enclosed.insert(id);
             }
@@ -41,7 +41,7 @@ pub fn range_client_rects(
                 rects.extend(base.node_client_rects(id));
             }
         } else if let Some(text) = character_data(node)
-            && node.has_boxes(base.tree())
+            && node.has_boxes(base.tree(), base.styles())
         {
             let from = if id == start_node { start.offset } else { 0 };
             let to = if id == end_node { end.offset } else { u32::MAX };

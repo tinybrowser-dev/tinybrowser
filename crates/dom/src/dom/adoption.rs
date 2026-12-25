@@ -78,7 +78,7 @@ fn shadow_root_snapshot(
     host: &blitz_dom::ElementData,
     shadow_roots: ShadowRoots,
 ) -> Option<ShadowRootSnapshot> {
-    let shadow = doc.base.get_node(host.shadow_root?)?;
+    let shadow = doc.base.get_node(host.shadow_root()?)?;
     let NodeData::ShadowRoot { init, .. } = &shadow.data else {
         return None;
     };
@@ -128,7 +128,7 @@ pub fn import_snapshot(
                     doc.base
                         .get_node(id.node)
                         .and_then(|node| node.data.downcast_element())
-                        .and_then(|element| element.template_contents)
+                        .and_then(blitz_dom::ElementData::template_contents)
                         .map(|fragment| {
                             doc.base.get_node(fragment).map_or_default(|contents| {
                                 contents.children_iter(doc.base.tree()).collect::<Vec<_>>()
@@ -151,11 +151,11 @@ pub fn import_snapshot(
             Some(ImportSnapshot::Element {
                 name,
                 attributes,
-                form_state: element.form_state.clone(),
+                form_state: element.form_state().cloned().unwrap_or_default(),
                 custom_element: (shadow_roots == ShadowRoots::All)
-                    .then(|| element.custom_element.clone())
+                    .then(|| element.custom_element().cloned().map(Box::new))
                     .flatten(),
-                custom_element_registry: element.custom_element_registry,
+                custom_element_registry: element.custom_element_registry(),
                 children,
                 shadow_root: shadow_root_snapshot(doc, id.document, element, shadow_roots),
             })
@@ -224,8 +224,8 @@ pub fn materialize_import(
                 .and_then(|node| node.element_data_mut())
             {
                 element.adopt_cloned_state(form_state.clone());
-                element.custom_element.clone_from(custom_element);
-                element.custom_element_registry = registry;
+                element.set_custom_element(custom_element.as_deref().cloned());
+                element.set_custom_element_registry(registry);
             }
             // https://html.spec.whatwg.org/multipage/input.html#the-input-element
             crate::dom::input::sync_sanitized_value(doc, blitz_id);
@@ -368,7 +368,7 @@ fn children_for_walk(
         .get_node(id)
         .and_then(|node| node.data.downcast_element())
         .filter(|element| crate::dom::tree::is_template_tag(&element.name))
-        .and_then(|element| element.template_contents);
+        .and_then(blitz_dom::ElementData::template_contents);
     let mut children: Vec<blitz_traits::node_id::NodeId> = base
         .get_node(template_contents.unwrap_or(id))
         .map_or_default(|node| node.children_iter(base.tree()).collect());

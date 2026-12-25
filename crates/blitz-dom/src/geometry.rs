@@ -152,13 +152,13 @@ impl BaseDocument {
 
         // Only non-atomic inline elements lack their own layout box: they are
         // flattened into the containing inline root's text layout as style spans.
-        if let Some(fragments) = node.inline_fragment_boxes(&self.nodes) {
+        if let Some(fragments) = node.inline_fragment_boxes(&self.nodes, &self.styles) {
             let inline_root = node.inline_root_ancestor(&self.nodes)?;
             let fragments: Vec<_> = fragments.map(local_rect).collect();
             let count = fragments.len();
             let [border, padding, margin] = match area {
                 BoxArea::Border => [NO_EDGES; 3],
-                _ => inline_box_edges(node, inline_root),
+                _ => inline_box_edges(&self.styles, node, inline_root),
             };
             let rects = fragments.into_iter().enumerate().map(|(index, rect)| {
                 // https://drafts.csswg.org/css-break-3/#break-decoration — the sides where the box is split have no margin, border or padding
@@ -331,8 +331,12 @@ const NO_EDGES: taffy::Rect<f64> = taffy::Rect {
 
 /// The border, padding and margin widths of a non-atomic inline element, which has no layout box
 /// to hold them. Percentages are of the width of its inline root.
-fn inline_box_edges(node: &Node, inline_root: &Node) -> [taffy::Rect<f64>; 3] {
-    let Some(styles) = node.primary_styles() else {
+fn inline_box_edges(
+    styles: &crate::StyleTable,
+    node: &Node,
+    inline_root: &Node,
+) -> [taffy::Rect<f64>; 3] {
+    let Some(styles) = styles.primary_styles(node.id) else {
         return [NO_EDGES; 3];
     };
     let style = stylo_taffy::to_taffy_style(&styles);

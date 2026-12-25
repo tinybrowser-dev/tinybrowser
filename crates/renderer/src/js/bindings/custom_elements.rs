@@ -1103,7 +1103,7 @@ fn with_registry(
             if local_name.is_some_and(|name| data.name.local.as_str() != name) {
                 continue;
             }
-            data.custom_element_registry
+            data.custom_element_registry()
         };
         if registry_id(ctx, element.document, registry)? == Some(id) {
             found.push(element);
@@ -1348,7 +1348,7 @@ fn accept_constructed<'js>(
         return Err(throw_dom(&ctx, "NotSupportedError", problem));
     }
     data.name.prefix = prefix.map(Prefix::from);
-    data.custom_element_registry = RegistryId::decode(id).registry();
+    data.set_custom_element_registry(RegistryId::decode(id).registry());
     Ok(())
 }
 
