@@ -131,9 +131,6 @@ pub struct ElementData {
     /// Style data from stylo, plus a lock guard that allows access to it.
     pub stylo_element_data: StyloData,
     pub selector_flags: AtomicSelectorFlags,
-    /// A clone of the document's shared style lock. Set when the owning
-    /// [`Node`](super::Node) is constructed.
-    pub guard: Option<SharedRwLock>,
     pub element_state: ElementState,
     pub has_snapshot: bool,
     pub snapshot_handled: AtomicBool,
@@ -412,9 +409,6 @@ pub struct DocumentData {
     /// `for_parent()` flag is applied while matching the root `<html>` element,
     /// whose parent node is the document.
     pub selector_flags: AtomicSelectorFlags,
-    /// A clone of the document's shared style lock. Set when the owning
-    /// [`Node`](super::Node) is constructed.
-    pub guard: Option<SharedRwLock>,
     pub dirty_descendants: AtomicBool,
     pub damaged_descendants: AtomicBool,
     pub element_state: ElementState,
@@ -438,7 +432,6 @@ impl std::fmt::Debug for DocumentData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DocumentData")
             .field("stylo_element_data", &self.stylo_element_data)
-            .field("guard", &self.guard)
             .field("dirty_descendants", &self.dirty_descendants)
             .field("damaged_descendants", &self.damaged_descendants)
             .field("element_state", &self.element_state)
@@ -456,7 +449,6 @@ impl DocumentData {
         Self {
             stylo_element_data: Default::default(),
             selector_flags: AtomicSelectorFlags::default(),
-            guard: None,
             dirty_descendants: AtomicBool::new(true),
             damaged_descendants: AtomicBool::new(true),
             element_state: ElementState::empty(),
@@ -481,10 +473,7 @@ impl Clone for DocumentData {
     fn clone(&self) -> Self {
         // Runtime style/layout state is reset (the document node is not
         // meaningfully cloneable), matching `ElementData`'s clone semantics.
-        Self {
-            guard: self.guard.clone(),
-            ..Self::new()
-        }
+        Self::new()
     }
 }
 
@@ -549,7 +538,6 @@ impl Clone for ElementData {
             presentational_hints: OnceLock::new(),
             stylo_element_data: Default::default(),
             selector_flags: AtomicSelectorFlags::default(),
-            guard: self.guard.clone(),
             element_state: (self.element_state - ElementState::DEFINED)
                 | initially_defined(
                     &self.name,
@@ -674,7 +662,6 @@ impl ElementData {
 
             stylo_element_data: Default::default(),
             selector_flags: AtomicSelectorFlags::default(),
-            guard: None,
             element_state: defined,
             has_snapshot: false,
             snapshot_handled: AtomicBool::new(false),

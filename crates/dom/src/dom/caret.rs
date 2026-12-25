@@ -123,7 +123,9 @@ pub fn is_selectable(base: &BaseDocument, id: BlitzId) -> bool {
                 Some(value) => return value != UserSelect::None,
             }
         }
-        current = node.flat_parent().and_then(|parent| base.get_node(parent));
+        current = node
+            .flat_parent(base.tree())
+            .and_then(|parent| base.get_node(parent));
     }
     true
 }
@@ -156,7 +158,9 @@ pub fn unit_at_point(
         if let Some(found) = scope.nearest(container, x, y) {
             break found;
         }
-        let parent = scope.node(container).and_then(Node::flat_parent);
+        let parent = scope
+            .node(container)
+            .and_then(|node| node.flat_parent(scope.base.tree()));
         match parent {
             Some(parent) if request.within.is_none() && Some(container) != scope.host => {
                 container = parent;
@@ -376,7 +380,7 @@ struct Placement {
 
 pub(crate) fn containing_root(base: &BaseDocument, node: BlitzId) -> Option<BlitzId> {
     let parent = base.get_node(node)?.layout_parent.get()?;
-    Some(base.get_node(parent)?.inline_root_ancestor()?.id)
+    Some(base.get_node(parent)?.inline_root_ancestor(base.tree())?.id)
 }
 
 struct Scope<'a> {
@@ -449,7 +453,7 @@ impl<'a> Scope<'a> {
                         range: range?,
                     });
                 }
-                if range.is_none() && !node.has_boxes() {
+                if range.is_none() && !node.has_boxes(self.base.tree()) {
                     return None;
                 }
                 Some(Leaf {
@@ -468,7 +472,7 @@ impl<'a> Scope<'a> {
             return Some(range);
         }
         self.node(id)?
-            .flat_children()
+            .flat_children(self.base.tree())
             .iter()
             .filter_map(|&child| self.object_range(root, child))
             .reduce(|first, next| first.start.min(next.start)..first.end.max(next.end))
@@ -511,7 +515,9 @@ impl<'a> Scope<'a> {
         let mut path = Vec::new();
         let mut current = id;
         while Some(current) != self.host
-            && let Some(parent) = self.node(current).and_then(Node::flat_parent)
+            && let Some(parent) = self
+                .node(current)
+                .and_then(|node| node.flat_parent(self.base.tree()))
         {
             let index = self
                 .children(parent)
@@ -539,13 +545,17 @@ impl<'a> Scope<'a> {
     }
 
     fn children(&self, id: BlitzId) -> std::borrow::Cow<'a, [BlitzId]> {
-        self.node(id).map_or_default(Node::flat_children)
+        self.node(id)
+            .map_or_default(|node| node.flat_children(self.base.tree()))
     }
 
     fn edge(&self, forward: bool) -> Option<Caret> {
         let mut bound = self.host.unwrap_or(self.tree_root);
         if self.host.is_none() {
-            while let Some(parent) = self.node(bound).and_then(Node::flat_parent) {
+            while let Some(parent) = self
+                .node(bound)
+                .and_then(|node| node.flat_parent(self.base.tree()))
+            {
                 bound = parent;
             }
         }
@@ -988,7 +998,7 @@ impl<'a> Scope<'a> {
     fn origin(&self, root: BlitzId) -> Option<(f32, f32)> {
         let node = self.node(root)?;
         let layout = node.final_layout();
-        let position = node.absolute_position(0.0, 0.0);
+        let position = node.absolute_position(self.base.tree(), 0.0, 0.0);
         Some((
             position.x + layout.border.left + layout.padding.left,
             position.y
@@ -1012,7 +1022,7 @@ impl<'a> Scope<'a> {
     fn placement(&self, caret: &Caret) -> Option<Placement> {
         let Some(root) = caret.leaf.root else {
             let node = self.node(caret.leaf.node)?;
-            let position = node.absolute_position(0.0, 0.0);
+            let position = node.absolute_position(self.base.tree(), 0.0, 0.0);
             let size = node.final_layout().size;
             return Some(Placement {
                 x: if caret.is_past_object() {
@@ -1147,7 +1157,7 @@ impl<'a> Scope<'a> {
             }
             let Some(root) = leaf.root else {
                 let node = self.node(leaf.node)?;
-                let position = node.absolute_position(0.0, 0.0);
+                let position = node.absolute_position(self.base.tree(), 0.0, 0.0);
                 let size = node.final_layout().size;
                 let distance = (
                     gap(y, position.y, position.y + size.height),
@@ -1179,7 +1189,8 @@ impl<'a> Scope<'a> {
         let leaf = &nearest.leaf;
         let Some(root) = leaf.root else {
             let node = self.node(leaf.node)?;
-            let middle = node.absolute_position(0.0, 0.0).x + node.final_layout().size.width / 2.0;
+            let middle = node.absolute_position(self.base.tree(), 0.0, 0.0).x
+                + node.final_layout().size.width / 2.0;
             return Some(if x > middle {
                 Caret::after(leaf.clone())
             } else {
@@ -1554,7 +1565,9 @@ fn editing_host(base: &BaseDocument, id: BlitzId) -> Option<BlitzId> {
                 break;
             }
         }
-        current = base.get_node(ancestor).and_then(Node::flat_parent);
+        current = base
+            .get_node(ancestor)
+            .and_then(|node| node.flat_parent(base.tree()));
     }
     host
 }

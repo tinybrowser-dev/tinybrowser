@@ -48,9 +48,9 @@ crates/renderer EngineGroup (owns NodeStore, QuickJS, NodeWrappers),
    - Active rendering state (`StyleDocument`, `BoxTree`, `FragmentTree`, `PaintState`) is dropped immediately when a document leaves its browsing context (for example, a removed `<iframe>`), even while JS still holds nodes from it.
    - Node reclamation hooks into the existing `NodeWrappers` QuickJS GC ring: live roots are active documents, wrapped `NodeKey`s, live `Range` endpoints, and their `owner_document` links. A mark-and-sweep over `NodeStore` runs on document detach or after JS GC releases wrappers.
 
-4. **Zero-`unsafe` Stylo view handles (`StyleNode<'a>`)**
-   - Stylo traits (`TNode`/`TElement`) are implemented on a 16-byte `Copy` handle `StyleNode<'a> { view: &'a StyleView<'a>, id: NodeKey }` instead of storing `tree: *mut NodeTree` and `guard: Option<SharedRwLock>` on every node.
-   - Before `traverse_dom`, connected elements are ensured slots in `StyleTable` (`AtomicRefCell<Option<StyloElementData>>` + `AtomicUsize` selector flags), allowing safe sequential or parallel traversal.
+4. **Pointer-sized Stylo handles (`StyleNode<'a>`) with scoped `StyleView`**
+   - Stylo's `StyleSharingCache` asserts `size_of::<TElement>() == size_of::<usize>()`, so `StyleNode<'a>` stays a pointer-sized `Copy` handle (`&'a Node`, 8B on 64-bit / 4B on `wasm32`) while tree and `SharedRwLock` access come from a stack-scoped `StyleView::enter` / `StyleView::enter_parallel` guard instead of storing `tree: *mut NodeTree` and `guard: Option<SharedRwLock>` on every node.
+   - `StyloData` wraps `ElementDataWrapper` directly (moving into `StyleTable` in Step 5), allowing safe sequential or parallel traversal without `UnsafeCell` accessors.
    - `OpaqueNode`/`OpaqueElement` stores `NodeKey` directly on 64-bit targets (allowing `@scope` rehydration) and a monotonic 32-bit token map on `wasm32`.
 
 5. **Native `DomString` and transport-free resource loading**

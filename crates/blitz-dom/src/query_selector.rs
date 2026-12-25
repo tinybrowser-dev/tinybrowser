@@ -8,8 +8,9 @@ use style::dom_apis::{
 use style::selector_parser::{SelectorImpl, SelectorParser};
 use style_traits::ParseError;
 
-use crate::stylo::BlitzNode;
-use crate::{BaseDocument, Node};
+use crate::stylo::{StyleNode, StyleView};
+use crate::{BaseDocument, Node, NodeTree};
+use style::shared_lock::SharedRwLock;
 
 impl BaseDocument {
     /// Find the node with the specified id attribute (if one exists).
@@ -103,16 +104,16 @@ impl BaseDocument {
         scope: NodeId,
         selector_list: &SelectorList<SelectorImpl>,
     ) -> Option<NodeId> {
-        let root_node = &self.nodes[scope];
-        let mut result = None;
-        query_selector::<BlitzNode, QueryFirst>(
-            BlitzNode(root_node),
-            selector_list,
-            &mut result,
-            self.may_use_invalidation_for(scope),
-        );
-
-        result.map(|node| node.id)
+        StyleView::enter(&self.nodes, &self.guard, |view| {
+            let mut result = None;
+            query_selector::<StyleNode, QueryFirst>(
+                view.node(scope),
+                selector_list,
+                &mut result,
+                self.may_use_invalidation_for(scope),
+            );
+            result.map(|node| node.id)
+        })
     }
 
     /// Find all nodes that match the selector specified as a string
@@ -164,16 +165,16 @@ impl BaseDocument {
         scope: NodeId,
         selector_list: &SelectorList<SelectorImpl>,
     ) -> SmallVec<[NodeId; 32]> {
-        let root_node = &self.nodes[scope];
-        let mut results = SmallVec::new();
-        query_selector::<BlitzNode, QueryAll>(
-            BlitzNode(root_node),
-            selector_list,
-            &mut results,
-            self.may_use_invalidation_for(scope),
-        );
-
-        results.iter().map(|node| node.id).collect()
+        StyleView::enter(&self.nodes, &self.guard, |view| {
+            let mut results = SmallVec::new();
+            query_selector::<StyleNode, QueryAll>(
+                view.node(scope),
+                selector_list,
+                &mut results,
+                self.may_use_invalidation_for(scope),
+            );
+            results.iter().map(|node| node.id).collect()
+        })
     }
 
     fn may_use_invalidation_for(&self, scope: NodeId) -> MayUseInvalidation {
@@ -190,7 +191,15 @@ impl BaseDocument {
     /// Non-element nodes never match.
     pub fn matches_selector(&self, node_id: NodeId, selector: &str) -> Result<bool, ParseError> {
         let selector_list = self.try_parse_selector_list(selector)?;
-        Ok(self.nodes[node_id].matches_selector_raw(&selector_list))
+        Ok(self.matches_selector_raw(node_id, &selector_list))
+    }
+
+    pub fn matches_selector_raw(
+        &self,
+        node_id: NodeId,
+        selector_list: &SelectorList<SelectorImpl>,
+    ) -> bool {
+        self.nodes[node_id].matches_selector_raw(&self.nodes, &self.guard, selector_list)
     }
 
     /// Find the closest matching element at or above the node identified by
@@ -199,7 +208,15 @@ impl BaseDocument {
     /// Non-element nodes never match and return `None`.
     pub fn closest(&self, node_id: NodeId, selector: &str) -> Result<Option<NodeId>, ParseError> {
         let selector_list = self.try_parse_selector_list(selector)?;
-        Ok(self.nodes[node_id].closest_raw(&selector_list))
+        Ok(self.closest_raw(node_id, &selector_list))
+    }
+
+    pub fn closest_raw(
+        &self,
+        node_id: NodeId,
+        selector_list: &SelectorList<SelectorImpl>,
+    ) -> Option<NodeId> {
+        self.nodes[node_id].closest_raw(&self.nodes, &self.guard, selector_list)
     }
 
     pub fn try_parse_selector_list(
@@ -219,15 +236,22 @@ impl Node {
     /// outside the scope while evaluating relationships between descendants.
     ///
     /// Text and comment scope nodes return no matches.
-    pub fn query_selector_raw(&self, selector_list: &SelectorList<SelectorImpl>) -> Option<NodeId> {
-        let mut result = None;
-        query_selector::<BlitzNode, QueryFirst>(
-            BlitzNode(self),
-            selector_list,
-            &mut result,
-            MayUseInvalidation::No,
-        );
-        result.map(|node| node.id)
+    pub fn query_selector_raw(
+        &self,
+        tree: &NodeTree,
+        guard: &SharedRwLock,
+        selector_list: &SelectorList<SelectorImpl>,
+    ) -> Option<NodeId> {
+        StyleView::enter(tree, guard, |view| {
+            let mut result = None;
+            query_selector::<StyleNode, QueryFirst>(
+                view.node(self.id),
+                selector_list,
+                &mut result,
+                MayUseInvalidation::No,
+            );
+            result.map(|node| node.id)
+        })
     }
 
     /// Find all descendants of this node that match the selector(s) specified
@@ -239,40 +263,60 @@ impl Node {
     /// Text and comment scope nodes return no matches.
     pub fn query_selector_all_raw(
         &self,
+        tree: &NodeTree,
+        guard: &SharedRwLock,
         selector_list: &SelectorList<SelectorImpl>,
     ) -> SmallVec<[NodeId; 32]> {
-        let mut results = SmallVec::new();
-        query_selector::<BlitzNode, QueryAll>(
-            BlitzNode(self),
-            selector_list,
-            &mut results,
-            MayUseInvalidation::No,
-        );
-        results.iter().map(|node| node.id).collect()
+        StyleView::enter(tree, guard, |view| {
+            let mut results = SmallVec::new();
+            query_selector::<StyleNode, QueryAll>(
+                view.node(self.id),
+                selector_list,
+                &mut results,
+                MayUseInvalidation::No,
+            );
+            results.iter().map(|node| node.id).collect()
+        })
     }
 
     /// Test whether this element matches the selector(s) specified in
     /// `selector_list`.
     ///
     /// Non-element nodes never match.
-    pub fn matches_selector_raw(&self, selector_list: &SelectorList<SelectorImpl>) -> bool {
+    pub fn matches_selector_raw(
+        &self,
+        tree: &NodeTree,
+        guard: &SharedRwLock,
+        selector_list: &SelectorList<SelectorImpl>,
+    ) -> bool {
         if !self.is_element() {
             return false;
         }
 
-        let quirks_mode = BlitzNode(self.owner_doc()).quirks_mode();
-        element_matches(&BlitzNode(self), selector_list, quirks_mode)
+        let owner_id = self.owner_doc(tree).id;
+        StyleView::enter(tree, guard, |view| {
+            let quirks_mode = view.node(owner_id).quirks_mode();
+            element_matches(&view.node(self.id), selector_list, quirks_mode)
+        })
     }
 
     /// Find the closest matching element at or above this element.
     ///
     /// Non-element nodes never match and return `None`.
-    pub fn closest_raw(&self, selector_list: &SelectorList<SelectorImpl>) -> Option<NodeId> {
+    pub fn closest_raw(
+        &self,
+        tree: &NodeTree,
+        guard: &SharedRwLock,
+        selector_list: &SelectorList<SelectorImpl>,
+    ) -> Option<NodeId> {
         if !self.is_element() {
             return None;
         }
 
-        let quirks_mode = BlitzNode(self.owner_doc()).quirks_mode();
-        element_closest(BlitzNode(self), selector_list, quirks_mode).map(|node| node.id)
+        let owner_id = self.owner_doc(tree).id;
+        StyleView::enter(tree, guard, |view| {
+            let quirks_mode = view.node(owner_id).quirks_mode();
+            element_closest(view.node(self.id), selector_list, quirks_mode).map(|node| node.id)
+        })
     }
 }

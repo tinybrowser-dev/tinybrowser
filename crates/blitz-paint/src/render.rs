@@ -1173,7 +1173,8 @@ impl ElementCx<'_, '_> {
 
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children() {
-                let position = hoisted_child.position(self.node.tree(), self.node.id);
+                let position =
+                    hoisted_child.position(self.context.dom.as_ref().tree(), self.node.id);
                 let pos = kurbo::Vec2 {
                     x: position.x as f64 * self.scale,
                     y: position.y as f64 * self.scale,
@@ -1203,7 +1204,9 @@ impl ElementCx<'_, '_> {
                         x: scroll.x * self.scale,
                         y: scroll.y * self.scale,
                     })
-                } else if let Some(offset) = child.lifted_paint_offset(self.node.id) {
+                } else if let Some(offset) =
+                    child.lifted_paint_offset(self.context.dom.as_ref().tree(), self.node.id)
+                {
                     parent_style_transform.pre_translate(kurbo::Vec2 {
                         x: offset.x as f64 * self.scale,
                         y: offset.y as f64 * self.scale,
@@ -1218,7 +1221,8 @@ impl ElementCx<'_, '_> {
         // Positive z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children() {
-                let position = hoisted_child.position(self.node.tree(), self.node.id);
+                let position =
+                    hoisted_child.position(self.context.dom.as_ref().tree(), self.node.id);
                 let pos = kurbo::Vec2 {
                     x: position.x as f64 * self.scale,
                     y: position.y as f64 * self.scale,
@@ -1469,7 +1473,7 @@ fn canvas_background_node(dom: &BaseDocument, root_id: Option<NodeId>) -> Option
     // stays transparent. `display: contents` generates no box of its own, so
     // the body's background neither propagates to the canvas nor paints
     // (<https://drafts.csswg.org/css-backgrounds-3/#special-backgrounds>).
-    node.has_boxes().then_some(node)
+    node.has_boxes(dom.tree()).then_some(node)
 }
 
 /// Whether `node`'s own background covers the canvas: it has a background

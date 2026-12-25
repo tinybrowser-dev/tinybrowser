@@ -32,7 +32,7 @@ use style::{
 };
 
 use super::animations::AnimationDriver;
-use super::dom::BlitzNode;
+use super::dom::{StyleNode, StyleView};
 
 /// Serialises `Parallel` style traversals across documents. Stylo's per-worker
 /// caches (`StyleSharingCache`, `StyleBloom`) live in native thread-locals that
@@ -72,10 +72,16 @@ impl crate::document::BaseDocument {
             ua_or_user: &ua_or_user,
         };
 
-        let root = BlitzNode(self.nodes[self.root_node_id].first_element_child().unwrap());
-        self.stylist
-            .flush(&guards)
-            .process_style(root, Some(&self.snapshots));
+        let root_el_id = self.nodes[self.root_node_id]
+            .first_element_child(&self.nodes)
+            .unwrap()
+            .id;
+        StyleView::enter(&self.nodes, guard, |view| {
+            let root = view.node(root_el_id);
+            self.stylist
+                .flush(&guards)
+                .process_style(root, Some(&self.snapshots));
+        });
 
         let mut animation_driver = AnimationDriver::new(now);
         animation_driver.advance(&self.animations, &mut self.nodes);
@@ -93,33 +99,36 @@ impl crate::document::BaseDocument {
             registered_speculative_painters: &RegisteredPaintersImpl,
         };
 
-        // components/layout_2020/lib.rs:983
-        let root = BlitzNode(self.root_element());
-        // dbg!(root);
-        let token = RecalcStyle::pre_traverse(root, &context);
-
-        let mut nodes_needing_style_image_flush = Vec::new();
-        if token.should_traverse() {
-            // Style the elements, resolving their data
+        let parallel = matches!(self.style_threading, StyleThreading::Parallel);
+        let root_id = self.root_element().id;
+        let run_traverse = |view: &StyleView<'_>| {
+            let root = view.node(root_id);
+            let token = RecalcStyle::pre_traverse(root, &context);
+            if !token.should_traverse() {
+                return (Vec::new(), Vec::new());
+            }
             let mut traverser = RecalcStyle::new(context);
-            // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
-            let parallel = matches!(self.style_threading, StyleThreading::Parallel);
-            let _traversal_lock = parallel.then(|| {
-                PARALLEL_TRAVERSAL_LOCK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-            });
             let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
             let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
             style::driver::traverse_dom(&traverser, token, rayon_pool);
-            nodes_needing_style_image_flush =
+            let image_flush =
                 std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
-            // A subtree that becomes `display: none` skips the out-of-flow pass.
-            // Clear its hoisted lists so rounding won't visit boxes from the
-            // last visible layout that have lost their styles or been removed.
-            for node_id in traverser.newly_hidden_nodes.into_inner().unwrap() {
-                self.clear_subtree_hoisted_children(node_id);
-            }
+            let hidden = traverser.newly_hidden_nodes.into_inner().unwrap();
+            (image_flush, hidden)
+        };
+        let (nodes_needing_style_image_flush, newly_hidden_nodes) = if parallel {
+            let _traversal_lock = PARALLEL_TRAVERSAL_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            StyleView::enter_parallel(&self.nodes, &self.guard, run_traverse)
+        } else {
+            StyleView::enter(&self.nodes, &self.guard, run_traverse)
+        };
+        // A subtree that becomes `display: none` skips the out-of-flow pass.
+        // Clear its hoisted lists so rounding won't visit boxes from the
+        // last visible layout that have lost their styles or been removed.
+        for node_id in newly_hidden_nodes {
+            self.clear_subtree_hoisted_children(node_id);
         }
         self.pending_style_image_nodes
             .extend(nodes_needing_style_image_flush);
@@ -187,14 +196,10 @@ impl crate::document::BaseDocument {
         if !node.is_element() || !node.flags.is_in_document() {
             return None;
         }
-        self.with_style_context(|context| {
-            let styles = resolve_style(
-                context,
-                BlitzNode(node),
-                RuleInclusion::All,
-                Some(&pseudo),
-                None,
-            );
+        self.with_style_context(|context, view| {
+            let style_node = view.node(node_id);
+            let styles =
+                resolve_style(context, style_node, RuleInclusion::All, Some(&pseudo), None);
             if let Some(style) = styles.pseudos.get(&pseudo).cloned() {
                 return Some(style);
             }
@@ -204,7 +209,7 @@ impl crate::document::BaseDocument {
             };
             Some(
                 StyleResolverForElement::new(
-                    BlitzNode(node),
+                    style_node,
                     context,
                     RuleInclusion::All,
                     PseudoElementResolution::Force,
@@ -239,10 +244,10 @@ impl crate::document::BaseDocument {
             Some(styles) => Arc::clone(&styles),
             None => self.resolve_undisplayed_style(node_id)?,
         };
-        self.with_style_context(|context| {
+        self.with_style_context(|context, view| {
             context.shared.stylist.lazily_compute_pseudo_element_style(
                 &context.shared.guards,
-                BlitzNode(node),
+                view.node(node_id),
                 &pseudo,
                 RuleInclusion::All,
                 &primary,
@@ -274,8 +279,14 @@ impl crate::document::BaseDocument {
             return None;
         }
 
-        Some(self.with_style_context(|context| {
-            resolve_style(context, BlitzNode(node), RuleInclusion::All, pseudo, None)
+        Some(self.with_style_context(|context, view| {
+            resolve_style(
+                context,
+                view.node(node_id),
+                RuleInclusion::All,
+                pseudo,
+                None,
+            )
         }))
     }
 
@@ -293,7 +304,7 @@ impl crate::document::BaseDocument {
             author: &self.guard.read(),
             ua_or_user: &self.guard.read(),
         };
-        let computed = self.stylist.compute_for_declarations::<BlitzNode>(
+        let computed = self.stylist.compute_for_declarations::<StyleNode>(
             &guards,
             parent,
             Arc::new(self.guard.wrap(declarations)),
@@ -304,9 +315,12 @@ impl crate::document::BaseDocument {
 
     /// Run `f` with a style context for resolving an element outside the
     /// regular traversal.
-    fn with_style_context<'n, T>(
-        &'n self,
-        f: impl for<'ctx> FnOnce(&mut StyleContext<'ctx, BlitzNode<'n>>) -> T,
+    fn with_style_context<T>(
+        &self,
+        f: impl for<'view, 'ctx> FnOnce(
+            &mut StyleContext<'ctx, StyleNode<'view>>,
+            &'view StyleView<'view>,
+        ) -> T,
     ) -> T {
         style::thread_state::enter(ThreadState::LAYOUT);
 
@@ -327,14 +341,14 @@ impl crate::document::BaseDocument {
             registered_speculative_painters: &RegisteredPaintersImpl,
         };
         // The thread-local context's sequential task list asserts the LAYOUT state when dropped
-        let result = {
+        let result = StyleView::enter(&self.nodes, guard, |view| {
             let mut thread_local = ThreadLocalStyleContext::new();
             let mut context = StyleContext {
                 shared: &shared,
                 thread_local: &mut thread_local,
             };
-            f(&mut context)
-        };
+            f(&mut context, view)
+        });
 
         style::thread_state::exit(ThreadState::LAYOUT);
 
@@ -371,15 +385,14 @@ impl<'a> RecalcStyle<'a> {
     }
 }
 
-impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
-    fn process_preorder<F: FnMut(BlitzNode<'dom>)>(
+impl<'dom> DomTraversal<StyleNode<'dom>> for RecalcStyle<'_> {
+    fn process_preorder<F: FnMut(StyleNode<'dom>)>(
         &self,
-        context: &mut StyleContext<BlitzNode<'dom>>,
-        node: BlitzNode<'dom>,
+        context: &mut StyleContext<StyleNode<'dom>>,
+        node: StyleNode<'dom>,
         note_child: F,
     ) {
         if let Some(el) = node.as_element() {
-            // let mut data = el.mutate_data().unwrap();
             let mut data = unsafe { el.ensure_data() };
             let was_displayed =
                 data.styles.get_primary().is_some() && !data.styles.is_display_none();
@@ -389,7 +402,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 self.newly_hidden_nodes.lock().unwrap().push(el.id);
             }
             sync_pseudo_element_styles(
-                el.0,
+                el,
                 &data,
                 &self.nodes_needing_style_image_flush,
                 &self.newly_hidden_nodes,
@@ -401,12 +414,12 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
             if !data.damage.is_empty() {
                 // Mark the ancestor chain so that the damage propagation pass
                 // visits this element.
-                el.mark_damaged();
+                el.node().mark_damaged(el.tree());
 
                 if data
                     .styles
                     .get_primary()
-                    .is_some_and(|style| needs_style_image_flush(el.0, style))
+                    .is_some_and(|style| needs_style_image_flush(el.node(), style))
                 {
                     self.nodes_needing_style_image_flush
                         .lock()
@@ -416,7 +429,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
             }
 
             // Gets set later on
-            el.0.unset_dirty_descendants();
+            el.node().unset_dirty_descendants();
         }
     }
 
@@ -427,8 +440,8 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
 
     fn process_postorder(
         &self,
-        _style_context: &mut StyleContext<BlitzNode<'dom>>,
-        _node: BlitzNode<'dom>,
+        _style_context: &mut StyleContext<StyleNode<'dom>>,
+        _node: StyleNode<'dom>,
     ) {
         panic!("this should never be called")
     }
@@ -439,29 +452,8 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
     }
 }
 
-/// Flush updated pseudo-element (`::before`/`::after`) styles from the owning
-/// element's freshly-computed stylo data to the pseudo-element's anonymous node.
-///
-/// Pseudo-element styles are normally flushed to the pseudo-element's node
-/// during box construction (see `flush_pseudo_elements`), but in incremental
-/// mode box construction only runs for nodes with construction damage.
-/// Pseudo-element style changes which don't require reconstruction (e.g.
-/// animations/transitions of repaint- or relayout-only properties) must still
-/// be flushed to the pseudo-element's node - along with the damage they imply -
-/// so that layout and paint see the new style.
-///
-/// This runs during the style traversal, immediately after the owning element
-/// has been restyled, because that is where the old and new pseudo styles can
-/// be diffed precisely (the pseudo node's stored primary style is the "old"
-/// style; the owner's just-computed pseudo styles are the "new" ones).
-///
-/// SAFETY: the style traversal has exclusive access to the tree, and each
-/// pseudo-element node is only ever accessed from its owning element's
-/// `process_preorder` (pseudo nodes are not part of the DOM child list and are
-/// not themselves visited by the traversal), so mutating the pseudo node's
-/// stylo data here cannot race with any other traversal thread.
 fn sync_pseudo_element_styles(
-    el: &Node,
+    el: StyleNode<'_>,
     data: &style::data::ElementData,
     nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
     newly_hidden_nodes: &Mutex<Vec<NodeId>>,
@@ -477,18 +469,16 @@ fn sync_pseudo_element_styles(
     let before_style = pseudos[1].clone();
     let after_style = pseudos[0].clone();
 
-    // Creation and removal of pseudo-elements is handled during box construction
-    // (Stylo generates construction damage for those cases), so only the case
-    // where the pseudo-element both was and remains present is handled here.
+    let tree = el.tree();
     for (pe_node_id, pe_style) in [(before_node_id, before_style), (after_node_id, after_style)] {
         let (Some(pe_node_id), Some(pe_style)) = (pe_node_id, pe_style) else {
             continue;
         };
-        let pe_node = el.with(pe_node_id);
+        let pe_node = &tree[pe_node_id];
         let Some(stylo_data) = pe_node.try_stylo_element_data() else {
             continue;
         };
-        let mut pe_data = match unsafe { stylo_data.unsafe_stylo_only_mut() } {
+        let mut pe_data = match stylo_data.borrow_mut() {
             Some(data) => data,
             None => continue,
         };
@@ -499,7 +489,7 @@ fn sync_pseudo_element_styles(
             continue;
         }
 
-        let diff = RestyleDamage::compute_style_difference::<BlitzNode>(&old_style, &pe_style);
+        let diff = RestyleDamage::compute_style_difference::<StyleNode>(&old_style, &pe_style);
         if !old_style.get_box().get_display().is_none()
             && pe_style.get_box().get_display().is_none()
         {
@@ -507,7 +497,7 @@ fn sync_pseudo_element_styles(
         }
         if !diff.damage.is_empty() {
             pe_data.damage.insert(diff.damage);
-            pe_node.mark_damaged();
+            pe_node.mark_damaged(tree);
 
             if needs_style_image_flush(pe_node, &pe_style) {
                 nodes_needing_style_image_flush

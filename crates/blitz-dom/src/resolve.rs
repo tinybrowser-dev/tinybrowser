@@ -56,7 +56,7 @@ impl BaseDocument {
     /// resolve frames with it call [`refresh_hover`](Self::refresh_hover) once per frame.
     pub fn resolve_at_frame_time(&mut self) {
         let current_time_for_animations = self.animation_time();
-        if self.root_node().first_element_child().is_none() {
+        if self.root_node().first_element_child(&self.nodes).is_none() {
             // A resolve consumes the invalidation it was scheduled for. There
             // is no tree to resolve here, so keeping the flag set would promise
             // work this resolve can never do, and a demand-driven frame loop

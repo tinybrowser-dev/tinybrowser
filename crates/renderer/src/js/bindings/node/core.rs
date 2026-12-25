@@ -1316,11 +1316,10 @@ impl JsNode {
         let selectors = selector_matching_elements(&selectors.0);
         let list = super::super::cached_selector_list(&parsed.document.base, &selectors)
             .map_err(|err| select_error(&ctx, &err))?;
-        Ok(parsed
-            .document
-            .base
+        let base = &parsed.document.base;
+        Ok(base
             .get_node(self.handle.get().0.node)
-            .is_some_and(|node| node.matches_selector_raw(&list)))
+            .is_some_and(|node| node.matches_selector_raw(base.tree(), base.guard(), &list)))
     }
 
     // https://dom.spec.whatwg.org/#dom-element-closest
@@ -1339,11 +1338,9 @@ impl JsNode {
             let list = super::super::cached_selector_list(&parsed.document.base, &selectors)
                 .map_err(|err| select_error(&ctx, &err))?;
             let node = self.handle.get().0.node;
-            parsed
-                .document
-                .base
-                .get_node(node)
-                .and_then(|node| node.closest_raw(&list))
+            let base = &parsed.document.base;
+            base.get_node(node)
+                .and_then(|node| node.closest_raw(base.tree(), base.guard(), &list))
                 .map(|node| NodeId {
                     document: parsed.id,
                     node,

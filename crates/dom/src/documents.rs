@@ -327,7 +327,7 @@ impl BlitzDocument {
         let tree = self.base.get_node(node.node)?;
         let parent = tree.parent?;
         let siblings = &self.base.get_node(parent)?.children;
-        let index = tree.child_index()?;
+        let index = tree.child_index(self.base.tree())?;
         let id = |id: &blitz_traits::node_id::NodeId| NodeId {
             document: node.document,
             node: *id,

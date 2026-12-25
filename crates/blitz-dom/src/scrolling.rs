@@ -124,8 +124,8 @@ fn scrollable_overflow(overflow: Overflow) -> bool {
 
 /// Whether a node establishes a scrolling box of its own. The root element's
 /// overflow belongs to the viewport, so the caller handles it separately.
-pub(crate) fn establishes_scrolling_box(node: &crate::Node) -> bool {
-    if !node.has_boxes() || node.is_non_atomic_inline() {
+pub(crate) fn establishes_scrolling_box(tree: &crate::NodeTree, node: &crate::Node) -> bool {
+    if !node.has_boxes(tree) || node.is_non_atomic_inline() {
         return false;
     }
     let Some(styles) = node.primary_styles() else {
@@ -986,7 +986,7 @@ impl BaseDocument {
         let Some(target) = self.nodes.get(node_id) else {
             return;
         };
-        if !target.has_boxes() {
+        if !target.has_boxes(&self.nodes) {
             return;
         }
         let root = self.try_root_element().map(|root| root.id);
@@ -1011,7 +1011,9 @@ impl BaseDocument {
             let Some(node) = self.nodes.get(id) else {
                 break;
             };
-            if establishes_scrolling_box(node) && !self.overflow_propagates_to_viewport(id) {
+            if establishes_scrolling_box(&self.nodes, node)
+                && !self.overflow_propagates_to_viewport(id)
+            {
                 containers.push(id);
             }
             if fixed_to_viewport(node, root) {
@@ -1087,6 +1089,7 @@ impl BaseDocument {
             return;
         };
         let target_position = target.absolute_position(
+            &self.nodes,
             target.scroll_offset().x as f32,
             target.scroll_offset().y as f32,
         );
@@ -1103,7 +1106,7 @@ impl BaseDocument {
         let Some(container) = self.nodes.get(container_id) else {
             return;
         };
-        let container_position = container.absolute_position(0.0, 0.0);
+        let container_position = container.absolute_position(&self.nodes, 0.0, 0.0);
         let border = container.final_layout().border;
         let scroll = *container.scroll_offset();
         let client_width = container.client_width() as f64;
@@ -1145,6 +1148,7 @@ impl BaseDocument {
             return;
         };
         let target_position = target.absolute_position(
+            &self.nodes,
             target.scroll_offset().x as f32,
             target.scroll_offset().y as f32,
         );

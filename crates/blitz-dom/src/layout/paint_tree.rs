@@ -43,7 +43,7 @@ pub fn hoisted_child_position(tree: &NodeTree, sc_root_id: NodeId, child_id: Nod
     // A fixed box contained by a transformed ancestor scrolls with it.
     if child.position() == Position::Fixed
         && let Some(cb) = current.and_then(|id| tree.get(id))
-        && cb.is_root_element()
+        && cb.is_root_element(tree)
     {
         let scroll_offset = *cb.scroll_offset();
         let viewport_scroll = tree.viewport_scroll();
@@ -543,11 +543,11 @@ impl Node {
     /// painted, excluding its own `final_layout().location`, when it is in the
     /// paint list of `painter_id` without being laid out relative to it (a
     /// positioned box lifted past static ancestors).
-    pub fn lifted_paint_offset(&self, painter_id: NodeId) -> Option<Point<f32>> {
+    pub fn lifted_paint_offset(&self, tree: &NodeTree, painter_id: NodeId) -> Option<Point<f32>> {
         match self.containing_block() {
             Some(id) if id == painter_id => None,
             None => None,
-            Some(_) => Some(hoisted_child_position(self.tree(), painter_id, self.id)),
+            Some(_) => Some(hoisted_child_position(tree, painter_id, self.id)),
         }
     }
 }

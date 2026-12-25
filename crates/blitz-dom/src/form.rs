@@ -83,7 +83,7 @@ impl BaseDocument {
             };
             if let Some(input) = element.text_input_data() {
                 let value = if element.name.local == local_name!("textarea") {
-                    node.text_content()
+                    node.text_content(&self.nodes)
                 } else {
                     element.attr(local_name!("value")).unwrap_or("").to_string()
                 };
@@ -108,8 +108,8 @@ impl BaseDocument {
                         node.element_data_mut()
                             .unwrap()
                             .store_checkedness(default_checked, crate::node::Dirtiness::Keep);
-                        node.mark_ancestors_dirty();
                     });
+                    self.nodes.mark_ancestors_dirty(id);
                     changed = true;
                 }
             }

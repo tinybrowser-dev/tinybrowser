@@ -536,7 +536,7 @@ fn mouse_focus_of(
         }
         cursor = base
             .get_node(current)
-            .and_then(blitz_dom::Node::flat_parent);
+            .and_then(|node| node.flat_parent(base.tree()));
     }
     MouseFocus::Viewport
 }
@@ -826,11 +826,9 @@ fn flat_parent<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Value<'js>> {
     };
     let world = world_for_node(&ctx, node)?;
     let parent = world.borrow().document(node).and_then(|parsed| {
-        parsed
-            .document
-            .base
-            .get_node(node.node)
-            .and_then(blitz_dom::Node::flat_parent)
+        let base = &parsed.document.base;
+        base.get_node(node.node)
+            .and_then(|n| n.flat_parent(base.tree()))
     });
     match parent {
         Some(parent) => wrap_node(
@@ -1732,7 +1730,7 @@ impl NavigationOrder<'_> {
             } else if let Some(shadow) = element.shadow_root {
                 contents.extend(self.scope(&[shadow]));
             } else {
-                let assigned = tree.assigned_slottables();
+                let assigned = tree.assigned_slottables(self.base.tree());
                 let roots = if assigned.is_empty() {
                     tree.children.iter().copied().collect()
                 } else {

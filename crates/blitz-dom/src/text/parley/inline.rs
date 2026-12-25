@@ -157,12 +157,12 @@ impl TextLayout {
 
     /// How far relative positioning moves the content of `node`, an inline box of this layout,
     /// from where the lines place it, in CSS px in the axes of the lines.
-    pub fn relative_offset(&self, node: &Node) -> taffy::Point<f32> {
+    pub fn relative_offset(&self, tree: &crate::NodeTree, node: &Node) -> taffy::Point<f32> {
         if self.relative_inlines.is_empty() {
             return taffy::Point::ZERO;
         }
         std::iter::successors(Some(node), |node| {
-            node.flat_parent().map(|id| node.with(id))
+            node.flat_parent(tree).map(|id| &tree[id])
         })
         .take_while(|node| !node.flags.is_inline_root())
         .find_map(|node| {

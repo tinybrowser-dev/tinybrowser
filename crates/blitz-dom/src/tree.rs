@@ -225,6 +225,158 @@ impl NodeTree {
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (NodeId, &mut Node)> {
         self.map.iter_mut().map(|(key, node)| (to_id(key), node))
     }
+
+    pub fn mark_ancestors_dirty(&self, id: NodeId) {
+        self[id].mark_ancestors_dirty(self);
+    }
+
+    pub fn mark_damaged(&self, id: NodeId) {
+        self[id].mark_damaged(self);
+    }
+
+    pub fn set_restyle_hint(
+        &mut self,
+        id: NodeId,
+        hint: style::invalidation::element::restyle_hints::RestyleHint,
+    ) {
+        if let Some(stylo_element_data) = self[id].try_stylo_element_data_mut()
+            && let Some(mut element_data) = stylo_element_data.get_mut()
+        {
+            element_data.hint.insert(hint);
+        }
+        self.mark_ancestors_dirty(id);
+    }
+
+    pub fn insert_damage(&mut self, id: NodeId, damage: style::selector_parser::RestyleDamage) {
+        if let Some(stylo) = self[id].try_stylo_element_data_mut()
+            && let Some(mut data) = stylo.get_mut()
+        {
+            data.damage |= damage;
+        }
+        if !damage.is_empty() {
+            self.mark_damaged(id);
+        }
+    }
+
+    pub fn clear_image_data(&mut self, id: NodeId) {
+        let had_image = self[id].element_data_mut().is_some_and(|el| {
+            if matches!(el.special_data, crate::node::SpecialElementData::Image(_)) {
+                el.special_data = crate::node::SpecialElementData::None;
+                true
+            } else {
+                false
+            }
+        });
+        if had_image {
+            self[id].clear_layout_cache();
+            self.insert_damage(id, crate::layout::damage::ALL_DAMAGE);
+        }
+    }
+
+    pub fn flush_placeholder_shown(&mut self, id: NodeId) {
+        let is_control = self[id]
+            .element_data()
+            .is_some_and(|element| matches!(element.name.local.as_ref(), "input" | "textarea"));
+        if !is_control {
+            return;
+        }
+        let text_empty = self[id].text_content(self).is_empty();
+        if let Some(element) = self[id].element_data_mut() {
+            element.sync_placeholder_shown(text_empty);
+        }
+    }
+
+    pub fn hover(&mut self, id: NodeId) {
+        if let Some(data) = self[id].element_data_mut() {
+            data.element_state.insert(style_dom::ElementState::HOVER);
+        }
+        self.mark_ancestors_dirty(id);
+    }
+
+    pub fn unhover(&mut self, id: NodeId) {
+        if let Some(data) = self[id].element_data_mut() {
+            data.element_state.remove(style_dom::ElementState::HOVER);
+        }
+        self.mark_ancestors_dirty(id);
+    }
+
+    pub fn add_focus_within(&mut self, id: NodeId) {
+        if let Some(data) = self[id].element_data_mut() {
+            data.element_state
+                .insert(style_dom::ElementState::FOCUS_WITHIN);
+        }
+        self.mark_ancestors_dirty(id);
+    }
+
+    pub fn remove_focus_within(&mut self, id: NodeId) {
+        if let Some(data) = self[id].element_data_mut() {
+            data.element_state
+                .remove(style_dom::ElementState::FOCUS_WITHIN);
+        }
+        self.mark_ancestors_dirty(id);
+    }
+
+    pub fn focus(
+        &mut self,
+        id: NodeId,
+        shell_provider: std::sync::Arc<dyn blitz_traits::shell::ShellProvider>,
+        focus_visible: bool,
+    ) {
+        if let Some(data) = self[id].element_data_mut() {
+            data.element_state.insert(style_dom::ElementState::FOCUS);
+            data.element_state
+                .set(style_dom::ElementState::FOCUSRING, focus_visible);
+        }
+        self.mark_ancestors_dirty(id);
+        let _ = shell_provider;
+    }
+
+    pub fn blur(
+        &mut self,
+        id: NodeId,
+        shell_provider: std::sync::Arc<dyn blitz_traits::shell::ShellProvider>,
+    ) {
+        if let Some(data) = self[id].element_data_mut() {
+            data.element_state
+                .remove(style_dom::ElementState::FOCUS | style_dom::ElementState::FOCUSRING);
+        }
+        self.mark_ancestors_dirty(id);
+        let _ = shell_provider;
+    }
+
+    pub fn active(&mut self, id: NodeId) {
+        if let Some(data) = self[id].element_data_mut() {
+            data.element_state.insert(style_dom::ElementState::ACTIVE);
+        }
+        self.mark_ancestors_dirty(id);
+    }
+
+    pub fn unactive(&mut self, id: NodeId) {
+        if let Some(data) = self[id].element_data_mut() {
+            data.element_state.remove(style_dom::ElementState::ACTIVE);
+        }
+        self.mark_ancestors_dirty(id);
+    }
+
+    pub fn disable(&mut self, id: NodeId) {
+        if let Some(data) = self[id].element_data_mut()
+            && data.can_be_disabled()
+        {
+            data.element_state.insert(style_dom::ElementState::DISABLED);
+            data.element_state.remove(style_dom::ElementState::ENABLED);
+        }
+        self.mark_ancestors_dirty(id);
+    }
+
+    pub fn enable(&mut self, id: NodeId) {
+        if let Some(data) = self[id].element_data_mut()
+            && data.can_be_disabled()
+        {
+            data.element_state.insert(style_dom::ElementState::ENABLED);
+            data.element_state.remove(style_dom::ElementState::DISABLED);
+        }
+        self.mark_ancestors_dirty(id);
+    }
 }
 
 impl Index<NodeId> for NodeTree {

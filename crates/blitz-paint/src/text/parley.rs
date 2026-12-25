@@ -67,7 +67,7 @@ impl<'a> LineTransforms<'a> {
         let (Some(text_layout), Some(node)) = (self.text_layout, doc.get_node(node_id)) else {
             return Vec2::ZERO;
         };
-        let offset = text_layout.relative_offset(node);
+        let offset = text_layout.relative_offset(doc.tree(), node);
         let across = match self.vertical {
             None | Some(VerticalLines::FromRight) => offset.y,
             Some(VerticalLines::FromLeft) => -offset.y,

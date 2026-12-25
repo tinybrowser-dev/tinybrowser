@@ -4420,11 +4420,9 @@ impl World {
     // https://dom.spec.whatwg.org/#slotable-assigned
     pub(crate) fn assigned_slot(&self, id: NodeId) -> Option<NodeId> {
         self.document(id).and_then(|parsed| {
-            parsed
-                .document
-                .base
-                .get_node(id.node)
-                .and_then(blitz_dom::Node::assigned_slot_id)
+            let base = &parsed.document.base;
+            base.get_node(id.node)
+                .and_then(|node| node.assigned_slot_id(base.tree()))
                 .map(|node| NodeId {
                     document: id.document,
                     node,
