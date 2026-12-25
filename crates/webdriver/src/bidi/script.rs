@@ -478,8 +478,6 @@ async fn run_and_await(
                 let realm_lost = async {
                     if let Some(realm_lost) = realm_lost {
                         let _ = realm_lost.await;
-                    } else {
-                        std::future::pending::<()>().await;
                     }
                 };
                 tokio::select! {
