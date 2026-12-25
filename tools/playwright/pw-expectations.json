@@ -87,10 +87,6 @@
     "expected": "FAIL",
     "reason": "Test timeout of 3000ms exceeded."
   },
-  "page-click.spec.ts::should wait for stable position": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
   "page-evaluate.spec.ts::should properly serialize window.performance object": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
