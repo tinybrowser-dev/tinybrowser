@@ -732,7 +732,6 @@ impl BaseDocument {
 
     pub fn get_focussed_node_id(&self) -> Option<NodeId> {
         self.focus_node_id
-            .or(self.try_root_element().map(|el| el.id))
     }
 
     pub fn mutate<'doc>(&'doc mut self) -> DocumentMutator<'doc> {
