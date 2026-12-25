@@ -1,6 +1,6 @@
 use crate::{HtmlParserProvider, UserAgentStylesheet};
-use blitz_traits::net::{AbortSignal, NetProvider};
-use blitz_traits::shell::{ShellProvider, Viewport};
+use blitz_traits::net::AbortSignal;
+use blitz_traits::shell::Viewport;
 use blitz_traits::time::Timestamp;
 use parley::FontContext;
 use selectors::matching::QuirksMode;
@@ -18,8 +18,6 @@ pub struct DocumentConfig {
     pub viewport: Option<Viewport>,
     pub base_url: Option<String>,
     pub ua_stylesheets: Vec<UserAgentStylesheet>,
-    pub net_provider: Option<Arc<dyn NetProvider>>,
-    pub shell_provider: Option<Arc<dyn ShellProvider>>,
     pub html_parser_provider: Option<Arc<dyn HtmlParserProvider>>,
     pub font_ctx: Option<FontContext>,
     pub media_type: Option<MediaType>,
@@ -28,7 +26,7 @@ pub struct DocumentConfig {
     pub style_threading: StyleThreading,
     pub incremental: Option<bool>,
     pub abort_signal: Option<AbortSignal>,
-    pub image_settle: Option<Arc<dyn crate::document::ImageSettleObserver>>,
+    pub resource_loading_enabled: bool,
     pub quirks_mode: Option<QuirksMode>,
     pub time_origin: Timestamp,
 }
@@ -39,10 +37,7 @@ impl Default for DocumentConfig {
             viewport: None,
             base_url: None,
             ua_stylesheets: vec![UserAgentStylesheet::default_sheet()],
-            net_provider: None,
-            shell_provider: None,
             html_parser_provider: None,
-            image_settle: None,
             font_ctx: None,
             media_type: None,
             scripting_enabled: true,
@@ -50,6 +45,7 @@ impl Default for DocumentConfig {
             style_threading: StyleThreading::default(),
             incremental: None,
             abort_signal: None,
+            resource_loading_enabled: false,
             quirks_mode: None,
             time_origin: Timestamp::ZERO,
         }

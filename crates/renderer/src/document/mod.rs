@@ -29,7 +29,6 @@ use self::modules::{ModuleContinuation, ModuleFetches, ModuleJobId, ModuleRoot};
 use self::state::{CspState, InitialBlank, RefreshState, ResponseStage};
 use crate::body_streams::{BodyEvent, DocumentBodies};
 use crate::js::world::DocumentLifecycle;
-use crate::render::TinyNetProvider;
 
 mod csp;
 pub(crate) mod dial;
@@ -665,7 +664,8 @@ impl SubresourceBytes {
 // https://fetch.spec.whatwg.org/#concept-request-client
 struct BlitzRequest {
     id: u64,
-    handler: crate::render::BlitzHandler,
+    document: u32,
+    resource_id: usize,
     key: blitz_dom::ImageKey,
     referrer_policy: Option<blitz_traits::net::ReferrerPolicy>,
     node: Option<crate::dom::tree::NodeId>,
@@ -683,15 +683,9 @@ pub(crate) struct Document {
     world: Rc<RefCell<World>>,
     js_runtime: JsRuntimeHandle,
     wake: Arc<Notify>,
-    net_provider: std::sync::Arc<TinyNetProvider>,
-    blitz_shell: std::sync::Arc<crate::render::TinyShell>,
     #[cfg(test)]
     blitz_resolve_passes: u64,
-    image_settle_rx: std::sync::mpsc::Receiver<blitz_dom::ImageSettlement>,
-    blitz_fetch_rx: tokio::sync::mpsc::UnboundedReceiver<(
-        crate::render::BlitzFetch,
-        crate::render::BlitzHandler,
-    )>,
+    next_blitz_fetch_id: u64,
     blitz_requests: HashMap<u64, BlitzRequest>,
     // https://drafts.csswg.org/css-fonts-4/#font-face-loading
     // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
@@ -1140,21 +1134,15 @@ impl Document {
             tasks,
             toggles,
         } = new_world(frame, runtime, init_scripts, bindings);
-        let (blitz_tx, blitz_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (settle_tx, settle_rx) = std::sync::mpsc::channel();
-        let net_provider = Arc::new(TinyNetProvider::new(blitz_tx, settle_tx));
         let observations_pending = Rc::clone(&world.borrow().observations_pending);
         Self {
             world,
             services: Arc::clone(&runtime.services),
             js_runtime: runtime.js_runtime.clone(),
             wake: Arc::clone(&runtime.wake),
-            net_provider,
-            blitz_shell: std::sync::Arc::new(crate::render::TinyShell::new()),
             #[cfg(test)]
             blitz_resolve_passes: 0,
-            blitz_fetch_rx: blitz_rx,
-            image_settle_rx: settle_rx,
+            next_blitz_fetch_id: 1,
             blitz_requests: HashMap::new(),
             blitz_response_pending: false,
             pending_frame_install: None,
@@ -3490,13 +3478,7 @@ impl Document {
             self.timers.remove(id);
         }
         self.frame_loads = FrameLoads::default();
-        for (_, request) in self.blitz_requests.drain() {
-            request
-                .handler
-                .bytes(String::new(), blitz_traits::net::Bytes::from(Vec::new()));
-        }
-        while self.blitz_fetch_rx.try_recv().is_ok() {}
-        while self.image_settle_rx.try_recv().is_ok() {}
+        self.blitz_requests.clear();
         self.subresource_bytes.clear();
         self.style_policies.clear();
         self.deferred_image_events.clear();
@@ -3625,14 +3607,9 @@ impl Document {
             scripting_enabled,
             // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
             allow_declarative_shadow_roots: true,
-            net_provider: Some(std::sync::Arc::clone(&self.net_provider)
-                as std::sync::Arc<dyn blitz_traits::net::NetProvider>),
-            shell_provider: Some(std::sync::Arc::clone(&self.blitz_shell)
-                as std::sync::Arc<dyn blitz_traits::shell::ShellProvider>),
+            resource_loading_enabled: true,
             base_url: Some(crate::render::blitz_base_url(&base_url)),
             font_ctx: Some(self.shared_font_ctx()),
-            image_settle: Some(std::sync::Arc::clone(&self.net_provider)
-                as std::sync::Arc<dyn blitz_dom::ImageSettleObserver>),
             ..blitz_dom::DocumentConfig::default()
         }
     }
@@ -5139,7 +5116,9 @@ impl Document {
                 shared.clone(),
             );
         }
-        request.handler.response(
+        self.ingest_blitz_resource(
+            request.document,
+            request.resource_id,
             outcome.final_url.to_string(),
             shared,
             blitz_traits::net::ResponseInfo { origin_clean },
@@ -5354,9 +5333,33 @@ impl Document {
         self.blitz_resolve_passes = 0;
     }
 
+    pub(super) fn has_pending_blitz_fetches(&self) -> bool {
+        self.world
+            .borrow()
+            .with_main_document(|parsed| parsed.document.base.has_pending_resource_requests())
+            .unwrap_or(false)
+    }
+
+    fn ingest_blitz_resource(
+        &self,
+        document: u32,
+        resource_id: usize,
+        resolved_url: String,
+        bytes: blitz_traits::net::Bytes,
+        info: blitz_traits::net::ResponseInfo,
+    ) {
+        let world = self.world.borrow();
+        if let Some(mut parsed) = world.document_mut_by_id(document) {
+            parsed
+                .document
+                .base
+                .deliver_resource(resource_id, resolved_url, bytes, info);
+        }
+    }
+
     fn layout_work_pending(&self) -> bool {
         self.blitz_response_pending
-            || !self.blitz_fetch_rx.is_empty()
+            || self.has_pending_blitz_fetches()
             || self
                 .world
                 .borrow()
@@ -5374,7 +5377,7 @@ impl Document {
         {
             let world = self.world.borrow();
             if let Some(mut parsed) = world.main_document_mut() {
-                parsed.document.base.handle_messages();
+                parsed.document.base.flush_pending_image_failures();
             }
         }
         self.blitz_response_pending = false;
@@ -6168,7 +6171,9 @@ impl Document {
                 // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
                 LoadCheck::AfterDocumentClose => self.settle_blitz_layout(),
                 LoadCheck::EndOfTask => {
-                    self.blitz_shell.take_redraw();
+                    if let Some(mut parsed) = self.world.borrow().main_document_mut() {
+                        parsed.document.base.take_redraw_requested();
+                    }
                     self.drain_image_settlements();
                     self.drain_font_face_settlements();
                 }
@@ -6290,7 +6295,15 @@ impl Document {
             HeldSubresource::Delivered(bytes) => bytes,
         };
         self.blitz_response_pending = true;
-        request.handler.bytes(request.key.url.to_string(), bytes);
+        self.ingest_blitz_resource(
+            request.document,
+            request.resource_id,
+            request.key.url.to_string(),
+            bytes,
+            blitz_traits::net::ResponseInfo {
+                origin_clean: false,
+            },
+        );
         if request.destination == Some(net::csp::Destination::StyleSheet) {
             self.stylesheet_delivered(request.key.url.as_str(), request.node);
         }
@@ -6300,12 +6313,12 @@ impl Document {
     fn image_request_replaced(
         &self,
         request: &blitz_traits::net::Request,
-        newer: &VecDeque<(crate::render::BlitzFetch, crate::render::BlitzHandler)>,
+        newer: &VecDeque<(u32, blitz_dom::ResourceRequest)>,
     ) -> bool {
         if request.kind != blitz_traits::net::RequestKind::Image {
             return false;
         }
-        let restarted = newer.iter().any(|(fetch, _)| {
+        let restarted = newer.iter().any(|(_, fetch)| {
             fetch.request.kind == request.kind
                 && fetch.request.url == request.url
                 && fetch.request.crossorigin == request.crossorigin
@@ -6327,12 +6340,30 @@ impl Document {
     }
 
     fn drain_blitz_fetches(&mut self) {
-        let mut queued: VecDeque<_> =
-            std::iter::from_fn(|| self.blitz_fetch_rx.try_recv().ok()).collect();
-        while let Some((fetch, handler)) = queued.pop_front() {
+        let mut queued: VecDeque<(u32, blitz_dom::ResourceRequest)> = VecDeque::new();
+        loop {
+            let taken: Vec<(u32, blitz_dom::ResourceRequest)> = {
+                let world = self.world.borrow();
+                world.main_document_mut().map_or_default(|mut parsed| {
+                    let doc_id = parsed.id;
+                    parsed
+                        .document
+                        .base
+                        .take_resource_requests()
+                        .into_iter()
+                        .map(|request| (doc_id, request))
+                        .collect()
+                })
+            };
+            queued.extend(taken);
+            let Some((document, fetch)) = queued.pop_front() else {
+                break;
+            };
             if self.image_request_replaced(&fetch.request, &queued) {
                 continue;
             }
+            let fetch_id = self.next_blitz_fetch_id;
+            self.next_blitz_fetch_id = self.next_blitz_fetch_id.wrapping_add(1).max(1);
             let incoming = fetch.request;
             let element = self.subresource_element(incoming.node);
             let (policy, destination) = subresource_request(
@@ -6343,7 +6374,7 @@ impl Document {
             if destination == Some(net::csp::Destination::StyleSheet)
                 && let Some(link) = element
             {
-                self.start_link_sheet_request(link, fetch.id);
+                self.start_link_sheet_request(link, fetch_id);
             }
             let held = self.held_subresource(&incoming.url, incoming.crossorigin, destination);
             let key = blitz_dom::ImageKey {
@@ -6352,8 +6383,9 @@ impl Document {
             };
             let image_initiator = self.image_initiator(element);
             let request = BlitzRequest {
-                id: fetch.id,
-                handler,
+                id: fetch_id,
+                document,
+                resource_id: fetch.id,
                 key,
                 referrer_policy: incoming.referrer_policy,
                 node: element,
@@ -6395,14 +6427,14 @@ impl Document {
                 self.blitz_fetch_referrer(incoming.style_sheet.clone(), request.referrer_policy);
             let mut dial = QueuedDial::new(
                 DialContext::BlitzResource {
-                    id: fetch.id,
+                    id: fetch_id,
                     destination,
                 },
                 policy,
                 &incoming.url,
                 &self.dial_initiator(),
             );
-            self.blitz_requests.insert(fetch.id, request);
+            self.blitz_requests.insert(fetch_id, request);
             dial.req.image_initiator = image_initiator;
             dial.req.referrer = referrer;
             dial.req.referrer_policy = referrer_policy;
@@ -6467,7 +6499,8 @@ impl Document {
     fn fail_blitz_request(&mut self, request: BlitzRequest) {
         let superseded = self.link_sheet_request_superseded(&request);
         let BlitzRequest {
-            handler,
+            document,
+            resource_id,
             key,
             node,
             destination,
@@ -6475,10 +6508,25 @@ impl Document {
         } = request;
         self.blitz_response_pending = true;
         if superseded {
-            handler.error(key.url.to_string(), "superseded".to_owned());
+            let world = self.world.borrow();
+            if let Some(mut parsed) = world.document_mut_by_id(document) {
+                parsed.document.base.fail_resource(
+                    resource_id,
+                    key.url.to_string(),
+                    "superseded".to_owned(),
+                );
+            }
         } else {
             // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet — Chromium and WPT keep an empty sheet for a link that failed; the spec gives it none.
-            handler.bytes(String::new(), blitz_traits::net::Bytes::new());
+            self.ingest_blitz_resource(
+                document,
+                resource_id,
+                String::new(),
+                blitz_traits::net::Bytes::new(),
+                blitz_traits::net::ResponseInfo {
+                    origin_clean: false,
+                },
+            );
         }
         // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
         if destination == Some(net::csp::Destination::StyleSheet) {
@@ -6649,12 +6697,18 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
     fn drain_image_settlements(&mut self) {
-        let document = self.world.borrow().main_document().map(|parsed| parsed.id);
+        let (document, settlements) = {
+            let world = self.world.borrow();
+            world
+                .main_document_mut()
+                .map(|mut parsed| (parsed.id, parsed.document.base.take_image_settlements()))
+                .unzip()
+        };
         let mut settled_image = false;
-        while let Ok(settlement) = self.image_settle_rx.try_recv() {
-            let Some(document) = document else {
-                continue;
-            };
+        let Some(document) = document else {
+            return;
+        };
+        for settlement in settlements.unwrap_or_default() {
             let element = crate::dom::tree::NodeId {
                 document,
                 node: settlement.node,

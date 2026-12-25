@@ -4,7 +4,8 @@ use crate::layout::construct::ConstructionTask;
 use crate::layout::damage::ALL_DAMAGE;
 use crate::mutator::ViewportMut;
 use crate::net::{
-    Resource, ResourceHandler, ResourceLoadResponse, StylesheetHandler, StylesheetLoader,
+    PendingImport, PendingResourceKind, Resource, ResourceLoadResponse, ResourceRequest,
+    StylesheetLoader,
 };
 use crate::node::{
     CustomElementRegistry, ImageData, NodeFlags, RasterImageData, SpecialElementData, Status,
@@ -22,9 +23,9 @@ use crate::{
 };
 use bitflags::bitflags;
 use blitz_traits::HitResult;
-use blitz_traits::net::{AbortSignal, DummyNetProvider, NetProvider, Request};
+use blitz_traits::net::{AbortSignal, Bytes, Request, ResponseInfo};
 use blitz_traits::node_id::NodeId;
-use blitz_traits::shell::{DummyShellProvider, ShellProvider, Viewport};
+use blitz_traits::shell::Viewport;
 use blitz_traits::time::Timestamp;
 use linebender_resource_handle::Blob;
 use markup5ever::{LocalName, local_name};
@@ -35,7 +36,6 @@ use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use style::Atom;
@@ -76,12 +76,6 @@ pub enum FocusSource {
     Script,
 }
 
-pub enum DocumentEvent {
-    ResourceLoad(Box<ResourceLoadResponse>),
-    // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
-    ImageFailed { node: NodeId, generation: u64 },
-}
-
 pub struct BaseDocument {
     id: usize,
     pub(crate) url: DocumentUrl,
@@ -97,8 +91,13 @@ pub struct BaseDocument {
     pub(crate) time_origin: Timestamp,
     pub(crate) frame_time: Timestamp,
 
-    pub(crate) tx: Sender<DocumentEvent>,
-    pub(crate) rx: Option<Receiver<DocumentEvent>>,
+    pub(crate) resource_loading_enabled: bool,
+    pub(crate) next_resource_request_id: usize,
+    pub(crate) pending_resource_requests: Vec<ResourceRequest>,
+    pub(crate) in_flight_resources: HashMap<usize, PendingResourceKind>,
+    pub(crate) pending_image_failures: Vec<(NodeId, u64)>,
+    pub(crate) pending_image_settlements: Vec<ImageSettlement>,
+    pub(crate) redraw_requested: bool,
 
     pub(crate) nodes: NodeTree,
     pub(crate) root_node_id: NodeId,
@@ -136,7 +135,6 @@ pub struct BaseDocument {
         HashMap<crate::font_face_events::FontFaceId, crate::font_face_events::FontFaceRuleRecord>,
     pub(crate) next_font_face_id: u64,
     pub(crate) font_faces: Vec<crate::net::FontFaceRecord>,
-    pub(crate) font_invalidation_deferred: bool,
     pub(crate) font_invalidation_pending: bool,
     pub(crate) animation_time_ms: f64,
     pub(crate) highlights: Option<crate::Highlights>,
@@ -171,9 +169,6 @@ pub struct BaseDocument {
     pub(crate) pending_critical_resources: HashMap<usize, NodeId>,
     parse_errors: Vec<String>,
 
-    pub net_provider: Arc<dyn NetProvider>,
-    pub shell_provider: Arc<dyn ShellProvider>,
-    image_settle: Option<Arc<dyn ImageSettleObserver>>,
     pub html_parser_provider: Arc<dyn HtmlParserProvider>,
     pub(crate) abort_signal: Option<AbortSignal>,
     pub(crate) scratch: DocumentScratch,
@@ -330,13 +325,6 @@ pub enum ImageOutcome {
     Aborted,
 }
 
-/// Receives each image request state change for a node: its start, and then
-/// its outcome. An embedder keys its per-element image state off these events
-/// instead of recomputing Blitz's request identity.
-pub trait ImageSettleObserver: Send + Sync {
-    fn settled(&self, settlement: ImageSettlement);
-}
-
 impl BaseDocument {
     /// The image request `node`'s pixels belong to.
     #[must_use]
@@ -379,11 +367,250 @@ impl BaseDocument {
         waiters
     }
 
-    pub(crate) fn notify_image_settled(&self, node: NodeId, outcome: ImageOutcome) {
-        let Some(observer) = self.image_settle.as_ref() else {
+    pub(crate) fn notify_image_settled(&mut self, node: NodeId, outcome: ImageOutcome) {
+        self.pending_image_settlements
+            .push(ImageSettlement { node, outcome });
+    }
+
+    pub fn take_image_settlements(&mut self) -> Vec<ImageSettlement> {
+        std::mem::take(&mut self.pending_image_settlements)
+    }
+
+    pub fn take_resource_requests(&mut self) -> Vec<ResourceRequest> {
+        std::mem::take(&mut self.pending_resource_requests)
+    }
+
+    #[must_use]
+    pub fn has_pending_resource_requests(&self) -> bool {
+        !self.pending_resource_requests.is_empty()
+    }
+
+    pub fn take_redraw_requested(&mut self) -> bool {
+        std::mem::take(&mut self.redraw_requested)
+    }
+
+    pub(crate) fn enqueue_resource_request(
+        &mut self,
+        request: Request,
+        kind: PendingResourceKind,
+    ) -> usize {
+        let id = self.next_resource_request_id;
+        self.next_resource_request_id = self.next_resource_request_id.wrapping_add(1).max(1);
+        self.in_flight_resources.insert(id, kind);
+        self.pending_resource_requests
+            .push(ResourceRequest { id, request });
+        id
+    }
+
+    pub(crate) fn enqueue_import_requests(&mut self, imports: Vec<PendingImport>) {
+        for import in imports {
+            let request = crate::net::stylesheet_request(
+                crate::net::stamped_request(import.url.clone(), self.abort_signal.as_ref())
+                    .kind(blitz_traits::net::RequestKind::Stylesheet)
+                    .style_sheet(import.sheet_url),
+            );
+            self.enqueue_resource_request(
+                request,
+                PendingResourceKind::NestedStylesheet {
+                    request_url: import.url,
+                    media: import.media,
+                    import_rule: import.import_rule,
+                    import_depth: import.import_depth,
+                },
+            );
+        }
+    }
+
+    /// Delivers response bytes for an in-flight resource request emitted via
+    /// [`Self::take_resource_requests`].
+    pub fn deliver_resource(
+        &mut self,
+        request_id: usize,
+        resolved_url: String,
+        bytes: Bytes,
+        info: ResponseInfo,
+    ) {
+        let Some(kind) = self.in_flight_resources.remove(&request_id) else {
             return;
         };
-        observer.settled(ImageSettlement { node, outcome });
+        self.request_redraw();
+        let response = match kind {
+            PendingResourceKind::Stylesheet {
+                node_id,
+                request_url,
+            } => {
+                let media = ServoArc::new(self.guard.wrap(MediaList::empty()));
+                let (sheet, imports) =
+                    crate::net::parse_stylesheet_bytes(&bytes, &request_url, media, &self.guard, 0);
+                self.enqueue_import_requests(imports);
+                ResourceLoadResponse {
+                    request_id,
+                    node_id: Some(node_id),
+                    request_url: request_url.to_string(),
+                    resolved_url: Some(resolved_url),
+                    image_key: None,
+                    object_generation: None,
+                    origin_clean: false,
+                    font_face: None,
+                    result: Ok(Resource::Css(DocumentStyleSheet(ServoArc::new(sheet)))),
+                }
+            }
+            PendingResourceKind::NestedStylesheet {
+                request_url,
+                media,
+                import_rule,
+                import_depth,
+            } => {
+                let (sheet, imports) = crate::net::parse_stylesheet_bytes(
+                    &bytes,
+                    &request_url,
+                    media,
+                    &self.guard,
+                    import_depth,
+                );
+                self.enqueue_import_requests(imports);
+                ResourceLoadResponse {
+                    request_id,
+                    node_id: None,
+                    request_url: request_url.to_string(),
+                    resolved_url: Some(resolved_url),
+                    image_key: None,
+                    object_generation: None,
+                    origin_clean: false,
+                    font_face: None,
+                    result: Ok(Resource::ImportedCss(import_rule, ServoArc::new(sheet))),
+                }
+            }
+            PendingResourceKind::FontFace {
+                node_id,
+                request_url,
+                key,
+                format,
+                overrides,
+            } => ResourceLoadResponse {
+                request_id,
+                node_id,
+                request_url: request_url.to_string(),
+                resolved_url: Some(resolved_url),
+                image_key: None,
+                object_generation: None,
+                origin_clean: false,
+                font_face: Some(key),
+                result: crate::net::parse_font_bytes(format, overrides, bytes),
+            },
+            PendingResourceKind::Image {
+                request_url,
+                kind,
+                key,
+            } => ResourceLoadResponse {
+                request_id,
+                node_id: None,
+                request_url: request_url.to_string(),
+                resolved_url: Some(resolved_url),
+                image_key: Some(key),
+                object_generation: None,
+                origin_clean: info.origin_clean,
+                font_face: None,
+                result: crate::net::parse_image_bytes(kind, &self.font_ctx, bytes),
+            },
+            PendingResourceKind::ObjectImage {
+                node_id,
+                request_url,
+                generation,
+            } => ResourceLoadResponse {
+                request_id,
+                node_id: Some(node_id),
+                request_url: request_url.to_string(),
+                resolved_url: Some(resolved_url),
+                image_key: None,
+                object_generation: Some(generation),
+                origin_clean: info.origin_clean,
+                font_face: None,
+                result: crate::net::parse_image_bytes(ImageType::Image, &self.font_ctx, bytes),
+            },
+        };
+        self.load_resource(response);
+    }
+
+    /// Reports fetch failure for an in-flight resource request emitted via
+    /// [`Self::take_resource_requests`].
+    pub fn fail_resource(&mut self, request_id: usize, url: String, error: String) {
+        let Some(kind) = self.in_flight_resources.remove(&request_id) else {
+            return;
+        };
+        self.request_redraw();
+        let response = match kind {
+            PendingResourceKind::Stylesheet {
+                node_id,
+                request_url,
+            } => ResourceLoadResponse {
+                request_id,
+                node_id: Some(node_id),
+                request_url: request_url.to_string(),
+                resolved_url: Some(url),
+                image_key: None,
+                object_generation: None,
+                origin_clean: false,
+                font_face: None,
+                result: Err(error),
+            },
+            PendingResourceKind::NestedStylesheet { request_url, .. } => ResourceLoadResponse {
+                request_id,
+                node_id: None,
+                request_url: request_url.to_string(),
+                resolved_url: Some(url),
+                image_key: None,
+                object_generation: None,
+                origin_clean: false,
+                font_face: None,
+                result: Err(error),
+            },
+            PendingResourceKind::FontFace {
+                node_id,
+                request_url,
+                key,
+                ..
+            } => ResourceLoadResponse {
+                request_id,
+                node_id,
+                request_url: request_url.to_string(),
+                resolved_url: Some(url),
+                image_key: None,
+                object_generation: None,
+                origin_clean: false,
+                font_face: Some(key),
+                result: Err(error),
+            },
+            PendingResourceKind::Image {
+                request_url, key, ..
+            } => ResourceLoadResponse {
+                request_id,
+                node_id: None,
+                request_url: request_url.to_string(),
+                resolved_url: Some(url),
+                image_key: Some(key),
+                object_generation: None,
+                origin_clean: false,
+                font_face: None,
+                result: Err(error),
+            },
+            PendingResourceKind::ObjectImage {
+                node_id,
+                request_url,
+                generation,
+            } => ResourceLoadResponse {
+                request_id,
+                node_id: Some(node_id),
+                request_url: request_url.to_string(),
+                resolved_url: Some(url),
+                image_key: None,
+                object_generation: Some(generation),
+                origin_clean: false,
+                font_face: None,
+                result: Err(error),
+            },
+        };
+        self.load_resource(response);
     }
 
     /// Whether a `loading="lazy"` image at `node` is close enough to the
@@ -429,15 +656,9 @@ impl BaseDocument {
         self.font_ctx.clone()
     }
 
-    /// Asks the shell for a frame and records that the tree changed, so the
-    /// frame that answers the request resolves style and layout. Document-side
-    /// invalidation paths call this instead of the shell directly, so they
-    /// cannot ask for the frame and forget the resolve. A provider that only
-    /// holds the shell handle (a fetch response) marks the document when
-    /// `handle_messages` delivers the arrival.
     pub(crate) fn request_redraw(&mut self) {
         self.has_changes = true;
-        self.shell_provider.request_redraw();
+        self.redraw_requested = true;
     }
 
     /// Create a new (empty) [`BaseDocument`] with the specified configuration
@@ -495,23 +716,19 @@ impl BaseDocument {
             .unwrap_or_default();
         nodes.set_base_url(base_url.shared());
 
-        let net_provider = config
-            .net_provider
-            .unwrap_or_else(|| Arc::new(DummyNetProvider));
-        let shell_provider = config
-            .shell_provider
-            .unwrap_or_else(|| Arc::new(DummyShellProvider));
         let html_parser_provider = config
             .html_parser_provider
             .unwrap_or_else(|| Arc::new(DummyHtmlParserProvider));
-        let image_settle = config.image_settle;
-
-        let (tx, rx) = channel();
 
         let mut doc = Self {
             id,
-            tx,
-            rx: Some(rx),
+            resource_loading_enabled: config.resource_loading_enabled,
+            next_resource_request_id: 1,
+            pending_resource_requests: Vec::new(),
+            in_flight_resources: HashMap::new(),
+            pending_image_failures: Vec::new(),
+            pending_image_settlements: Vec::new(),
+            redraw_requested: false,
 
             guard,
             nodes,
@@ -573,9 +790,6 @@ impl BaseDocument {
             parse_errors: Vec::new(),
             controls_to_form: HashMap::new(),
             pi_stylesheet_requests: HashMap::new(),
-            net_provider,
-            shell_provider,
-            image_settle,
             html_parser_provider,
             abort_signal: config.abort_signal,
             scroll_animations: ScrollAnimations::default(),
@@ -588,7 +802,6 @@ impl BaseDocument {
             font_face_rules: HashMap::new(),
             next_font_face_id: 1,
             font_faces: Vec::new(),
-            font_invalidation_deferred: false,
             font_invalidation_pending: false,
             animation_time_ms: 0.0,
             highlights: None,
@@ -620,14 +833,6 @@ impl BaseDocument {
         doc
     }
 
-    pub fn set_net_provider(&mut self, net_provider: Arc<dyn NetProvider>) {
-        self.net_provider = net_provider;
-    }
-
-    pub fn set_shell_provider(&mut self, shell_provider: Arc<dyn ShellProvider>) {
-        self.shell_provider = shell_provider;
-    }
-
     pub fn set_html_parser_provider(&mut self, html_parser_provider: Arc<dyn HtmlParserProvider>) {
         self.html_parser_provider = html_parser_provider;
     }
@@ -657,7 +862,7 @@ impl BaseDocument {
     /// use blitz_dom::{BaseDocument, DocumentConfig};
     /// use style::stylesheets::{CssRule, Origin, StylesheetInDocument};
     ///
-    /// let doc = BaseDocument::new(DocumentConfig::default());
+    /// let mut doc = BaseDocument::new(DocumentConfig::default());
     /// let sheet = doc.make_stylesheet(
     ///     "@font-face { font-family: Example; src: local(Example); }
     ///      @media not all { @font-face { font-family: Hidden; src: local(Hidden); } }",
@@ -1195,8 +1400,7 @@ impl BaseDocument {
             self.active_node_id = self.active_chain.last().copied();
         }
         if self.focus_node_id == Some(node_id) {
-            let shell_provider = self.shell_provider.clone();
-            self.nodes.blur(node_id, shell_provider);
+            self.nodes.blur(node_id);
             let mut maybe_id = Some(node_id);
             while let Some(node) = maybe_id.and_then(|id| self.get_node(id)) {
                 let id = node.id;
@@ -1383,6 +1587,11 @@ impl BaseDocument {
         self.hover_node_is_text = false;
         self.active_node_id = None;
         self.active_chain.clear();
+        self.pending_resource_requests.clear();
+        self.in_flight_resources.clear();
+        self.pending_image_failures.clear();
+        self.pending_image_settlements.clear();
+        self.redraw_requested = false;
         self.has_active_animations = false;
         self.has_changes = true;
     }
@@ -1705,24 +1914,6 @@ impl BaseDocument {
         crate::util::walk_tree(&self.nodes, 0, &self.nodes[node_id]);
     }
 
-    pub fn reload_resource_by_href(&mut self, href_to_reload: &str) {
-        let owners: Vec<NodeId> = self.nodes_to_stylesheet.keys().copied().collect();
-        for node_id in owners {
-            let Some(href) = self
-                .get_node(node_id)
-                .and_then(|node| node.attr(local_name!("href")))
-                .map(str::to_owned)
-            else {
-                continue;
-            };
-            if href == href_to_reload
-                && let Some(url) = self.resolve_url(&href)
-            {
-                self.fetch_stylesheet(node_id, url, false);
-            }
-        }
-    }
-
     /// Fetches the sheet at `url` for its owning node and returns the request
     /// id. The owner is a `<link>` or an `xml-stylesheet` processing
     /// instruction; only an element carries `crossorigin`, `referrerpolicy`,
@@ -1735,25 +1926,8 @@ impl BaseDocument {
             .get_node(owner)
             .is_some_and(|node| node.element_data().is_some())
             .then_some(owner);
-        let handler = ResourceHandler::new(
-            self.tx.clone(),
-            self.id(),
-            Some(owner),
-            url.clone(),
-            self.shell_provider.clone(),
-            StylesheetHandler {
-                guard: self.guard.clone(),
-                net_provider: self.net_provider.clone(),
-                abort_signal: self.abort_signal.clone(),
-            },
-        );
-        if critical && !self.net_provider.is_noop() {
-            self.pending_critical_resources
-                .insert(handler.request_id(), owner);
-        }
-        let request_id = handler.request_id();
         let mut request = crate::net::stylesheet_request(
-            self.build_request(url)
+            self.build_request(url.clone())
                 .kind(blitz_traits::net::RequestKind::Stylesheet),
         );
         if let Some(element) = element {
@@ -1766,8 +1940,16 @@ impl BaseDocument {
                 request = request.referrer_policy(policy);
             }
         }
-        self.net_provider
-            .fetch(self.id(), request, Box::new(handler));
+        let request_id = self.enqueue_resource_request(
+            request,
+            PendingResourceKind::Stylesheet {
+                node_id: owner,
+                request_url: url,
+            },
+        );
+        if critical && self.resource_loading_enabled {
+            self.pending_critical_resources.insert(request_id, owner);
+        }
         request_id
     }
 
@@ -1832,29 +2014,23 @@ impl BaseDocument {
         );
     }
 
-    pub fn make_stylesheet(&self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
+    pub fn make_stylesheet(&mut self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
+        // An inline `<style>` sheet has no location of its own, so its
+        // requests use the document's referrer and policy
+        // (<https://w3c.github.io/webappsec-referrer-policy/#integration-with-css>).
+        let loader = StylesheetLoader::new(0, None);
         let data = Stylesheet::from_str(
             css.as_ref(),
             self.url.url_extra_data(),
             origin,
             ServoArc::new(self.guard.wrap(MediaList::empty())),
             self.guard.clone(),
-            Some(&StylesheetLoader {
-                tx: self.tx.clone(),
-                doc_id: self.id,
-                net_provider: self.net_provider.clone(),
-                shell_provider: self.shell_provider.clone(),
-                abort_signal: self.abort_signal.clone(),
-                import_depth: 0,
-                // An inline `<style>` sheet has no location of its own, so its
-                // requests use the document's referrer and policy
-                // (<https://w3c.github.io/webappsec-referrer-policy/#integration-with-css>).
-                sheet_url: None,
-            }),
+            Some(&loader),
             None,
             self.quirks_mode(),
             AllowImportRules::Yes,
         );
+        self.enqueue_import_requests(loader.into_imports());
 
         DocumentStyleSheet(ServoArc::new(data))
     }
@@ -2241,44 +2417,21 @@ impl BaseDocument {
         false
     }
 
-    pub fn handle_messages(&mut self) {
-        // Remove event Reciever from the Document so that we can process events
-        // without holding a borrow to the Document
-        let rx = self.rx.take().unwrap();
-
-        // Several font arrivals in one batch re-lay out the same inline
-        // contexts, so collect them into one invalidation pass.
-        self.font_invalidation_deferred = true;
-        while let Ok(msg) = rx.try_recv() {
-            // A resource arrival (a stylesheet, an image, a failed request)
-            // changes style or layout. Mark the document stale even when the
-            // handler itself has no message-specific invalidation, so a paint
-            // never runs against the state from before the arrival.
-            self.has_changes = true;
-            self.handle_message(msg);
+    pub fn flush_pending_image_failures(&mut self) {
+        if self.pending_image_failures.is_empty() {
+            return;
         }
-        self.font_invalidation_deferred = false;
-        if std::mem::take(&mut self.font_invalidation_pending) {
-            self.invalidate_inline_contexts();
-        }
-
-        // Put Reciever back
-        self.rx = Some(rx);
-    }
-
-    pub fn handle_message(&mut self, msg: DocumentEvent) {
-        match msg {
-            DocumentEvent::ResourceLoad(resource) => self.load_resource(*resource),
-            DocumentEvent::ImageFailed { node, generation } => {
-                if self
-                    .image_requests
-                    .get(&node)
-                    .is_some_and(|request| request.generation == generation)
-                {
-                    self.fail_image_request(node, None);
-                    self.notify_image_settled(node, ImageOutcome::Failed);
-                    self.mutate().reload_descendant_objects(node);
-                }
+        let failures = std::mem::take(&mut self.pending_image_failures);
+        self.has_changes = true;
+        for (node, generation) in failures {
+            if self
+                .image_requests
+                .get(&node)
+                .is_some_and(|request| request.generation == generation)
+            {
+                self.fail_image_request(node, None);
+                self.notify_image_settled(node, ImageOutcome::Failed);
+                self.mutate().reload_descendant_objects(node);
             }
         }
     }
@@ -2691,20 +2844,22 @@ impl BaseDocument {
                 return;
             };
             self.set_font_face_loading(key.id);
-            crate::net::fetch_font_face_source(
-                crate::net::FontFaceLoadKey {
-                    source_index: index,
-                    ..key
+            let font_key = crate::net::FontFaceLoadKey {
+                source_index: index,
+                ..key
+            };
+            let request = crate::net::stamped_request(url.clone(), self.abort_signal.as_ref())
+                .kind(blitz_traits::net::RequestKind::Font)
+                .style_sheet(font_key.sheet_url.clone());
+            self.enqueue_resource_request(
+                request,
+                PendingResourceKind::FontFace {
+                    node_id,
+                    request_url: url,
+                    key: font_key,
+                    format,
+                    overrides,
                 },
-                url,
-                format,
-                overrides,
-                self.tx.clone(),
-                self.id(),
-                node_id,
-                &self.net_provider,
-                &self.shell_provider,
-                self.abort_signal.as_ref(),
             );
             return;
         }
@@ -2853,7 +3008,6 @@ impl BaseDocument {
                     );
                 }
             }
-            Resource::DocumentSrc(_html) => {}
             Resource::Font(bytes, overrides) => {
                 let font = Blob::new(Arc::new(bytes));
 
@@ -2912,14 +3066,10 @@ impl BaseDocument {
                     self.nodes
                         .set_restyle_hint(root_id, RestyleHint::recascade_subtree());
                 }
-                // A font arrival changes the fonts inline layouts can use. A
-                // batch of arrivals in one `handle_messages` pass shares one
-                // invalidation (see `handle_messages`).
-                if self.font_invalidation_deferred {
-                    self.font_invalidation_pending = true;
-                } else {
-                    self.invalidate_inline_contexts();
-                }
+                // A font arrival changes the fonts inline layouts can use.
+                // Defer invalidation to the start of the next resolve pass so
+                // a batch of arrivals shares one invalidation.
+                self.font_invalidation_pending = true;
             }
             Resource::None => {
                 // Do nothing
@@ -3422,13 +3572,11 @@ impl BaseDocument {
 
     pub fn clear_focus(&mut self) {
         if let Some(id) = self.focus_node_id {
-            let shell_provider = self.shell_provider.clone();
             self.snapshot_node_and(id, ElementState::FOCUS | ElementState::FOCUSRING, |node| {
                 if let Some(data) = node.element_data_mut() {
                     data.element_state
                         .remove(ElementState::FOCUS | ElementState::FOCUSRING);
                 }
-                let _ = shell_provider;
             });
             self.nodes.mark_ancestors_dirty(id);
             for &ancestor in self.node_element_ancestors(id).iter() {
@@ -3440,8 +3588,7 @@ impl BaseDocument {
                 self.nodes.mark_ancestors_dirty(ancestor);
             }
             self.focus_node_id = None;
-            self.has_changes = true;
-            self.shell_provider.request_redraw();
+            self.request_redraw();
         }
     }
 
@@ -3478,16 +3625,13 @@ impl BaseDocument {
             return false;
         }
 
-        let shell_provider = self.shell_provider.clone();
         let old_focus_node_id = self.focus_node_id;
         if let Some(id) = old_focus_node_id {
-            let sp = shell_provider.clone();
             self.snapshot_node_and(id, ElementState::FOCUS | ElementState::FOCUSRING, |node| {
                 if let Some(data) = node.element_data_mut() {
                     data.element_state
                         .remove(ElementState::FOCUS | ElementState::FOCUSRING);
                 }
-                let _ = sp;
             });
             self.nodes.mark_ancestors_dirty(id);
         }
@@ -3501,7 +3645,6 @@ impl BaseDocument {
                     data.element_state
                         .set(ElementState::FOCUSRING, focus_visible);
                 }
-                let _ = shell_provider;
             },
         );
         self.nodes.mark_ancestors_dirty(focus_node_id);
@@ -4314,35 +4457,21 @@ impl AsMut<BaseDocument> for BaseDocument {
 mod zoom_tests {
     use super::*;
     use blitz_traits::shell::ColorScheme;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[derive(Default)]
-    struct CountingShellProvider {
-        redraw_count: AtomicUsize,
-    }
-    impl ShellProvider for CountingShellProvider {
-        fn request_redraw(&self) {
-            self.redraw_count.fetch_add(1, Ordering::SeqCst);
-        }
-    }
 
     #[test]
     fn zoom_requests_redraw() {
-        let shell_provider = Arc::new(CountingShellProvider::default());
         let mut doc = BaseDocument::new(DocumentConfig {
             viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
-            shell_provider: Some(shell_provider.clone() as _),
             ..Default::default()
         });
         doc.resolve_at_frame_time();
+        doc.take_redraw_requested();
 
-        let base = shell_provider.redraw_count.load(Ordering::SeqCst);
         doc.zoom_by(0.5);
-        assert!(shell_provider.redraw_count.load(Ordering::SeqCst) > base);
+        assert!(doc.take_redraw_requested());
 
-        let base = shell_provider.redraw_count.load(Ordering::SeqCst);
         doc.zoom_to(1.0);
-        assert!(shell_provider.redraw_count.load(Ordering::SeqCst) > base);
+        assert!(doc.take_redraw_requested());
     }
 }
 
@@ -5250,7 +5379,7 @@ mod font_face_source_loop_tests {
     /// The source walk is driven with the document's own sheet parsing: a
     /// rule's `Arc` is read back out of a made stylesheet, so the walk sees
     /// exactly what a live document's sheet holds.
-    fn font_face_rule(document: &BaseDocument, css: &str) -> ServoArc<Locked<FontFaceRule>> {
+    fn font_face_rule(document: &mut BaseDocument, css: &str) -> ServoArc<Locked<FontFaceRule>> {
         let sheet = document.make_stylesheet(css, Origin::Author);
         let guard = document.guard.read();
         sheet
@@ -5309,7 +5438,7 @@ mod font_face_source_loop_tests {
         let mut document = BaseDocument::new(DocumentConfig::default());
         register_bullet_font(&mut document, "HeldFace");
         let rule = font_face_rule(
-            &document,
+            &mut document,
             "@font-face { font-family: X; src: local(HeldFace), url(dead.svg) }",
         );
         let key = walk_key(&mut document, &rule, 0);
@@ -5328,7 +5457,7 @@ mod font_face_source_loop_tests {
     fn a_face_that_registers_nothing_advances_the_list() {
         let mut document = BaseDocument::new(DocumentConfig::default());
         let rule = font_face_rule(
-            &document,
+            &mut document,
             "@font-face { font-family: X; src: url(dead.ttf), local(HeldFace), url(dead2.svg) }",
         );
         let key = walk_key(&mut document, &rule, 0);
@@ -5363,7 +5492,7 @@ mod font_face_source_loop_tests {
 
         let mut document = BaseDocument::new(DocumentConfig::default());
         let rule = font_face_rule(
-            &document,
+            &mut document,
             "@font-face { font-family: TestFace; src: url(https://example.test/font.ttf) }",
         );
         let id = document.font_face_id(&rule, 7);
@@ -5407,20 +5536,7 @@ mod font_face_source_loop_tests {
 mod lazy_loading_tests {
     use super::*;
     use crate::{Attribute, qual_name};
-    use blitz_traits::net::{NetHandler, NetProvider, Request};
     use blitz_traits::shell::ColorScheme;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// Counts the requests it is asked to make, and makes none.
-    #[derive(Default)]
-    struct CountingNet(AtomicUsize);
-
-    impl NetProvider for CountingNet {
-        fn fetch(&self, _doc_id: usize, _request: Request, _handler: Box<dyn NetHandler>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
 
     /// A document whose body has `body_style` and `text`, plus whatever
     /// `extra` appends. `css` is an author sheet owned by the body.
@@ -5429,12 +5545,11 @@ mod lazy_loading_tests {
         body_style: &str,
         text: &str,
         extra: impl FnOnce(&mut BaseDocument, NodeId),
-    ) -> (BaseDocument, Arc<CountingNet>) {
-        let net = Arc::new(CountingNet::default());
+    ) -> BaseDocument {
         let mut doc = BaseDocument::new(DocumentConfig {
             viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
             base_url: Some(String::from("https://example.test/")),
-            net_provider: Some(net.clone() as Arc<dyn NetProvider>),
+            resource_loading_enabled: true,
             ..Default::default()
         });
         let root = doc.root_node().id;
@@ -5461,7 +5576,7 @@ mod lazy_loading_tests {
         doc.mutate().append_children(root, &[html]);
         let sheet = doc.make_stylesheet(css, Origin::Author);
         doc.add_stylesheet_for_node(sheet, body);
-        (doc, net)
+        doc
     }
 
     #[test]
@@ -5469,7 +5584,7 @@ mod lazy_loading_tests {
         // The `Unused` face must stay unloaded: a `@font-face` with no user
         // is never downloaded
         // (<https://drafts.csswg.org/css-fonts-4/#font-face-rule-processing>).
-        let (mut doc, net) = build_document(
+        let mut doc = build_document(
             "@font-face { font-family: Used; src: url(used.ttf) }
              @font-face { font-family: Unused; src: url(unused.ttf) }",
             "font-family: Used",
@@ -5478,7 +5593,7 @@ mod lazy_loading_tests {
         );
         doc.resolve_at_time_origin();
 
-        assert_eq!(net.0.load(Ordering::SeqCst), 1);
+        assert_eq!(doc.take_resource_requests().len(), 1);
         assert_eq!(doc.font_faces.len(), 2);
         assert!(doc.font_faces[0].started);
         assert_eq!(doc.font_faces[1].family, "unused");
@@ -5494,16 +5609,16 @@ mod lazy_loading_tests {
         }";
 
         // ASCII text is outside the range, so the face is not needed.
-        let (mut doc, net) = build_document(css, "font-family: Icons", "plain ascii", |_, _| {});
+        let mut doc = build_document(css, "font-family: Icons", "plain ascii", |_, _| {});
         doc.resolve_at_time_origin();
-        assert_eq!(net.0.load(Ordering::SeqCst), 0);
+        assert_eq!(doc.take_resource_requests().len(), 0);
         assert_eq!(doc.font_faces.len(), 1);
         assert!(!doc.font_faces[0].started);
 
         // A private-use codepoint the range covers starts the fetch.
-        let (mut doc, net) = build_document(css, "font-family: Icons", "\u{e000}", |_, _| {});
+        let mut doc = build_document(css, "font-family: Icons", "\u{e000}", |_, _| {});
         doc.resolve_at_time_origin();
-        assert_eq!(net.0.load(Ordering::SeqCst), 1);
+        assert_eq!(doc.take_resource_requests().len(), 1);
         assert!(doc.font_faces[0].started);
     }
 
@@ -5512,7 +5627,7 @@ mod lazy_loading_tests {
         // The codepoints that decide `unicode-range` are the ones rendered
         // with that family, not every codepoint in the document
         // (<https://drafts.csswg.org/css-fonts-4/#unicode-range-desc>).
-        let (mut doc, net) = build_document(
+        let mut doc = build_document(
             "@font-face {
                 font-family: Icons;
                 src: url(icons.ttf);
@@ -5533,7 +5648,7 @@ mod lazy_loading_tests {
         );
         doc.resolve_at_time_origin();
 
-        assert_eq!(net.0.load(Ordering::SeqCst), 0);
+        assert_eq!(doc.take_resource_requests().len(), 0);
         assert!(!doc.font_faces[0].started);
     }
 
@@ -5542,7 +5657,7 @@ mod lazy_loading_tests {
         // A family declared at several weights loads only the face matching
         // the computed weight
         // (<https://drafts.csswg.org/css-fonts-4/#font-weight-matching>).
-        let (mut doc, net) = build_document(
+        let mut doc = build_document(
             "@font-face { font-family: Icons; font-weight: 100; src: url(thin.ttf) }
              @font-face { font-family: Icons; font-weight: 200; src: url(light.ttf) }
              @font-face { font-family: Icons; font-weight: 300; src: url(regular.ttf) }",
@@ -5552,7 +5667,7 @@ mod lazy_loading_tests {
         );
         doc.resolve_at_time_origin();
 
-        assert_eq!(net.0.load(Ordering::SeqCst), 1);
+        assert_eq!(doc.take_resource_requests().len(), 1);
         let started: Vec<bool> = doc.font_faces.iter().map(|face| face.started).collect();
         assert_eq!(started, vec![false, false, true]);
     }
@@ -5561,7 +5676,7 @@ mod lazy_loading_tests {
     fn a_missing_weight_starts_the_nearest_face() {
         // No face is declared at 600, so the weight search goes up first
         // (<https://drafts.csswg.org/css-fonts-4/#font-weight-matching>).
-        let (mut doc, net) = build_document(
+        let mut doc = build_document(
             "@font-face { font-family: Text; font-weight: 400; src: url(normal.ttf) }
              @font-face { font-family: Text; font-weight: 700; src: url(bold.ttf) }",
             "font-family: Text; font-weight: 600",
@@ -5570,7 +5685,7 @@ mod lazy_loading_tests {
         );
         doc.resolve_at_time_origin();
 
-        assert_eq!(net.0.load(Ordering::SeqCst), 1);
+        assert_eq!(doc.take_resource_requests().len(), 1);
         let started: Vec<bool> = doc.font_faces.iter().map(|face| face.started).collect();
         assert_eq!(started, vec![false, true]);
     }
@@ -5579,27 +5694,27 @@ mod lazy_loading_tests {
     fn only_the_style_rendered_text_uses_is_fetched() {
         let css = "@font-face { font-family: Text; font-style: normal; src: url(roman.ttf) }
                    @font-face { font-family: Text; font-style: italic; src: url(italic.ttf) }";
-        let (mut doc, net) = build_document(css, "font-family: Text", "body text", |_, _| {});
+        let mut doc = build_document(css, "font-family: Text", "body text", |_, _| {});
         doc.resolve_at_time_origin();
-        assert_eq!(net.0.load(Ordering::SeqCst), 1);
+        assert_eq!(doc.take_resource_requests().len(), 1);
         let started: Vec<bool> = doc.font_faces.iter().map(|face| face.started).collect();
         assert_eq!(started, vec![true, false]);
 
-        let (mut doc, net) = build_document(
+        let mut doc = build_document(
             css,
             "font-family: Text; font-style: italic",
             "body text",
             |_, _| {},
         );
         doc.resolve_at_time_origin();
-        assert_eq!(net.0.load(Ordering::SeqCst), 1);
+        assert_eq!(doc.take_resource_requests().len(), 1);
         let started: Vec<bool> = doc.font_faces.iter().map(|face| face.started).collect();
         assert_eq!(started, vec![false, true]);
     }
 
     #[test]
     fn a_family_used_only_by_a_generated_box_is_fetched() {
-        let (mut doc, net) = build_document(
+        let mut doc = build_document(
             "@font-face { font-family: IconFace; src: url(icon.ttf) }
              .icon::before { content: \"\\e000\"; font-family: IconFace }",
             "",
@@ -5617,13 +5732,13 @@ mod lazy_loading_tests {
         );
         doc.resolve_at_time_origin();
 
-        assert_eq!(net.0.load(Ordering::SeqCst), 1);
+        assert_eq!(doc.take_resource_requests().len(), 1);
         assert!(doc.font_faces[0].started);
     }
 
     #[test]
     fn a_face_for_text_in_a_hidden_subtree_is_not_fetched() {
-        let (mut doc, net) = build_document(
+        let mut doc = build_document(
             "@font-face { font-family: HiddenFace; src: url(hidden.ttf) }",
             "",
             "",
@@ -5642,14 +5757,14 @@ mod lazy_loading_tests {
         );
         doc.resolve_at_time_origin();
 
-        assert_eq!(net.0.load(Ordering::SeqCst), 0);
+        assert_eq!(doc.take_resource_requests().len(), 0);
         assert_eq!(doc.font_faces.len(), 1);
         assert!(!doc.font_faces[0].started);
     }
 
     #[test]
     fn a_face_used_by_an_input_value_is_fetched() {
-        let (mut doc, net) = build_document(
+        let mut doc = build_document(
             "@font-face { font-family: InputFace; src: url(input.ttf) }
              input { font-family: InputFace }",
             "",
@@ -5667,7 +5782,7 @@ mod lazy_loading_tests {
         );
         doc.resolve_at_time_origin();
 
-        assert_eq!(net.0.load(Ordering::SeqCst), 1);
+        assert_eq!(doc.take_resource_requests().len(), 1);
     }
 
     fn image_attributes(id: &str, src: &str, lazy: bool) -> Vec<Attribute> {
@@ -5703,7 +5818,7 @@ mod lazy_loading_tests {
         // viewport, so the first resolve leaves it deferred and the scroll
         // brings it close enough
         // (<https://html.spec.whatwg.org/multipage/images.html#lazy-loading>).
-        let (mut doc, net) = build_document("", "margin: 0", "", |doc, body| {
+        let mut doc = build_document("", "margin: 0", "", |doc, body| {
             let top = doc
                 .mutate()
                 .create_element(qual_name!("img"), image_attributes("top", "top.png", false));
@@ -5719,7 +5834,7 @@ mod lazy_loading_tests {
         doc.resolve_at_time_origin();
         let far = doc.get_element_by_id("far").unwrap();
         assert_eq!(
-            net.0.load(Ordering::SeqCst),
+            doc.take_resource_requests().len(),
             1,
             "only the eager image is fetched"
         );
@@ -5730,8 +5845,8 @@ mod lazy_loading_tests {
             std::time::Duration::from_secs_f64(0.016),
         ));
         assert_eq!(
-            net.0.load(Ordering::SeqCst),
-            2,
+            doc.take_resource_requests().len(),
+            1,
             "the scrolled-to image is fetched"
         );
         assert!(!doc.image_requests[&far].deferred);
@@ -5739,26 +5854,10 @@ mod lazy_loading_tests {
 
     #[test]
     fn a_deferred_image_does_not_report_a_start_until_triggered() {
-        use std::sync::Mutex;
-
-        #[derive(Default)]
-        struct StartedLog(Mutex<Vec<NodeId>>);
-
-        impl crate::ImageSettleObserver for StartedLog {
-            fn settled(&self, settlement: crate::ImageSettlement) {
-                if matches!(settlement.outcome, crate::ImageOutcome::Started { .. }) {
-                    self.0.lock().unwrap().push(settlement.node);
-                }
-            }
-        }
-
-        let log = Arc::new(StartedLog::default());
-        let net = Arc::new(CountingNet::default());
         let mut doc = BaseDocument::new(DocumentConfig {
             viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
             base_url: Some(String::from("https://example.test/")),
-            net_provider: Some(net.clone() as Arc<dyn NetProvider>),
-            image_settle: Some(log.clone() as Arc<dyn crate::ImageSettleObserver>),
+            resource_loading_enabled: true,
             ..Default::default()
         });
         let root = doc.root_node().id;
@@ -5787,8 +5886,15 @@ mod lazy_loading_tests {
         doc.mutate().append_children(root, &[html]);
 
         doc.resolve_at_time_origin();
+        let started = |settlements: Vec<crate::ImageSettlement>| -> Vec<NodeId> {
+            settlements
+                .into_iter()
+                .filter(|s| matches!(s.outcome, crate::ImageOutcome::Started { .. }))
+                .map(|s| s.node)
+                .collect()
+        };
         assert_eq!(
-            log.0.lock().unwrap().len(),
+            started(doc.take_image_settlements()).len(),
             0,
             "a deferred image has not started its request"
         );
@@ -5798,15 +5904,15 @@ mod lazy_loading_tests {
             std::time::Duration::from_secs_f64(0.016),
         ));
         assert_eq!(
-            log.0.lock().unwrap().as_slice(),
-            [far],
+            started(doc.take_image_settlements()),
+            vec![far],
             "the trigger reports the start once"
         );
     }
 
     #[test]
     fn a_lazy_image_in_the_initial_viewport_loads_after_layout() {
-        let (mut doc, net) = build_document("", "margin: 0", "", |doc, body| {
+        let mut doc = build_document("", "margin: 0", "", |doc, body| {
             let img = doc.mutate().create_element(
                 qual_name!("img"),
                 image_attributes("near", "near.png", true),
@@ -5815,7 +5921,7 @@ mod lazy_loading_tests {
         });
 
         doc.resolve_at_time_origin();
-        assert_eq!(net.0.load(Ordering::SeqCst), 1);
+        assert_eq!(doc.take_resource_requests().len(), 1);
         let near = doc.get_element_by_id("near").unwrap();
         assert!(!doc.image_requests[&near].deferred);
     }

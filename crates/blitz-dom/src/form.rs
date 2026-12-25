@@ -133,7 +133,7 @@ impl BaseDocument {
             }
         }
         if changed {
-            self.shell_provider.request_redraw();
+            self.request_redraw();
         }
     }
 

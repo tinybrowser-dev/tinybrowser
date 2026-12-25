@@ -399,32 +399,21 @@ impl NodeTree {
         self.mark_ancestors_dirty(id);
     }
 
-    pub fn focus(
-        &mut self,
-        id: NodeId,
-        shell_provider: std::sync::Arc<dyn blitz_traits::shell::ShellProvider>,
-        focus_visible: bool,
-    ) {
+    pub fn focus(&mut self, id: NodeId, focus_visible: bool) {
         if let Some(data) = self[id].element_data_mut() {
             data.element_state.insert(style_dom::ElementState::FOCUS);
             data.element_state
                 .set(style_dom::ElementState::FOCUSRING, focus_visible);
         }
         self.mark_ancestors_dirty(id);
-        let _ = shell_provider;
     }
 
-    pub fn blur(
-        &mut self,
-        id: NodeId,
-        shell_provider: std::sync::Arc<dyn blitz_traits::shell::ShellProvider>,
-    ) {
+    pub fn blur(&mut self, id: NodeId) {
         if let Some(data) = self[id].element_data_mut() {
             data.element_state
                 .remove(style_dom::ElementState::FOCUS | style_dom::ElementState::FOCUSRING);
         }
         self.mark_ancestors_dirty(id);
-        let _ = shell_provider;
     }
 
     pub fn active(&mut self, id: NodeId) {

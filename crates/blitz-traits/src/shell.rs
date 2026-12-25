@@ -1,10 +1,3 @@
-pub trait ShellProvider: Send + Sync + 'static {
-    fn request_redraw(&self) {}
-}
-
-pub struct DummyShellProvider;
-impl ShellProvider for DummyShellProvider {}
-
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub enum ColorScheme {
     #[default]
