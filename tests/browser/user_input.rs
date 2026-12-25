@@ -1282,3 +1282,31 @@ fn a_listener_of_user_input_runs_its_microtasks_before_the_next_one_is_called() 
         json!("click-handler click-listener other custom nested-returned")
     );
 }
+
+const CLICK_FOCUS: &[u8] = b"<!doctype html><input id=start><button id=button>b</button>\
+    <input id=box type=checkbox><div id=item tabindex=0>item</div>\
+    <label id=label for=named>label</label><input id=named>";
+
+// https://html.spec.whatwg.org/multipage/interaction.html#dom-click
+#[test]
+fn a_script_click_leaves_the_focus_where_it_is() {
+    let mut page = Page::open("tinybrowser-script-click-focus", CLICK_FOCUS);
+    page.evaluate("start.focus()");
+    for id in ["button", "box", "item", "named"] {
+        assert_eq!(
+            page.evaluate(&format!("{id}.click(); document.activeElement.id")),
+            json!("start"),
+            "#{id}"
+        );
+    }
+    assert_eq!(page.evaluate("box.checked"), json!(true));
+    assert_eq!(
+        page.evaluate("label.click(); document.activeElement.id"),
+        json!("named")
+    );
+    for (selector, focused) in [("#button", "button"), ("#label", "named")] {
+        page.evaluate("start.focus()");
+        page.click(selector);
+        assert_eq!(page.evaluate("document.activeElement.id"), json!(focused));
+    }
+}

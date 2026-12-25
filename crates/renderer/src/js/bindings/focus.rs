@@ -853,10 +853,6 @@ pub(crate) fn element_click(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     }
     world.borrow_mut().set_click_in_progress(node, true);
     let result = (|| {
-        // https://html.spec.whatwg.org/multipage/interaction.html#dom-click
-        if is_focusable(ctx, node)? {
-            focus_node(ctx, node)?;
-        }
         // https://html.spec.whatwg.org/multipage/input.html#the-input-element:legacy-pre-activation-behavior
         let previous = legacy_pre_activation(ctx, node)?;
         let event = events::synthetic_click_event(ctx)?;
@@ -1171,6 +1167,10 @@ fn run_label_activation(ctx: &Ctx<'_>, label: NodeId, event_target: NodeId) -> R
             inside
         };
         if !inside_control {
+            // https://html.spec.whatwg.org/multipage/forms.html#the-label-element:activation-behavior — UA-defined: Chromium and Firefox focus the control before they click it
+            if is_focusable(ctx, control)? {
+                focus_node(ctx, control)?;
+            }
             element_click(ctx, control)?;
         }
     }
