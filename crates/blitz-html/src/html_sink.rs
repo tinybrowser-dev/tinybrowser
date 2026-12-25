@@ -254,7 +254,7 @@ impl<H: DocMutator> DocumentHtmlParser<H> {
         {
             return false;
         }
-        if node.children.is_empty()
+        if !node.has_children()
             && element.shadow_root.is_none()
             && element.template_contents.is_none()
         {
@@ -280,8 +280,8 @@ impl<H: DocMutator> DocumentHtmlParser<H> {
         self.document_mutator.with_document(|doc| {
             let root = doc.root_node().id;
             doc.get_node(root).is_some_and(|node| {
-                node.children.iter().any(|child| {
-                    doc.get_node(*child)
+                node.children_iter(doc.tree()).any(|child| {
+                    doc.get_node(child)
                         .is_some_and(|node| node.data.downcast_element().is_some())
                 })
             })
@@ -294,8 +294,8 @@ impl<H: DocMutator> DocumentHtmlParser<H> {
         self.document_mutator.with_document(|doc| {
             let root = doc.root_node().id;
             doc.get_node(root).is_some_and(|node| {
-                node.children.iter().any(|child| {
-                    doc.get_node(*child).is_some_and(|node| {
+                node.children_iter(doc.tree()).any(|child| {
+                    doc.get_node(child).is_some_and(|node| {
                         matches!(node.data, blitz_dom::NodeData::Doctype { .. })
                     })
                 })

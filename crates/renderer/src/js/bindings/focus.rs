@@ -483,7 +483,7 @@ fn first_caret_container(base: &blitz_dom::BaseDocument, host: BlitzId) -> Blitz
     let mut container = host;
     loop {
         let first = base.get_node(container).and_then(|node| {
-            node.children.iter().copied().find(|child| {
+            node.children_iter(base.tree()).find(|child| {
                 base.get_node(*child)
                     .is_some_and(|child| match &child.data {
                         blitz_dom::NodeData::Text(text) => {
@@ -592,7 +592,7 @@ fn focus_delegate(base: &blitz_dom::BaseDocument, target: BlitzId) -> Option<Bli
             descendants.push(current);
         }
         if let Some(node) = base.get_node(current) {
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children_iter(base.tree()).rev());
         }
     }
     let area = |node: BlitzId| focusable_area(base, node, None);
@@ -1675,7 +1675,7 @@ fn sequential_order(
     while let Some(id) = stack.pop() {
         tree_positions.insert(id, tree_positions.len());
         if let Some(node) = base.get_node(id) {
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children_iter(base.tree()).rev());
             stack.extend(node.element_data().and_then(|element| element.shadow_root));
         }
     }
@@ -1700,7 +1700,7 @@ impl NavigationOrder<'_> {
                 continue;
             };
             let Some(element) = tree.element_data() else {
-                stack.extend(tree.children.iter().rev().copied());
+                stack.extend(tree.children_iter(base.tree()).rev());
                 continue;
             };
             let node = NodeId {
@@ -1719,7 +1719,7 @@ impl NavigationOrder<'_> {
             if element.shadow_root.is_none() && child.is_none() && !slot {
                 let key = tab_order_key(tabindex.filter(|_| tabbable).unwrap_or(0));
                 entries.push((key, vec![position]));
-                stack.extend(tree.children.iter().rev().copied());
+                stack.extend(tree.children_iter(base.tree()).rev());
                 continue;
             }
             let mut contents = vec![position];
@@ -1732,7 +1732,7 @@ impl NavigationOrder<'_> {
             } else {
                 let assigned = tree.assigned_slottables(self.base.tree());
                 let roots = if assigned.is_empty() {
-                    tree.children.iter().copied().collect()
+                    tree.children_iter(self.base.tree()).collect()
                 } else {
                     assigned
                 };

@@ -87,7 +87,12 @@ fn shadow_root_snapshot(
     }
     Some(ShadowRootSnapshot {
         init: *init,
-        children: snapshot_children(doc, document, shadow.children.iter().copied(), shadow_roots),
+        children: snapshot_children(
+            doc,
+            document,
+            shadow.children_iter(doc.base.tree()),
+            shadow_roots,
+        ),
     })
 }
 
@@ -126,7 +131,7 @@ pub fn import_snapshot(
                         .and_then(|element| element.template_contents)
                         .map(|fragment| {
                             doc.base.get_node(fragment).map_or_default(|contents| {
-                                contents.children.iter().copied().collect::<Vec<_>>()
+                                contents.children_iter(doc.base.tree()).collect::<Vec<_>>()
                             })
                         })
                         .map_or_default(|child_ids| {
@@ -136,7 +141,7 @@ pub fn import_snapshot(
                     snapshot_children(
                         doc,
                         id.document,
-                        node.children.iter().copied(),
+                        node.children_iter(doc.base.tree()),
                         shadow_roots,
                     )
                 }
@@ -179,7 +184,7 @@ pub fn import_snapshot(
                 snapshot_children(
                     doc,
                     id.document,
-                    node.children.iter().copied(),
+                    node.children_iter(doc.base.tree()),
                     shadow_roots,
                 )
             } else {
@@ -364,9 +369,9 @@ fn children_for_walk(
         .and_then(|node| node.data.downcast_element())
         .filter(|element| crate::dom::tree::is_template_tag(&element.name))
         .and_then(|element| element.template_contents);
-    let mut children = base
+    let mut children: Vec<blitz_traits::node_id::NodeId> = base
         .get_node(template_contents.unwrap_or(id))
-        .map_or_default(|node| node.children.to_vec());
+        .map_or_default(|node| node.children_iter(base.tree()).collect());
     children.extend(shadow_root(base, id));
     children
 }
@@ -376,27 +381,23 @@ pub fn detach_for_adopt(doc: &mut BlitzDocument, id: NodeId) -> std::result::Res
         return Ok(());
     };
     let (previous, next, position) = {
+        let node = doc.base.get_node(id.node).ok_or(TreeError::Stale)?;
         let parent_node = doc.base.get_node(parent).ok_or(TreeError::Stale)?;
-        let position = parent_node
-            .children
-            .iter()
-            .position(|child| *child == id.node)
-            .ok_or(TreeError::NotFound)?;
-        let previous = position
-            .checked_sub(1)
-            .and_then(|index| parent_node.children.get(index).copied())
-            .map(|node| NodeId {
-                document: id.document,
-                node,
-            });
-        let next = parent_node
-            .children
-            .get(position + 1)
-            .copied()
-            .map(|node| NodeId {
-                document: id.document,
-                node,
-            });
+        let position = if doc.side.ranges.is_empty() {
+            0
+        } else {
+            parent_node
+                .index_of_child(doc.base.tree(), id.node)
+                .ok_or(TreeError::NotFound)?
+        };
+        let previous = node.prev_sibling.map(|node| NodeId {
+            document: id.document,
+            node,
+        });
+        let next = node.next_sibling.map(|node| NodeId {
+            document: id.document,
+            node,
+        });
         (previous, next, position)
     };
     // https://dom.spec.whatwg.org/#concept-node-adopt

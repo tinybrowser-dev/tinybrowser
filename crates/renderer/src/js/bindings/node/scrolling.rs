@@ -55,13 +55,13 @@ pub(super) fn body_element(parsed: &Parsed) -> Option<NodeId> {
     if element.name.ns != html_namespace() || element.name.local.as_str() != "html" {
         return None;
     }
-    html.children.iter().find_map(|child| {
-        let node = base.get_node(*child)?;
+    html.children_iter(base.tree()).find_map(|child| {
+        let node = base.get_node(child)?;
         let element = node.data.downcast_element()?;
         (element.name.ns == html_namespace() && element.name.local.as_str() == "body").then_some(
             NodeId {
                 document: parsed.id,
-                node: *child,
+                node: child,
             },
         )
     })

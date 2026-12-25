@@ -1500,7 +1500,7 @@ impl Document {
                 while let Some(node) = stack.pop() {
                     side.tracked_images.remove(&node);
                     if let Some(tree) = base.get_node(node) {
-                        stack.extend(tree.children.iter().copied());
+                        stack.extend(tree.children_iter(base.tree()));
                     }
                 }
             }
@@ -1512,7 +1512,7 @@ impl Document {
                         side.tracked_images.insert(node);
                     }
                     if let Some(tree) = base.get_node(node) {
-                        stack.extend(tree.children.iter().copied());
+                        stack.extend(tree.children_iter(base.tree()));
                     }
                 }
             }
@@ -3738,7 +3738,7 @@ impl Document {
                 let Some(tree) = base.get_node(node) else {
                     continue;
                 };
-                stack.extend(tree.children.iter().copied());
+                stack.extend(tree.children_iter(base.tree()));
                 // https://html.spec.whatwg.org/multipage/parsing.html#parser-inserted — a parser-created style sheet link or style element is implicitly potentially render-blocking.
                 if crate::dom::tree::is_html_element(base, node, "script")
                     || crate::dom::tree::is_html_element(base, node, "style")
@@ -3996,7 +3996,7 @@ impl Document {
                 let Some(tree) = base.get_node(node) else {
                     continue;
                 };
-                stack.extend(tree.children.iter().copied());
+                stack.extend(tree.children_iter(base.tree()));
                 let Some(element) = tree.data.downcast_element() else {
                     continue;
                 };
@@ -4230,7 +4230,7 @@ impl Document {
             let Some(node) = base.get_node(id) else {
                 continue;
             };
-            walk.stack.extend(node.children.iter().rev().copied());
+            walk.stack.extend(node.children_iter(base.tree()).rev());
             let node_id = crate::dom::tree::NodeId { document, node: id };
             // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
             let referrer_meta = crate::dom::tree::is_html_element(base, id, "meta")
@@ -5421,7 +5421,7 @@ impl Document {
                     let Some(node) = base.get_node(id) else {
                         continue;
                     };
-                    stack.extend(node.children.iter().rev().copied());
+                    stack.extend(node.children_iter(base.tree()).rev());
                     if crate::dom::tree::is_html_element(base, id, "link") {
                         candidates.push(crate::dom::tree::NodeId { document, node: id });
                     }
@@ -6818,7 +6818,7 @@ fn html_needs_realm(parsed: &crate::Parsed) -> bool {
         {
             return true;
         }
-        stack.extend(node.children.iter().rev().copied());
+        stack.extend(node.children_iter(base.tree()).rev());
     }
     false
 }

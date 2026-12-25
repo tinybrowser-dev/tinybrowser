@@ -530,7 +530,7 @@ impl JsNode {
                     .document
                     .base
                     .get_node(element.node)
-                    .and_then(|node| node.children.first().copied())
+                    .and_then(blitz_dom::Node::first_child_id)
                     .map(|node| NodeId { document, node });
                 insert_parsed(&mut parsed, element, title, reference);
                 title
@@ -576,16 +576,14 @@ fn document_title_element(parsed: &crate::Parsed) -> Option<NodeId> {
     let base = &parsed.document.base;
     let root = base.root_node().id;
     let document_element = base.get_node(root).and_then(|node| {
-        node.children
-            .iter()
-            .copied()
+        node.children_iter(base.tree())
             .find(|child| base.get_node(*child).is_some_and(is_element_node))
     });
     if document_element.is_some_and(|id| element_is_svg_svg(&parsed.document, id)) {
         return base
             .get_node(document_element?)
             .and_then(|node| {
-                node.children.iter().copied().find(|child| {
+                node.children_iter(base.tree()).find(|child| {
                     base.get_node(*child)
                         .and_then(|node| node.data.downcast_element())
                         .is_some_and(|data| {
@@ -601,7 +599,7 @@ fn document_title_element(parsed: &crate::Parsed) -> Option<NodeId> {
     }
     let mut stack: Vec<_> = base
         .get_node(root)
-        .map_or_default(|node| node.children.iter().rev().copied().collect());
+        .map_or_default(|node| node.children_iter(base.tree()).rev().collect());
     while let Some(id) = stack.pop() {
         let Some(node) = base.get_node(id) else {
             continue;
@@ -615,7 +613,7 @@ fn document_title_element(parsed: &crate::Parsed) -> Option<NodeId> {
                 node: id,
             });
         }
-        stack.extend(node.children.iter().rev().copied());
+        stack.extend(node.children_iter(base.tree()).rev());
     }
     None
 }
@@ -641,7 +639,7 @@ fn document_head_element(parsed: &crate::Parsed, document_element: NodeId) -> Op
     let base = &parsed.document.base;
     base.get_node(document_element.node)
         .and_then(|node| {
-            node.children.iter().copied().find(|child| {
+            node.children_iter(base.tree()).find(|child| {
                 base.get_node(*child)
                     .and_then(|node| node.data.downcast_element())
                     .is_some_and(|data| {

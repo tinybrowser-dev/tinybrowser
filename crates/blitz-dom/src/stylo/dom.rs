@@ -242,21 +242,19 @@ impl<'a> TNode for StyleNode<'a> {
     }
 
     fn first_child(&self) -> Option<Self> {
-        self.children.first().map(|id| self.with(*id))
+        self.node().first_child_id().map(|id| self.with(id))
     }
 
     fn last_child(&self) -> Option<Self> {
-        self.children.last().map(|id| self.with(*id))
+        self.node().last_child_id().map(|id| self.with(id))
     }
 
     fn prev_sibling(&self) -> Option<Self> {
-        self.node()
-            .backward(self.tree(), 1)
-            .map(|n| self.with(n.id))
+        self.node().prev_sibling.map(|id| self.with(id))
     }
 
     fn next_sibling(&self) -> Option<Self> {
-        self.node().forward(self.tree(), 1).map(|n| self.with(n.id))
+        self.node().next_sibling.map(|id| self.with(id))
     }
 
     fn owner_doc(&self) -> Self::ConcreteDocument {
@@ -330,26 +328,28 @@ impl selectors::Element for StyleNode<'_> {
     }
 
     fn prev_sibling_element(&self) -> Option<Self> {
-        let mut n = 1;
-        while let Some(node) = self.node().backward(self.tree(), n) {
+        let tree = self.tree();
+        let mut sibling = self.node().prev_sibling;
+        while let Some(id) = sibling {
+            let node = &tree[id];
             if node.is_element() {
-                return Some(self.with(node.id));
+                return Some(self.with(id));
             }
-            n += 1;
+            sibling = node.prev_sibling;
         }
-
         None
     }
 
     fn next_sibling_element(&self) -> Option<Self> {
-        let mut n = 1;
-        while let Some(node) = self.node().forward(self.tree(), n) {
+        let tree = self.tree();
+        let mut sibling = self.node().next_sibling;
+        while let Some(id) = sibling {
+            let node = &tree[id];
             if node.is_element() {
-                return Some(self.with(node.id));
+                return Some(self.with(id));
             }
-            n += 1;
+            sibling = node.next_sibling;
         }
-
         None
     }
 
@@ -647,21 +647,17 @@ impl<'a> TElement for StyleNode<'a> {
     fn traversal_children(&self) -> style::dom::LayoutIterator<Self::TraversalChildrenIterator> {
         let tree = self.tree();
         let children = if let Some(sr_id) = self.element_data().and_then(|el| el.shadow_root) {
-            let sr_children = &tree[sr_id].children;
             let unslotted: Vec<_> = self
                 .node()
-                .children
-                .iter()
-                .copied()
+                .children_iter(tree)
                 .filter(|&id| tree[id].assigned_slot_id(tree).is_none())
                 .collect();
             if unslotted.is_empty() {
-                std::borrow::Cow::Borrowed(sr_children.as_slice())
+                crate::FlatChildren::Iter(tree[sr_id].children_iter(tree))
             } else {
-                let mut combined = Vec::with_capacity(sr_children.len() + unslotted.len());
-                combined.extend_from_slice(sr_children);
+                let mut combined: Vec<NodeId> = tree[sr_id].children_iter(tree).collect();
                 combined.extend(unslotted);
-                std::borrow::Cow::Owned(combined)
+                crate::FlatChildren::Owned(combined.into_iter())
             }
         } else {
             self.node().flat_children(tree)
@@ -669,7 +665,6 @@ impl<'a> TElement for StyleNode<'a> {
         LayoutIterator(Traverser {
             parent: *self,
             children,
-            child_index: 0,
         })
     }
 
@@ -969,7 +964,7 @@ impl<'a> TElement for StyleNode<'a> {
             .owner_doc(tree)
             .first_element_child(tree)
             .unwrap();
-        root_element.children.contains(&self.id)
+        self.node().parent == Some(root_element.id)
     }
 
     fn synthesize_presentational_hints_for_legacy_attributes<'h, V>(&self, hints: &mut V)
@@ -1087,16 +1082,14 @@ fn parse_exportparts(input: &str) -> impl Iterator<Item = (&str, &str)> {
 
 pub(crate) struct Traverser<'a> {
     parent: StyleNode<'a>,
-    children: std::borrow::Cow<'a, [blitz_traits::node_id::NodeId]>,
-    child_index: usize,
+    children: crate::FlatChildren<'a>,
 }
 
 impl<'a> Iterator for Traverser<'a> {
     type Item = StyleNode<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let node_id = *self.children.get(self.child_index)?;
-        self.child_index += 1;
+        let node_id = self.children.next()?;
         Some(self.parent.with(node_id))
     }
 }

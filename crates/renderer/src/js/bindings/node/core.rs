@@ -525,12 +525,11 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
             };
             let base = &parsed.document.base;
             base.get_node(self.handle.get().0.node).and_then(|node| {
-                node.children
-                    .iter()
-                    .find(|kid| is_element(base, **kid))
+                node.children_iter(base.tree())
+                    .find(|kid| is_element(base, *kid))
                     .map(|kid| NodeId {
                         document: parsed.id,
-                        node: *kid,
+                        node: kid,
                     })
             })
         };
@@ -547,13 +546,12 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
             };
             let base = &parsed.document.base;
             base.get_node(self.handle.get().0.node).and_then(|node| {
-                node.children
-                    .iter()
+                node.children_iter(base.tree())
                     .rev()
-                    .find(|kid| is_element(base, **kid))
+                    .find(|kid| is_element(base, *kid))
                     .map(|kid| NodeId {
                         document: parsed.id,
-                        node: *kid,
+                        node: kid,
                     })
             })
         };
@@ -569,9 +567,8 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         };
         let base = &parsed.document.base;
         Ok(base.get_node(self.handle.get().0.node).map_or(0, |node| {
-            node.children
-                .iter()
-                .filter(|kid| is_element(base, **kid))
+            node.children_iter(base.tree())
+                .filter(|kid| is_element(base, *kid))
                 .count()
         }))
     }
@@ -607,7 +604,7 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
                 .document
                 .base
                 .get_node(parent.node)
-                .and_then(|parent| parent.children.first().copied())
+                .and_then(blitz_dom::Node::first_child_id)
                 .map(|node| NodeId {
                     document: parent.document,
                     node,
@@ -772,7 +769,7 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
                 sibling(base, previous, Sibling::Next)
             } else {
                 base.get_node(parent.node)
-                    .and_then(|node| node.children.first().copied())
+                    .and_then(blitz_dom::Node::first_child_id)
             };
             child.map(|node| NodeId {
                 document: parent.document,
@@ -1011,7 +1008,7 @@ impl JsNode {
                 .document
                 .base
                 .get_node(id.node)
-                .and_then(|node| node.children.first().copied())
+                .and_then(blitz_dom::Node::first_child_id)
                 .map(|node| NodeId {
                     document: parsed.id,
                     node,
@@ -1031,7 +1028,7 @@ impl JsNode {
                     .document
                     .base
                     .get_node(self.handle.get().0.node)
-                    .and_then(|node| node.children.last().copied())
+                    .and_then(blitz_dom::Node::last_child_id)
                     .map(|node| NodeId {
                         document: parsed.id,
                         node,
@@ -1128,7 +1125,7 @@ impl JsNode {
             .document
             .base
             .get_node(self.handle.get().0.node)
-            .is_some_and(|node| !node.children.is_empty()))
+            .is_some_and(blitz_dom::Node::has_children))
     }
 
     // https://dom.spec.whatwg.org/#dom-node-nodevalue
@@ -1379,15 +1376,15 @@ impl JsNode {
         let mut stack = vec![self.handle.get().0.node];
         while let Some(id) = stack.pop() {
             if let Some(node) = parsed.document.base.get_node(id) {
-                for kid in &node.children.clone() {
+                for kid in node.children_iter(parsed.document.base.tree()) {
                     if parsed
                         .document
                         .base
-                        .get_node(*kid)
+                        .get_node(kid)
                         .is_some_and(|candidate| candidate.data.downcast_element().is_some())
                     {
-                        containers.push(*kid);
-                        stack.push(*kid);
+                        containers.push(kid);
+                        stack.push(kid);
                     }
                 }
             }
@@ -1397,7 +1394,7 @@ impl JsNode {
                 .document
                 .base
                 .get_node(container)
-                .map_or_default(|node| node.children.iter().copied().collect());
+                .map_or_default(|node| node.children_iter(parsed.document.base.tree()).collect());
             // https://dom.spec.whatwg.org/#dom-node-normalize
             let mut merged: Option<BlitzId> = None;
             for kid in kids {
@@ -1455,11 +1452,10 @@ impl JsNode {
                         node: kid,
                     };
                     if !parsed.document.side.ranges.is_empty() {
-                        let index = parsed
-                            .document
-                            .base
+                        let base = &parsed.document.base;
+                        let index = base
                             .get_node(container)
-                            .and_then(|node| node.children.iter().position(|child| *child == kid))
+                            .and_then(|node| node.index_of_child(base.tree(), kid))
                             .and_then(|index| u32::try_from(index).ok());
                         if let Some(index) = index {
                             crate::dom::range::adjust_for_normalize(
@@ -2363,7 +2359,7 @@ fn note_inserted_creators(ctx: &Ctx<'_>, inserted: &[NodeId]) {
                 let Some(node) = base.get_node(id) else {
                     continue;
                 };
-                stack.extend(node.children.iter().copied());
+                stack.extend(node.children_iter(base.tree()));
                 let is_url_element = node.data.downcast_element().is_some_and(|element| {
                     element.name.ns == crate::dom::tree::html_namespace()
                         && matches!(element.name.local.as_str(), "img" | "script")
@@ -2577,7 +2573,7 @@ pub(in crate::js::bindings) fn split_text_node<'js>(
             });
             let index = parent.and_then(|parent| {
                 base.get_node(parent.node)
-                    .and_then(|node| node.children.iter().position(|sibling| *sibling == id.node))
+                    .and_then(|node| node.index_of_child(base.tree(), id.node))
                     .and_then(|index| u32::try_from(index).ok())
             });
             (parent, next, index)

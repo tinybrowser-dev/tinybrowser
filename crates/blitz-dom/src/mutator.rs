@@ -3,7 +3,6 @@ use markup5ever::{LocalName, ns};
 use std::collections::HashSet;
 use std::mem;
 use std::ops::{Deref, DerefMut};
-use std::range::Range;
 
 use crate::document::{ImageKey, ImageOutcome, ImageRequestState, ImageRequestStatus};
 use crate::layout::damage::ALL_DAMAGE;
@@ -120,15 +119,11 @@ impl DocumentMutator<'_> {
     }
 
     pub fn previous_sibling_id(&self, node_id: NodeId) -> Option<NodeId> {
-        self.doc.nodes[node_id]
-            .backward(&self.doc.nodes, 1)
-            .map(|node| node.id)
+        self.doc.nodes[node_id].prev_sibling
     }
 
     pub fn next_sibling_id(&self, node_id: NodeId) -> Option<NodeId> {
-        self.doc.nodes[node_id]
-            .forward(&self.doc.nodes, 1)
-            .map(|node| node.id)
+        self.doc.nodes[node_id].next_sibling
     }
 
     pub fn parent_id(&self, node_id: NodeId) -> Option<NodeId> {
@@ -136,11 +131,13 @@ impl DocumentMutator<'_> {
     }
 
     pub fn last_child_id(&self, node_id: NodeId) -> Option<NodeId> {
-        self.doc.nodes[node_id].children.last().copied()
+        self.doc.nodes[node_id].last_child_id()
     }
 
     pub fn child_ids(&self, node_id: NodeId) -> ThinVec<NodeId> {
-        self.doc.nodes[node_id].children.clone()
+        self.doc.nodes[node_id]
+            .children_iter(&self.doc.nodes)
+            .collect()
     }
 
     pub fn element_name(&self, node_id: NodeId) -> Option<&QualName> {
@@ -150,7 +147,9 @@ impl DocumentMutator<'_> {
     pub fn node_at_path(&self, start_node_id: NodeId, path: &[u8]) -> NodeId {
         let mut current = &self.doc.nodes[start_node_id];
         for i in path {
-            let new_id = current.children[*i as usize];
+            let new_id = current
+                .child_at(&self.doc.nodes, *i as usize)
+                .expect("valid child index in path");
             current = &self.doc.nodes[new_id];
         }
         current.id
@@ -1134,21 +1133,11 @@ impl DocumentMutator<'_> {
         // nearest surviving ancestor.
         self.process_removed_subtree(node_id);
 
-        let node = &mut self.doc.nodes[node_id];
-
-        // Update child_idx values
-        if let Some(parent_id) = node.parent.take() {
+        if let Some((parent_id, prev, next)) = self.doc.nodes.unlink_child(node_id) {
             self.mutations_occurred |= node_is_in_document;
-            let index = {
-                self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
-                let parent = &mut self.doc.nodes[parent_id];
-                let index = parent.index_of_child(node_id).unwrap_or(0);
-                parent.children.retain(|id| *id != node_id);
-                index
-            };
-            self.doc.renumber_children_from(parent_id, index);
+            self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
             if node_is_in_document {
-                self.restyle_for_child_list_change(parent_id, Range::from(index..index));
+                self.restyle_for_child_list_change(parent_id, prev, next);
                 devtools!(
                     self,
                     MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
@@ -1179,23 +1168,16 @@ impl DocumentMutator<'_> {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         self.process_removed_subtree(node_id);
 
+        let unlinked = self.doc.nodes.unlink_child(node_id);
         let node = self.doc.drop_node_ignoring_parent_with(node_id, on_drop);
         self.mutations_occurred |= node_is_in_document;
 
-        // Update child_idx values
-        if let Some(parent_id) = node.as_ref().and_then(|node| node.parent) {
-            let (parent_is_in_doc, index) = {
-                self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
-                let parent = &mut self.doc.nodes[parent_id];
-                let parent_is_in_doc = parent.flags.is_in_document();
-                let index = parent.index_of_child(node_id).unwrap_or(0);
-                parent.children.retain(|id| *id != node_id);
-                (parent_is_in_doc, index)
-            };
-            self.doc.renumber_children_from(parent_id, index);
+        if let Some((parent_id, prev, next)) = unlinked {
+            self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
+            let parent_is_in_doc = self.doc.nodes[parent_id].flags.is_in_document();
 
             if parent_is_in_doc {
-                self.restyle_for_child_list_change(parent_id, Range::from(index..index));
+                self.restyle_for_child_list_change(parent_id, prev, next);
                 devtools!(
                     self,
                     MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
@@ -1211,21 +1193,19 @@ impl DocumentMutator<'_> {
     }
 
     pub fn remove_and_drop_all_children(&mut self, node_id: NodeId) {
-        let parent = &mut self.doc.nodes[node_id];
-        let parent_is_in_doc = parent.flags.is_in_document();
-        let children = mem::take(&mut parent.children);
+        let parent_is_in_doc = self.doc.nodes[node_id].flags.is_in_document();
+        let children = self.doc.nodes.detach_all_children(node_id);
         if !children.is_empty() {
             self.doc.nodes.insert_damage(node_id, ALL_DAMAGE);
         }
         self.mutations_occurred |= parent_is_in_doc && !children.is_empty();
 
         if parent_is_in_doc {
-            self.restyle_for_child_list_change(node_id, Range::from(0..0));
+            self.restyle_for_child_list_change(node_id, None, None);
         }
 
         for child_id in children {
             self.process_removed_subtree(child_id);
-            self.doc.nodes[child_id].child_idx = 0;
             let _ = self.doc.drop_node_ignoring_parent(child_id);
             if parent_is_in_doc {
                 devtools!(
@@ -1302,11 +1282,45 @@ impl DocumentMutator<'_> {
         }
     }
 
-    /// Restyle an in-document element whose child list changed, `changed` being the position
-    /// of the inserted children (empty, at the former position of a removed child). New
-    /// children are styled by the traversal regardless; the element and its other children
-    /// only need restyling where its selector flags record a selector that depends on them.
-    fn restyle_for_child_list_change(&mut self, parent_id: NodeId, changed: Range<usize>) {
+    /// Restyle an in-document element whose child list changed, where `before`
+    /// and `after` are the immediate surviving siblings before and after the
+    /// inserted or removed span. New children are styled by the traversal
+    /// regardless; the element and its other children only need restyling where
+    /// its selector flags record a selector that depends on them.
+    fn restyle_for_child_list_change(
+        &mut self,
+        parent_id: NodeId,
+        before: Option<NodeId>,
+        after: Option<NodeId>,
+    ) {
+        fn first_element_at_or_before(
+            tree: &crate::NodeTree,
+            mut cursor: Option<NodeId>,
+        ) -> Option<NodeId> {
+            while let Some(id) = cursor {
+                let node = &tree[id];
+                if node.is_element() {
+                    return Some(id);
+                }
+                cursor = node.prev_sibling;
+            }
+            None
+        }
+
+        fn first_element_at_or_after(
+            tree: &crate::NodeTree,
+            mut cursor: Option<NodeId>,
+        ) -> Option<NodeId> {
+            while let Some(id) = cursor {
+                let node = &tree[id];
+                if node.is_element() {
+                    return Some(id);
+                }
+                cursor = node.next_sibling;
+            }
+            None
+        }
+
         let flags = {
             let parent = &self.doc.nodes[parent_id];
             match &parent.data {
@@ -1327,12 +1341,18 @@ impl DocumentMutator<'_> {
             hint |= RestyleHint::RESTYLE_SELF;
         }
         self.doc.restyle_relative_selector_anchors(parent_id);
+        let earlier_element = if flags.intersects(
+            ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS
+                | ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR,
+        ) {
+            first_element_at_or_before(&self.doc.nodes, before)
+        } else {
+            None
+        };
         // A change with no earlier element sibling restyles all children with one hint rather
         // than hinting each later sibling, so inserting or removing at the front stays linear.
         let front_change = flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS)
-            && !self.doc.nodes[parent_id].children[..changed.start]
-                .iter()
-                .any(|id| self.doc.nodes[*id].is_element());
+            && earlier_element.is_none();
         if front_change
             || flags.intersects(
                 ElementSelectorFlags::HAS_SLOW_SELECTOR
@@ -1342,34 +1362,35 @@ impl DocumentMutator<'_> {
         {
             hint |= RestyleHint::RESTYLE_DESCENDANTS;
         } else {
-            let children = mem::take(&mut self.doc.nodes[parent_id].children);
-            let later = if flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) {
-                changed.end..children.len()
-            } else {
-                0..0
-            };
+            if flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) {
+                let mut cur = after;
+                while let Some(id) = cur {
+                    let next = self.doc.nodes[id].next_sibling;
+                    self.doc
+                        .nodes
+                        .set_restyle_hint(id, RestyleHint::restyle_subtree());
+                    cur = next;
+                }
+            }
             // The element children that were first/last before an insertion, or are after a
             // removal; text nodes don't count for `:first-child`/`:last-child`.
-            let mut edge = [None, None];
             if flags.contains(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) {
-                let is_element = |id: &NodeId| self.doc.nodes[*id].is_element();
-                if !children[..changed.start].iter().any(is_element) {
-                    edge[0] = children[changed.end..].iter().copied().find(is_element);
+                let later_element = first_element_at_or_after(&self.doc.nodes, after);
+                if earlier_element.is_none()
+                    && let Some(id) = later_element
+                {
+                    self.doc
+                        .nodes
+                        .set_restyle_hint(id, RestyleHint::restyle_subtree());
                 }
-                if !children[changed.end..].iter().any(is_element) {
-                    edge[1] = children[..changed.start]
-                        .iter()
-                        .rev()
-                        .copied()
-                        .find(is_element);
+                if later_element.is_none()
+                    && let Some(id) = earlier_element
+                {
+                    self.doc
+                        .nodes
+                        .set_restyle_hint(id, RestyleHint::restyle_subtree());
                 }
             }
-            for id in children[later].iter().chain(edge.iter().flatten()) {
-                self.doc
-                    .nodes
-                    .set_restyle_hint(*id, RestyleHint::restyle_subtree());
-            }
-            self.doc.nodes[parent_id].children = children;
         }
 
         let parent = &mut self.doc.nodes[parent_id];
@@ -1406,11 +1427,7 @@ impl DocumentMutator<'_> {
 
     /// Remove all of the children from old_parent_id and append them to new_parent_id
     pub fn append_children(&mut self, parent_id: NodeId, child_ids: &[NodeId]) {
-        self.add_children_to_parent(parent_id, child_ids, &|parent, child_ids| {
-            let index = parent.children.len();
-            parent.children.extend_from_slice(child_ids);
-            index
-        });
+        self.add_children_to_parent(parent_id, child_ids, None);
     }
 
     /// Like [`Self::append_children`], but does not record a `<style>` parent (nor a `<style>` child being inserted): the HTML parser records the element on pop instead (see [`Self::record_style_node`]).
@@ -1422,13 +1439,7 @@ impl DocumentMutator<'_> {
 
     pub fn insert_nodes_before(&mut self, anchor_node_id: NodeId, new_node_ids: &[NodeId]) {
         let parent_id = self.doc.nodes[anchor_node_id].parent.unwrap();
-        self.add_children_to_parent(parent_id, new_node_ids, &|parent, child_ids| {
-            let node_child_idx = parent.index_of_child(anchor_node_id).unwrap();
-            parent
-                .children
-                .splice(node_child_idx..node_child_idx, child_ids.iter().copied());
-            node_child_idx
-        });
+        self.add_children_to_parent(parent_id, new_node_ids, Some(anchor_node_id));
     }
 
     /// Like [`Self::insert_nodes_before`], but does not record a `<style>` parent (nor a `<style>` child being inserted): the HTML parser records the element on pop instead (see [`Self::record_style_node`]).
@@ -1444,7 +1455,7 @@ impl DocumentMutator<'_> {
         &mut self,
         parent_id: NodeId,
         child_ids: &[NodeId],
-        insert_children_fn: &dyn Fn(&mut Node, &[NodeId]) -> usize,
+        before_anchor: Option<NodeId>,
     ) {
         let new_parent_is_in_document = self.doc.nodes[parent_id].flags.is_in_document();
         self.mutations_occurred |= new_parent_is_in_document && !child_ids.is_empty();
@@ -1458,32 +1469,24 @@ impl DocumentMutator<'_> {
         // the new parent (matching DOM `insertBefore` semantics). If a child is
         // being moved within the same parent then detaching it after insertion
         // would remove both the old and the newly-inserted entries from the
-        // parent's child list, and anchor indices would be computed against a
-        // child list that still contains the moved nodes.
+        // parent's child list.
         for child_id in child_ids.iter().copied() {
             let child = &self.doc.nodes[child_id];
             if child.contains_focus() {
                 focus_within_old_chain = Some(self.doc.maybe_node_element_ancestors(child.parent));
             }
 
-            let child = &mut self.doc.nodes[child_id];
             let child_was_in_doc = child.flags.is_in_document();
             self.mutations_occurred |= child_was_in_doc;
-            let Some(old_parent_id) = child.parent.take() else {
+            let Some((old_parent_id, old_prev, old_next)) = self.doc.nodes.unlink_child(child_id)
+            else {
                 continue;
             };
 
-            let index = {
-                self.doc.nodes.insert_damage(old_parent_id, ALL_DAMAGE);
-                let old_parent = &mut self.doc.nodes[old_parent_id];
-                let index = old_parent.index_of_child(child_id).unwrap_or(0);
-                old_parent.children.retain(|id| *id != child_id);
-                index
-            };
-            self.doc.renumber_children_from(old_parent_id, index);
+            self.doc.nodes.insert_damage(old_parent_id, ALL_DAMAGE);
 
             if child_was_in_doc {
-                self.restyle_for_child_list_change(old_parent_id, Range::from(index..index));
+                self.restyle_for_child_list_change(old_parent_id, old_prev, old_next);
                 // Removing a `legend` can make another legend the fieldset's
                 // first legend child, which re-enables that legend's contents.
                 self.sync_disabled_children_of_fieldset(old_parent_id, true);
@@ -1500,24 +1503,28 @@ impl DocumentMutator<'_> {
             self.note_placeholder_shown(old_parent_id);
         }
 
-        let index = {
-            self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
-            let new_parent = &mut self.doc.nodes[parent_id];
-            insert_children_fn(new_parent, child_ids)
+        let (before_sib, after_sib) = match before_anchor {
+            Some(anchor_id) => (self.doc.nodes[anchor_id].prev_sibling, Some(anchor_id)),
+            None => (self.doc.nodes[parent_id].last_child, None),
         };
-        self.doc.renumber_children_from(parent_id, index);
+        self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
+        for &child_id in child_ids {
+            match before_anchor {
+                Some(anchor_id) => self
+                    .doc
+                    .nodes
+                    .insert_child_before(parent_id, anchor_id, child_id),
+                None => self.doc.nodes.append_child(parent_id, child_id),
+            }
+        }
 
         if new_parent_is_in_document {
-            self.restyle_for_child_list_change(
-                parent_id,
-                Range::from(index..index + child_ids.len()),
-            );
+            self.restyle_for_child_list_change(parent_id, before_sib, after_sib);
         }
 
         for child_id in child_ids.iter().copied() {
-            let child = &mut self.doc.nodes[child_id];
+            let child = &self.doc.nodes[child_id];
             let child_was_in_doc = child.flags.is_in_document();
-            child.parent = Some(parent_id);
             let needs_restyle = new_parent_is_in_document && child.primary_styles().is_some();
             // A moved or re-attached subtree keeps its styles, but everything above it changed.
             if needs_restyle {
@@ -1655,9 +1662,9 @@ impl DocumentMutator<'_> {
     }
 
     pub fn reparent_children(&mut self, old_parent_id: NodeId, new_parent_id: NodeId) {
-        let child_ids = std::mem::take(&mut self.doc.nodes[old_parent_id].children);
-        self.maybe_record_node(old_parent_id);
+        let child_ids: Vec<NodeId> = self.doc.nodes.children(old_parent_id).collect();
         self.append_children(new_parent_id, &child_ids);
+        self.maybe_record_node(old_parent_id);
     }
 
     pub fn replace_node_with(&mut self, anchor_node_id: NodeId, new_node_ids: &[NodeId]) {
@@ -1693,15 +1700,18 @@ impl DocumentMutator<'_> {
         offset: isize,
         excluded: &[NodeId],
     ) -> Option<NodeId> {
-        let node = self.doc.get_node(anchor_id)?;
-        let parent = self.doc.get_node(node.parent?)?;
-        let mut index = parent.index_of_child(anchor_id)?;
+        let mut cursor = Some(anchor_id);
         loop {
-            index = index.checked_add_signed(offset)?;
-            let sibling_id = *parent.children.get(index)?;
+            let node = self.doc.get_node(cursor?)?;
+            let sibling_id = if offset > 0 {
+                node.next_sibling?
+            } else {
+                node.prev_sibling?
+            };
             if !excluded.contains(&sibling_id) {
                 return Some(sibling_id);
             }
+            cursor = Some(sibling_id);
         }
     }
 
@@ -1709,7 +1719,7 @@ impl DocumentMutator<'_> {
     /// children (ParentNode's `append()` is [`append_children`](Self::append_children))
     pub fn prepend_nodes(&mut self, parent_id: NodeId, node_ids: &[NodeId]) {
         self.detach_all(node_ids);
-        match self.child_ids(parent_id).first().copied() {
+        match self.doc.nodes[parent_id].first_child_id() {
             Some(first_child_id) => self.insert_nodes_before(first_child_id, node_ids),
             None => self.append_children(parent_id, node_ids),
         }
@@ -2093,7 +2103,7 @@ impl<'doc> DocumentMutator<'doc> {
             {
                 found.push(shadow);
             }
-            stack.extend(self.doc.nodes[id].children.iter().copied());
+            stack.extend(self.doc.nodes[id].children_iter(&self.doc.nodes));
         }
         found
     }
@@ -2199,45 +2209,36 @@ impl<'doc> DocumentMutator<'doc> {
     /// (<https://dom.spec.whatwg.org/#concept-node-move>).
     pub fn move_node(&mut self, node_id: NodeId, parent_id: NodeId, before: Option<NodeId>) {
         let new_parent_in_document = self.doc.nodes[parent_id].flags.is_in_document();
-        let old_parent = self.doc.nodes[node_id].parent.take();
+        let unlinked = self.doc.nodes.unlink_child(node_id);
+        let old_parent = unlinked.map(|(old_parent, _, _)| old_parent);
         let old_parent_in_document =
             old_parent.is_some_and(|id| self.doc.nodes[id].flags.is_in_document());
-        let old_index = old_parent.and_then(|old_parent| {
-            self.doc.nodes[old_parent]
-                .children
-                .iter()
-                .position(|id| *id == node_id)
-        });
-        if let Some(old_parent) = old_parent {
-            self.doc.nodes[old_parent]
-                .children
-                .retain(|id| *id != node_id);
+        if let Some((old_parent, old_prev, old_next)) = unlinked {
             self.doc.nodes.insert_damage(old_parent, ALL_DAMAGE);
-            self.doc
-                .renumber_children_from(old_parent, old_index.unwrap_or(0));
+            if old_parent_in_document {
+                self.restyle_for_child_list_change(old_parent, old_prev, old_next);
+            }
         }
-        let index = {
-            self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
-            let parent = &mut self.doc.nodes[parent_id];
-            match before {
-                Some(before) => {
-                    let index = parent
-                        .children
-                        .iter()
-                        .position(|id| *id == before)
-                        .expect("move reference is a child of the new parent");
-                    parent.children.insert(index, node_id);
-                    index
-                }
-                None => {
-                    let index = parent.children.len();
-                    parent.children.push(node_id);
-                    index
-                }
+        let (new_prev, new_next) = match before {
+            Some(before_id) => {
+                debug_assert_eq!(
+                    self.doc.nodes[before_id].parent,
+                    Some(parent_id),
+                    "move reference is a child of the new parent"
+                );
+                let prev = self.doc.nodes[before_id].prev_sibling;
+                self.doc
+                    .nodes
+                    .insert_child_before(parent_id, before_id, node_id);
+                (prev, Some(before_id))
+            }
+            None => {
+                let prev = self.doc.nodes[parent_id].last_child;
+                self.doc.nodes.append_child(parent_id, node_id);
+                (prev, None)
             }
         };
-        self.doc.renumber_children_from(parent_id, index);
-        self.doc.nodes[node_id].parent = Some(parent_id);
+        self.doc.nodes.insert_damage(parent_id, ALL_DAMAGE);
         self.doc.nodes.insert_damage(node_id, ALL_DAMAGE);
         self.doc.nodes.mark_ancestors_dirty(node_id);
         self.doc.reorder_stylesheets_in_subtree(node_id);
@@ -2247,17 +2248,8 @@ impl<'doc> DocumentMutator<'doc> {
         // the children (`:empty`, `:first-child`, `:nth-child`, `:has(>)`,
         // sibling combinators) go stale unless the parents restyle exactly as
         // they would for an insertion or removal.
-        if old_parent_in_document
-            && let Some(old_parent) = old_parent
-            && old_parent != parent_id
-        {
-            self.restyle_for_child_list_change(
-                old_parent,
-                Range::from(old_index.unwrap_or(0)..old_index.unwrap_or(0)),
-            );
-        }
         if new_parent_in_document {
-            self.restyle_for_child_list_change(parent_id, Range::from(index..index + 1));
+            self.restyle_for_child_list_change(parent_id, new_prev, new_next);
             // A same-parent move keeps the node's existing style data, so the
             // traversal only recascades it when there is a hint: its own
             // `:first-child`/`:nth-child`/`:has()` position changed.
@@ -2513,8 +2505,8 @@ impl<'doc> DocumentMutator<'doc> {
                 self.doc.get_node(parent).is_some_and(|parent| {
                     parent.element_data().is_some_and(|element| {
                         element.name.local == local_name!("picture")
-                            && parent.children.iter().any(|child| {
-                                self.doc.get_node(*child).is_some_and(|child| {
+                            && parent.children_iter(&self.doc.nodes).any(|child| {
+                                self.doc.get_node(child).is_some_and(|child| {
                                     child.element_data().is_some_and(|element| {
                                         element.name.local == local_name!("source")
                                             && element
@@ -2966,10 +2958,10 @@ impl<'doc> DocumentMutator<'doc> {
     /// of the conditions that rerun the algorithm
     /// (<https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element>).
     pub(crate) fn reload_descendant_objects(&mut self, ancestor_id: NodeId) {
-        let mut stack = self.doc.nodes[ancestor_id].children.clone();
+        let mut stack: Vec<NodeId> = self.doc.nodes.children(ancestor_id).collect();
         while let Some(id) = stack.pop() {
             let node = &self.doc.nodes[id];
-            stack.extend(node.children.iter().copied());
+            stack.extend(node.children_iter(&self.doc.nodes));
             if node
                 .element_data()
                 .is_some_and(|element| element.name.expanded() == nsname!(html:"object"))
@@ -3715,7 +3707,7 @@ mod test {
                 out.push((format!("{}{pseudo}", el.name.local), rect, style));
             }
             stack.extend(node.after().map(|id| (id, "::after")));
-            stack.extend(node.children.iter().rev().map(|id| (*id, "")));
+            stack.extend(node.children_iter(&doc.nodes).rev().map(|id| (id, "")));
             stack.extend(node.before().map(|id| (id, "::before")));
         }
         out

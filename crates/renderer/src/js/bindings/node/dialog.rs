@@ -249,7 +249,7 @@ fn descendants_with(
     let Some(root) = base.get_node(id.node) else {
         return Ok(found);
     };
-    let mut stack: Vec<BlitzId> = root.children.iter().rev().copied().collect();
+    let mut stack: Vec<BlitzId> = root.children_iter(base.tree()).rev().collect();
     while let Some(node) = stack.pop() {
         if predicate(base, node) {
             found.push(NodeId {
@@ -258,7 +258,7 @@ fn descendants_with(
             });
         }
         if let Some(tree) = base.get_node(node) {
-            stack.extend(tree.children.iter().rev().copied());
+            stack.extend(tree.children_iter(base.tree()).rev());
         }
     }
     Ok(found)

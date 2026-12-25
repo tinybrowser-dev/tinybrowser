@@ -2530,7 +2530,7 @@ pub(super) fn find_element_by_id(
                 node: current,
             });
         }
-        stack.extend(node.children.iter().rev().copied());
+        stack.extend(node.children_iter(base.tree()).rev());
     }
     None
 }

@@ -74,7 +74,7 @@ pub use scrolling::{
 pub use selectors::matching::QuirksMode as StyleQuirksMode;
 pub use shadow_host::{is_valid_custom_element_name, is_valid_shadow_host};
 pub use stylo::UserAgentStylesheet;
-pub use tree::NodeTree;
+pub use tree::{ChildIter, FlatChildren, NodeTree};
 
 #[inline]
 pub fn taffy_node_id(id: NodeId) -> taffy::NodeId {

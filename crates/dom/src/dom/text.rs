@@ -555,7 +555,7 @@ fn collect_children(
     let Some(tree) = base.get_node(node) else {
         return;
     };
-    for &child in &tree.children {
+    for child in tree.children_iter(base.tree()) {
         collect_node(collector, child, mode, visibility, transform, flex_parent);
     }
 }
@@ -762,10 +762,9 @@ fn collect_table(
         return;
     };
     let mut stack: Vec<(BlitzId, bool, Visibility, WhiteSpace, Transform)> = table
-        .children
-        .iter()
+        .children_iter(base.tree())
         .rev()
-        .map(|&child| (child, true, visibility, mode, transform))
+        .map(|child| (child, true, visibility, mode, transform))
         .collect();
     let mut first_row = true;
     // https://drafts.csswg.org/css-tables-3/#anonymous-table-boxes
@@ -848,7 +847,7 @@ fn collect_table(
             // https://html.spec.whatwg.org/multipage/dom.html#the-innertext-idl-attribute
         } else {
             open_row = false;
-            for &child in tree.children.iter().rev() {
+            for child in tree.children_iter(base.tree()).rev() {
                 stack.push((child, false, item_visibility, item_mode, item_transform));
             }
         }
@@ -871,7 +870,7 @@ fn collect_row(
         return;
     };
     let mut cell_first = true;
-    for &cell in &tree.children {
+    for cell in tree.children_iter(base.tree()) {
         let Some(cell_tree) = base.get_node(cell) else {
             continue;
         };
@@ -919,7 +918,7 @@ fn collect_select(
     let Some(tree) = base.get_node(node) else {
         return;
     };
-    for &child in &tree.children {
+    for child in tree.children_iter(base.tree()) {
         if not_rendered(base, child) {
             continue;
         }
@@ -968,10 +967,9 @@ fn collect_details(
         let Some(tree) = collector.base.get_node(node) else {
             return;
         };
-        if let Some(&summary) = tree
-            .children
-            .iter()
-            .find(|&&child| is_html_tag(collector.base, child, &["summary"]))
+        if let Some(summary) = tree
+            .children_iter(collector.base.tree())
+            .find(|&child| is_html_tag(collector.base, child, &["summary"]))
         {
             collect_node(collector, summary, mode, visibility, transform, false);
         }
@@ -1145,7 +1143,7 @@ fn text_content(base: &BaseDocument, id: BlitzId) -> String {
     let mut text = String::new();
     let mut stack = base
         .get_node(id)
-        .map_or_default(|node| node.children.iter().rev().copied().collect::<Vec<_>>());
+        .map_or_default(|node| node.children_iter(base.tree()).rev().collect::<Vec<_>>());
     while let Some(current) = stack.pop() {
         let Some(node) = base.get_node(current) else {
             continue;
@@ -1153,7 +1151,7 @@ fn text_content(base: &BaseDocument, id: BlitzId) -> String {
         match &node.data {
             NodeData::Text(data) => text.push_str(data.content.as_lossy_str()),
             NodeData::Element(_) | NodeData::Fragment { .. } | NodeData::AnonymousBlock(_) => {
-                stack.extend(node.children.iter().rev());
+                stack.extend(node.children_iter(base.tree()).rev());
             }
             _ => {}
         }
@@ -1213,8 +1211,8 @@ pub fn child_text_content(base: &blitz_dom::BaseDocument, id: BlitzId) -> String
     let Some(target) = base.get_node(id) else {
         return text;
     };
-    for child in &target.children {
-        match base.get_node(*child).map(|child| &child.data) {
+    for child in target.children_iter(base.tree()) {
+        match base.get_node(child).map(|child| &child.data) {
             Some(NodeData::Text(data)) => text.push_str(data.content.as_lossy_str()),
             Some(NodeData::CDataSection { contents }) => text.push_str(contents.as_lossy_str()),
             _ => {}

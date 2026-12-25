@@ -703,7 +703,10 @@ impl<'js> html_template_element_generated::HTMLTemplateElement<'js> for JsNode {
                 .document
                 .base
                 .get_node(fragment)
-                .map_or_default(|node| node.children.iter().copied().collect::<Vec<_>>());
+                .map_or_default(|node| {
+                    node.children_iter(parsed.document.base.tree())
+                        .collect::<Vec<_>>()
+                });
             let snapshots = crate::dom::adoption::snapshot_children(
                 &parsed.document,
                 self.handle.get().0.document,
@@ -1480,11 +1483,10 @@ impl JsNode {
                     .document(self.handle.get().0)
                     .and_then(|parsed| {
                         let root = parsed.document.base.root_node().id;
-                        let children: Vec<BlitzId> = parsed
-                            .document
-                            .base
-                            .get_node(root)
-                            .map_or_default(|root| root.children.iter().copied().collect());
+                        let children: Vec<BlitzId> =
+                            parsed.document.base.get_node(root).map_or_default(|root| {
+                                root.children_iter(parsed.document.base.tree()).collect()
+                            });
                         children
                             .into_iter()
                             .find(|child| {
@@ -1968,7 +1970,7 @@ pub(super) fn place_adjacent_rest(
                 .document
                 .base
                 .get_node(target.node)
-                .and_then(|node| node.children.first().copied())
+                .and_then(blitz_dom::Node::first_child_id)
                 .map(|node| NodeId {
                     document: target.document,
                     node,
@@ -2103,11 +2105,11 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
                             scratch
                                 .base
                                 .get_node(fragment)
-                                .map(|node| node.children.iter().copied().collect())
+                                .map(|node| node.children_iter(scratch.base.tree()).collect())
                         })
                         .unwrap_or_default()
                 }
-                _ => node.children.iter().copied().collect(),
+                _ => node.children_iter(scratch.base.tree()).collect(),
             });
     Ok(children
         .into_iter()
@@ -2156,13 +2158,13 @@ pub(super) fn head_child(parsed: &crate::Parsed, root: NodeId) -> Option<NodeId>
         return None;
     }
     base.get_node(root.node).and_then(|candidate| {
-        candidate.children.iter().find_map(|child| {
-            let node = base.get_node(*child)?;
+        candidate.children_iter(base.tree()).find_map(|child| {
+            let node = base.get_node(child)?;
             let element = node.data.downcast_element()?;
             (element.name.ns == html_namespace() && element.name.local.as_str() == "head")
                 .then_some(NodeId {
                     document: parsed.id,
-                    node: *child,
+                    node: child,
                 })
         })
     })
@@ -2171,15 +2173,15 @@ pub(super) fn head_child(parsed: &crate::Parsed, root: NodeId) -> Option<NodeId>
 pub(super) fn body_child(parsed: &crate::Parsed, root: NodeId) -> Option<NodeId> {
     let base = &parsed.document.base;
     base.get_node(root.node).and_then(|candidate| {
-        candidate.children.iter().find_map(|child| {
-            let node = base.get_node(*child)?;
+        candidate.children_iter(base.tree()).find_map(|child| {
+            let node = base.get_node(child)?;
             match &node.data {
                 NodeData::Element(element) => (element.name.ns == html_namespace()
                     && (element.name.local.as_str() == "body"
                         || element.name.local.as_str() == "frameset"))
                     .then_some(NodeId {
                         document: parsed.id,
-                        node: *child,
+                        node: child,
                     }),
                 _ => None,
             }
@@ -2219,11 +2221,11 @@ pub(super) fn document_first_child(
 ) -> Option<NodeId> {
     let base = &parsed.document.base;
     base.get_node(base.root_node().id).and_then(|root| {
-        root.children.iter().find_map(|child| {
-            let node = base.get_node(*child)?;
+        root.children_iter(base.tree()).find_map(|child| {
+            let node = base.get_node(child)?;
             want(&node.data).then_some(NodeId {
                 document: parsed.id,
-                node: *child,
+                node: child,
             })
         })
     })

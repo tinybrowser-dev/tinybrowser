@@ -28,7 +28,7 @@ impl Iterator for TreeTraverser<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         let id = self.stack.pop()?;
         let node = self.doc.get_node(id)?;
-        self.stack.extend(node.children.iter().rev());
+        self.stack.extend(node.children_iter(&self.doc.nodes).rev());
         Some(id)
     }
 }
@@ -101,11 +101,24 @@ impl BaseDocument {
         node_id: NodeId,
         mut cb: impl FnMut(NodeId, &mut BaseDocument),
     ) {
-        let children = std::mem::take(&mut self.nodes[node_id].children);
-        for child_id in children.iter().cloned() {
-            cb(child_id, self);
+        if self.nodes[node_id].is_anonymous() {
+            let children = std::mem::take(self.nodes[node_id].anon_children_mut());
+            for child_id in children.iter().copied() {
+                cb(child_id, self);
+            }
+            if let Some(node) = self.nodes.get_mut(node_id)
+                && node.is_anonymous()
+            {
+                *node.anon_children_mut() = children;
+            }
+        } else {
+            let mut child = self.nodes[node_id].first_child;
+            while let Some(child_id) = child {
+                let next = self.nodes.get(child_id).and_then(|n| n.next_sibling);
+                cb(child_id, self);
+                child = next;
+            }
         }
-        self.nodes[node_id].children = children;
     }
 
     pub fn iter_subtree_mut(
@@ -120,12 +133,26 @@ impl BaseDocument {
             node_id: NodeId,
             cb: &mut impl FnMut(NodeId, &mut BaseDocument),
         ) {
-            let children = std::mem::take(&mut doc.nodes[node_id].children);
-            for child_id in children.iter().cloned() {
-                cb(child_id, doc);
-                iter_subtree_mut_inner(doc, child_id, cb);
+            if doc.nodes[node_id].is_anonymous() {
+                let children = std::mem::take(doc.nodes[node_id].anon_children_mut());
+                for child_id in children.iter().copied() {
+                    cb(child_id, doc);
+                    iter_subtree_mut_inner(doc, child_id, cb);
+                }
+                if let Some(node) = doc.nodes.get_mut(node_id)
+                    && node.is_anonymous()
+                {
+                    *node.anon_children_mut() = children;
+                }
+            } else {
+                let mut child = doc.nodes[node_id].first_child;
+                while let Some(child_id) = child {
+                    let next = doc.nodes.get(child_id).and_then(|n| n.next_sibling);
+                    cb(child_id, doc);
+                    iter_subtree_mut_inner(doc, child_id, cb);
+                    child = next;
+                }
             }
-            doc.nodes[node_id].children = children;
         }
     }
 
@@ -198,7 +225,11 @@ impl BaseDocument {
         let mut node = &self.nodes[node_id];
         while let Some(parent_id) = node.parent {
             let parent = &self.nodes[parent_id];
-            path.push(parent.index_of_child(node.id).unwrap_or(usize::MAX));
+            path.push(
+                parent
+                    .index_of_child(&self.nodes, node.id)
+                    .unwrap_or(usize::MAX),
+            );
             node = parent;
         }
         path.reverse();

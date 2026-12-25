@@ -2365,7 +2365,7 @@ fn default_passive(ctx: &Ctx<'_>, typ: &str, target: EventTargetKey) -> Result<b
             }
             // https://dom.spec.whatwg.org/#document-element
             let Some(html) = base.get_node(root).and_then(|root_node| {
-                root_node.children.iter().copied().find(|child| {
+                root_node.children_iter(base.tree()).find(|child| {
                     base.get_node(*child)
                         .is_some_and(|node| matches!(node.data, blitz_dom::NodeData::Element(_)))
                 })
@@ -2380,7 +2380,7 @@ fn default_passive(ctx: &Ctx<'_>, typ: &str, target: EventTargetKey) -> Result<b
             }
             // https://html.spec.whatwg.org/multipage/dom.html#the-body-element-2
             let body = base.get_node(html).and_then(|html_node| {
-                html_node.children.iter().copied().find(|child| {
+                html_node.children_iter(base.tree()).find(|child| {
                     crate::dom::tree::is_html_tag(
                         base.get_node(*child).map(|node| &node.data),
                         "body",

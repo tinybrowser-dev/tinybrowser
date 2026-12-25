@@ -64,7 +64,6 @@ use style::{
     stylist::Stylist,
 };
 use style_dom::ElementState;
-use thin_vec::ThinVec;
 use url::Url;
 
 /// How focus was moved to an element. Determines whether the element
@@ -1115,9 +1114,8 @@ impl BaseDocument {
         let body_id = self
             .try_root_element()
             .and_then(|html| {
-                html.children
-                    .iter()
-                    .filter_map(|id| self.get_node(*id))
+                html.children_iter(&self.nodes)
+                    .filter_map(|id| self.get_node(id))
                     .find(|node| node.data.is_element_with_tag_name(&local_name!("body")))
             })
             .map(|body| body.id);
@@ -1243,8 +1241,17 @@ impl BaseDocument {
                 self.drop_node_ignoring_parent_with(after, on_drop);
             }
 
-            for &child in &node.children {
-                self.drop_node_ignoring_parent_with(child, on_drop);
+            if let NodeData::AnonymousBlock(element) = &node.data {
+                for &child in &element.anon_children {
+                    self.drop_node_ignoring_parent_with(child, on_drop);
+                }
+            } else {
+                let mut child = node.first_child;
+                while let Some(child_id) = child {
+                    let next = self.nodes.get(child_id).and_then(|n| n.next_sibling);
+                    self.drop_node_ignoring_parent_with(child_id, on_drop);
+                    child = next;
+                }
             }
 
             // Anonymous blocks live only in the slab, so deallocate the ones this
@@ -1303,14 +1310,6 @@ impl BaseDocument {
         self.create_node(data)
     }
 
-    pub(crate) fn renumber_children_from(&mut self, parent_id: NodeId, start: usize) {
-        let children_len = self.nodes[parent_id].children.len();
-        for idx in start..children_len {
-            let child = self.nodes[parent_id].children[idx];
-            self.nodes[child].child_idx = idx;
-        }
-    }
-
     pub fn deep_clone_node(&mut self, node_id: NodeId) -> NodeId {
         // Load existing node
         let node = &self.nodes[node_id];
@@ -1327,7 +1326,7 @@ impl BaseDocument {
             _ => {}
         }
 
-        let children = node.children.clone();
+        let children: Vec<NodeId> = node.children_iter(&self.nodes).collect();
 
         // Create new node
         let new_node_id = self.create_node(data);
@@ -1364,15 +1363,22 @@ impl BaseDocument {
         }
 
         // Recursively clone children
-        let new_children: ThinVec<NodeId> = children
+        let new_children: Vec<NodeId> = children
             .into_iter()
             .map(|child_id| self.deep_clone_node(child_id))
             .collect();
-        for &child_id in &new_children {
-            self.nodes[child_id].parent = Some(new_node_id);
+        if self.nodes[new_node_id].is_anonymous() {
+            for &child_id in &new_children {
+                self.nodes[child_id].parent = Some(new_node_id);
+            }
+            self.nodes[new_node_id]
+                .anon_children_mut()
+                .extend(new_children);
+        } else {
+            for child_id in new_children {
+                self.nodes.append_child(new_node_id, child_id);
+            }
         }
-        self.nodes[new_node_id].children = new_children;
-        self.renumber_children_from(new_node_id, 0);
 
         self.clone_shadow_root(node_id, new_node_id);
 
@@ -1394,7 +1400,7 @@ impl BaseDocument {
         if !init.clonable {
             return;
         }
-        let children = self.nodes[shadow].children.clone();
+        let children: Vec<NodeId> = self.nodes.children(shadow).collect();
         let new_children: Vec<NodeId> = children
             .into_iter()
             .map(|child| self.deep_clone_node(child))
@@ -1408,8 +1414,17 @@ impl BaseDocument {
         fn remove_pe_ignoring_parent(doc: &mut BaseDocument, node_id: NodeId) -> Option<Node> {
             let mut node = doc.remove_node_from_tree(node_id);
             if let Some(node) = &mut node {
-                for &child in &node.children {
-                    remove_pe_ignoring_parent(doc, child);
+                if let NodeData::AnonymousBlock(element) = &node.data {
+                    for &child in &element.anon_children {
+                        remove_pe_ignoring_parent(doc, child);
+                    }
+                } else {
+                    let mut child = node.first_child;
+                    while let Some(child_id) = child {
+                        let next = doc.nodes.get(child_id).and_then(|n| n.next_sibling);
+                        remove_pe_ignoring_parent(doc, child_id);
+                        child = next;
+                    }
                 }
                 for &anon_id in &node.anonymous_blocks {
                     doc.deallocate_anonymous_block(anon_id);
@@ -1425,20 +1440,8 @@ impl BaseDocument {
             node
         }
 
-        let node = remove_pe_ignoring_parent(self, node_id);
-
-        // Update child_idx values
-        if let Some(parent_id) = node.as_ref().and_then(|node| node.parent) {
-            let index = {
-                let parent = &mut self.nodes[parent_id];
-                let index = parent.index_of_child(node_id).unwrap_or(0);
-                parent.children.retain(|id| *id != node_id);
-                index
-            };
-            self.renumber_children_from(parent_id, index);
-        }
-
-        node
+        let _ = self.nodes.unlink_child(node_id);
+        remove_pe_ignoring_parent(self, node_id)
     }
 
     /// Resolves `raw` against the document base URL, or `None` when it cannot
@@ -1710,11 +1713,11 @@ impl BaseDocument {
             return;
         };
         let host = *host;
-        let shadow_children = self.nodes[shadow_id].children.clone();
-        let light_children = self
+        let shadow_children: Vec<NodeId> = self.nodes.children(shadow_id).collect();
+        let light_children: Vec<NodeId> = self
             .nodes
             .get(host)
-            .map(|node| node.children.clone())
+            .map(|node| node.children_iter(&self.nodes).collect())
             .unwrap_or_default();
         if self.nodes.contains_key(host) {
             self.nodes.set_restyle_hint(
@@ -1774,18 +1777,10 @@ impl BaseDocument {
         let Some(parent_node) = self.get_node(parent) else {
             return false;
         };
-        let Some(earlier_index) = parent_node
-            .children
-            .iter()
-            .position(|child| *child == earlier_child)
-        else {
+        let Some(earlier_index) = parent_node.index_of_child(&self.nodes, earlier_child) else {
             return false;
         };
-        let Some(later_index) = parent_node
-            .children
-            .iter()
-            .position(|child| *child == later_child)
-        else {
+        let Some(later_index) = parent_node.index_of_child(&self.nodes, later_child) else {
             return false;
         };
         earlier_index < later_index
@@ -3041,7 +3036,7 @@ impl BaseDocument {
             {
                 return Some(current);
             }
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children_iter(&self.nodes).rev());
         }
         None
     }
@@ -3894,9 +3889,7 @@ impl BaseDocument {
         if root.data.is_element_with_tag_name(tag) {
             return Some(root);
         }
-        root.children
-            .iter()
-            .copied()
+        root.children_iter(&self.nodes)
             .find(|child_id| {
                 self.get_node(*child_id)
                     .is_some_and(|child| child.data.is_element_with_tag_name(tag))

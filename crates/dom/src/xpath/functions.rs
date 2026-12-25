@@ -131,7 +131,7 @@ fn collect_descendant_text(
     let Some(node) = base.get_node(id) else {
         return;
     };
-    for &child_id in &node.children {
+    for child_id in node.children_iter(base.tree()) {
         let Some(child) = base.get_node(child_id) else {
             continue;
         };
@@ -274,7 +274,7 @@ fn collect_elements_by_ids(
     {
         out.push(XPathNode::Tree(node_id));
     }
-    for &child in &node.children {
+    for child in node.children_iter(base.tree()) {
         collect_elements_by_ids(base, child, ids, seen, out);
     }
 }

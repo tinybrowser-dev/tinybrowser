@@ -90,9 +90,10 @@ pub struct Node {
     pub(crate) stylo_token: u32,
     /// Our parent's ID
     pub parent: Option<NodeId>,
-    pub child_idx: usize,
-    // What are our children?
-    pub children: ThinVec<NodeId>,
+    pub first_child: Option<NodeId>,
+    pub last_child: Option<NodeId>,
+    pub prev_sibling: Option<NodeId>,
+    pub next_sibling: Option<NodeId>,
     /// Our parent in the layout hierachy: a separate list that includes anonymous collections of inline elements
     pub layout_parent: Cell<Option<NodeId>>,
     /// A separate child list that includes anonymous collections of inline elements
@@ -428,8 +429,10 @@ impl Node {
             #[cfg(target_pointer_width = "32")]
             stylo_token: 0,
             parent: None,
-            child_idx: 0,
-            children: ThinVec::new(),
+            first_child: None,
+            last_child: None,
+            prev_sibling: None,
+            next_sibling: None,
             layout_parent: Cell::new(None),
             oof_containing_block: Cell::new(None),
             layout_children: RefCell::new(None),
@@ -549,10 +552,69 @@ impl Node {
         }
     }
 
+    #[inline]
+    pub fn has_children(&self) -> bool {
+        match &self.data {
+            NodeData::AnonymousBlock(el) => !el.anon_children.is_empty(),
+            _ => self.first_child.is_some(),
+        }
+    }
+
+    #[inline]
+    pub fn first_child_id(&self) -> Option<NodeId> {
+        match &self.data {
+            NodeData::AnonymousBlock(el) => el.anon_children.first().copied(),
+            _ => self.first_child,
+        }
+    }
+
+    #[inline]
+    pub fn last_child_id(&self) -> Option<NodeId> {
+        match &self.data {
+            NodeData::AnonymousBlock(el) => el.anon_children.last().copied(),
+            _ => self.last_child,
+        }
+    }
+
+    #[inline]
+    pub fn children_iter<'a>(&'a self, tree: &'a crate::NodeTree) -> crate::ChildIter<'a> {
+        match &self.data {
+            NodeData::AnonymousBlock(el) => crate::ChildIter::Slice(el.anon_children.iter()),
+            _ => crate::ChildIter::Intrusive {
+                tree,
+                front: self.first_child,
+                back: self.last_child,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn child_count(&self, tree: &crate::NodeTree) -> usize {
+        match &self.data {
+            NodeData::AnonymousBlock(el) => el.anon_children.len(),
+            _ => self.children_iter(tree).count(),
+        }
+    }
+
+    #[inline]
+    pub fn child_at(&self, tree: &crate::NodeTree, index: usize) -> Option<NodeId> {
+        match &self.data {
+            NodeData::AnonymousBlock(el) => el.anon_children.get(index).copied(),
+            _ => self.children_iter(tree).nth(index),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn anon_children_mut(&mut self) -> &mut ThinVec<NodeId> {
+        match &mut self.data {
+            NodeData::AnonymousBlock(el) => &mut el.anon_children,
+            _ => panic!("anon_children_mut() called on non-anonymous node"),
+        }
+    }
+
     fn any_child_is_or_contains_block(&self, tree: &crate::NodeTree) -> bool {
         self.flat_children(tree)
-            .iter()
-            .any(|&child_id| tree[child_id].is_or_contains_block(tree))
+            .any(|child_id| tree[child_id].is_or_contains_block(tree))
     }
 
     /// Whether box-tree construction found this to be an inline box with block-level in-flow content only.
@@ -642,18 +704,13 @@ impl Node {
         shadow_root_id: NodeId,
         matches: impl Fn(&Node) -> bool,
     ) -> Option<NodeId> {
-        let mut stack: Vec<NodeId> = tree[shadow_root_id]
-            .children
-            .iter()
-            .rev()
-            .copied()
-            .collect();
+        let mut stack: Vec<NodeId> = tree[shadow_root_id].children_iter(tree).rev().collect();
         while let Some(id) = stack.pop() {
             let node = &tree[id];
             if node.is_html_slot() && matches(node) {
                 return Some(id);
             }
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children_iter(tree).rev());
         }
         None
     }
@@ -731,9 +788,7 @@ impl Node {
             return Vec::new();
         }
         tree[host_id]
-            .children
-            .iter()
-            .copied()
+            .children_iter(tree)
             .filter(|&child_id| match &tree[child_id].data {
                 NodeData::Element(el) => el.attr(local_name!("slot")).unwrap_or("") == desired,
                 NodeData::Text(_) => desired.is_empty(),
@@ -743,20 +798,17 @@ impl Node {
     }
 
     // https://drafts.csswg.org/css-scoping-1/#flat-tree
-    pub fn flat_children<'a>(
-        &'a self,
-        tree: &'a crate::NodeTree,
-    ) -> std::borrow::Cow<'a, [NodeId]> {
+    pub fn flat_children<'a>(&'a self, tree: &'a crate::NodeTree) -> crate::FlatChildren<'a> {
         if let Some(sr_id) = self.element_data().and_then(|el| el.shadow_root) {
-            return std::borrow::Cow::Borrowed(&tree[sr_id].children);
+            return crate::FlatChildren::Iter(tree[sr_id].children_iter(tree));
         }
         if self.is_html_slot() {
             let assigned = self.assigned_slottables(tree);
             if !assigned.is_empty() {
-                return std::borrow::Cow::Owned(assigned);
+                return crate::FlatChildren::Owned(assigned.into_iter());
             }
         }
-        std::borrow::Cow::Borrowed(&self.children)
+        crate::FlatChildren::Iter(self.children_iter(tree))
     }
 
     // https://drafts.csswg.org/css-scoping-1/#flat-tree
@@ -1171,9 +1223,8 @@ impl Node {
 
     /// The node's first DOM child that is an element.
     pub fn first_element_child<'a>(&self, tree: &'a crate::NodeTree) -> Option<&'a Node> {
-        self.children
-            .iter()
-            .map(|id| &tree[*id])
+        self.children_iter(tree)
+            .map(|id| &tree[id])
             .find(|child| child.is_element())
     }
 
@@ -1203,58 +1254,43 @@ impl Node {
     }
 
     pub fn print_tree(&self, tree: &crate::NodeTree, level: usize) {
+        let children: Vec<NodeId> = self.children_iter(tree).collect();
         println!(
             "{} {} {:?} {} {:?}",
             "  ".repeat(level),
             self.id,
             self.parent,
             self.node_debug_str().replace('\n', ""),
-            self.children
+            children
         );
-        for child_id in self.children.iter() {
-            tree[*child_id].print_tree(tree, level + 1);
+        for child_id in children {
+            tree[child_id].print_tree(tree, level + 1);
         }
     }
 
-    // Get the index of the current node in the parents child list
-    pub fn index_of_child(&self, child_id: NodeId) -> Option<usize> {
-        self.children.iter().position(|id| *id == child_id)
+    pub fn index_of_child(&self, tree: &crate::NodeTree, child_id: NodeId) -> Option<usize> {
+        self.children_iter(tree).position(|id| id == child_id)
     }
 
-    // Get the index of the current node in the parents child list
     pub fn child_index(&self, tree: &crate::NodeTree) -> Option<usize> {
         let parent = self.parent?;
-        #[cfg(debug_assertions)]
-        {
-            if let Some(position) = tree[parent].children.iter().position(|id| *id == self.id) {
-                debug_assert_eq!(position, self.child_idx);
-            }
-        }
-        match tree[parent].children.get(self.child_idx) {
-            Some(id) if *id == self.id => Some(self.child_idx),
-            _ => None,
-        }
+        tree[parent].index_of_child(tree, self.id)
     }
 
-    // Get the nth node in the parents child list
     pub fn forward<'a>(&self, tree: &'a crate::NodeTree, n: usize) -> Option<&'a Node> {
-        let child_idx = self.child_index(tree).unwrap_or(0);
-        tree[self.parent?]
-            .children
-            .get(child_idx + n)
-            .map(|id| &tree[*id])
+        let mut id = self.id;
+        for _ in 0..n {
+            id = tree[id].next_sibling?;
+        }
+        Some(&tree[id])
     }
 
     pub fn backward<'a>(&self, tree: &'a crate::NodeTree, n: usize) -> Option<&'a Node> {
-        let child_idx = self.child_index(tree).unwrap_or(0);
-        if child_idx < n {
-            return None;
+        let mut id = self.id;
+        for _ in 0..n {
+            id = tree[id].prev_sibling?;
         }
-
-        tree[self.parent?]
-            .children
-            .get(child_idx - n)
-            .map(|id| &tree[*id])
+        Some(&tree[id])
     }
 
     pub fn is_element(&self) -> bool {
@@ -1531,13 +1567,13 @@ impl Node {
             }
             // A fragment contributes its children's text.
             NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => {
-                for child_id in self.children.iter() {
-                    tree[*child_id].write_text_content(tree, out);
+                for child_id in self.children_iter(tree) {
+                    tree[child_id].write_text_content(tree, out);
                 }
             }
             NodeData::Element(..) | NodeData::AnonymousBlock(..) => {
-                for child_id in self.children.iter() {
-                    tree[*child_id].write_text_content(tree, out);
+                for child_id in self.children_iter(tree) {
+                    tree[child_id].write_text_content(tree, out);
                 }
             }
             _ => {}
@@ -2777,7 +2813,10 @@ impl std::fmt::Debug for Node {
             .field("parent", &self.parent)
             .field("id", &self.id)
             .field("is_inline_root", &self.flags.is_inline_root())
-            .field("children", &self.children)
+            .field("first_child", &self.first_child)
+            .field("last_child", &self.last_child)
+            .field("prev_sibling", &self.prev_sibling)
+            .field("next_sibling", &self.next_sibling)
             .field("layout_children", &self.layout_children.borrow())
             // .field("style", &self.style)
             .field("node", &self.data)

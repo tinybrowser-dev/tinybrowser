@@ -1589,7 +1589,7 @@ pub(crate) fn install_parsed_handlers(
             let Some(tree) = base.get_node(node) else {
                 continue;
             };
-            pending.extend(tree.children.iter().copied());
+            pending.extend(tree.children_iter(base.tree()));
             // https://html.spec.whatwg.org/multipage/scripting.html#the-template-element
             if let Some(contents) = crate::dom::tree::template_contents(base, node) {
                 pending.push(contents);

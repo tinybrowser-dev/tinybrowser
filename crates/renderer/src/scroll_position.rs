@@ -46,10 +46,11 @@ pub(crate) fn capture(parsed: &Parsed) -> ScrollPositionData {
                 });
             }
         }
-        for (index, child) in node.children.iter().enumerate().rev() {
+        let children: Vec<_> = node.children_iter(base.tree()).collect();
+        for (index, child) in children.into_iter().enumerate().rev() {
             let mut child_path = path.clone();
             child_path.push(index);
-            pending.push((*child, child_path));
+            pending.push((child, child_path));
         }
     }
     ScrollPositionData {
@@ -64,7 +65,7 @@ fn find(parsed: &Parsed, element: &ElementScroll) -> Option<blitz_dom::NodeId> {
         .path
         .iter()
         .try_fold(base.root_node().id, |id, index| {
-            base.get_node(id)?.children.get(*index).copied()
+            base.get_node(id)?.child_at(base.tree(), *index)
         })?;
     let name = &base.get_node(id)?.element_data()?.name.local;
     (**name == *element.local_name).then_some(id)

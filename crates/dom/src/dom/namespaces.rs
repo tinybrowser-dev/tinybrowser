@@ -16,12 +16,11 @@ pub fn parent_element_of(doc: &crate::documents::BlitzDocument, id: NodeId) -> O
 pub fn document_element_of(doc: &crate::documents::BlitzDocument, id: NodeId) -> Option<NodeId> {
     doc.base
         .get_node(id.node)?
-        .children
-        .iter()
+        .children_iter(doc.base.tree())
         .find_map(|child| {
-            is_element(&doc.base, *child).then_some(NodeId {
+            is_element(&doc.base, child).then_some(NodeId {
                 document: id.document,
-                node: *child,
+                node: child,
             })
         })
 }

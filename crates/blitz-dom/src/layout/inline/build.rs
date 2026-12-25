@@ -176,7 +176,7 @@ pub(crate) fn build_inline_layout_into(
         if let Some(before_id) = node.before() {
             build_inline_layout_recursive(builder, text_layout, nodes, before_id);
         }
-        for &child_id in node.flat_children(nodes).iter() {
+        for child_id in node.flat_children(nodes) {
             build_inline_layout_recursive(builder, text_layout, nodes, child_id);
         }
         if let Some(after_id) = node.after() {
@@ -340,7 +340,7 @@ pub(crate) fn build_inline_layout_into(
 
 /// Whether `node` has a rendered text descendant that isn't empty.
 fn has_text(nodes: &crate::NodeTree, node: &crate::Node) -> bool {
-    node.flat_children(nodes).iter().any(|&child_id| {
+    node.flat_children(nodes).any(|child_id| {
         let child = &nodes[child_id];
         match &child.data {
             NodeData::Text(data) => !data.content.is_empty(),
@@ -364,7 +364,7 @@ pub(crate) fn drop_down_select_shown_text(
     if !select.element_data()?.is_drop_down_box() {
         return None;
     }
-    let mut stack: Vec<NodeId> = select.children.iter().rev().copied().collect();
+    let mut stack: Vec<NodeId> = select.children_iter(nodes).rev().collect();
     while let Some(current) = stack.pop() {
         let node = &nodes[current];
         if node
@@ -373,16 +373,16 @@ pub(crate) fn drop_down_select_shown_text(
         {
             return None;
         }
-        stack.extend(node.children.iter().rev().copied());
+        stack.extend(node.children_iter(nodes).rev());
     }
-    stack = select.children.iter().rev().copied().collect();
+    stack = select.children_iter(nodes).rev().collect();
     while let Some(current) = stack.pop() {
         let node = &nodes[current];
         if !node
             .element_data()
             .is_some_and(|element| element.name.local == local_name!("option"))
         {
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children_iter(nodes).rev());
             continue;
         }
         if node
@@ -401,10 +401,9 @@ pub(crate) fn drop_down_select_shown_text(
 fn select_labels(nodes: &crate::NodeTree, select: &crate::Node) -> Vec<String> {
     let mut labels = Vec::new();
     let mut stack: Vec<(NodeId, bool)> = select
-        .children
-        .iter()
+        .children_iter(nodes)
         .rev()
-        .map(|&child| (child, false))
+        .map(|child| (child, false))
         .collect();
     while let Some((current, grouped)) = stack.pop() {
         let node = &nodes[current];
@@ -421,10 +420,9 @@ fn select_labels(nodes: &crate::NodeTree, select: &crate::Node) -> Vec<String> {
             labels.push(label.to_owned());
         }
         stack.extend(
-            node.children
-                .iter()
+            node.children_iter(nodes)
                 .rev()
-                .map(|&child| (child, grouped || is_group)),
+                .map(|child| (child, grouped || is_group)),
         );
     }
     for label in &mut labels {
@@ -475,7 +473,7 @@ fn option_label(nodes: &crate::NodeTree, node: &crate::node::Node) -> String {
 }
 
 fn collect_option_text(nodes: &crate::NodeTree, node: &crate::node::Node, out: &mut String) {
-    for &child_id in &node.children {
+    for child_id in node.children_iter(nodes) {
         let child = &nodes[child_id];
         match &child.data {
             NodeData::Text(text) => out.push_str(text.content.as_lossy_str()),

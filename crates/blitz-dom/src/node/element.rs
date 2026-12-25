@@ -165,6 +165,11 @@ pub struct ElementData {
     /// cannot share [`Self::special_data`] with it: a `<canvas>` styled
     /// `display: table` keeps its canvas data.
     pub table_root: Option<Arc<TableContext>>,
+
+    /// Borrowed DOM children or generated pseudo-element text nodes for
+    /// [`crate::NodeData::AnonymousBlock`] boxes. Empty on regular DOM elements,
+    /// which use intrusive sibling links on [`crate::Node`].
+    pub(crate) anon_children: ThinVec<NodeId>,
 }
 
 /// `DEFINED` for a new element, unless it waits for a custom element definition
@@ -557,6 +562,7 @@ impl Clone for ElementData {
             // Table structure is a layout product, not element content: a
             // clone is laid out again.
             table_root: None,
+            anon_children: ThinVec::new(),
         }
     }
 }
@@ -675,6 +681,7 @@ impl ElementData {
             layout_data: None,
             transform: None,
             table_root: None,
+            anon_children: ThinVec::new(),
         };
         // The control slots start from the attributes: a created element's
         // current value, checkedness, and selectedness are the attribute's

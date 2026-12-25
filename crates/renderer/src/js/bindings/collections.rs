@@ -258,7 +258,7 @@ fn collect_html_scripts(
     let mut stack: Vec<BlitzId> = doc
         .base
         .get_node(scope)
-        .map_or_default(|node| node.children.iter().rev().copied().collect());
+        .map_or_default(|node| node.children_iter(doc.base.tree()).rev().collect());
     while let Some(id) = stack.pop() {
         if crate::dom::tree::is_html_element(&doc.base, id, "script")
             && script_is_in_document(doc, id)
@@ -266,7 +266,7 @@ fn collect_html_scripts(
             order.push(NodeId { document, node: id });
         }
         if let Some(node) = doc.base.get_node(id) {
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children_iter(doc.base.tree()).rev());
         }
     }
     order
@@ -282,7 +282,7 @@ fn collect_html_links(
     let mut stack: Vec<BlitzId> = doc
         .base
         .get_node(scope)
-        .map_or_default(|node| node.children.iter().rev().copied().collect());
+        .map_or_default(|node| node.children_iter(doc.base.tree()).rev().collect());
     while let Some(id) = stack.pop() {
         let is_link = crate::dom::tree::is_html_element(&doc.base, id, "a")
             || crate::dom::tree::is_html_element(&doc.base, id, "area");
@@ -290,7 +290,7 @@ fn collect_html_links(
             order.push(NodeId { document, node: id });
         }
         if let Some(node) = doc.base.get_node(id) {
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children_iter(doc.base.tree()).rev());
         }
     }
     order
@@ -308,13 +308,13 @@ fn collect_html_descendants(
     let mut stack: Vec<BlitzId> = doc
         .base
         .get_node(scope)
-        .map_or_default(|node| node.children.iter().rev().copied().collect());
+        .map_or_default(|node| node.children_iter(doc.base.tree()).rev().collect());
     while let Some(id) = stack.pop() {
         if crate::dom::tree::is_html_element(&doc.base, id, local) {
             order.push(NodeId { document, node: id });
         }
         if let Some(node) = doc.base.get_node(id) {
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children_iter(doc.base.tree()).rev());
         }
     }
     order
@@ -349,13 +349,13 @@ fn each_descendant(
 ) {
     let mut stack: Vec<BlitzId> = base
         .get_node(scope)
-        .map_or_default(|node| node.children.iter().rev().copied().collect());
+        .map_or_default(|node| node.children_iter(base.tree()).rev().collect());
     while let Some(id) = stack.pop() {
         if !visit(id) {
             return;
         }
         if let Some(node) = base.get_node(id) {
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children_iter(base.tree()).rev());
         }
     }
 }
@@ -939,7 +939,7 @@ impl<'js> node_list_generated::NodeList<'js> for JsNodeList {
                 .document
                 .base
                 .get_node(scope.node)
-                .map_or(0, |node| node.children.len()),
+                .map_or(0, |node| node.child_count(parsed.document.base.tree())),
             CollectionKind::ElementChildren
             | CollectionKind::ElementsByTag { .. }
             | CollectionKind::ElementsByTagNs { .. }

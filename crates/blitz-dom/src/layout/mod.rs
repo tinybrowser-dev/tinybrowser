@@ -210,9 +210,7 @@ impl BaseDocument {
         // Anonymous blocks borrow their children from the DOM tree.
         if !node.is_anonymous() {
             for child in node
-                .children
-                .iter()
-                .copied()
+                .children_iter(&self.nodes)
                 .chain(node.before())
                 .chain(node.after())
             {
@@ -355,12 +353,12 @@ impl LayoutPassState<'_> {
     }
 
     fn first_option_of(&self, node_id: DomNodeId) -> Option<DomNodeId> {
-        self.nodes[node_id].children.iter().find_map(|child| {
-            let element = self.nodes[*child].element_data()?;
+        self.nodes.children(node_id).find_map(|child| {
+            let element = self.nodes[child].element_data()?;
             if element.name.local == local_name!("option") {
-                Some(*child)
+                Some(child)
             } else {
-                self.first_option_of(*child)
+                self.first_option_of(child)
             }
         })
     }

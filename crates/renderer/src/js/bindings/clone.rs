@@ -198,16 +198,22 @@ pub(crate) fn copy_nonce_subtree(
                     node: to_node,
                 },
             ));
-            let from_children = from_parsed
+            let from_children: Vec<_> = from_parsed
                 .document
                 .base
                 .get_node(from_node)
-                .map_or_default(|tree| tree.children.to_vec());
-            let to_children = to_parsed
-                .document
-                .base
-                .get_node(to_node)
-                .map_or_default(|tree| tree.children.to_vec());
+                .map_or_default(|tree| {
+                    tree.children_iter(from_parsed.document.base.tree())
+                        .collect()
+                });
+            let to_children: Vec<_> =
+                to_parsed
+                    .document
+                    .base
+                    .get_node(to_node)
+                    .map_or_default(|tree| {
+                        tree.children_iter(to_parsed.document.base.tree()).collect()
+                    });
             if from_children.len() == to_children.len() {
                 stack.extend(from_children.into_iter().zip(to_children));
             }
@@ -238,14 +244,13 @@ pub(crate) fn clone_document<'js>(
         let snapshots = if depth == CloneDepth::Deep {
             let root = parsed.document.base.root_node().id;
             parsed.document.base.get_node(root).map_or_default(|node| {
-                node.children
-                    .iter()
+                node.children_iter(parsed.document.base.tree())
                     .filter_map(|kid| {
                         import_snapshot(
                             &parsed.document,
                             NodeId {
                                 document: id.document,
-                                node: *kid,
+                                node: kid,
                             },
                             CloneDepth::Deep,
                             ShadowRoots::Clonable,

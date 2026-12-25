@@ -85,7 +85,7 @@ impl BaseDocument {
 
         // https://drafts.csswg.org/css-scoping-1/#flattening
         let mut damage_from_children = RestyleDamage::empty();
-        let children = self.nodes[node_id].flat_children(&self.nodes).into_owned();
+        let children = self.nodes[node_id].flat_children(&self.nodes).into_vec();
         for child in children {
             damage_from_children |= self.propagate_damage_flags(child);
         }
@@ -323,7 +323,7 @@ impl BaseDocument {
             return;
         }
         let anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
-        let children = std::mem::take(&mut node.children);
+        let first_child = node.first_child;
         let (before, after) = (node.before(), node.after());
         let shadow_root = node.element_data().and_then(|element| element.shadow_root);
 
@@ -331,8 +331,11 @@ impl BaseDocument {
             self.clear_damage_and_dirty_flags(*anon_id);
         }
         if !is_anonymous {
-            for child in children.iter() {
-                self.clear_damage_and_dirty_flags(*child);
+            let mut child = first_child;
+            while let Some(child_id) = child {
+                let next = self.nodes.get(child_id).and_then(|n| n.next_sibling);
+                self.clear_damage_and_dirty_flags(child_id);
+                child = next;
             }
         }
         if let Some(shadow_root) = shadow_root {
@@ -347,7 +350,6 @@ impl BaseDocument {
 
         let node = &mut self.nodes[node_id];
         node.anonymous_blocks = anonymous_blocks;
-        node.children = children;
         node.clear_damage_mut();
         node.unset_damaged_descendants();
         node.unset_dirty_descendants();

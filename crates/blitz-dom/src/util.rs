@@ -118,7 +118,7 @@ pub fn walk_tree(tree: &crate::NodeTree, indent: usize, node: &Node) {
             for attr in data.attrs.iter() {
                 print!(" {}=\"{}\"", attr.name.local, attr.value);
             }
-            if !node.children.is_empty() {
+            if node.has_children() {
                 println!(">");
             } else {
                 println!("/>");
@@ -135,9 +135,9 @@ pub fn walk_tree(tree: &crate::NodeTree, indent: usize, node: &Node) {
         NodeData::CDataSection { contents } => println!("<![CDATA[{id}: {contents}]]>"),
     }
 
-    if !node.children.is_empty() {
-        for child_id in node.children.iter() {
-            walk_tree(tree, indent + 2, &tree[*child_id]);
+    if node.has_children() {
+        for child_id in node.children_iter(tree) {
+            walk_tree(tree, indent + 2, &tree[child_id]);
         }
 
         if let NodeData::Element(data) = &node.data {

@@ -23,7 +23,7 @@ pub fn descendant_controls(base: &BaseDocument, document: u32, root: BlitzId) ->
         let Some(target) = base.get_node(node) else {
             continue;
         };
-        stack.extend(target.children.iter().rev().copied());
+        stack.extend(target.children_iter(base.tree()).rev());
         let Some(element) = target.data.downcast_element() else {
             continue;
         };
@@ -61,7 +61,7 @@ pub fn initialize_control_state(parsed: &mut Parsed) -> Vec<BlitzId> {
         let Some(target) = parsed.document.base.get_node(node) else {
             continue;
         };
-        stack.extend(target.children.iter().rev().copied());
+        stack.extend(target.children_iter(parsed.document.base.tree()).rev());
         let Some(element) = target.data.downcast_element() else {
             continue;
         };
@@ -107,7 +107,7 @@ pub fn collect_pending_entries(
         let Some(node) = base.get_node(current) else {
             continue;
         };
-        stack.extend(node.children.iter().rev().copied());
+        stack.extend(node.children_iter(base.tree()).rev());
         let Some(element) = node.data.downcast_element() else {
             continue;
         };
@@ -364,17 +364,17 @@ pub fn select_options(base: &BaseDocument, document: u32, select: BlitzId) -> Ve
     let mut options = Vec::new();
     let mut stack: Vec<BlitzId> = base
         .get_node(select)
-        .map_or_default(|node| node.children.iter().rev().copied().collect());
+        .map_or_default(|node| node.children_iter(base.tree()).rev().collect());
     while let Some(current) = stack.pop() {
         let Some(node) = base.get_node(current) else {
             continue;
         };
         let Some(element) = node.data.downcast_element() else {
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children_iter(base.tree()).rev());
             continue;
         };
         if element.name.ns != html_namespace() {
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children_iter(base.tree()).rev());
             continue;
         }
         match element.name.local.as_str() {
@@ -390,7 +390,7 @@ pub fn select_options(base: &BaseDocument, document: u32, select: BlitzId) -> Ve
             "optgroup" if has_optgroup_ancestor(base, current) => continue,
             _ => {}
         }
-        stack.extend(node.children.iter().rev().copied());
+        stack.extend(node.children_iter(base.tree()).rev());
     }
     options
 }
@@ -455,13 +455,13 @@ pub fn form_listed_elements(base: &BaseDocument, form: NodeId) -> Vec<NodeId> {
 pub fn listed_elements(base: &BaseDocument, document: u32, root: BlitzId) -> Vec<NodeId> {
     let mut listed = Vec::new();
     let mut stack: Vec<BlitzId> = base.get_node(root).map_or_else(Vec::new, |tree| {
-        tree.children.iter().rev().copied().collect()
+        tree.children_iter(base.tree()).rev().collect()
     });
     while let Some(node) = stack.pop() {
         let Some(tree) = base.get_node(node) else {
             continue;
         };
-        stack.extend(tree.children.iter().rev().copied());
+        stack.extend(tree.children_iter(base.tree()).rev());
         let Some(element) = tree.data.downcast_element() else {
             continue;
         };
@@ -516,7 +516,7 @@ pub fn labeled_control(base: &BaseDocument, document: u32, label: BlitzId) -> Op
         return is_labelable(base, found.node).then_some(found);
     }
     let mut stack: Vec<BlitzId> = base.get_node(label).map_or_else(Vec::new, |tree| {
-        tree.children.iter().rev().copied().collect()
+        tree.children_iter(base.tree()).rev().collect()
     });
     while let Some(current) = stack.pop() {
         if is_labelable(base, current) {
@@ -526,7 +526,7 @@ pub fn labeled_control(base: &BaseDocument, document: u32, label: BlitzId) -> Op
             });
         }
         if let Some(tree) = base.get_node(current) {
-            stack.extend(tree.children.iter().rev().copied());
+            stack.extend(tree.children_iter(base.tree()).rev());
         }
     }
     None
@@ -689,7 +689,7 @@ fn select_unsettled_by_removal(doc: &BlitzDocument, root: BlitzId) -> Option<Bli
             return Some(select);
         }
         if let Some(tree) = base.get_node(node) {
-            stack.extend(tree.children.iter().copied());
+            stack.extend(tree.children_iter(base.tree()));
         }
     }
     None
@@ -794,7 +794,7 @@ pub fn option_text(base: &BaseDocument, option: BlitzId) -> String {
     let mut text = String::new();
     let mut stack: Vec<BlitzId> = base
         .get_node(option)
-        .map_or_default(|node| node.children.iter().rev().copied().collect());
+        .map_or_default(|node| node.children_iter(base.tree()).rev().collect());
     while let Some(current) = stack.pop() {
         let Some(node) = base.get_node(current) else {
             continue;
@@ -807,7 +807,7 @@ pub fn option_text(base: &BaseDocument, option: BlitzId) -> String {
                     && (element.name.ns == html_namespace()
                         || element.name.ns.as_str() == "http://www.w3.org/2000/svg");
                 if !is_script {
-                    stack.extend(node.children.iter().rev().copied());
+                    stack.extend(node.children_iter(base.tree()).rev());
                 }
             }
             _ => {}
@@ -974,7 +974,7 @@ pub fn radio_group_members(
         {
             group.push(NodeId { document, node: id });
         }
-        stack.extend(node.children.iter().rev().copied());
+        stack.extend(node.children_iter(base.tree()).rev());
     }
     group
 }
@@ -1194,7 +1194,7 @@ fn selectedcontent_select(base: &BaseDocument, node: BlitzId) -> Option<BlitzId>
 fn enabled_selectedcontents(base: &BaseDocument, select: BlitzId) -> Vec<BlitzId> {
     let mut found = Vec::new();
     let mut stack: Vec<BlitzId> = base.get_node(select).map_or_else(Vec::new, |tree| {
-        tree.children.iter().rev().copied().collect()
+        tree.children_iter(base.tree()).rev().collect()
     });
     while let Some(current) = stack.pop() {
         if is_html_element(base, current, "selectedcontent")
@@ -1203,7 +1203,7 @@ fn enabled_selectedcontents(base: &BaseDocument, select: BlitzId) -> Vec<BlitzId
             found.push(current);
         }
         if let Some(tree) = base.get_node(current) {
-            stack.extend(tree.children.iter().rev().copied());
+            stack.extend(tree.children_iter(base.tree()).rev());
         }
     }
     found
@@ -1247,7 +1247,9 @@ fn cloned_option_contents(parsed: &mut Parsed, option: BlitzId) -> Vec<NodeId> {
         .document
         .base
         .get_node(option)
-        .map_or_else(Vec::new, |tree| tree.children.iter().copied().collect());
+        .map_or_else(Vec::new, |tree| {
+            tree.children_iter(parsed.document.base.tree()).collect()
+        });
     let document = parsed.id;
     let mut clones = Vec::new();
     for child in children {
@@ -1286,7 +1288,7 @@ fn remove_unclonable(doc: &mut crate::documents::BlitzDocument, roots: &[NodeId]
                 doomed.push(current);
             }
         }
-        stack.extend(tree.children.iter().rev().copied());
+        stack.extend(tree.children_iter(doc.base.tree()).rev());
     }
     for doomed in doomed {
         doc.base.mutate().remove_node(doomed);

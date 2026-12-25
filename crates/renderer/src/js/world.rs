@@ -2964,7 +2964,7 @@ impl World {
                     return Some(frame);
                 }
                 if let Some(node) = base.get_node(id) {
-                    stack.extend(node.children.iter().rev().copied());
+                    stack.extend(node.children_iter(base.tree()).rev());
                 }
             }
             None
@@ -3180,7 +3180,7 @@ impl World {
                     containers.push(NodeId { document, node: id });
                 }
                 if let Some(node) = base.get_node(id) {
-                    stack.extend(node.children.iter().rev().copied());
+                    stack.extend(node.children_iter(base.tree()).rev());
                 }
             }
             containers
@@ -3633,7 +3633,7 @@ impl World {
                 }
                 return Some(value.to_owned());
             }
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children_iter(base.tree()).rev());
         }
         None
     }

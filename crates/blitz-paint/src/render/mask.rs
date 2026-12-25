@@ -139,9 +139,8 @@ impl ElementCx<'_, '_> {
             || self.list_item.is_some()
             || !self.element.content_images.is_empty();
 
-        let paints_descendant = !self.node.children.is_empty()
-            || self.node.before().is_some()
-            || self.node.after().is_some();
+        let paints_descendant =
+            self.node.has_children() || self.node.before().is_some() || self.node.after().is_some();
 
         let effects = self.style.get_effects();
         let has_filter = convert_filters(&effects.filter.0, kurbo::Rect::ZERO).is_some()

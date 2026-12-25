@@ -326,19 +326,14 @@ impl BlitzDocument {
         }
         let tree = self.base.get_node(node.node)?;
         let parent = tree.parent?;
-        let siblings = &self.base.get_node(parent)?.children;
-        let index = tree.child_index(self.base.tree())?;
-        let id = |id: &blitz_traits::node_id::NodeId| NodeId {
+        let id = |id: blitz_traits::node_id::NodeId| NodeId {
             document: node.document,
-            node: *id,
+            node: id,
         };
         Some((
-            id(&parent),
-            index
-                .checked_sub(1)
-                .and_then(|index| siblings.get(index))
-                .map(id),
-            siblings.get(index + 1).map(id),
+            id(parent),
+            tree.prev_sibling.map(id),
+            tree.next_sibling.map(id),
         ))
     }
 
@@ -697,10 +692,11 @@ impl BlitzDocument {
     // https://dom.spec.whatwg.org/#concept-descendant-text-content
     pub fn descendant_dom_text(&self, id: blitz_traits::node_id::NodeId) -> DomString {
         let mut text = DomString::default();
-        let mut stack = self
-            .base
-            .get_node(id)
-            .map_or_default(|node| node.children.iter().rev().copied().collect::<Vec<_>>());
+        let mut stack = self.base.get_node(id).map_or_default(|node| {
+            node.children_iter(self.base.tree())
+                .rev()
+                .collect::<Vec<_>>()
+        });
         while let Some(current) = stack.pop() {
             let Some(node) = self.base.get_node(current) else {
                 continue;
@@ -710,7 +706,7 @@ impl BlitzDocument {
                     text.push_dom(&self.character_data(current));
                 }
                 NodeData::Element(_) => {
-                    stack.extend(node.children.iter().rev().copied());
+                    stack.extend(node.children_iter(self.base.tree()).rev());
                 }
                 _ => {}
             }
@@ -741,7 +737,7 @@ impl BlitzDocument {
             {
                 scripts.push(id);
             }
-            stack.extend(node.children.iter().copied());
+            stack.extend(node.children_iter(self.base.tree()));
         }
         self.side.started_scripts.extend(scripts);
     }
