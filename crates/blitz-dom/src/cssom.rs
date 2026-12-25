@@ -472,18 +472,10 @@ impl BaseDocument {
     }
 
     fn stylesheet_loader(&self) -> StylesheetLoader {
-        StylesheetLoader {
-            tx: self.tx.clone(),
-            doc_id: self.id(),
-            net_provider: self.net_provider.clone(),
-            shell_provider: self.shell_provider.clone(),
-            abort_signal: self.abort_signal.clone(),
-            import_depth: 0,
-            // A rule inserted through the CSSOM has no sheet location to
-            // refer with, so its subresource requests use the document's
-            // referrer and policy.
-            sheet_url: None,
-        }
+        // A rule inserted through the CSSOM has no sheet location to
+        // refer with, so its subresource requests use the document's
+        // referrer and policy.
+        StylesheetLoader::new(0, None)
     }
 
     /// Resolve `path` to the rule it denotes. The rule's ancestors (outermost
@@ -668,7 +660,7 @@ impl BaseDocument {
             url_data,
             Origin::Author,
             &self.guard,
-            Some(&self.stylesheet_loader()),
+            None,
             None,
             self.quirks_mode(),
             // A constructable sheet never loads an `@import`: `replaceSync`
@@ -696,7 +688,7 @@ impl BaseDocument {
             Origin::Author,
             media,
             self.guard.clone(),
-            Some(&self.stylesheet_loader()),
+            None,
             None,
             self.quirks_mode(),
             // A constructable sheet never loads an `@import`: `replaceSync`
@@ -1152,6 +1144,7 @@ impl BaseDocument {
             self.has_changes = true;
         }
         drop(guard);
+        self.enqueue_import_requests(loader.into_imports());
         self.dirty_sheet_shadows(sheet_id);
         if let Some(rule) = inserted_font_face {
             self.load_font_face_rule(&rule, None, owner, sheet_id);

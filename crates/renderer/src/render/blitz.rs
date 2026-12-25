@@ -27,7 +27,7 @@ pub(crate) fn resolve_until_settled(
 ) -> u32 {
     let mut passes = 0;
     for _ in 0..8 {
-        base.handle_messages();
+        base.flush_pending_image_failures();
         let first_animation_sample = passes == 0 && base.is_animating();
         if !base.has_changes() && !first_animation_sample {
             break;

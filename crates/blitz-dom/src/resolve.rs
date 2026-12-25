@@ -68,8 +68,10 @@ impl BaseDocument {
             return;
         }
 
-        // Process messages that have been sent to our message channel (e.g. loaded resource)
-        self.handle_messages();
+        self.flush_pending_image_failures();
+        if std::mem::take(&mut self.font_invalidation_pending) {
+            self.invalidate_inline_contexts();
+        }
 
         // While render-blocking resources (e.g. stylesheets linked from the `<head>`) are
         // still loading, don't resolve styles or layout (matching how browsers block
@@ -147,7 +149,7 @@ impl BaseDocument {
     /// a page with a running animation does not re-run the pipeline for every
     /// `getBoundingClientRect` or `getComputedStyle` read.
     pub fn resolve_if_needed(&mut self, _current_time_for_animations: f64) {
-        self.handle_messages();
+        self.flush_pending_image_failures();
         if self.has_changes {
             self.resolve_at_frame_time();
         }

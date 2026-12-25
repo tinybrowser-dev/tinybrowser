@@ -4,13 +4,10 @@ use markup5ever::local_name;
 use stylo_taffy::CopyStyleGetters;
 
 use crate::document::{ImageKey, PendingImage};
-use crate::net::ResourceHandler;
 use crate::node::NodeFlags;
 use crate::stylo::StyleNode;
 use crate::tree::NodeTree;
-use crate::{
-    BaseDocument, net::ImageHandler, node::ImageResourceData, node::Status, util::ImageLayerKind,
-};
+use crate::{BaseDocument, node::ImageResourceData, node::Status, util::ImageLayerKind};
 use style::matching::StyleChange;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
@@ -576,7 +573,6 @@ impl BaseDocument {
     /// images `content` names) from style to dedicated storage on the node,
     /// fetching any images which are not yet loaded.
     fn flush_image_layers_from_style(&mut self, node_id: NodeId, kind: ImageLayerKind) {
-        let doc_id = self.id();
         let node = self.nodes.get_mut(node_id).unwrap();
         // Clone the primary style `Arc` into an owned value so the immutable
         // borrow of `node` (held by the stylo element data guard) is released
@@ -654,40 +650,43 @@ impl BaseDocument {
                             url: (**new_url).clone(),
                             crossorigin: None,
                         };
-                        let handler = ResourceHandler::new(
-                            self.tx.clone(),
-                            doc_id,
-                            None, // Don't pass node_id, we'll handle via pending_images
+                        // A URL a style sheet declared sends that sheet as its
+                        // referrer; one from an inline `<style>` or `style`
+                        // attribute keeps the document's
+                        // (<https://w3c.github.io/webappsec-referrer-policy/#integration-with-css>).
+                        let style_sheet = self.image_referrers.get(new_url.as_str()).cloned();
+                        let request = crate::net::stamped_request(
                             (**new_url).clone(),
-                            self.shell_provider.clone(),
-                            ImageHandler::new(kind.image_type(idx), key, self.font_ctx.clone()),
+                            self.abort_signal.as_ref(),
+                        )
+                        .kind(blitz_traits::net::RequestKind::Image)
+                        .style_sheet(style_sheet);
+                        let request_id = self.next_resource_request_id;
+                        self.next_resource_request_id =
+                            self.next_resource_request_id.wrapping_add(1).max(1);
+                        self.in_flight_resources.insert(
+                            request_id,
+                            crate::net::PendingResourceKind::Image {
+                                request_url: (**new_url).clone(),
+                                kind: kind.image_type(idx),
+                                key,
+                            },
                         );
+                        self.pending_resource_requests
+                            .push(crate::net::ResourceRequest {
+                                id: request_id,
+                                request,
+                            });
                         self.pending_images
                             .entry((**new_url).clone())
                             .or_default()
                             .insert(
                                 None,
                                 PendingImage {
-                                    request_id: handler.request_id(),
+                                    request_id,
                                     waiters: vec![(node_id, kind.image_type(idx))],
                                 },
                             );
-
-                        // A URL a style sheet declared sends that sheet as its
-                        // referrer; one from an inline `<style>` or `style`
-                        // attribute keeps the document's
-                        // (<https://w3c.github.io/webappsec-referrer-policy/#integration-with-css>).
-                        let style_sheet = self.image_referrers.get(new_url.as_str()).cloned();
-                        self.net_provider.fetch(
-                            doc_id,
-                            crate::net::stamped_request(
-                                (**new_url).clone(),
-                                self.abort_signal.as_ref(),
-                            )
-                            .kind(blitz_traits::net::RequestKind::Image)
-                            .style_sheet(style_sheet),
-                            Box::new(handler),
-                        );
 
                         Some(ImageResourceData::new(new_url.clone()))
                     }

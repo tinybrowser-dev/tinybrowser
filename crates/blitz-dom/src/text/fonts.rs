@@ -91,7 +91,7 @@ mod tests {
 
     /// The descriptors of an `@font-face` rule with `declarations`.
     fn face(declarations: &str) -> FaceDescriptors {
-        let doc = BaseDocument::new(DocumentConfig::default());
+        let mut doc = BaseDocument::new(DocumentConfig::default());
         let css = format!("@font-face {{ font-family: face; {declarations} }}");
         let sheet = doc.make_stylesheet(css, Origin::Author);
         let guard = doc.guard.read();

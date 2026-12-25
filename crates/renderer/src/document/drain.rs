@@ -94,7 +94,7 @@ impl Document {
         if self.has_pending_frame_install() {
             return true;
         }
-        if !self.blitz_fetch_rx.is_empty() || self.bodies.has_event() {
+        if self.has_pending_blitz_fetches() || self.bodies.has_event() {
             return true;
         }
         if self.blitz_response_pending {

@@ -53,7 +53,7 @@ pub use blitz_traits::node_id::NodeId;
 pub use config::{DocumentConfig, StyleThreading};
 pub use document::{
     BaseDocument, BoundingRect, FocusSource, ImageKey, ImageOutcome, ImageRequestState,
-    ImageRequestStatus, ImageSettleObserver, ImageSettlement,
+    ImageRequestStatus, ImageSettlement,
 };
 pub use markup5ever::{
     ExpandedName, LocalName, Namespace, NamespaceStaticSet, Prefix, PrefixStaticSet, QualName,
@@ -61,6 +61,7 @@ pub use markup5ever::{
 };
 pub use media::{ParsedMediaQuery, parse_media_query};
 pub use mutator::DocumentMutator;
+pub use net::ResourceRequest;
 pub use node::{
     Attribute, CustomElementRegistry, CustomElementState, Dirtiness, DocumentData, ElementData,
     FormControlState, Node, NodeData, ShadowRootInit, TextNodeData,

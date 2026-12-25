@@ -13,56 +13,12 @@ use std::sync::{
 use std::{ops::Deref, path::PathBuf};
 pub use url::Url;
 
-/// A type that fetches resources for a Document.
-///
-/// This may be over the network via http(s), via the filesystem, or some other method.
-pub trait NetProvider: Send + Sync + 'static {
-    fn fetch(&self, doc_id: usize, request: Request, handler: Box<dyn NetHandler>);
-
-    /// Whether this provider is a no-op (e.g. `DummyNetProvider`) that will never
-    /// deliver resources. When true, callers must NOT register resources as
-    /// "pending critical" — doing so blocks painting forever, since the
-    /// completion callback never fires. Used by integrations that feed a
-    /// pre-rendered DOM and perform no sub-fetches (e.g. aginxbrowser).
-    fn is_noop(&self) -> bool {
-        false
-    }
-}
-
 /// What a fetch learned about a response beyond its bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResponseInfo {
     /// Whether the response is origin-clean, so canvas may read its pixels
     /// (<https://html.spec.whatwg.org/multipage/canvas.html#the-image-argument>).
     pub origin_clean: bool,
-}
-
-/// A type that parses raw bytes from a network request into a Data and then calls
-/// the NetCallack with the result.
-pub trait NetHandler: Send + Sync + 'static {
-    fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes);
-
-    /// Delivers a response with the metadata the fetch learned about it. A
-    /// handler that needs the metadata overrides this; the default keeps the
-    /// bytes-only behavior for providers that cannot report it.
-    fn response(self: Box<Self>, resolved_url: String, bytes: Bytes, _info: ResponseInfo) {
-        self.bytes(resolved_url, bytes);
-    }
-
-    /// Called when fetching fails, including HTTP error statuses and cancellation.
-    fn error(self: Box<Self>, _url: String, _error: String) {}
-}
-
-/// A callback which gets called every time a network request completes
-// Q: Should we use std::task::Waker for this?
-pub trait NetWaker: Send + Sync + 'static {
-    fn wake(&self, client_id: usize);
-}
-
-impl<F: Fn(usize) + Send + Sync + 'static> NetWaker for F {
-    fn wake(&self, doc_id: usize) {
-        self(doc_id)
-    }
 }
 
 /// The state of a present `crossorigin` content attribute
@@ -373,16 +329,6 @@ impl From<&str> for EntryValue {
 impl From<PathBuf> for EntryValue {
     fn from(value: PathBuf) -> Self {
         EntryValue::File(value)
-    }
-}
-
-/// A default noop NetProvider
-#[derive(Default)]
-pub struct DummyNetProvider;
-impl NetProvider for DummyNetProvider {
-    fn fetch(&self, _doc_id: usize, _request: Request, _handler: Box<dyn NetHandler>) {}
-    fn is_noop(&self) -> bool {
-        true
     }
 }
 

@@ -6,7 +6,7 @@ use std::ops::{Deref, DerefMut};
 
 use crate::document::{ImageKey, ImageOutcome, ImageRequestState, ImageRequestStatus};
 use crate::layout::damage::ALL_DAMAGE;
-use crate::net::{ImageHandler, ResourceHandler};
+use crate::net::PendingResourceKind;
 use crate::node::{
     CanvasData, CustomElementRegistry, Dirtiness, NodeFlags, ShadowRootInit, SpecialElementData,
 };
@@ -92,8 +92,7 @@ impl Drop for DocumentMutator<'_> {
     fn drop(&mut self) {
         self.flush(); // Defined at bottom of file
         if self.mutations_occurred {
-            self.doc.has_changes = true;
-            self.doc.shell_provider.request_redraw();
+            self.doc.request_redraw();
         }
     }
 }
@@ -2641,13 +2640,9 @@ impl<'doc> DocumentMutator<'doc> {
         // script that reads it right after the write sees a request in flight
         // (<https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data>).
         let Some(src) = src else {
-            let _ = self
-                .doc
-                .tx
-                .send(crate::document::DocumentEvent::ImageFailed {
-                    node: target_id,
-                    generation: self.doc.image_request_generation,
-                });
+            self.doc
+                .pending_image_failures
+                .push((target_id, self.doc.image_request_generation));
             return;
         };
         if let Some(cached) = self
@@ -2732,37 +2727,9 @@ impl<'doc> DocumentMutator<'doc> {
         // differs leaves that one's waiter list and joins this one.
         // `src` resolved to a URL, so the key is present.
         let key = key.expect("a resolved source has a key");
-        let handler = ResourceHandler::new(
-            self.doc.tx.clone(),
-            self.doc.id(),
-            None, // Handled through `pending_images`.
-            src.clone(),
-            self.doc.shell_provider.clone(),
-            ImageHandler::new(ImageType::Image, key, self.doc.font_ctx.clone()),
-        );
-        let waiter = (target_id, ImageType::Image);
-        self.doc
-            .pending_images
-            .entry(src.clone())
-            .or_default()
-            .insert(
-                crossorigin,
-                crate::document::PendingImage {
-                    request_id: handler.request_id(),
-                    waiters: vec![waiter],
-                },
-            );
-
-        // The request starts its fetch now. A deferred image reports this only
-        // when it is triggered, so an offscreen lazy image does not hold the
-        // document's load event open
-        // (<https://html.spec.whatwg.org/multipage/images.html#lazy-loading>).
-        self.doc
-            .notify_image_settled(target_id, ImageOutcome::Started { delays_load_event });
-
         let mut request = self
             .doc
-            .build_request(src)
+            .build_request(src.clone())
             .kind(blitz_traits::net::RequestKind::Image)
             .node(target_id);
         request.headers.insert(
@@ -2775,9 +2742,29 @@ impl<'doc> DocumentMutator<'doc> {
         if let Some(referrer_policy) = referrer_policy {
             request = request.referrer_policy(referrer_policy);
         }
+        let request_id = self.doc.enqueue_resource_request(
+            request,
+            PendingResourceKind::Image {
+                request_url: src.clone(),
+                kind: ImageType::Image,
+                key,
+            },
+        );
+        let waiter = (target_id, ImageType::Image);
+        self.doc.pending_images.entry(src).or_default().insert(
+            crossorigin,
+            crate::document::PendingImage {
+                request_id,
+                waiters: vec![waiter],
+            },
+        );
+
+        // The request starts its fetch now. A deferred image reports this only
+        // when it is triggered, so an offscreen lazy image does not hold the
+        // document's load event open
+        // (<https://html.spec.whatwg.org/multipage/images.html#lazy-loading>).
         self.doc
-            .net_provider
-            .fetch(self.doc.id(), request, Box::new(handler));
+            .notify_image_settled(target_id, ImageOutcome::Started { delays_load_event });
     }
 
     /// Reruns the determination of what an `<object>` represents
@@ -2889,31 +2876,24 @@ impl<'doc> DocumentMutator<'doc> {
             .attr(local_name!("data"))
             .and_then(|data| self.doc.resolve_url(data));
         let Some(url) = url else {
-            let _ = self
-                .doc
-                .tx
-                .send(crate::document::DocumentEvent::ImageFailed {
-                    node: target_id,
-                    generation,
-                });
+            self.doc
+                .pending_image_failures
+                .push((target_id, generation));
             return;
         };
-        let handler = ResourceHandler::new(
-            self.doc.tx.clone(),
-            self.doc.id(),
-            Some(target_id),
-            url.clone(),
-            self.doc.shell_provider.clone(),
-            ImageHandler::for_object(generation, self.doc.font_ctx.clone()),
-        );
         let request = self
             .doc
-            .build_request(url)
+            .build_request(url.clone())
             .kind(blitz_traits::net::RequestKind::Object)
             .node(target_id);
-        self.doc
-            .net_provider
-            .fetch(self.doc.id(), request, Box::new(handler));
+        self.doc.enqueue_resource_request(
+            request,
+            PendingResourceKind::ObjectImage {
+                node_id: target_id,
+                request_url: url,
+                generation,
+            },
+        );
     }
 
     fn has_ancestor_without_object_fallback(&self, target_id: NodeId) -> bool {
@@ -3093,12 +3073,9 @@ mod test {
     use style::servo_arc::Arc as ServoArc;
     use style_dom::ElementState;
 
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::Ordering;
 
-    use blitz_traits::shell::{ColorScheme, ShellProvider, Viewport};
+    use blitz_traits::shell::{ColorScheme, Viewport};
 
     use super::{DocumentMutator, NodeId};
     use crate::{Attribute, BaseDocument, DocumentConfig, ElementData, NodeData, qual_name};
@@ -3359,17 +3336,6 @@ mod test {
         assert_eq!(document.get_element_by_id("dup"), Some(second_id));
     }
 
-    #[derive(Default)]
-    struct RedrawShell {
-        redraw_requests: AtomicUsize,
-    }
-
-    impl ShellProvider for RedrawShell {
-        fn request_redraw(&self) {
-            self.redraw_requests.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     #[test]
     fn remove_and_drop_all_children_damages_the_parent() {
         use style::selector_parser::RestyleDamage;
@@ -3407,11 +3373,7 @@ mod test {
 
     #[test]
     fn mutator_requests_redraw_only_after_mutation() {
-        let shell = Arc::new(RedrawShell::default());
-        let mut document = BaseDocument::new(DocumentConfig {
-            shell_provider: Some(shell.clone()),
-            ..Default::default()
-        });
+        let mut document = BaseDocument::new(DocumentConfig::default());
         let root_id = document.root_node().id;
 
         {
@@ -3422,12 +3384,13 @@ mod test {
             mutator.remove_and_drop_all_children(parent_id);
             mutator.set_attribute(parent_id, qual_name!("id"), "detached");
         }
-        assert_eq!(shell.redraw_requests.load(Ordering::Relaxed), 0);
+        assert!(!document.take_redraw_requested());
 
         {
             let mutator = document.mutate();
             assert_eq!(mutator.child_ids(root_id).len(), 0);
         }
+        assert!(!document.take_redraw_requested());
 
         {
             let mut mutator = document.mutate();
@@ -3435,7 +3398,7 @@ mod test {
             mutator.append_children(root_id, &[node_id]);
             mutator.set_attribute(node_id, qual_name!("id"), "in-document");
         }
-        assert_eq!(shell.redraw_requests.load(Ordering::Relaxed), 1);
+        assert!(document.take_redraw_requested());
 
         {
             let mut mutator = document.mutate();
@@ -3445,7 +3408,7 @@ mod test {
             mutator.append_children(parent_id, &[child_id]);
             mutator.remove_and_drop_all_children(parent_id);
         }
-        assert_eq!(shell.redraw_requests.load(Ordering::Relaxed), 2);
+        assert!(document.take_redraw_requested());
 
         {
             let mut mutator = document.mutate();
@@ -3454,19 +3417,15 @@ mod test {
             let detached_target_id = mutator.create_element(qual_name!("div"), vec![]);
             mutator.append_children(root_id, &[parent_id]);
             mutator.append_children(parent_id, &[child_id]);
-            assert_eq!(shell.redraw_requests.load(Ordering::Relaxed), 2);
+            assert!(!mutator.doc.redraw_requested);
             mutator.append_children(detached_target_id, &[child_id]);
         }
-        assert_eq!(shell.redraw_requests.load(Ordering::Relaxed), 3);
+        assert!(document.take_redraw_requested());
     }
 
     #[test]
     fn moving_subtree_out_of_document_clears_in_document_flag() {
-        let shell = Arc::new(RedrawShell::default());
-        let mut document = BaseDocument::new(DocumentConfig {
-            shell_provider: Some(shell.clone()),
-            ..Default::default()
-        });
+        let mut document = BaseDocument::new(DocumentConfig::default());
         let root_id = document.root_node().id;
         let (child_id, grandchild_id, detached_parent_id) = {
             let mut mutator = document.mutate();
@@ -3479,7 +3438,7 @@ mod test {
             mutator.append_children(child_id, &[grandchild_id]);
             (child_id, grandchild_id, detached_parent_id)
         };
-        assert_eq!(shell.redraw_requests.load(Ordering::Relaxed), 1);
+        assert!(document.take_redraw_requested());
         assert!(document.get_node(child_id).unwrap().flags.is_in_document());
         assert!(
             document
@@ -3493,7 +3452,7 @@ mod test {
             let mut mutator = document.mutate();
             mutator.append_children(detached_parent_id, &[child_id]);
         }
-        assert_eq!(shell.redraw_requests.load(Ordering::Relaxed), 2);
+        assert!(document.take_redraw_requested());
         assert!(!document.get_node(child_id).unwrap().flags.is_in_document());
         assert!(
             !document
@@ -3507,13 +3466,13 @@ mod test {
             let mut mutator = document.mutate();
             mutator.set_attribute(child_id, qual_name!("id"), "detached");
         }
-        assert_eq!(shell.redraw_requests.load(Ordering::Relaxed), 2);
+        assert!(!document.take_redraw_requested());
 
         {
             let mut mutator = document.mutate();
             mutator.append_children(root_id, &[child_id]);
         }
-        assert_eq!(shell.redraw_requests.load(Ordering::Relaxed), 3);
+        assert!(document.take_redraw_requested());
         assert!(document.get_node(child_id).unwrap().flags.is_in_document());
         assert!(
             document

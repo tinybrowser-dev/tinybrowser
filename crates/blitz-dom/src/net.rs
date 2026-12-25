@@ -1,17 +1,16 @@
 use blitz_traits::node_id::NodeId;
 use selectors::context::QuirksMode;
-use std::sync::atomic::Ordering as Ao;
 use std::{
+    cell::RefCell,
     collections::HashSet,
     io::Cursor,
-    sync::{Arc, Mutex, atomic::AtomicUsize, mpsc::Sender},
+    sync::{Arc, Mutex},
 };
 use style::{
     font_face::{FontFaceRule, FontFaceSourceFormat, FontFaceSourceFormatKeyword, Source},
     media_queries::MediaList,
     servo_arc::Arc as ServoArc,
-    shared_lock::SharedRwLock,
-    shared_lock::{Locked, SharedRwLockReadGuard},
+    shared_lock::{Locked, SharedRwLock, SharedRwLockReadGuard},
     stylesheets::{
         DocumentStyleSheet, ImportRule, Origin, Stylesheet,
         StylesheetLoader as ServoStylesheetLoader,
@@ -20,15 +19,14 @@ use style::{
     values::{CssUrl, SourceLocation},
 };
 
-use blitz_traits::net::{AbortSignal, Bytes, NetHandler, NetProvider, Request, RequestKind};
-use blitz_traits::shell::ShellProvider;
+use blitz_traits::net::{AbortSignal, Bytes, Request};
 
 use parley::FontContext;
 use url::Url;
 
 use crate::text::FaceDescriptors;
 pub use crate::text::FontFaceOverrides;
-use crate::{document::DocumentEvent, util::ImageType};
+use crate::util::ImageType;
 
 /// Upper bound on one decoded image.
 /// Chromium scales an image to its painted size before decoding; Blitz decodes
@@ -37,6 +35,52 @@ use crate::{document::DocumentEvent, util::ImageType};
 /// 24-megapixel photo (96 MiB of RGBA) and refuses only the extremes
 /// (<https://html.spec.whatwg.org/multipage/images.html#img-decoding-process>).
 const MAX_DECODED_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// A resource fetch emitted by [`crate::BaseDocument`] for the embedder to
+/// execute and deliver back via [`crate::BaseDocument::deliver_resource`] or
+/// [`crate::BaseDocument::fail_resource`].
+pub struct ResourceRequest {
+    pub id: usize,
+    pub request: Request,
+}
+
+pub(crate) enum PendingResourceKind {
+    Stylesheet {
+        node_id: NodeId,
+        request_url: Url,
+    },
+    NestedStylesheet {
+        request_url: Url,
+        media: ServoArc<Locked<MediaList>>,
+        import_rule: ServoArc<Locked<ImportRule>>,
+        import_depth: usize,
+    },
+    FontFace {
+        node_id: Option<NodeId>,
+        request_url: Url,
+        key: FontFaceLoadKey,
+        format: FontFaceSourceFormatKeyword,
+        overrides: FontFaceOverrides,
+    },
+    Image {
+        request_url: Url,
+        kind: ImageType,
+        key: crate::document::ImageKey,
+    },
+    ObjectImage {
+        node_id: NodeId,
+        request_url: Url,
+        generation: u64,
+    },
+}
+
+pub(crate) struct PendingImport {
+    pub(crate) url: Url,
+    pub(crate) sheet_url: Option<Url>,
+    pub(crate) media: ServoArc<Locked<MediaList>>,
+    pub(crate) import_rule: ServoArc<Locked<ImportRule>>,
+    pub(crate) import_depth: usize,
+}
 
 pub(crate) fn stamped_request(url: Url, signal: Option<&AbortSignal>) -> Request {
     let mut req = Request::get(url);
@@ -111,104 +155,7 @@ pub enum Resource {
     /// Stylesheet loaded for an `@import` rule, to be attached to the rule on the document thread
     ImportedCss(ServoArc<Locked<ImportRule>>, ServoArc<Stylesheet>),
     Font(Bytes, FontFaceOverrides),
-    /// HTML fetched for an `<iframe>` element's `src`
-    DocumentSrc(String),
     None,
-}
-
-pub(crate) struct ResourceHandler<T: Send + Sync + 'static> {
-    doc_id: usize,
-    request_id: usize,
-    request_url: Url,
-    node_id: Option<NodeId>,
-    tx: Sender<DocumentEvent>,
-    shell_provider: Arc<dyn ShellProvider>,
-    data: T,
-}
-
-impl<T: Send + Sync + 'static> ResourceHandler<T> {
-    pub(crate) fn new(
-        tx: Sender<DocumentEvent>,
-        doc_id: usize,
-        node_id: Option<NodeId>,
-        request_url: Url,
-        shell_provider: Arc<dyn ShellProvider>,
-        data: T,
-    ) -> Self {
-        static REQUEST_ID_COUNTER: AtomicUsize = AtomicUsize::new(0);
-        Self {
-            request_id: REQUEST_ID_COUNTER.fetch_add(1, Ao::Relaxed),
-            doc_id,
-            request_url,
-            node_id,
-            tx,
-            shell_provider,
-            data,
-        }
-    }
-
-    pub(crate) fn boxed(
-        tx: Sender<DocumentEvent>,
-        doc_id: usize,
-        node_id: Option<NodeId>,
-        request_url: Url,
-        shell_provider: Arc<dyn ShellProvider>,
-        data: T,
-    ) -> Box<dyn NetHandler>
-    where
-        ResourceHandler<T>: NetHandler,
-    {
-        Box::new(Self::new(
-            tx,
-            doc_id,
-            node_id,
-            request_url,
-            shell_provider,
-            data,
-        )) as _
-    }
-
-    pub(crate) fn request_id(&self) -> usize {
-        self.request_id
-    }
-
-    /// Hands one resource result to the document. `resolved_url` is the URL
-    /// the bytes came from, which a redirect can change; an image instead
-    /// names the key it was filed under, because the key also carries the
-    /// element's CORS state
-    /// (<https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cors-settings-attributes>).
-    /// `origin_clean` is the response taint an image request settles with;
-    /// other resources carry `false` and ignore it. `font_face` names the
-    /// `@font-face` rule and source a font response settled, so the document
-    /// can advance the rule's source list on failure
-    /// (<https://drafts.csswg.org/css-fonts-4/#src-desc>).
-    fn respond(
-        &self,
-        resolved_url: Option<String>,
-        image_key: Option<crate::document::ImageKey>,
-        origin_clean: bool,
-        font_face: Option<crate::net::FontFaceLoadKey>,
-        result: Result<Resource, String>,
-    ) {
-        self.send(ResourceLoadResponse {
-            request_id: self.request_id,
-            node_id: self.node_id,
-            request_url: self.request_url.to_string(),
-            resolved_url,
-            image_key,
-            object_generation: None,
-            origin_clean,
-            font_face,
-            result,
-        });
-    }
-
-    fn send(&self, response: ResourceLoadResponse) {
-        let _ = self
-            .tx
-            .send(DocumentEvent::ResourceLoad(Box::new(response)));
-        self.shell_provider.request_redraw();
-    }
 }
 
 pub struct ResourceLoadResponse {
@@ -229,70 +176,35 @@ pub struct ResourceLoadResponse {
     pub result: Result<Resource, String>,
 }
 
-pub struct StylesheetHandler {
-    pub guard: SharedRwLock,
-    pub net_provider: Arc<dyn NetProvider>,
-    pub abort_signal: Option<AbortSignal>,
-}
-
-impl NetHandler for ResourceHandler<StylesheetHandler> {
-    fn error(self: Box<Self>, url: String, error: String) {
-        self.respond(Some(url), None, false, None, Err(error));
-    }
-
-    fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
-        let sheet = Stylesheet::from_bytes(
-            &bytes,
-            self.request_url.clone().into(),
-            None,
-            None,
-            Origin::Author,
-            ServoArc::new(self.data.guard.wrap(MediaList::empty())),
-            self.data.guard.clone(),
-            Some(&StylesheetLoader {
-                tx: self.tx.clone(),
-                doc_id: self.doc_id,
-                net_provider: self.data.net_provider.clone(),
-                shell_provider: self.shell_provider.clone(),
-                abort_signal: self.data.abort_signal.clone(),
-                import_depth: 0,
-                sheet_url: Some(self.request_url.clone()),
-            }),
-            None, // error_reporter
-            QuirksMode::NoQuirks,
-        );
-
-        self.respond(
-            Some(resolved_url),
-            None,
-            false,
-            None,
-            Ok(Resource::Css(DocumentStyleSheet(ServoArc::new(sheet)))),
-        );
-    }
-}
-
 /// Maximum depth of nested `@import` rules. Imports nested deeper than this
 /// are refused, preventing unbounded recursion (e.g. a stylesheet whose
 /// resolved `@import` URL yields another stylesheet importing in turn, with
 /// the URL growing geometrically at each level).
 const MAX_IMPORT_DEPTH: usize = 16;
 
-#[derive(Clone)]
 pub(crate) struct StylesheetLoader {
-    pub(crate) tx: Sender<DocumentEvent>,
-    pub(crate) doc_id: usize,
-    pub(crate) net_provider: Arc<dyn NetProvider>,
-    pub(crate) shell_provider: Arc<dyn ShellProvider>,
-    pub(crate) abort_signal: Option<AbortSignal>,
-    /// Depth of `@import` nesting for the stylesheet this loader is parsing
-    /// (0 for a top-level stylesheet)
-    pub(crate) import_depth: usize,
+    import_depth: usize,
     /// Location of the stylesheet this loader is parsing, if it has one. A
     /// nested sheet's request uses it as its referrer
     /// (<https://w3c.github.io/webappsec-referrer-policy/#integration-with-css>).
-    pub(crate) sheet_url: Option<Url>,
+    sheet_url: Option<Url>,
+    imports: RefCell<Vec<PendingImport>>,
 }
+
+impl StylesheetLoader {
+    pub(crate) fn new(import_depth: usize, sheet_url: Option<Url>) -> Self {
+        Self {
+            import_depth,
+            sheet_url,
+            imports: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn into_imports(self) -> Vec<PendingImport> {
+        self.imports.into_inner()
+    }
+}
+
 impl ServoStylesheetLoader for StylesheetLoader {
     fn request_stylesheet(
         &self,
@@ -320,87 +232,47 @@ impl ServoStylesheetLoader for StylesheetLoader {
             }));
         };
 
-        let import = ImportRule {
+        let import = ServoArc::new(lock.wrap(ImportRule {
             url,
             stylesheet: ImportSheet::new_pending(),
             supports,
             layer,
             source_location: location,
-        };
+        }));
 
-        let import = ServoArc::new(lock.wrap(import));
-        self.net_provider.fetch(
-            self.doc_id,
-            stylesheet_request(
-                stamped_request(import_url.as_ref().clone(), self.abort_signal.as_ref())
-                    .kind(RequestKind::Stylesheet)
-                    .style_sheet(self.sheet_url.clone()),
-            ),
-            ResourceHandler::boxed(
-                self.tx.clone(),
-                self.doc_id,
-                None, // node_id
-                import_url.as_ref().clone(),
-                self.shell_provider.clone(),
-                NestedStylesheetHandler {
-                    loader: StylesheetLoader {
-                        import_depth: self.import_depth + 1,
-                        ..self.clone()
-                    },
-                    lock: lock.clone(),
-                    media,
-                    import_rule: import.clone(),
-                },
-            ),
-        );
+        self.imports.borrow_mut().push(PendingImport {
+            url: import_url.as_ref().clone(),
+            sheet_url: self.sheet_url.clone(),
+            media,
+            import_rule: import.clone(),
+            import_depth: self.import_depth + 1,
+        });
 
         import
     }
 }
 
-struct NestedStylesheetHandler {
-    loader: StylesheetLoader,
-    lock: SharedRwLock,
+pub(crate) fn parse_stylesheet_bytes(
+    bytes: &Bytes,
+    request_url: &Url,
     media: ServoArc<Locked<MediaList>>,
-    import_rule: ServoArc<Locked<ImportRule>>,
-}
-
-impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
-    fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
-        let loader = StylesheetLoader {
-            // The sheet being parsed is the one this URL names: any `@import`
-            // inside it uses this URL as its referrer, not the importing
-            // sheet's
-            // (<https://w3c.github.io/webappsec-referrer-policy/#integration-with-css>).
-            sheet_url: Some(self.request_url.clone()),
-            ..self.data.loader.clone()
-        };
-        let sheet = ServoArc::new(Stylesheet::from_bytes(
-            &bytes,
-            self.request_url.clone().into(),
-            None,
-            None,
-            Origin::Author,
-            self.data.media.clone(),
-            self.data.lock.clone(),
-            Some(&loader),
-            None, // error_reporter
-            QuirksMode::NoQuirks,
-        ));
-
-        // The fonts the sheet names are fetched when the document installs
-        // it, so the rule's source list is owned where the load outcomes are
-        // processed (<https://drafts.csswg.org/css-fonts-4/#font-face-rule-processing>).
-
-        let import_rule = self.data.import_rule.clone();
-        self.respond(
-            Some(resolved_url),
-            None,
-            false,
-            None,
-            Ok(Resource::ImportedCss(import_rule, sheet)),
-        )
-    }
+    guard: &SharedRwLock,
+    import_depth: usize,
+) -> (Stylesheet, Vec<PendingImport>) {
+    let loader = StylesheetLoader::new(import_depth, Some(request_url.clone()));
+    let sheet = Stylesheet::from_bytes(
+        bytes,
+        request_url.clone().into(),
+        None,
+        None,
+        Origin::Author,
+        media,
+        guard.clone(),
+        Some(&loader),
+        None,
+        QuirksMode::NoQuirks,
+    );
+    (sheet, loader.into_imports())
 }
 
 /// One in-flight `@font-face` fetch: the rule the source list came from, the
@@ -421,87 +293,63 @@ pub struct FontFaceLoadKey {
     pub cssom_sheet: u64,
 }
 
-struct FontFaceHandler {
-    key: FontFaceLoadKey,
-    format: FontFaceSourceFormatKeyword,
+pub(crate) fn parse_font_bytes(
+    mut format: FontFaceSourceFormatKeyword,
     overrides: FontFaceOverrides,
-}
-impl NetHandler for ResourceHandler<FontFaceHandler> {
-    fn bytes(mut self: Box<Self>, resolved_url: String, bytes: Bytes) {
-        let result = self.data.parse(bytes);
-        self.respond(
-            Some(resolved_url),
-            None,
-            false,
-            Some(self.data.key.clone()),
-            result,
-        )
-    }
-    fn error(self: Box<Self>, url: String, error: String) {
-        self.respond(
-            Some(url),
-            None,
-            false,
-            Some(self.data.key.clone()),
-            Err(error),
-        )
-    }
-}
-impl FontFaceHandler {
-    fn parse(&mut self, bytes: Bytes) -> Result<Resource, String> {
-        if self.format == FontFaceSourceFormatKeyword::None && bytes.len() >= 4 {
-            self.format = match &bytes.as_ref()[0..4] {
-                // WOFF (v1) files begin with 0x774F4646 ('wOFF' in ascii)
-                // See: <https://w3c.github.io/woff/woff1/spec/Overview.html#WOFFHeader>
-                #[cfg(feature = "woff")]
-                b"wOFF" => FontFaceSourceFormatKeyword::Woff,
-                // WOFF2 files begin with 0x774F4632 ('wOF2' in ascii)
-                // See: <https://w3c.github.io/woff/woff2/#woff20Header>
-                #[cfg(feature = "woff")]
-                b"wOF2" => FontFaceSourceFormatKeyword::Woff2,
-                // Opentype fonts with CFF data begin with 0x4F54544F ('OTTO' in ascii)
-                // See: <https://learn.microsoft.com/en-us/typography/opentype/spec/otff#organization-of-an-opentype-font>
-                b"OTTO" => FontFaceSourceFormatKeyword::Opentype,
-                // Opentype fonts truetype outlines begin with 0x00010000
-                // See: <https://learn.microsoft.com/en-us/typography/opentype/spec/otff#organization-of-an-opentype-font>
-                &[0x00, 0x01, 0x00, 0x00] => FontFaceSourceFormatKeyword::Truetype,
-                // Truetype fonts begin with 0x74727565 ('true' in ascii)
-                // See: <https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6.html#ScalerTypeNote>
-                b"true" => FontFaceSourceFormatKeyword::Truetype,
-                _ => FontFaceSourceFormatKeyword::None,
-            }
+    bytes: Bytes,
+) -> Result<Resource, String> {
+    if format == FontFaceSourceFormatKeyword::None && bytes.len() >= 4 {
+        format = match &bytes.as_ref()[0..4] {
+            // WOFF (v1) files begin with 0x774F4646 ('wOFF' in ascii)
+            // See: <https://w3c.github.io/woff/woff1/spec/Overview.html#WOFFHeader>
+            #[cfg(feature = "woff")]
+            b"wOFF" => FontFaceSourceFormatKeyword::Woff,
+            // WOFF2 files begin with 0x774F4632 ('wOF2' in ascii)
+            // See: <https://w3c.github.io/woff/woff2/#woff20Header>
+            #[cfg(feature = "woff")]
+            b"wOF2" => FontFaceSourceFormatKeyword::Woff2,
+            // Opentype fonts with CFF data begin with 0x4F54544F ('OTTO' in ascii)
+            // See: <https://learn.microsoft.com/en-us/typography/opentype/spec/otff#organization-of-an-opentype-font>
+            b"OTTO" => FontFaceSourceFormatKeyword::Opentype,
+            // Opentype fonts truetype outlines begin with 0x00010000
+            // See: <https://learn.microsoft.com/en-us/typography/opentype/spec/otff#organization-of-an-opentype-font>
+            &[0x00, 0x01, 0x00, 0x00] => FontFaceSourceFormatKeyword::Truetype,
+            // Truetype fonts begin with 0x74727565 ('true' in ascii)
+            // See: <https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6.html#ScalerTypeNote>
+            b"true" => FontFaceSourceFormatKeyword::Truetype,
+            _ => FontFaceSourceFormatKeyword::None,
         }
+    }
 
-        // Satisfy rustc's mutability linting with woff feature both enabled/disabled
+    // Satisfy rustc's mutability linting with woff feature both enabled/disabled
+    #[cfg(feature = "woff")]
+    let mut bytes = bytes;
+
+    match format {
         #[cfg(feature = "woff")]
-        let mut bytes = bytes;
-
-        match self.format {
-            #[cfg(feature = "woff")]
-            FontFaceSourceFormatKeyword::Woff => match wuff::decompress_woff1(&bytes) {
-                Ok(decompressed) => bytes = Bytes::from(decompressed),
-                Err(error) => {
-                    return Err(format!("woff1 decompression failed: {error}"));
-                }
-            },
-            #[cfg(feature = "woff")]
-            FontFaceSourceFormatKeyword::Woff2 => match wuff::decompress_woff2(&bytes) {
-                Ok(decompressed) => bytes = Bytes::from(decompressed),
-                Err(error) => {
-                    return Err(format!("woff2 decompression failed: {error}"));
-                }
-            },
-            FontFaceSourceFormatKeyword::None => {
-                // Bytes that carry no known font magic register no face, so
-                // the source failed and the list moves on
-                // (<https://drafts.csswg.org/css-fonts-4/#src-desc>).
-                return Err("no supported font signature found".to_string());
+        FontFaceSourceFormatKeyword::Woff => match wuff::decompress_woff1(&bytes) {
+            Ok(decompressed) => bytes = Bytes::from(decompressed),
+            Err(error) => {
+                return Err(format!("woff1 decompression failed: {error}"));
             }
-            _ => {}
+        },
+        #[cfg(feature = "woff")]
+        FontFaceSourceFormatKeyword::Woff2 => match wuff::decompress_woff2(&bytes) {
+            Ok(decompressed) => bytes = Bytes::from(decompressed),
+            Err(error) => {
+                return Err(format!("woff2 decompression failed: {error}"));
+            }
+        },
+        FontFaceSourceFormatKeyword::None => {
+            // Bytes that carry no known font magic register no face, so
+            // the source failed and the list moves on
+            // (<https://drafts.csswg.org/css-fonts-4/#src-desc>).
+            return Err("no supported font signature found".to_string());
         }
-
-        Ok(Resource::Font(bytes, std::mem::take(&mut self.overrides)))
+        _ => {}
     }
+
+    Ok(Resource::Font(bytes, overrides))
 }
 
 /// One `@font-face` source at an index in the rule's list that can start a
@@ -572,45 +420,6 @@ pub(crate) fn font_face_overrides(
     })
 }
 
-/// Starts the fetch of one `@font-face` source. The response names `key`, so
-/// the document thread can advance the rule's source list when it fails
-/// (<https://drafts.csswg.org/css-fonts-4/#src-desc>).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "transitional blitz-dom font fetch helper (#859)"
-)]
-pub(crate) fn fetch_font_face_source(
-    key: FontFaceLoadKey,
-    url: Url,
-    format: FontFaceSourceFormatKeyword,
-    overrides: FontFaceOverrides,
-    tx: Sender<DocumentEvent>,
-    doc_id: usize,
-    node_id: Option<NodeId>,
-    network_provider: &Arc<dyn NetProvider>,
-    shell_provider: &Arc<dyn ShellProvider>,
-    abort_signal: Option<&AbortSignal>,
-) {
-    network_provider.fetch(
-        doc_id,
-        stamped_request(url.clone(), abort_signal)
-            .kind(RequestKind::Font)
-            .style_sheet(key.sheet_url.clone()),
-        ResourceHandler::boxed(
-            tx,
-            doc_id,
-            node_id,
-            url,
-            shell_provider.clone(),
-            FontFaceHandler {
-                key,
-                format,
-                overrides,
-            },
-        ),
-    );
-}
-
 /// Map a `format("...")` string hint to a format. Besides the keywords, this
 /// accepts the legacy `-variations` strings and the `ttf`/`otf` extensions.
 fn font_format_from_string(format: &str) -> FontFaceSourceFormatKeyword {
@@ -665,166 +474,54 @@ fn font_format_from_extension(url: &Url) -> FontFaceSourceFormatKeyword {
         .map_or(FontFaceSourceFormatKeyword::None, |(_, format)| *format)
 }
 
-/// Handles HTML fetched for an `<iframe>` element's `src`
-pub(crate) struct DocumentSrcHandler;
-
-impl NetHandler for ResourceHandler<DocumentSrcHandler> {
-    fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
-        let html = String::from_utf8_lossy(&bytes).into_owned();
-        self.respond(
-            Some(resolved_url),
-            None,
-            false,
-            None,
-            Ok(Resource::DocumentSrc(html)),
-        );
-    }
-}
-
-pub struct ImageHandler {
+pub(crate) fn parse_image_bytes(
     kind: ImageType,
-    target: ImageTarget,
-    /// The document's font context, which SVG text uses
-    #[cfg_attr(not(feature = "svg"), allow(dead_code))]
-    font_ctx: Arc<Mutex<FontContext>>,
-}
-#[derive(Clone)]
-enum ImageTarget {
-    /// The key the request was filed under, which `pending_images` is keyed
-    /// by. The provider hands back the post-redirect URL, so applying the
-    /// decoded image under it would never match the request.
-    Shared(crate::document::ImageKey),
-    /// An `<object>` request belongs to one node and is not in the list of
-    /// available images.
-    Object { generation: u64 },
-}
-
-impl ImageHandler {
-    pub fn new(
-        kind: ImageType,
-        key: crate::document::ImageKey,
-        font_ctx: Arc<Mutex<FontContext>>,
-    ) -> Self {
-        Self {
-            kind,
-            target: ImageTarget::Shared(key),
-            font_ctx,
+    font_ctx: &Arc<Mutex<FontContext>>,
+    bytes: Bytes,
+) -> Result<Resource, String> {
+    // One decoded image is capped at the canvas bitmap budget, so a
+    // response whose declared dimensions would need a larger pixel buffer
+    // is refused before the decoder allocates it
+    // (<https://html.spec.whatwg.org/multipage/images.html#img-decoding-process>).
+    let mut reader = image::ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .expect("IO errors impossible with Cursor");
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODED_IMAGE_BYTES);
+    reader.limits(limits);
+    let image_err = match reader.decode() {
+        Ok(image) => {
+            let width = image.width();
+            let height = image.height();
+            let raw_rgba8_data = image.into_rgba8().into_raw();
+            return Ok(Resource::Image(
+                kind,
+                width,
+                height,
+                Arc::new(raw_rgba8_data),
+            ));
         }
-    }
+        Err(e) => e.to_string(),
+    };
 
-    pub(crate) fn for_object(generation: u64, font_ctx: Arc<Mutex<FontContext>>) -> Self {
-        Self {
-            kind: ImageType::Image,
-            target: ImageTarget::Object { generation },
-            font_ctx,
-        }
-    }
-}
-
-impl NetHandler for ResourceHandler<ImageHandler> {
-    fn error(self: Box<Self>, url: String, error: String) {
-        self.respond_image(url, false, Err(error));
-    }
-
-    /// A provider that only reports bytes cannot say how the response was
-    /// tainted, so the delivery is marked tainted: canvas must not read pixels
-    /// from a request whose origin-cleanliness is unknown
-    /// (<https://html.spec.whatwg.org/multipage/canvas.html#the-image-argument>).
-    /// A provider that knows the taint calls [`NetHandler::response`].
-    fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
-        self.response(
-            resolved_url,
-            bytes,
-            blitz_traits::net::ResponseInfo {
-                origin_clean: false,
-            },
-        );
-    }
-
-    fn response(
-        self: Box<Self>,
-        resolved_url: String,
-        bytes: Bytes,
-        info: blitz_traits::net::ResponseInfo,
-    ) {
-        let result = self.data.parse(bytes);
-        self.respond_image(resolved_url, info.origin_clean, result);
-    }
-}
-
-impl ResourceHandler<ImageHandler> {
-    fn respond_image(
-        &self,
-        resolved_url: String,
-        origin_clean: bool,
-        result: Result<Resource, String>,
-    ) {
-        match &self.data.target {
-            ImageTarget::Shared(key) => self.respond(
-                Some(resolved_url),
-                Some(key.clone()),
-                origin_clean,
-                None,
-                result,
-            ),
-            ImageTarget::Object { generation } => self.send(ResourceLoadResponse {
-                request_id: self.request_id,
-                node_id: self.node_id,
-                request_url: self.request_url.to_string(),
-                resolved_url: Some(resolved_url),
-                image_key: None,
-                object_generation: Some(*generation),
-                origin_clean,
-                font_face: None,
-                result,
-            }),
-        }
-    }
-}
-
-impl ImageHandler {
-    fn parse(&self, bytes: Bytes) -> Result<Resource, String> {
-        // One decoded image is capped at the canvas bitmap budget, so a
-        // response whose declared dimensions would need a larger pixel buffer
-        // is refused before the decoder allocates it
-        // (<https://html.spec.whatwg.org/multipage/images.html#img-decoding-process>).
-        let mut reader = image::ImageReader::new(Cursor::new(&bytes))
-            .with_guessed_format()
-            .expect("IO errors impossible with Cursor");
-        let mut limits = image::Limits::default();
-        limits.max_alloc = Some(MAX_DECODED_IMAGE_BYTES);
-        reader.limits(limits);
-        let image_err = match reader.decode() {
-            Ok(image) => {
-                let width = image.width();
-                let height = image.height();
-                let raw_rgba8_data = image.into_rgba8().into_raw();
-                return Ok(Resource::Image(
-                    self.kind,
-                    width,
-                    height,
-                    Arc::new(raw_rgba8_data),
-                ));
-            }
+    #[cfg(feature = "svg")]
+    let svg_err = {
+        use crate::util::parse_svg;
+        match parse_svg(&bytes, font_ctx, None) {
+            Ok(svg) => return Ok(Resource::Svg(kind, svg)),
             Err(e) => e.to_string(),
-        };
+        }
+    };
+    #[cfg(not(feature = "svg"))]
+    let svg_err = {
+        let _ = font_ctx;
+        "svg feature disabled"
+    };
 
-        #[cfg(feature = "svg")]
-        let svg_err = {
-            use crate::util::parse_svg;
-            match parse_svg(&bytes, &self.font_ctx, None) {
-                Ok(svg) => return Ok(Resource::Svg(self.kind, svg)),
-                Err(e) => e.to_string(),
-            }
-        };
-        #[cfg(not(feature = "svg"))]
-        let svg_err = "svg feature disabled";
-
-        Err(format!(
-            "Could not parse image ({} bytes): image-crate error: {image_err}; svg fallback error: {svg_err}",
-            bytes.len()
-        ))
-    }
+    Err(format!(
+        "Could not parse image ({} bytes): image-crate error: {image_err}; svg fallback error: {svg_err}",
+        bytes.len()
+    ))
 }
 
 #[cfg(test)]
@@ -875,33 +572,13 @@ mod tests {
             url('../fonts/glyphicons-halflings-regular.svg#glyphicons_halflingsregular') format('svg');
     }";
 
-    /// Counts the requests it is asked to make, and makes none.
-    #[derive(Default)]
-    struct CountingNetProvider(AtomicUsize);
-    impl NetProvider for CountingNetProvider {
-        fn fetch(&self, _doc_id: usize, _request: Request, _handler: Box<dyn NetHandler>) {
-            self.0.fetch_add(1, Ao::SeqCst);
-        }
-    }
-
     #[test]
     fn linked_and_imported_stylesheets_advertise_css() {
         use crate::{Attribute, BaseDocument, DocumentConfig, qual_name};
-        use std::sync::Mutex;
 
-        #[derive(Default)]
-        struct RecordingNetProvider(Mutex<Vec<Request>>);
-
-        impl NetProvider for RecordingNetProvider {
-            fn fetch(&self, _doc_id: usize, request: Request, _handler: Box<dyn NetHandler>) {
-                self.0.lock().unwrap().push(request);
-            }
-        }
-
-        let net = Arc::new(RecordingNetProvider::default());
         let mut doc = BaseDocument::new(DocumentConfig {
             base_url: Some("https://example.com/".into()),
-            net_provider: Some(net.clone()),
+            resource_loading_enabled: true,
             ..Default::default()
         });
         let root = doc.root_node().id;
@@ -926,12 +603,12 @@ mod tests {
         }
         doc.make_stylesheet(r#"@import "imported.css";"#, Origin::Author);
 
-        let requests = net.0.lock().unwrap();
+        let requests = doc.take_resource_requests();
         assert_eq!(requests.len(), 2);
-        for (request, path) in requests.iter().zip(["/linked.css", "/imported.css"]) {
-            assert_eq!(request.url.path(), path);
+        for (req, path) in requests.iter().zip(["/linked.css", "/imported.css"]) {
+            assert_eq!(req.request.url.path(), path);
             assert_eq!(
-                request
+                req.request
                     .headers
                     .get("accept")
                     .map(|value| value.to_str().unwrap()),
@@ -946,20 +623,24 @@ mod tests {
     fn a_link_refetches_only_when_its_attribute_changes() {
         use crate::{BaseDocument, DocumentConfig, QualName, qual_name};
 
-        let net = Arc::new(CountingNetProvider::default());
         let mut doc = BaseDocument::new(DocumentConfig {
             base_url: Some("https://example.com/".into()),
-            net_provider: Some(net.clone()),
+            resource_loading_enabled: true,
             ..Default::default()
         });
         let root = doc.root_node().id;
-        let mut mutator = doc.mutate();
-        let link = mutator.create_element(qual_name!("link", html), vec![]);
-        mutator.append_children(root, &[link]);
-        mutator.set_attribute(link, qual_name!("rel"), "stylesheet");
+        let link = {
+            let mut mutator = doc.mutate();
+            let link = mutator.create_element(qual_name!("link", html), vec![]);
+            mutator.append_children(root, &[link]);
+            mutator.set_attribute(link, qual_name!("rel"), "stylesheet");
+            link
+        };
+        let mut total = 0;
         let mut fetches = |name: QualName, value: &str| {
-            mutator.set_attribute(link, name, value);
-            net.0.load(Ao::SeqCst)
+            doc.mutate().set_attribute(link, name, value);
+            total += doc.take_resource_requests().len();
+            total
         };
         assert_eq!(fetches(qual_name!("href"), "a.css"), 1);
         assert_eq!(fetches(qual_name!("href"), "a.css"), 1);
@@ -970,17 +651,7 @@ mod tests {
     #[test]
     fn import_with_unparsable_url_is_refused() {
         // `http://[::1` does not parse, so the rule has no resolved URL.
-        let net = Arc::new(CountingNetProvider::default());
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let loader = StylesheetLoader {
-            tx,
-            doc_id: 0,
-            net_provider: net.clone(),
-            shell_provider: Arc::new(blitz_traits::shell::DummyShellProvider),
-            abort_signal: None,
-            import_depth: 0,
-            sheet_url: None,
-        };
+        let loader = StylesheetLoader::new(0, None);
         let lock = SharedRwLock::new();
         let base_url = Url::parse("https://example.com/style.css").unwrap();
         Stylesheet::from_str(
@@ -995,7 +666,7 @@ mod tests {
             AllowImportRules::Yes,
         );
         assert_eq!(
-            net.0.load(Ao::SeqCst),
+            loader.into_imports().len(),
             1,
             "only the valid import is fetched"
         );
@@ -1145,15 +816,11 @@ mod tests {
         gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
         gif.extend_from_slice(&[0x02, 0x02, 0x44, 0x01, 0x00, 0x3B]);
 
-        let handler = ImageHandler::new(
+        let result = parse_image_bytes(
             ImageType::Image,
-            crate::document::ImageKey {
-                url: Url::parse("https://example.test/a.gif").unwrap(),
-                crossorigin: None,
-            },
-            Arc::new(Mutex::new(FontContext::new())),
+            &Arc::new(Mutex::new(FontContext::new())),
+            Bytes::from(gif),
         );
-        let result = handler.parse(Bytes::from(gif));
         assert!(
             result.is_err(),
             "a 256 MiB frame must be refused, not decoded"
