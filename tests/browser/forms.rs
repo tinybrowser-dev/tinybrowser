@@ -354,6 +354,31 @@ fn text_fields_are_sized_by_character_width_and_control_font() {
     assert_eq!(resized, thirty, "a new size relays out");
 }
 
+const CELL_PERCENTAGES: &[u8] = b"<!doctype html><style>\
+    .bare { appearance: none; border: 0; margin: 0; padding: 0 }\
+    .fill { width: 100%; height: 100%; vertical-align: top }\
+    .table { display: table; width: 200px }\
+    .cell { display: table-cell }</style>\
+    <input class=bare id=alone>\
+    <div class=table style='height: 0'><div class=cell><input class='bare fill' id=in-auto-row></div></div>\
+    <div class=table style='height: 100px'><div class=cell><input class='bare fill' id=in-tall-table></div></div>\
+    <div class=table><div class=cell style='height: 80px'><input class='bare fill' id=in-tall-cell></div></div>";
+
+// https://drafts.csswg.org/css-tables-3/#row-layout
+#[test]
+fn a_percentage_height_in_a_cell_needs_a_specified_height() {
+    let mut page = Page::open("tinybrowser-cell-percentages", CELL_PERCENTAGES);
+    let mut height = |id: &str| {
+        page.evaluate(&format!("document.getElementById('{id}').offsetHeight"))
+            .as_f64()
+            .expect("a length")
+    };
+    let alone = height("alone");
+    assert_eq!(height("in-auto-row"), alone, "a row that did not grow");
+    assert_eq!(height("in-tall-table"), 100.0, "a row that grew");
+    assert_eq!(height("in-tall-cell"), 80.0, "a cell with a height");
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 #[test]
 fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
