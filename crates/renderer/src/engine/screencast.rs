@@ -8,7 +8,7 @@ use super::Engine;
 // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — everything a paint reads: the tree geometry (style, layout, scroll, animation, decoded images) and the canvas bitmaps, which change without a style or layout pass. A capture paints the main document and every nested document inside it, so each painted frame contributes its own pair.
 #[derive(Clone, PartialEq, Eq)]
 struct PaintGeneration {
-    frames: Vec<(FrameId, u64, u64)>,
+    frames: Vec<(FrameId, u64, u64, crate::dom::highlight::HighlightKey)>,
 }
 
 pub(crate) struct Screencast {
@@ -110,6 +110,7 @@ impl Engine {
                 frame,
                 parsed.document.base.tree().geometry_generation(),
                 world.canvas_generation(),
+                parsed.document.highlight_key(),
             ));
         }
         Some(PaintGeneration {

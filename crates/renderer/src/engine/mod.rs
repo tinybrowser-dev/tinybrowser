@@ -1991,6 +1991,7 @@ impl Engine {
                 &mut parsed.document.base,
                 world.runtime.animation_seconds(),
             );
+            parsed.document.sync_highlights();
             let provider = sub_document_scenes.provider(frame);
             let painted = self.scene.paint_with_sub_documents(
                 &mut parsed.document.base,

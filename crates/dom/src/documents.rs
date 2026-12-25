@@ -596,6 +596,15 @@ impl BlitzDocument {
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
+    #[must_use]
+    pub fn recorded_text_selection(
+        &self,
+        id: blitz_traits::node_id::NodeId,
+    ) -> Option<TextSelection> {
+        self.side.text_selections.get(&id).copied()
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
     pub fn set_text_selection(
         &mut self,
         id: blitz_traits::node_id::NodeId,

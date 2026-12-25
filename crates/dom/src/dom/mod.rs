@@ -7,6 +7,7 @@ pub mod custom_element_registry;
 pub mod equality;
 pub mod forms;
 pub mod grapheme;
+pub mod highlight;
 pub mod input;
 pub mod insertion;
 pub mod microsyntaxes;

@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::fixture::{Fixture, TestServer, evaluate, ok, open_page, server};
+use crate::fixture::{Fixture, Page, TestServer, evaluate, ok, open_page, server};
 
 fn open(name: &str, page: &'static [u8]) -> (Fixture, cdp::Client, String) {
     let (listener, address) = server();
@@ -226,5 +226,33 @@ fn replacing_markup_disconnects_the_old_elements_before_it_builds_the_new_ones()
             })()",
         ),
         json!(vec!["disconnected,constructed,connected"; 4])
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token — an element whose definition the parser already knows fills its shadow tree before it is inserted
+// https://html.spec.whatwg.org/multipage/semantics.html#the-style-element
+#[test]
+fn a_style_applies_in_the_shadow_tree_of_a_parsed_custom_element() {
+    let mut page = Page::open(
+        "tinybrowser-parsed-shadow-style",
+        b"<!doctype html><script>\
+        customElements.define('x-box', class extends HTMLElement {\
+            constructor() {\
+                super();\
+                const template = document.getElementById('template');\
+                this.attachShadow({ mode: 'open' }).append(template.content.cloneNode(true));\
+            }\
+        });\
+        </script><body>\
+        <template id=template><style>div { height: 50px }</style><div></div></template>\
+        <x-box></x-box>\
+        <table><x-box></x-box></table>",
+    );
+    assert_eq!(
+        page.evaluate(
+            "Array.from(document.querySelectorAll('x-box'), box => \
+             getComputedStyle(box.shadowRoot.querySelector('div')).height).join()"
+        ),
+        json!("50px,50px")
     );
 }
