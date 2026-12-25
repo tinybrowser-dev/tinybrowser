@@ -1980,21 +1980,35 @@ fn publish(
     out: &mut impl FnMut(FromRenderer) -> bool,
 ) -> bool {
     let settled = engine.settle_js_waiters();
-    let events = match engine.take_renderer_events() {
+    let mut events = match engine.take_renderer_events() {
         Ok(events) => events,
         Err(overflow) => {
             logging::error!(target: "browser::renderer", "retained renderer events overflowed: {overflow}");
             return false;
         }
     };
-    for events in crate::wire::event_batches(events) {
-        if !out(Frame::Notify(RendererNotice::Events {
+    // https://w3c.github.io/webdriver-bidi/#await-a-promise — a promise which settled in this turn is reported before a navigation the same turn asked for can replace its realm
+    let navigation = events
+        .iter()
+        .position(|(_, event)| {
+            matches!(event, renderer::RendererEvent::Browser(event) if event.starts_navigation())
+        })
+        .unwrap_or(events.len());
+    let from_navigation = events.split_off(navigation);
+    if !send_events(assignment, generation, events, out) {
+        return false;
+    }
+    for (id, value) in settled {
+        if !out(Frame::Notify(RendererNotice::WaiterSettled {
             assignment,
-            generation,
-            events,
+            id,
+            value,
         })) {
             return false;
         }
+    }
+    if !send_events(assignment, generation, from_navigation, out) {
+        return false;
     }
     for frame in engine.take_screencast_frames() {
         if !out(Frame::Notify(RendererNotice::ScreencastFrame {
@@ -2004,13 +2018,22 @@ fn publish(
             return false;
         }
     }
-    for id in settled {
-        if !out(Frame::Notify(RendererNotice::WaiterSettled {
-            assignment,
-            id,
-        })) {
-            return false;
-        }
-    }
     true
+}
+
+fn send_events(
+    assignment: RendererAssignmentId,
+    generation: u64,
+    events: Vec<(FrameId, renderer::RendererEvent)>,
+    out: &mut impl FnMut(FromRenderer) -> bool,
+) -> bool {
+    crate::wire::event_batches(events)
+        .into_iter()
+        .all(|events| {
+            out(Frame::Notify(RendererNotice::Events {
+                assignment,
+                generation,
+                events,
+            }))
+        })
 }

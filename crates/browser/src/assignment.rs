@@ -20,7 +20,7 @@ const EVENT_SUBSCRIBER_CAPACITY: usize = 4096;
 #[derive(Clone, Debug)]
 pub(crate) enum RendererWake {
     Events(u64, Vec<(FrameId, RendererEvent)>),
-    WaiterSettled(u64),
+    WaiterSettled(u64, renderer::RemoteValue),
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
     ScreencastFrame(renderer::ScreencastFrame),
 }
@@ -258,8 +258,8 @@ impl Assignment {
         self.publish(&RendererWake::Events(generation, events))
     }
 
-    pub(crate) fn publish_waiter_settled(&self, id: u64) -> bool {
-        self.publish(&RendererWake::WaiterSettled(id))
+    pub(crate) fn publish_waiter_settled(&self, id: u64, value: renderer::RemoteValue) -> bool {
+        self.publish(&RendererWake::WaiterSettled(id, value))
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
