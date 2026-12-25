@@ -79,7 +79,7 @@ fn potentially_scrollable_in(
     let Some(node) = base.get_node(element.node) else {
         return false;
     };
-    if !node.has_boxes() {
+    if !node.has_boxes(base.tree()) {
         return false;
     }
     if !used_overflow(parsed, element, vertical).is_some_and(scrollable_overflow) {
@@ -157,11 +157,10 @@ fn viewport_offset(parsed: &Parsed, vertical: bool) -> f64 {
 // https://drafts.csswg.org/css-viewport/#zoom-dom-cssom — root Element.scroll() applies both x and y coordinates, matching Chrome and WPT over CSSOM View's scrollX discard
 fn scroll_position(parsed: &Parsed, element: NodeId, vertical: bool) -> f64 {
     let offset = scroll_position_scaled(parsed, element, vertical);
-    let zoom = parsed
-        .document
-        .base
+    let base = &parsed.document.base;
+    let zoom = base
         .get_node(element.node)
-        .map_or(1.0, super::zoom::effective_zoom);
+        .map_or(1.0, |node| super::zoom::effective_zoom(base.tree(), node));
     offset / zoom
 }
 
@@ -180,7 +179,7 @@ fn scroll_position_scaled(parsed: &Parsed, element: NodeId, vertical: bool) -> f
     let Some(node) = parsed.document.base.get_node(element.node) else {
         return 0.0;
     };
-    if !node.has_boxes()
+    if !node.has_boxes(parsed.document.base.tree())
         || !used_overflow(parsed, element, vertical).is_some_and(scrollable_overflow)
     {
         return 0.0;
@@ -228,7 +227,13 @@ fn scroll_to(
     }
     // https://drafts.csswg.org/css-viewport/#zoom-dom-cssom — root Element.scroll() applies both x and y coordinates, matching Chrome and WPT over CSSOM View's scrollX discard
     let (x, y) = match parsed.document.base.get_node(target.node) {
-        Some(node) => (super::zoom::scaled(node, x), super::zoom::scaled(node, y)),
+        Some(node) => {
+            let tree = parsed.document.base.tree();
+            (
+                super::zoom::scaled(tree, node, x),
+                super::zoom::scaled(tree, node, y),
+            )
+        }
         None => (x, y),
     };
     parsed.document.base.scroll_to(target.node, x, y, behavior);

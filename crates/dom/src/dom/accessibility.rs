@@ -492,7 +492,9 @@ impl AxBuilder<'_> {
 
     fn fieldset_legend_name(&self, node: BlitzId) -> Option<String> {
         let base = self.base();
-        let mut cursor = base.get_node(node).and_then(blitz_dom::Node::flat_parent);
+        let mut cursor = base
+            .get_node(node)
+            .and_then(|node| node.flat_parent(base.tree()));
         while let Some(current) = cursor {
             if is_html_element(base, current, "fieldset") {
                 let legend = base
@@ -508,7 +510,7 @@ impl AxBuilder<'_> {
             }
             cursor = base
                 .get_node(current)
-                .and_then(blitz_dom::Node::flat_parent);
+                .and_then(|node| node.flat_parent(base.tree()));
         }
         None
     }
@@ -585,12 +587,12 @@ impl AxBuilder<'_> {
                             _ => {}
                         }
                     }
-                    for child in tree.flat_children().iter().rev() {
+                    for child in tree.flat_children(base.tree()).iter().rev() {
                         stack.push((*child, false));
                     }
                 }
                 NodeData::ShadowRoot { .. } | NodeData::Fragment { .. } => {
-                    for child in tree.flat_children().iter().rev() {
+                    for child in tree.flat_children(base.tree()).iter().rev() {
                         stack.push((*child, false));
                     }
                 }
@@ -825,7 +827,7 @@ pub fn is_editing_host(base: &BaseDocument, node: BlitzId) -> bool {
         }
         cursor = base
             .get_node(current)
-            .and_then(blitz_dom::Node::flat_parent);
+            .and_then(|node| node.flat_parent(base.tree()));
     }
     false
 }
@@ -962,7 +964,7 @@ fn aria_tristate(base: &BaseDocument, node: BlitzId, name: &str) -> Option<Strin
 
 fn flat_children(base: &BaseDocument, node: BlitzId) -> Vec<BlitzId> {
     base.get_node(node)
-        .map_or_else(Vec::new, |tree| tree.flat_children().to_vec())
+        .map_or_else(Vec::new, |tree| tree.flat_children(base.tree()).to_vec())
 }
 
 // https://www.w3.org/TR/html-aam-1.0/#html-element-role-mappings
@@ -1299,7 +1301,9 @@ fn named(base: &BaseDocument, node: BlitzId) -> bool {
 
 // https://html.spec.whatwg.org/multipage/sections.html#sectioning-content
 fn inside_sectioning(base: &BaseDocument, node: BlitzId) -> bool {
-    let mut cursor = base.get_node(node).and_then(blitz_dom::Node::flat_parent);
+    let mut cursor = base
+        .get_node(node)
+        .and_then(|node| node.flat_parent(base.tree()));
     while let Some(current) = cursor {
         if is_html_element_any(
             base,
@@ -1310,28 +1314,33 @@ fn inside_sectioning(base: &BaseDocument, node: BlitzId) -> bool {
         }
         cursor = base
             .get_node(current)
-            .and_then(blitz_dom::Node::flat_parent);
+            .and_then(|node| node.flat_parent(base.tree()));
     }
     false
 }
 
 // https://html.spec.whatwg.org/multipage/grouping-content.html#the-li-element
 fn inside_list(base: &BaseDocument, node: BlitzId) -> bool {
-    let mut cursor = base.get_node(node).and_then(blitz_dom::Node::flat_parent);
+    let mut cursor = base
+        .get_node(node)
+        .and_then(|node| node.flat_parent(base.tree()));
     while let Some(current) = cursor {
         if is_html_element_any(base, current, &["ul", "ol", "menu"]) {
             return true;
         }
         cursor = base
             .get_node(current)
-            .and_then(blitz_dom::Node::flat_parent);
+            .and_then(|node| node.flat_parent(base.tree()));
     }
     false
 }
 
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-details-element
 fn first_summary_child(base: &BaseDocument, node: BlitzId) -> bool {
-    let Some(parent) = base.get_node(node).and_then(blitz_dom::Node::flat_parent) else {
+    let Some(parent) = base
+        .get_node(node)
+        .and_then(|node| node.flat_parent(base.tree()))
+    else {
         return false;
     };
     if !is_html_element(base, parent, "details") {
@@ -1402,7 +1411,9 @@ fn expanded_state(base: &BaseDocument, node: BlitzId, local: &str) -> Option<boo
         return Some(attr(base, node, "open").is_some());
     }
     if local == "summary"
-        && let Some(parent) = base.get_node(node).and_then(blitz_dom::Node::flat_parent)
+        && let Some(parent) = base
+            .get_node(node)
+            .and_then(|node| node.flat_parent(base.tree()))
         && is_html_element(base, parent, "details")
     {
         return Some(attr(base, parent, "open").is_some());
@@ -1518,7 +1529,9 @@ fn contains_node(base: &BaseDocument, root: BlitzId, node: BlitzId) -> bool {
 }
 
 fn enclosing_label_for(base: &BaseDocument, document: u32, node: BlitzId) -> Option<BlitzId> {
-    let mut cursor = base.get_node(node).and_then(blitz_dom::Node::flat_parent);
+    let mut cursor = base
+        .get_node(node)
+        .and_then(|node| node.flat_parent(base.tree()));
     while let Some(current) = cursor {
         if is_html_element(base, current, "label")
             && (attr(base, current, "for").is_none()
@@ -1529,7 +1542,7 @@ fn enclosing_label_for(base: &BaseDocument, document: u32, node: BlitzId) -> Opt
         }
         cursor = base
             .get_node(current)
-            .and_then(blitz_dom::Node::flat_parent);
+            .and_then(|node| node.flat_parent(base.tree()));
     }
     None
 }
@@ -1579,7 +1592,7 @@ fn index_element_ids(base: &BaseDocument, root: BlitzId) -> HashMap<String, Blit
             map.entry(id.to_owned()).or_insert(current);
         }
         if let Some(tree) = base.get_node(current) {
-            stack.extend(tree.flat_children().iter().rev().copied());
+            stack.extend(tree.flat_children(base.tree()).iter().rev().copied());
         }
     }
     map
@@ -1599,7 +1612,7 @@ fn index_for_labels(base: &BaseDocument, root: BlitzId) -> HashMap<String, Vec<B
             map.entry(target.to_owned()).or_default().push(current);
         }
         if let Some(tree) = base.get_node(current) {
-            stack.extend(tree.flat_children().iter().rev().copied());
+            stack.extend(tree.flat_children(base.tree()).iter().rev().copied());
         }
     }
     map
@@ -1641,7 +1654,7 @@ fn raw_text(base: &BaseDocument, root: BlitzId) -> String {
                 if current != root && is_pruned(base, current) {
                     continue;
                 }
-                stack.extend(tree.flat_children().iter().rev().copied());
+                stack.extend(tree.flat_children(base.tree()).iter().rev().copied());
             }
             _ => {}
         }

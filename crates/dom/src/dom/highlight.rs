@@ -238,7 +238,7 @@ impl Collector<'_> {
         let colors = self.authored_colors(element).unwrap_or_else(|| {
             self.base
                 .get_node(element)
-                .and_then(blitz_dom::Node::flat_parent)
+                .and_then(|node| node.flat_parent(self.base.tree()))
                 .map_or_else(default_colors, |parent| self.colors(parent))
         });
         self.colors.insert(element, colors);

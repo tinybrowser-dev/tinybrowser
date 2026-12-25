@@ -1243,9 +1243,11 @@ impl LayoutPassState<'_> {
             let container_content_size = final_size - content_box_inset.sum_axes();
             for index in 0..inline_layout.relative_inlines.len() {
                 let node = &self.nodes[inline_layout.relative_inlines[index].node_id];
-                let outer = node.flat_parent().map_or(taffy::Point::ZERO, |parent| {
-                    inline_layout.relative_offset(&self.nodes[parent])
-                });
+                let outer = node
+                    .flat_parent(&self.nodes)
+                    .map_or(taffy::Point::ZERO, |parent| {
+                        inline_layout.relative_offset(&self.nodes, &self.nodes[parent])
+                    });
                 let inset = self.relative_inset(node, container_content_size, container_direction);
                 inline_layout.relative_inlines[index].offset = outer + inset;
             }
@@ -1271,9 +1273,10 @@ impl LayoutPassState<'_> {
                         let inset_offset =
                             self.relative_inset(node, container_content_size, container_direction);
                         let relative_offset =
-                            node.flat_parent().map_or(taffy::Point::ZERO, |parent| {
-                                inline_layout.relative_offset(&self.nodes[parent])
-                            });
+                            node.flat_parent(&self.nodes)
+                                .map_or(taffy::Point::ZERO, |parent| {
+                                    inline_layout.relative_offset(&self.nodes, &self.nodes[parent])
+                                });
                         let width_style = self.child_layout_style(node).size().width;
                         let box_inputs = inline_box_inputs(width_style, margin, child_inputs);
 

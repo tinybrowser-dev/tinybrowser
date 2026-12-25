@@ -922,7 +922,7 @@ impl BaseDocument {
                 break;
             }
             let Some(node) = self.get_node(id) else { break };
-            if crate::scrolling::establishes_scrolling_box(node) {
+            if crate::scrolling::establishes_scrolling_box(&self.nodes, node) {
                 let layout = node.final_layout();
                 return (
                     (layout.size.width

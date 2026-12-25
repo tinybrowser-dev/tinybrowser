@@ -1,10 +1,8 @@
 use super::{CustomElementRegistry, SpecialElementData};
-use crate::layout::damage::ALL_DAMAGE;
 use crate::layout::paint_tree::{HoistedPaintChild, StackingContext};
 use bitflags::bitflags;
 use blitz_traits::HitResult;
 use blitz_traits::node_id::NodeId;
-use blitz_traits::shell::ShellProvider;
 use kurbo::{Affine, Rect as KurboRect};
 use markup5ever::{LocalName, local_name};
 use parley::{BreakReason, Cluster, ClusterSide};
@@ -12,14 +10,12 @@ use selectors::matching::ElementSelectorFlags;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write;
 use std::ops::{Deref, Range};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use style::computed_values::flex_direction::T as FlexDirection;
 use style::computed_values::isolation::T as Isolation;
 use style::computed_values::overflow_x::T as Overflow;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::dom::OpaqueNode;
-use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::selector_parser::RestyleDamage;
@@ -86,9 +82,6 @@ impl NodeFlags {
 }
 
 pub struct Node {
-    // The actual tree we belong to. This is unsafe!!
-    tree: *mut crate::NodeTree,
-
     /// Our Id
     pub id: NodeId,
     /// The token Stylo's `OpaqueNode` carries on 32-bit targets. Assigned by
@@ -143,7 +136,9 @@ pub struct Node {
     pub data: NodeData,
 }
 
-unsafe impl Send for Node {}
+// SAFETY: Stylo's parallel traversal borrows `&NodeTree` across worker threads
+// and only touches atomic flags and `StyloData` (per-element exclusive), never
+// the layout `Cell`/`RefCell` fields.
 unsafe impl Sync for Node {}
 
 /// The side of the content box that lines running down the page stack from
@@ -276,18 +271,6 @@ impl Node {
         }
     }
 
-    /// Clear any loaded image on this node and invalidate layout/paint.
-    pub fn clear_image_data(&mut self) {
-        let Some(el) = self.element_data_mut() else {
-            return;
-        };
-        if matches!(el.special_data, SpecialElementData::Image(_)) {
-            el.special_data = SpecialElementData::None;
-            self.clear_layout_cache();
-            self.insert_damage(ALL_DAMAGE);
-        }
-    }
-
     /// Clear this node's taffy layout cache without allocating `LayoutData`
     /// for nodes that have never been laid out.
     #[inline]
@@ -409,18 +392,6 @@ impl Node {
         }
     }
 
-    /// The document's shared style lock. Only available on element and
-    /// document nodes.
-    #[inline]
-    pub fn guard(&self) -> &SharedRwLock {
-        let guard = match &self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.guard.as_ref(),
-            NodeData::Document(data) => data.guard.as_ref(),
-            _ => None,
-        };
-        guard.expect("`guard` is not available on this node kind")
-    }
-
     #[inline]
     pub fn has_snapshot(&self) -> bool {
         match &self.data {
@@ -451,25 +422,8 @@ impl Node {
 }
 
 impl Node {
-    pub(crate) fn new(
-        tree: *mut crate::NodeTree,
-        id: NodeId,
-        guard: SharedRwLock,
-        mut data: NodeData,
-    ) -> Self {
-        // Store a handle to the document's shared style lock on the node data.
-        // Both element and document nodes are styled by stylo and so need it.
-        match &mut data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => {
-                data.guard = Some(guard);
-            }
-            NodeData::Document(data) => data.guard = Some(guard),
-            _ => {}
-        }
-
+    pub(crate) fn new(id: NodeId, data: NodeData) -> Self {
         Self {
-            tree,
-
             id,
             #[cfg(target_pointer_width = "32")]
             stylo_token: 0,
@@ -555,13 +509,13 @@ impl Node {
         })
     }
 
-    pub fn is_or_contains_block(&self) -> bool {
+    pub fn is_or_contains_block(&self, tree: &crate::NodeTree) -> bool {
         let display = self.display_style().unwrap_or(StyloDisplay::inline());
 
         // display: contents generates no box (so its own position and float don't apply):
         // its children participate in the parent's formatting context in its place
         if display.inside() == DisplayInside::Contents {
-            return self.any_child_is_or_contains_block();
+            return self.any_child_is_or_contains_block(tree);
         }
 
         let style = self.primary_styles();
@@ -589,14 +543,16 @@ impl Node {
         match display.outside() {
             DisplayOutside::None => false,
             DisplayOutside::Block => true,
-            _ => display.inside() == DisplayInside::Flow && self.any_child_is_or_contains_block(),
+            _ => {
+                display.inside() == DisplayInside::Flow && self.any_child_is_or_contains_block(tree)
+            }
         }
     }
 
-    fn any_child_is_or_contains_block(&self) -> bool {
-        self.flat_children()
+    fn any_child_is_or_contains_block(&self, tree: &crate::NodeTree) -> bool {
+        self.flat_children(tree)
             .iter()
-            .any(|&child_id| self.tree()[child_id].is_or_contains_block())
+            .any(|&child_id| tree[child_id].is_or_contains_block(tree))
     }
 
     /// Whether box-tree construction found this to be an inline box with block-level in-flow content only.
@@ -620,7 +576,7 @@ impl Node {
 
     /// Whether this is an empty or whitespace-only text node whose whitespace may be collapsed
     /// away under the `white-space-collapse` it inherits from its parent.
-    pub fn is_collapsible_whitespace_node(&self) -> bool {
+    pub fn is_collapsible_whitespace_node(&self, tree: &crate::NodeTree) -> bool {
         let NodeData::Text(data) = &self.data else {
             return false;
         };
@@ -633,7 +589,7 @@ impl Node {
         }
         let white_space_collapse = self
             .parent
-            .and_then(|parent_id| self.with(parent_id).primary_styles())
+            .and_then(|parent_id| tree[parent_id].primary_styles())
             .map(|style| style.clone_white_space_collapse());
         match white_space_collapse {
             Some(
@@ -651,17 +607,6 @@ impl Node {
             .downcast_element()
             .map(|el| el.is_focussable)
             .unwrap_or(false)
-    }
-
-    pub fn set_restyle_hint(&mut self, hint: RestyleHint) {
-        if let Some(stylo_element_data) = self.try_stylo_element_data_mut()
-            && let Some(mut element_data) = stylo_element_data.get_mut()
-        {
-            element_data.hint.insert(hint);
-        }
-        // Mark all ancestors as having dirty descendants so the style traversal
-        // will visit this node's subtree
-        self.mark_ancestors_dirty();
     }
 
     /// Returns whether this node has any descendants that need restyling.
@@ -693,18 +638,18 @@ impl Node {
 
     fn first_slot(
         &self,
+        tree: &crate::NodeTree,
         shadow_root_id: NodeId,
         matches: impl Fn(&Node) -> bool,
     ) -> Option<NodeId> {
-        let mut stack: Vec<NodeId> = self
-            .with(shadow_root_id)
+        let mut stack: Vec<NodeId> = tree[shadow_root_id]
             .children
             .iter()
             .rev()
             .copied()
             .collect();
         while let Some(id) = stack.pop() {
-            let node = self.with(id);
+            let node = &tree[id];
             if node.is_html_slot() && matches(node) {
                 return Some(id);
             }
@@ -713,8 +658,13 @@ impl Node {
         None
     }
 
-    fn first_slot_with_name(&self, shadow_root_id: NodeId, desired: &str) -> Option<NodeId> {
-        self.first_slot(shadow_root_id, |slot| {
+    fn first_slot_with_name(
+        &self,
+        tree: &crate::NodeTree,
+        shadow_root_id: NodeId,
+        desired: &str,
+    ) -> Option<NodeId> {
+        self.first_slot(tree, shadow_root_id, |slot| {
             slot.attr(local_name!("name")).unwrap_or("") == desired
         })
     }
@@ -733,24 +683,24 @@ impl Node {
     }
 
     // https://dom.spec.whatwg.org/#find-a-slot
-    pub fn assigned_slot_id(&self) -> Option<NodeId> {
+    pub fn assigned_slot_id(&self, tree: &crate::NodeTree) -> Option<NodeId> {
         let parent_id = self.parent?;
-        let sr_id = self.with(parent_id).element_data()?.shadow_root?;
+        let sr_id = tree[parent_id].element_data()?.shadow_root?;
         let desired = match &self.data {
             NodeData::Element(el) => el.attr(local_name!("slot")).unwrap_or(""),
             NodeData::Text(_) => "",
             _ => return None,
         };
-        if self.with(sr_id).has_manual_slot_assignment() {
-            return self.first_slot(sr_id, |slot| {
+        if tree[sr_id].has_manual_slot_assignment() {
+            return self.first_slot(tree, sr_id, |slot| {
                 slot.manually_assigned_nodes().contains(&self.id)
             });
         }
-        self.first_slot_with_name(sr_id, desired)
+        self.first_slot_with_name(tree, sr_id, desired)
     }
 
     // https://dom.spec.whatwg.org/#find-slottables
-    pub fn assigned_slottables(&self) -> Vec<NodeId> {
+    pub fn assigned_slottables(&self, tree: &crate::NodeTree) -> Vec<NodeId> {
         if !self.is_html_slot() {
             return Vec::new();
         }
@@ -759,33 +709,32 @@ impl Node {
             let Some(id) = root_id else {
                 return Vec::new();
             };
-            let node = self.with(id);
+            let node = &tree[id];
             if let NodeData::ShadowRoot { host, .. } = node.data {
                 break (id, host);
             }
             root_id = node.parent;
         };
-        if self.with(sr_id).has_manual_slot_assignment() {
+        if tree[sr_id].has_manual_slot_assignment() {
             return self
                 .manually_assigned_nodes()
                 .iter()
                 .copied()
                 .filter(|&id| {
-                    self.tree()
-                        .get(id)
+                    tree.get(id)
                         .is_some_and(|node| node.parent == Some(host_id))
                 })
                 .collect();
         }
         let desired = self.attr(local_name!("name")).unwrap_or("");
-        if self.first_slot_with_name(sr_id, desired) != Some(self.id) {
+        if self.first_slot_with_name(tree, sr_id, desired) != Some(self.id) {
             return Vec::new();
         }
-        self.with(host_id)
+        tree[host_id]
             .children
             .iter()
             .copied()
-            .filter(|&child_id| match &self.with(child_id).data {
+            .filter(|&child_id| match &tree[child_id].data {
                 NodeData::Element(el) => el.attr(local_name!("slot")).unwrap_or("") == desired,
                 NodeData::Text(_) => desired.is_empty(),
                 _ => false,
@@ -794,12 +743,15 @@ impl Node {
     }
 
     // https://drafts.csswg.org/css-scoping-1/#flat-tree
-    pub fn flat_children(&self) -> std::borrow::Cow<'_, [NodeId]> {
+    pub fn flat_children<'a>(
+        &'a self,
+        tree: &'a crate::NodeTree,
+    ) -> std::borrow::Cow<'a, [NodeId]> {
         if let Some(sr_id) = self.element_data().and_then(|el| el.shadow_root) {
-            return std::borrow::Cow::Borrowed(&self.with(sr_id).children);
+            return std::borrow::Cow::Borrowed(&tree[sr_id].children);
         }
         if self.is_html_slot() {
-            let assigned = self.assigned_slottables();
+            let assigned = self.assigned_slottables(tree);
             if !assigned.is_empty() {
                 return std::borrow::Cow::Owned(assigned);
             }
@@ -808,24 +760,24 @@ impl Node {
     }
 
     // https://drafts.csswg.org/css-scoping-1/#flat-tree
-    pub fn flat_parent(&self) -> Option<NodeId> {
+    pub fn flat_parent(&self, tree: &crate::NodeTree) -> Option<NodeId> {
         if let NodeData::ShadowRoot { host, .. } = self.data {
             return Some(host);
         }
-        if let Some(slot_id) = self.assigned_slot_id() {
+        if let Some(slot_id) = self.assigned_slot_id(tree) {
             return Some(slot_id);
         }
         let parent_id = self.parent?;
-        if let NodeData::ShadowRoot { host, .. } = self.tree()[parent_id].data {
+        if let NodeData::ShadowRoot { host, .. } = tree[parent_id].data {
             return Some(host);
         }
         Some(parent_id)
     }
 
-    pub fn mark_ancestors_dirty(&self) {
-        let mut current_id = self.flat_parent();
+    pub fn mark_ancestors_dirty(&self, tree: &crate::NodeTree) {
+        let mut current_id = self.flat_parent(tree);
         while let Some(parent_id) = current_id {
-            let parent = &self.tree()[parent_id];
+            let parent = &tree[parent_id];
             // If this ancestor already has dirty_descendants set, we can stop
             // because all further ancestors must also have it set
             if let Some(flag) = parent.dirty_descendants_flag()
@@ -833,7 +785,7 @@ impl Node {
             {
                 break;
             }
-            current_id = parent.flat_parent();
+            current_id = parent.flat_parent(tree);
         }
     }
 
@@ -856,15 +808,15 @@ impl Node {
     /// The invariant is: if a node carries damage (or needs damage-phase
     /// processing such as pseudo-element style syncing), then it and all of
     /// its ancestors have `damaged_descendants` set.
-    pub fn mark_damaged(&self) {
+    pub fn mark_damaged(&self, tree: &crate::NodeTree) {
         if let Some(flag) = self.damaged_descendants_flag()
             && flag.swap(true, Ordering::Relaxed)
         {
             return;
         }
-        let mut current_id = self.flat_parent();
+        let mut current_id = self.flat_parent(tree);
         while let Some(parent_id) = current_id {
-            let parent = &self.tree()[parent_id];
+            let parent = &tree[parent_id];
             // If this ancestor already has damaged_descendants set, we can stop
             // because all further ancestors must also have it set
             if let Some(flag) = parent.damaged_descendants_flag()
@@ -872,7 +824,7 @@ impl Node {
             {
                 break;
             }
-            current_id = parent.flat_parent();
+            current_id = parent.flat_parent(tree);
         }
     }
 
@@ -895,17 +847,6 @@ impl Node {
         }
     }
 
-    pub fn insert_damage(&mut self, damage: RestyleDamage) {
-        if let Some(stylo) = self.try_stylo_element_data_mut()
-            && let Some(mut data) = stylo.get_mut()
-        {
-            data.damage |= damage;
-        }
-        if !damage.is_empty() {
-            self.mark_damaged();
-        }
-    }
-
     pub fn remove_damage(&mut self, damage: RestyleDamage) {
         if let Some(stylo) = self.try_stylo_element_data_mut()
             && let Some(mut data) = stylo.get_mut()
@@ -922,45 +863,9 @@ impl Node {
         }
     }
 
-    // State changes (hover/focus/active/disabled) do not set a restyle hint.
-    // Invalidation is driven by element snapshots: the style traversal diffs the
-    // snapshotted (pre-change) state against the current state and invalidates
-    // only the elements matched by selectors that depend on the changed state
-    // bits. Ancestors are marked dirty so the traversal reaches this node.
-    pub fn hover(&mut self) {
-        if let Some(data) = self.element_data_mut() {
-            data.element_state.insert(ElementState::HOVER);
-        }
-        self.mark_ancestors_dirty();
-    }
-
-    pub fn unhover(&mut self) {
-        if let Some(data) = self.element_data_mut() {
-            data.element_state.remove(ElementState::HOVER);
-        }
-        self.mark_ancestors_dirty();
-    }
-
     pub fn is_hovered(&self) -> bool {
         self.element_data()
             .is_some_and(|data| data.element_state.contains(ElementState::HOVER))
-    }
-
-    /// Mark this node as containing focus (`:focus-within`). Set on the
-    /// focused element and all of its DOM ancestors.
-    pub fn add_focus_within(&mut self) {
-        if let Some(data) = self.element_data_mut() {
-            data.element_state.insert(ElementState::FOCUS_WITHIN);
-        }
-        self.mark_ancestors_dirty();
-    }
-
-    /// Mark this node as no longer containing focus (`:focus-within`).
-    pub fn remove_focus_within(&mut self) {
-        if let Some(data) = self.element_data_mut() {
-            data.element_state.remove(ElementState::FOCUS_WITHIN);
-        }
-        self.mark_ancestors_dirty();
     }
 
     /// Whether this node is the focused node or one of its DOM ancestors (`:focus-within`).
@@ -969,71 +874,14 @@ impl Node {
             .is_some_and(|data| data.element_state.contains(ElementState::FOCUS_WITHIN))
     }
 
-    pub fn focus(&mut self, shell_provider: Arc<dyn ShellProvider>, focus_visible: bool) {
-        if let Some(data) = self.element_data_mut() {
-            data.element_state.insert(ElementState::FOCUS);
-            data.element_state
-                .set(ElementState::FOCUSRING, focus_visible);
-        }
-        self.mark_ancestors_dirty();
-        let _ = shell_provider;
-    }
-
-    pub fn blur(&mut self, shell_provider: Arc<dyn ShellProvider>) {
-        if let Some(data) = self.element_data_mut() {
-            data.element_state
-                .remove(ElementState::FOCUS | ElementState::FOCUSRING);
-        }
-        self.mark_ancestors_dirty();
-        let _ = shell_provider;
-    }
-
     pub fn is_focussed(&self) -> bool {
         self.element_data()
             .is_some_and(|data| data.element_state.contains(ElementState::FOCUS))
     }
 
-    pub fn active(&mut self) {
-        if let Some(data) = self.element_data_mut() {
-            data.element_state.insert(ElementState::ACTIVE);
-        }
-        self.mark_ancestors_dirty();
-    }
-
-    pub fn unactive(&mut self) {
-        if let Some(data) = self.element_data_mut() {
-            data.element_state.remove(ElementState::ACTIVE);
-        }
-        self.mark_ancestors_dirty();
-    }
-
     pub fn is_active(&self) -> bool {
         self.element_data()
             .is_some_and(|data| data.element_state.contains(ElementState::ACTIVE))
-    }
-
-    // Marks the node as disabled if it can be.
-    // It does not disable any children which should be disabled as well (relevant for the `select` element).
-    pub fn disable(&mut self) {
-        if let Some(data) = self.element_data_mut()
-            && data.can_be_disabled()
-        {
-            data.element_state.insert(ElementState::DISABLED);
-            data.element_state.remove(ElementState::ENABLED);
-        }
-        self.mark_ancestors_dirty();
-    }
-
-    // Marks the node as enabled if it can be.
-    // It does not enable any children which should be enabled as well (relevant for the `select` element).
-    pub fn enable(&mut self) {
-        if let Some(data) = self.element_data_mut()
-            && data.can_be_disabled()
-        {
-            data.element_state.insert(ElementState::ENABLED);
-            data.element_state.remove(ElementState::DISABLED);
-        }
-        self.mark_ancestors_dirty();
     }
 
     pub fn text_input_v_centering_offset(&self) -> f64 {
@@ -1316,37 +1164,28 @@ impl HitCollector {
 }
 
 impl Node {
-    pub fn tree(&self) -> &crate::NodeTree {
-        unsafe { &*self.tree }
-    }
-
-    #[track_caller]
-    pub fn with(&self, id: NodeId) -> &Node {
-        self.tree().get(id).unwrap()
-    }
-
     /// The node's DOM parent.
-    pub fn parent_node(&self) -> Option<&Node> {
-        self.parent.map(|id| self.with(id))
+    pub fn parent_node<'a>(&self, tree: &'a crate::NodeTree) -> Option<&'a Node> {
+        self.parent.map(|id| &tree[id])
     }
 
     /// The node's first DOM child that is an element.
-    pub fn first_element_child(&self) -> Option<&Node> {
+    pub fn first_element_child<'a>(&self, tree: &'a crate::NodeTree) -> Option<&'a Node> {
         self.children
             .iter()
-            .map(|id| self.with(*id))
+            .map(|id| &tree[*id])
             .find(|child| child.is_element())
     }
 
     /// The root of the tree containing the node: the document node, for a node in the document.
-    pub fn owner_doc(&self) -> &Node {
+    pub fn owner_doc<'a>(&'a self, tree: &'a crate::NodeTree) -> &'a Node {
         // Walk up the (layout-)parent chain to the root Document node. A
         // shadow root is not a child of its host, so `flat_parent` is what
         // reaches the host and then the document
         // (<https://dom.spec.whatwg.org/#concept-node-document>).
         let mut node = self;
-        while let Some(parent_id) = node.flat_parent() {
-            node = node.with(parent_id);
+        while let Some(parent_id) = node.flat_parent(tree) {
+            node = &tree[parent_id];
         }
         node
     }
@@ -1363,7 +1202,7 @@ impl Node {
         }
     }
 
-    pub fn print_tree(&self, level: usize) {
+    pub fn print_tree(&self, tree: &crate::NodeTree, level: usize) {
         println!(
             "{} {} {:?} {} {:?}",
             "  ".repeat(level),
@@ -1372,10 +1211,8 @@ impl Node {
             self.node_debug_str().replace('\n', ""),
             self.children
         );
-        // println!("{} {:?}", "  ".repeat(level), self.children);
         for child_id in self.children.iter() {
-            let child = self.with(*child_id);
-            child.print_tree(level + 1)
+            tree[*child_id].print_tree(tree, level + 1);
         }
     }
 
@@ -1385,43 +1222,39 @@ impl Node {
     }
 
     // Get the index of the current node in the parents child list
-    pub fn child_index(&self) -> Option<usize> {
+    pub fn child_index(&self, tree: &crate::NodeTree) -> Option<usize> {
         let parent = self.parent?;
         #[cfg(debug_assertions)]
         {
-            if let Some(position) = self.tree()[parent]
-                .children
-                .iter()
-                .position(|id| *id == self.id)
-            {
+            if let Some(position) = tree[parent].children.iter().position(|id| *id == self.id) {
                 debug_assert_eq!(position, self.child_idx);
             }
         }
-        match self.tree()[parent].children.get(self.child_idx) {
+        match tree[parent].children.get(self.child_idx) {
             Some(id) if *id == self.id => Some(self.child_idx),
             _ => None,
         }
     }
 
     // Get the nth node in the parents child list
-    pub fn forward(&self, n: usize) -> Option<&Node> {
-        let child_idx = self.child_index().unwrap_or(0);
-        self.tree()[self.parent?]
+    pub fn forward<'a>(&self, tree: &'a crate::NodeTree, n: usize) -> Option<&'a Node> {
+        let child_idx = self.child_index(tree).unwrap_or(0);
+        tree[self.parent?]
             .children
             .get(child_idx + n)
-            .map(|id| self.with(*id))
+            .map(|id| &tree[*id])
     }
 
-    pub fn backward(&self, n: usize) -> Option<&Node> {
-        let child_idx = self.child_index().unwrap_or(0);
+    pub fn backward<'a>(&self, tree: &'a crate::NodeTree, n: usize) -> Option<&'a Node> {
+        let child_idx = self.child_index(tree).unwrap_or(0);
         if child_idx < n {
             return None;
         }
 
-        self.tree()[self.parent?]
+        tree[self.parent?]
             .children
             .get(child_idx - n)
-            .map(|id| self.with(*id))
+            .map(|id| &tree[*id])
     }
 
     pub fn is_element(&self) -> bool {
@@ -1430,22 +1263,22 @@ impl Node {
 
     /// Whether this is the document's root element (`<html>`). Its containing block is the
     /// document node, so `containing_block().is_none()` does not tell it apart.
-    pub fn is_root_element(&self) -> bool {
+    pub fn is_root_element(&self, tree: &crate::NodeTree) -> bool {
         self.is_element()
             && self
                 .parent
-                .is_some_and(|parent| matches!(self.with(parent).data, NodeData::Document(_)))
+                .is_some_and(|parent| matches!(tree[parent].data, NodeData::Document(_)))
     }
 
     /// Whether the viewport positions this box rather than the page: a fixed box whose
     /// containing block is the root element, or a box inside one. Such a box does not move
     /// when the page scrolls.
-    pub fn is_viewport_anchored(&self) -> bool {
-        let Some(containing_block) = self.containing_block().map(|id| self.with(id)) else {
+    pub fn is_viewport_anchored(&self, tree: &crate::NodeTree) -> bool {
+        let Some(containing_block) = self.containing_block().map(|id| &tree[id]) else {
             return false;
         };
-        (self.position() == Position::Fixed && containing_block.is_root_element())
-            || containing_block.is_viewport_anchored()
+        (self.position() == Position::Fixed && containing_block.is_root_element(tree))
+            || containing_block.is_viewport_anchored(tree)
     }
 
     pub fn is_anonymous(&self) -> bool {
@@ -1680,28 +1513,13 @@ impl Node {
             .store(style_is_out_of_flow(style), Ordering::Relaxed);
     }
 
-    pub fn text_content(&self) -> String {
+    pub fn text_content(&self, tree: &crate::NodeTree) -> String {
         let mut out = String::new();
-        self.write_text_content(&mut out);
+        self.write_text_content(tree, &mut out);
         out
     }
 
-    /// Recompute [`ElementState::PLACEHOLDER_SHOWN`] from this control's
-    /// live value, or from its attributes and text content before an editor exists.
-    pub fn flush_placeholder_shown(&mut self) {
-        let is_control = self
-            .element_data()
-            .is_some_and(|element| matches!(element.name.local.as_ref(), "input" | "textarea"));
-        if !is_control {
-            return;
-        }
-        let text_empty = self.text_content().is_empty();
-        if let Some(element) = self.element_data_mut() {
-            element.sync_placeholder_shown(text_empty);
-        }
-    }
-
-    fn write_text_content(&self, out: &mut String) {
+    fn write_text_content(&self, tree: &crate::NodeTree, out: &mut String) {
         match &self.data {
             NodeData::Text(data) => {
                 out.push_str(data.content.as_lossy_str());
@@ -1714,24 +1532,26 @@ impl Node {
             // A fragment contributes its children's text.
             NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => {
                 for child_id in self.children.iter() {
-                    self.tree()[*child_id].write_text_content(out);
+                    tree[*child_id].write_text_content(tree, out);
                 }
             }
             NodeData::Element(..) | NodeData::AnonymousBlock(..) => {
                 for child_id in self.children.iter() {
-                    self.with(*child_id).write_text_content(out);
+                    tree[*child_id].write_text_content(tree, out);
                 }
             }
             _ => {}
         }
     }
 
-    pub fn flush_style_attribute(&mut self, url_extra_data: &UrlExtraData) {
-        let quirks = self.tree().quirks_mode();
-        if let NodeData::Element(ref mut elem_data) = self.data
-            && let Some(guard) = elem_data.guard.clone()
-        {
-            elem_data.flush_style_attribute(&guard, url_extra_data, quirks);
+    pub fn flush_style_attribute(
+        &mut self,
+        guard: &SharedRwLock,
+        url_extra_data: &UrlExtraData,
+        quirks: selectors::matching::QuirksMode,
+    ) {
+        if let NodeData::Element(ref mut elem_data) = self.data {
+            elem_data.flush_style_attribute(guard, url_extra_data, quirks);
         }
     }
 
@@ -1843,9 +1663,9 @@ impl Node {
     /// Hit testing may run between a DOM mutation and the next `resolve`, so the
     /// paint lists and inline layouts it walks can still name nodes the mutation
     /// dropped; those are skipped.
-    pub fn hit(&self, x: f32, y: f32, scale: f64) -> Option<HitResult> {
+    pub fn hit(&self, tree: &crate::NodeTree, x: f32, y: f32, scale: f64) -> Option<HitResult> {
         let mut collector = HitCollector::first();
-        self.hit_inner(x, y, scale, &mut collector);
+        self.hit_inner(tree, x, y, scale, &mut collector);
         collector.into_hits().pop()
     }
 
@@ -1853,7 +1673,14 @@ impl Node {
     /// innermost overlay scrollbar thumb under the point (so thumb hit-testing
     /// shares the exact coordinate handling — transforms included — of every
     /// other hit test).
-    pub(crate) fn hit_inner(&self, x: f32, y: f32, scale: f64, collector: &mut HitCollector) {
+    pub(crate) fn hit_inner(
+        &self,
+        tree: &crate::NodeTree,
+        x: f32,
+        y: f32,
+        scale: f64,
+        collector: &mut HitCollector,
+    ) {
         use style::computed_values::pointer_events::T as PointerEvents;
         use style::computed_values::visibility::T as Visibility;
 
@@ -1933,7 +1760,7 @@ impl Node {
             Some(sc) => {
                 // Both the point (after the scroll adjustment above) and the
                 // bbox are in this node's unscrolled content coordinates.
-                let bbox = sc.hoisted_content_bbox(self.tree(), self.id, scale);
+                let bbox = sc.hoisted_content_bbox(tree, self.id, scale);
                 x >= bbox.left && x <= bbox.right && y >= bbox.top && y <= bbox.bottom
             }
             None => false,
@@ -1948,7 +1775,7 @@ impl Node {
             && y >= (overflow.y0 / scale) as f32
             && y <= (overflow.y1 / scale) as f32;
 
-        let is_root_element = self.is_root_element();
+        let is_root_element = self.is_root_element(tree);
 
         if !is_root_element
             && !matches_self
@@ -1985,13 +1812,13 @@ impl Node {
         // Positive z_index hoisted children
         if matches_hoisted_content && let Some(hoisted) = &self.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children().rev() {
-                let Some(child) = self.tree().get(hoisted_child.node_id) else {
+                let Some(child) = tree.get(hoisted_child.node_id) else {
                     continue;
                 };
-                let pos = hoisted_child.position(self.tree(), self.id);
+                let pos = hoisted_child.position(tree, self.id);
                 let x = x - pos.x;
                 let y = y - pos.y;
-                child.hit_inner(x, y, scale, collector);
+                child.hit_inner(tree, x, y, scale, collector);
                 if collector.done() {
                     return;
                 }
@@ -2000,7 +1827,7 @@ impl Node {
 
         // Children in paint order, topmost first
         for child_id in self.paint_children.borrow().iter().flatten().rev() {
-            let Some(child) = self.tree().get(*child_id) else {
+            let Some(child) = tree.get(*child_id) else {
                 continue;
             };
             let child_position = child.position();
@@ -2011,18 +1838,18 @@ impl Node {
                 // against the viewport and do not scroll with it. (A fixed box
                 // whose containing block is a transformed ancestor scrolls with
                 // that ancestor like any other out-of-flow box.)
-                if child_position == Position::Fixed && self.is_root_element() {
+                if child_position == Position::Fixed && self.is_root_element(tree) {
                     child_x -= self.scroll_offset().x as f32;
                     child_y -= self.scroll_offset().y as f32;
-                    let viewport_scroll = self.tree().viewport_scroll();
+                    let viewport_scroll = tree.viewport_scroll();
                     child_x -= viewport_scroll.x as f32;
                     child_y -= viewport_scroll.y as f32;
                 }
-            } else if let Some(offset) = child.lifted_paint_offset(self.id) {
+            } else if let Some(offset) = child.lifted_paint_offset(tree, self.id) {
                 child_x -= offset.x;
                 child_y -= offset.y;
             }
-            child.hit_inner(child_x, child_y, scale, collector);
+            child.hit_inner(tree, child_x, child_y, scale, collector);
             if collector.done() {
                 return;
             }
@@ -2031,13 +1858,13 @@ impl Node {
         // Negative z_index hoisted children
         if matches_hoisted_content && let Some(hoisted) = &self.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children().rev() {
-                let Some(child) = self.tree().get(hoisted_child.node_id) else {
+                let Some(child) = tree.get(hoisted_child.node_id) else {
                     continue;
                 };
-                let pos = hoisted_child.position(self.tree(), self.id);
+                let pos = hoisted_child.position(tree, self.id);
                 let x = x - pos.x;
                 let y = y - pos.y;
-                child.hit_inner(x, y, scale, collector);
+                child.hit_inner(tree, x, y, scale, collector);
                 if collector.done() {
                     return;
                 }
@@ -2063,8 +1890,8 @@ impl Node {
                 // https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint
                 if !clips_point
                     && let Some((node_id, _)) =
-                        self.inline_box_at(ild, self.content_box_point_to_line(x, y))
-                    && let Some(text_node) = self.tree().get(node_id)
+                        self.inline_box_at(tree, ild, self.content_box_point_to_line(x, y))
+                    && let Some(text_node) = tree.get(node_id)
                     && !text_node
                         .primary_styles()
                         .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None)
@@ -2098,6 +1925,7 @@ impl Node {
     /// over the text it is moved onto.
     fn inline_box_at(
         &self,
+        tree: &crate::NodeTree,
         text_layout: &super::TextLayout,
         point: taffy::Point<f32>,
     ) -> Option<(NodeId, taffy::Point<f32>)> {
@@ -2117,29 +1945,29 @@ impl Node {
                 }
                 let (cluster, _side) = Cluster::from_point_exact(layout, x, y)?;
                 let node_id = cluster.style().brush.id;
-                let node = self.tree().get(node_id)?;
-                (text_layout.relative_offset(node) == offset).then_some((node_id, offset))
+                let node = tree.get(node_id)?;
+                (text_layout.relative_offset(tree, node) == offset).then_some((node_id, offset))
             })
     }
 
     /// Find the inline root ancestor of this node (or self if this is an inline root).
     /// Returns None if no inline root ancestor exists. A node whose box is gone keeps the
     /// key of the anonymous block that held it, which resolves to nothing once freed.
-    pub fn inline_root_ancestor(&self) -> Option<&Node> {
+    pub fn inline_root_ancestor<'a>(&'a self, tree: &'a crate::NodeTree) -> Option<&'a Node> {
         let mut node = self;
         loop {
             if node.flags.is_inline_root() {
                 return Some(node);
             }
             let id = node.layout_parent.get()?;
-            node = self.tree().get(id)?;
+            node = tree.get(id)?;
         }
     }
 
     /// Get the text byte offset at a given point, using coordinates already transformed
     /// to be relative to this inline root's content box.
     /// Returns Some(byte_offset) if the point hits text, None otherwise.
-    pub fn text_offset_at_point(&self, x: f32, y: f32) -> Option<usize> {
+    pub fn text_offset_at_point(&self, tree: &crate::NodeTree, x: f32, y: f32) -> Option<usize> {
         if !self.flags.is_inline_root() {
             return None;
         }
@@ -2150,7 +1978,7 @@ impl Node {
         let scale = layout.scale();
         let point = self.content_box_point_to_line(x, y);
         let moved = self
-            .inline_box_at(inline_layout, point)
+            .inline_box_at(tree, inline_layout, point)
             .map_or(taffy::Point::ZERO, |(_, offset)| offset);
         let (x, y) = (
             point.x - moved.x,
@@ -2209,13 +2037,18 @@ impl Node {
     }
 
     /// Computes the Document-relative coordinates of the `Node`
-    pub fn absolute_position(&self, x: f32, y: f32) -> crate::util::Point<f32> {
+    pub fn absolute_position(
+        &self,
+        tree: &crate::NodeTree,
+        x: f32,
+        y: f32,
+    ) -> crate::util::Point<f32> {
         let x = x + self.final_layout().location.x - self.scroll_offset().x as f32;
         let y = y + self.final_layout().location.y - self.scroll_offset().y as f32;
 
         // Recurse up the positioning hierarchy
         self.containing_block()
-            .map(|i| self.with(i).absolute_position(x, y))
+            .map(|i| tree[i].absolute_position(tree, x, y))
             .unwrap_or(crate::util::Point { x, y })
     }
 
@@ -2269,9 +2102,9 @@ impl Node {
     /// `offsetParent` walks flat-tree ancestors rather than DOM or layout
     /// ancestors, so it crosses shadow-root and slot boundaries
     /// (<https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent>).
-    fn flat_ancestors(&self) -> impl Iterator<Item = &Node> + '_ {
-        std::iter::successors(self.flat_parent().map(|id| self.with(id)), |node| {
-            node.flat_parent().map(|id| node.with(id))
+    fn flat_ancestors<'a>(&self, tree: &'a crate::NodeTree) -> impl Iterator<Item = &'a Node> + 'a {
+        std::iter::successors(self.flat_parent(tree).map(|id| &tree[id]), move |node| {
+            node.flat_parent(tree).map(|id| &tree[id])
         })
     }
 
@@ -2300,20 +2133,20 @@ impl Node {
     /// The nearest ancestor that is an offset parent, as in CSSOM View's
     /// `offsetParent`
     /// (<https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent>).
-    pub fn offset_parent(&self) -> Option<&Node> {
-        if !self.has_boxes() || self.is_root_element() || self.is_html_body() {
+    pub fn offset_parent<'a>(&self, tree: &'a crate::NodeTree) -> Option<&'a Node> {
+        if !self.has_boxes(tree) || self.is_root_element(tree) || self.is_html_body() {
             return None;
         }
         let position = self.primary_styles()?.get_box().position;
         let in_fixed_containing_block = position == Position::Fixed
             && self
-                .flat_ancestors()
+                .flat_ancestors(tree)
                 .any(|ancestor| ancestor.containing_block_claims().fixed);
         if position == Position::Fixed && !in_fixed_containing_block {
             return None;
         }
         let static_element = position == Position::Static;
-        self.flat_ancestors()
+        self.flat_ancestors(tree)
             .find(|ancestor| ancestor.is_offset_parent(static_element, in_fixed_containing_block))
     }
 
@@ -2321,14 +2154,17 @@ impl Node {
     /// to the border box of its inline root.
     ///
     /// Returns `None` for nodes that have their own layout box.
-    pub fn inline_fragment_boxes(&self) -> Option<impl Iterator<Item = taffy::Rect<f32>> + '_> {
+    pub fn inline_fragment_boxes<'a>(
+        &'a self,
+        tree: &'a crate::NodeTree,
+    ) -> Option<impl Iterator<Item = taffy::Rect<f32>> + 'a> {
         use parley::PositionedLayoutItem;
 
         if !self.is_non_atomic_inline() {
             return None;
         }
 
-        let inline_root = self.inline_root_ancestor()?;
+        let inline_root = self.inline_root_ancestor(tree)?;
         let inline_layout = inline_root.element_data()?.inline_layout_data.as_ref()?;
         let layout = &inline_layout.layout;
 
@@ -2337,22 +2173,23 @@ impl Node {
         // shadow tree, which has no DOM parent link to the host
         // (<https://drafts.csswg.org/css-scoping-1/#flat-tree>).
         let inline_root_id = inline_root.id;
+        let target_id = self.id;
         let is_in_target = move |mut id: NodeId| -> bool {
             loop {
-                if id == self.id {
+                if id == target_id {
                     return true;
                 }
                 if id == inline_root_id {
                     return false;
                 }
-                match self.with(id).flat_parent() {
+                match tree[id].flat_parent(tree) {
                     Some(parent) => id = parent,
                     None => return false,
                 }
             }
         };
 
-        let to_border_box = self.line_rect_to_border_box(inline_root, inline_layout);
+        let to_border_box = self.line_rect_to_border_box(tree, inline_root, inline_layout);
 
         fn union(acc: &mut Option<taffy::Rect<f32>>, left: f32, top: f32, right: f32, bottom: f32) {
             *acc = Some(match *acc {
@@ -2435,15 +2272,16 @@ impl Node {
     /// this node is drawn, in CSS px from the root's border box.
     fn line_rect_to_border_box<'a>(
         &'a self,
+        tree: &'a crate::NodeTree,
         inline_root: &'a Node,
         inline_layout: &'a super::TextLayout,
     ) -> impl Fn(taffy::Rect<f32>) -> taffy::Rect<f32> + Copy + 'a {
-        let root_layout = self.physical_unrounded_layout(inline_root);
+        let root_layout = self.physical_unrounded_layout(tree, inline_root);
         let content_box_inset = root_layout.padding + root_layout.border;
         let content_box_width = root_layout.content_box_width();
         let scale = inline_layout.layout.scale();
         let block_offset = inline_layout.block_offset;
-        let relative = inline_layout.relative_offset(self);
+        let relative = inline_layout.relative_offset(tree, self);
         move |line_relative: taffy::Rect<f32>| {
             let rect = inline_root.line_rect_to_content_box(
                 taffy::Rect {
@@ -2464,8 +2302,8 @@ impl Node {
     }
 
     /// The inline root whose layout holds the text of this text node.
-    pub fn text_inline_root(&self) -> Option<&Node> {
-        self.with(self.layout_parent.get()?).inline_root_ancestor()
+    pub fn text_inline_root<'a>(&self, tree: &'a crate::NodeTree) -> Option<&'a Node> {
+        tree[self.layout_parent.get()?].inline_root_ancestor(tree)
     }
 
     /// The boxes of the part of this text node between the byte offsets `source` of its text,
@@ -2473,8 +2311,12 @@ impl Node {
     /// [`text_inline_root`](Self::text_inline_root). An empty `source` gives the box of the
     /// caret at that offset.
     /// <https://drafts.csswg.org/cssom-view/#dom-range-getclientrects>
-    pub fn text_fragment_boxes(&self, source: Range<usize>) -> Vec<taffy::Rect<f32>> {
-        let Some(inline_root) = self.text_inline_root() else {
+    pub fn text_fragment_boxes(
+        &self,
+        tree: &crate::NodeTree,
+        source: Range<usize>,
+    ) -> Vec<taffy::Rect<f32>> {
+        let Some(inline_root) = self.text_inline_root(tree) else {
             return Vec::new();
         };
         let Some(inline_layout) = inline_root
@@ -2496,7 +2338,7 @@ impl Node {
         if whole.start == whole.end || (!collapsed && start >= end) {
             return Vec::new();
         }
-        let to_border_box = self.line_rect_to_border_box(inline_root, inline_layout);
+        let to_border_box = self.line_rect_to_border_box(tree, inline_root, inline_layout);
         let mut boxes = Vec::new();
         for line in inline_layout.layout.lines() {
             let baseline = line.metrics().baseline;
@@ -2629,13 +2471,16 @@ impl Node {
     /// the node, so a vertical placer's coordinates are transposed and mirrored
     /// (see `physicalise_and_round_layout`). Those nodes use the rounded
     /// physical layout, which is already in physical coordinates.
-    fn physical_unrounded_layout(&self, node: &Node) -> taffy::Layout {
+    fn physical_unrounded_layout(&self, tree: &crate::NodeTree, node: &Node) -> taffy::Layout {
         #[cfg(feature = "writing-mode")]
         let vertical_placer = node
             .containing_block()
-            .is_some_and(|parent| self.with(parent).layout_data().writing_mode.is_vertical());
+            .is_some_and(|parent| tree[parent].layout_data().writing_mode.is_vertical());
         #[cfg(not(feature = "writing-mode"))]
-        let vertical_placer = false;
+        let vertical_placer = {
+            let _ = tree;
+            false
+        };
         if vertical_placer {
             *node.final_layout()
         } else {
@@ -2645,7 +2490,7 @@ impl Node {
 
     /// CSSOM View's `offsetLeft`/`offsetTop`: the offset of this node's border box from the
     /// padding edge of its [`offset_parent`](Self::offset_parent).
-    pub fn offset_top_left(&self) -> crate::util::Point<f32> {
+    pub fn offset_top_left(&self, tree: &crate::NodeTree) -> crate::util::Point<f32> {
         let mut x = 0.0;
         let mut y = 0.0;
         let mut current = self;
@@ -2654,17 +2499,17 @@ impl Node {
         // Non-atomic inlines have no layout box of their own: start from the first
         // fragment box (relative to the inline root's border box) and continue the
         // walk from the inline root.
-        if let Some(mut fragments) = self.inline_fragment_boxes() {
+        if let Some(mut fragments) = self.inline_fragment_boxes(tree) {
             if let Some(first) = fragments.next() {
                 x += first.left;
                 y += first.top;
             }
-            let Some(inline_root) = self.inline_root_ancestor() else {
+            let Some(inline_root) = self.inline_root_ancestor(tree) else {
                 return crate::util::Point { x, y };
             };
             if inline_root.is_offset_parent(static_element, false) && !inline_root.is_static_body()
             {
-                let border = self.physical_unrounded_layout(inline_root).border;
+                let border = self.physical_unrounded_layout(tree, inline_root).border;
                 return crate::util::Point {
                     x: x - border.left,
                     y: y - border.top,
@@ -2677,16 +2522,16 @@ impl Node {
         // fractional position must survive until then (a `zoom: 0.5` box at
         // y = 5.5 reports 11, not 12).
         loop {
-            let layout = self.physical_unrounded_layout(current);
+            let layout = self.physical_unrounded_layout(tree, current);
             x += layout.location.x;
             y += layout.location.y;
 
             let Some(parent_id) = current.containing_block() else {
                 break;
             };
-            let parent = self.with(parent_id);
+            let parent = &tree[parent_id];
             if parent.is_offset_parent(static_element, false) && !parent.is_static_body() {
-                let border = self.physical_unrounded_layout(parent).border;
+                let border = self.physical_unrounded_layout(tree, parent).border;
                 let (mut border_x, mut border_y) = (border.left, border.top);
                 // A table with captions is the wrapper box, whose content starts
                 // at the first caption; the element's own layout is the grid
@@ -2870,7 +2715,7 @@ impl Node {
     ///
     /// A node moved into a `display: none` subtree keeps the style it had, so every
     /// flat tree ancestor is checked and not only the nearest styled one.
-    pub fn has_boxes(&self) -> bool {
+    pub fn has_boxes(&self, tree: &crate::NodeTree) -> bool {
         if !self.flags.is_in_document() {
             return false;
         }
@@ -2878,19 +2723,19 @@ impl Node {
         // https://html.spec.whatwg.org/multipage/rendering.html#replaced-elements — fallback descendants of <canvas> generate no CSS boxes.
         let mut ancestor = self;
         while let Some(dom_parent_id) = ancestor.parent {
-            let dom_parent = self.with(dom_parent_id);
+            let dom_parent = &tree[dom_parent_id];
             if let Some(elem) = dom_parent.element_data() {
-                if elem.shadow_root.is_some() && ancestor.assigned_slot_id().is_none() {
+                if elem.shadow_root.is_some() && ancestor.assigned_slot_id(tree).is_none() {
                     return false;
                 }
                 if elem.name.local == local_name!("canvas") {
                     return false;
                 }
             }
-            let Some(flat_parent_id) = ancestor.flat_parent() else {
+            let Some(flat_parent_id) = ancestor.flat_parent(tree) else {
                 return false;
             };
-            ancestor = self.with(flat_parent_id);
+            ancestor = &tree[flat_parent_id];
             // https://drafts.csswg.org/css-display-4/#valdef-display-none
             if ancestor
                 .display_style()
@@ -2908,10 +2753,10 @@ impl Node {
                         | style::values::specified::box_::DisplayInside::Contents
                 );
             }
-            let Some(parent) = node.flat_parent() else {
+            let Some(parent) = node.flat_parent(tree) else {
                 return false;
             };
-            node = self.with(parent);
+            node = &tree[parent];
         }
     }
 }

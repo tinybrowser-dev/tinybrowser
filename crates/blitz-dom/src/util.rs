@@ -69,7 +69,7 @@ impl Point<f64> {
 }
 
 // Debug print an RcDom
-pub fn walk_tree(indent: usize, node: &Node) {
+pub fn walk_tree(tree: &crate::NodeTree, indent: usize, node: &Node) {
     // Skip all-whitespace text nodes entirely
     if let NodeData::Text(data) = &node.data
         && data
@@ -137,7 +137,7 @@ pub fn walk_tree(indent: usize, node: &Node) {
 
     if !node.children.is_empty() {
         for child_id in node.children.iter() {
-            walk_tree(indent + 2, node.with(*child_id));
+            walk_tree(tree, indent + 2, &tree[*child_id]);
         }
 
         if let NodeData::Element(data) = &node.data {

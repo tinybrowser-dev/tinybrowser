@@ -100,7 +100,7 @@ fn assigned_nodes(
             crate::dom::slots::flattened_slottables(base, slot.node)
         } else {
             base.get_node(slot.node)
-                .map_or_default(blitz_dom::Node::assigned_slottables)
+                .map_or_default(|node| node.assigned_slottables(base.tree()))
         }
     });
     Ok(nodes

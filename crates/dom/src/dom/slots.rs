@@ -96,7 +96,7 @@ fn shadow_tree_root(base: &BaseDocument, id: BlitzNodeId) -> Option<BlitzNodeId>
 // https://dom.spec.whatwg.org/#dom-slotable-assignedslot
 // https://dom.spec.whatwg.org/#find-a-slot
 pub fn open_assigned_slot(base: &BaseDocument, id: BlitzNodeId) -> Option<BlitzNodeId> {
-    let slot = base.get_node(id)?.assigned_slot_id()?;
+    let slot = base.get_node(id)?.assigned_slot_id(base.tree())?;
     let root = shadow_tree_root(base, slot)?;
     match &base.get_node(root)?.data {
         NodeData::ShadowRoot { init, .. } if !init.closed => Some(slot),
@@ -114,7 +114,7 @@ pub fn flattened_slottables(base: &BaseDocument, slot: BlitzNodeId) -> Vec<Blitz
         let Some(node) = base.get_node(slot) else {
             return Vec::new();
         };
-        let mut slottables = node.assigned_slottables();
+        let mut slottables = node.assigned_slottables(base.tree());
         if slottables.is_empty() {
             slottables = node
                 .children
@@ -149,7 +149,7 @@ impl BlitzDocument {
         let slottables = self
             .base
             .get_node(slot)
-            .map_or_default(blitz_dom::Node::assigned_slottables);
+            .map_or_default(|node| node.assigned_slottables(self.base.tree()));
         let previous = self.side.slots.assigned(slot);
         if previous == slottables {
             return;
@@ -174,7 +174,7 @@ impl BlitzDocument {
         let slot = self
             .base
             .get_node(slottable)
-            .and_then(blitz_dom::Node::assigned_slot_id);
+            .and_then(|node| node.assigned_slot_id(self.base.tree()));
         if let Some(slot) = slot {
             self.assign_slottables(slot);
         }

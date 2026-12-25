@@ -250,11 +250,11 @@ impl HostingTrees<'_> {
             } else if let Some(host) = self.host(current) {
                 (host, self.first_child(host))
             } else if let Some(parent) = tree.parent {
-                (
-                    same_document(current, parent),
-                    tree.forward(1)
-                        .map(|sibling| same_document(current, sibling.id)),
-                )
+                let next_sibling = self
+                    .base(current)
+                    .and_then(|base| tree.forward(base.tree(), 1))
+                    .map(|sibling| same_document(current, sibling.id));
+                (same_document(current, parent), next_sibling)
             } else {
                 break;
             };

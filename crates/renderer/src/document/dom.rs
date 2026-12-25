@@ -592,11 +592,10 @@ impl Document {
             .document
             .base
             .resolve_if_needed(world.runtime.animation_seconds());
-        if parsed
-            .document
-            .base
+        let base = &parsed.document.base;
+        if base
             .get_node(node.node)
-            .is_some_and(blitz_dom::Node::has_boxes)
+            .is_some_and(|n| n.has_boxes(base.tree()))
         {
             parsed.document.base.scroll_into_view(
                 node.node,
@@ -973,12 +972,12 @@ fn is_node_rendered(
     !not_rendered(base, node)
         && match &tree.data {
             NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
-                tree.has_boxes()
+                tree.has_boxes(base.tree())
                     && (tree.final_layout().size.width != 0.0
                         || tree.final_layout().size.height != 0.0)
             }
             NodeData::Text(text) => {
-                tree.has_boxes() && !text.content.as_lossy_str().trim().is_empty()
+                tree.has_boxes(base.tree()) && !text.content.as_lossy_str().trim().is_empty()
             }
             NodeData::Document(_) => true,
             NodeData::Comment { .. }

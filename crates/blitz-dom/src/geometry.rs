@@ -145,15 +145,15 @@ impl BaseDocument {
 
         // A text node has no box model: every area of it is the box of its text
         if let Some(text) = node.text_data() {
-            let inline_root = node.text_inline_root()?;
-            let fragments = node.text_fragment_boxes(0..text.content.len());
+            let inline_root = node.text_inline_root(&self.nodes)?;
+            let fragments = node.text_fragment_boxes(&self.nodes, 0..text.content.len());
             return Some((inline_root, fragments.into_iter().map(local_rect).collect()));
         }
 
         // Only non-atomic inline elements lack their own layout box: they are
         // flattened into the containing inline root's text layout as style spans.
-        if let Some(fragments) = node.inline_fragment_boxes() {
-            let inline_root = node.inline_root_ancestor()?;
+        if let Some(fragments) = node.inline_fragment_boxes(&self.nodes) {
+            let inline_root = node.inline_root_ancestor(&self.nodes)?;
             let fragments: Vec<_> = fragments.map(local_rect).collect();
             let count = fragments.len();
             let [border, padding, margin] = match area {
@@ -287,11 +287,14 @@ impl BaseDocument {
         let Some(node) = self.get_node(node_id) else {
             return Vec::new();
         };
-        let Some(inline_root) = node.text_inline_root() else {
+        let Some(inline_root) = node.text_inline_root(&self.nodes) else {
             return Vec::new();
         };
-        self.inline_boxes_to_client(inline_root, node.text_fragment_boxes(source).into_iter())
-            .collect()
+        self.inline_boxes_to_client(
+            inline_root,
+            node.text_fragment_boxes(&self.nodes, source).into_iter(),
+        )
+        .collect()
     }
 
     /// Maps boxes relative to the border box of `inline_root` to client rects.

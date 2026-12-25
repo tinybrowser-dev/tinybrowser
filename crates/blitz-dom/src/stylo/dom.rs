@@ -1,11 +1,14 @@
 //! Stylo's DOM traits, implemented for Blitz's nodes.
 
+use std::cell::Cell;
 use std::ptr::NonNull;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
+use crate::NodeTree;
 use crate::layout::damage::compute_layout_damage;
 use crate::node::Node;
 use crate::node::NodeData;
+use blitz_traits::node_id::NodeId;
 use markup5ever::{LocalName, LocalNameStaticSet, Namespace, NamespaceStaticSet, local_name, ns};
 use selectors::bloom::BLOOM_HASH_MASK;
 use selectors::{
@@ -35,28 +38,147 @@ use style::{
 };
 use style_dom::ElementState;
 
-/// A handle to a node that Servo's style traits are implemented against
-///
-/// Since BlitzNodes are not persistent (IE we don't keep the pointers around between frames), we choose to just implement
-/// the tree structure in the nodes themselves, and temporarily give out pointers during the layout phase.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BlitzNode<'a>(pub(crate) &'a Node);
+pub(crate) struct StyleView<'a> {
+    pub(crate) tree: &'a NodeTree,
+    pub(crate) guard: &'a SharedRwLock,
+}
 
-impl std::ops::Deref for BlitzNode<'_> {
+thread_local! {
+    static CURRENT_STYLE_VIEW: Cell<*const StyleView<'static>> = const { Cell::new(std::ptr::null()) };
+}
+
+static PARALLEL_STYLE_VIEW: AtomicPtr<StyleView<'static>> = AtomicPtr::new(std::ptr::null_mut());
+
+struct LocalStyleViewGuard {
+    previous: *const StyleView<'static>,
+}
+
+impl Drop for LocalStyleViewGuard {
+    fn drop(&mut self) {
+        CURRENT_STYLE_VIEW.with(|slot| slot.set(self.previous));
+    }
+}
+
+struct ParallelStyleViewGuard;
+
+impl Drop for ParallelStyleViewGuard {
+    fn drop(&mut self) {
+        PARALLEL_STYLE_VIEW.store(std::ptr::null_mut(), Ordering::Release);
+    }
+}
+
+impl<'a> StyleView<'a> {
+    pub(crate) fn enter<R>(
+        tree: &NodeTree,
+        guard: &SharedRwLock,
+        f: impl for<'view> FnOnce(&'view StyleView<'view>) -> R,
+    ) -> R {
+        let view = StyleView { tree, guard };
+        let ptr = (&raw const view).cast::<StyleView<'static>>();
+        let previous = CURRENT_STYLE_VIEW.with(|slot| slot.replace(ptr));
+        let _reset = LocalStyleViewGuard { previous };
+        f(&view)
+    }
+
+    pub(crate) fn enter_parallel<R>(
+        tree: &NodeTree,
+        guard: &SharedRwLock,
+        f: impl for<'view> FnOnce(&'view StyleView<'view>) -> R,
+    ) -> R {
+        let view = StyleView { tree, guard };
+        let ptr = (&raw const view).cast::<StyleView<'static>>();
+        let previous = CURRENT_STYLE_VIEW.with(|slot| slot.replace(ptr));
+        let _local_reset = LocalStyleViewGuard { previous };
+        PARALLEL_STYLE_VIEW.store(ptr.cast_mut(), Ordering::Release);
+        let _parallel_reset = ParallelStyleViewGuard;
+        f(&view)
+    }
+
+    #[inline]
+    pub(crate) fn node(&'a self, id: NodeId) -> StyleNode<'a> {
+        StyleNode {
+            node: &self.tree[id],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StyleNode<'a> {
+    node: &'a Node,
+}
+
+const _: () = assert!(std::mem::size_of::<StyleNode<'_>>() == std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::align_of::<StyleNode<'_>>() == std::mem::align_of::<usize>());
+
+impl<'a> StyleNode<'a> {
+    #[inline]
+    fn view(&self) -> &'a StyleView<'a> {
+        let ptr = CURRENT_STYLE_VIEW.with(Cell::get);
+        let ptr = if !ptr.is_null() {
+            ptr
+        } else {
+            PARALLEL_STYLE_VIEW.load(Ordering::Acquire).cast_const()
+        };
+        debug_assert!(
+            !ptr.is_null(),
+            "StyleNode accessed outside StyleView::enter"
+        );
+        // SAFETY: `StyleNode<'a>` is only constructed inside `StyleView::enter`
+        // or `StyleView::enter_parallel` with the higher-ranked lifetime `'a`
+        // bound to the stack-pinned `StyleView`, whose RAII drop guard keeps
+        // the pointer valid for the entire closure (including joined rayon
+        // worker threads in `enter_parallel`).
+        unsafe { &*ptr.cast::<StyleView<'a>>() }
+    }
+
+    #[inline]
+    pub(crate) fn node(&self) -> &'a Node {
+        self.node
+    }
+
+    #[inline]
+    pub(crate) fn with(&self, id: NodeId) -> Self {
+        Self {
+            node: &self.view().tree[id],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn tree(&self) -> &'a NodeTree {
+        self.view().tree
+    }
+
+    #[inline]
+    pub(crate) fn guard(&self) -> &'a SharedRwLock {
+        self.view().guard
+    }
+}
+
+impl PartialEq for StyleNode<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.node.id == other.node.id
+    }
+}
+
+impl Eq for StyleNode<'_> {}
+
+impl std::ops::Deref for StyleNode<'_> {
     type Target = Node;
+    #[inline]
     fn deref(&self) -> &Node {
-        self.0
+        self.node()
     }
 }
 
-impl std::fmt::Debug for BlitzNode<'_> {
+impl std::fmt::Debug for StyleNode<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        self.node().fmt(f)
     }
 }
 
-impl<'a> TDocument for BlitzNode<'a> {
-    type ConcreteNode = BlitzNode<'a>;
+impl<'a> TDocument for StyleNode<'a> {
+    type ConcreteNode = StyleNode<'a>;
 
     fn as_node(&self) -> Self::ConcreteNode {
         *self
@@ -67,8 +189,6 @@ impl<'a> TDocument for BlitzNode<'a> {
     }
 
     fn quirks_mode(&self) -> QuirksMode {
-        // The tree stores the document mode so every node reports the same
-        // value the stylist was built with.
         self.tree().quirks_mode()
     }
 
@@ -77,7 +197,7 @@ impl<'a> TDocument for BlitzNode<'a> {
     }
 }
 
-impl NodeInfo for BlitzNode<'_> {
+impl NodeInfo for StyleNode<'_> {
     fn is_element(&self) -> bool {
         Node::is_element(self)
     }
@@ -87,73 +207,70 @@ impl NodeInfo for BlitzNode<'_> {
     }
 }
 
-impl<'a> TShadowRoot for BlitzNode<'a> {
-    type ConcreteNode = BlitzNode<'a>;
+impl<'a> TShadowRoot for StyleNode<'a> {
+    type ConcreteNode = StyleNode<'a>;
 
     fn as_node(&self) -> Self::ConcreteNode {
         *self
     }
 
     fn host(&self) -> <Self::ConcreteNode as TNode>::ConcreteElement {
-        let NodeData::ShadowRoot { host, .. } = self.0.data else {
+        let NodeData::ShadowRoot { host, .. } = self.node().data else {
             panic!("host() on a node that is not a shadow root");
         };
-        BlitzNode(self.0.with(host))
+        self.with(host)
     }
 
     fn style_data<'b>(&self) -> Option<&'b style::stylist::CascadeData>
     where
         Self: 'b,
     {
-        let NodeData::ShadowRoot { author_styles, .. } = &self.0.data else {
+        let NodeData::ShadowRoot { author_styles, .. } = &self.node().data else {
             return None;
         };
         Some(&author_styles.0.data)
     }
 }
 
-// components/styleaapper.rs:
-impl<'a> TNode for BlitzNode<'a> {
-    type ConcreteElement = BlitzNode<'a>;
-    type ConcreteDocument = BlitzNode<'a>;
-    type ConcreteShadowRoot = BlitzNode<'a>;
+impl<'a> TNode for StyleNode<'a> {
+    type ConcreteElement = StyleNode<'a>;
+    type ConcreteDocument = StyleNode<'a>;
+    type ConcreteShadowRoot = StyleNode<'a>;
 
     fn parent_node(&self) -> Option<Self> {
-        self.0.parent_node().map(BlitzNode)
+        self.node().parent.map(|id| self.with(id))
     }
 
     fn first_child(&self) -> Option<Self> {
-        self.children.first().map(|id| BlitzNode(self.0.with(*id)))
+        self.children.first().map(|id| self.with(*id))
     }
 
     fn last_child(&self) -> Option<Self> {
-        self.children.last().map(|id| BlitzNode(self.0.with(*id)))
+        self.children.last().map(|id| self.with(*id))
     }
 
     fn prev_sibling(&self) -> Option<Self> {
-        self.0.backward(1).map(BlitzNode)
+        self.node()
+            .backward(self.tree(), 1)
+            .map(|n| self.with(n.id))
     }
 
     fn next_sibling(&self) -> Option<Self> {
-        self.0.forward(1).map(BlitzNode)
+        self.node().forward(self.tree(), 1).map(|n| self.with(n.id))
     }
 
     fn owner_doc(&self) -> Self::ConcreteDocument {
-        BlitzNode(self.0.owner_doc())
+        self.with(self.node().owner_doc(self.tree()).id)
     }
 
     fn is_in_document(&self) -> bool {
         true
     }
 
-    // I think this is the same as parent_node only in the cases when the direct parent is not a real element, forcing us
-    // to travel upwards
-    //
-    // For the sake of this demo, we're just going to return the parent node ann
     fn traversal_parent(&self) -> Option<Self::ConcreteElement> {
-        self.0
-            .flat_parent()
-            .and_then(|id| BlitzNode(self.0.with(id)).as_element())
+        self.node()
+            .flat_parent(self.tree())
+            .and_then(|id| self.with(id).as_element())
     }
 
     fn opaque(&self) -> OpaqueNode {
@@ -186,26 +303,17 @@ impl<'a> TNode for BlitzNode<'a> {
     }
 }
 
-impl selectors::Element for BlitzNode<'_> {
+impl selectors::Element for StyleNode<'_> {
     type Impl = SelectorImpl;
 
     fn opaque(&self) -> selectors::OpaqueElement {
-        // This correctly uses a unique id for the OpaqueElement (unlike using a pointer to the "slot")
-        // However, it makes it impossible for us to "rehydrate" the OpaqueElement back into an actual Element
-        // which is required to implement the `implicit_scope_for_sheet_in_shadow_root` method below
-        //
-        // We should see if selectors will accept a PR that allows us to use 128bits for the OpaqueElement. Or
-        // find some other solution that will enable "rehydration". This is required to enable and use the
-        // Shadow DOM functionality in Stylo.
         let non_null =
             NonNull::new((self.id.as_u64() as usize).wrapping_add(1) as *mut ()).unwrap();
         OpaqueElement::from_ptr(non_null)
     }
 
     fn parent_element(&self) -> Option<Self> {
-        self.0
-            .parent
-            .and_then(|id| BlitzNode(self.0.with(id)).as_element())
+        self.node().parent.and_then(|id| self.with(id).as_element())
     }
 
     fn parent_node_is_shadow_root(&self) -> bool {
@@ -221,13 +329,11 @@ impl selectors::Element for BlitzNode<'_> {
         matches!(self.data, NodeData::AnonymousBlock(_))
     }
 
-    // These methods are implemented naively since we only threaded real nodes and not fake nodes
-    // we should try and use `find` instead of this foward/backward stuff since its ugly and slow
     fn prev_sibling_element(&self) -> Option<Self> {
         let mut n = 1;
-        while let Some(node) = self.0.backward(n) {
+        while let Some(node) = self.node().backward(self.tree(), n) {
             if node.is_element() {
-                return Some(BlitzNode(node));
+                return Some(self.with(node.id));
             }
             n += 1;
         }
@@ -237,9 +343,9 @@ impl selectors::Element for BlitzNode<'_> {
 
     fn next_sibling_element(&self) -> Option<Self> {
         let mut n = 1;
-        while let Some(node) = self.0.forward(n) {
+        while let Some(node) = self.node().forward(self.tree(), n) {
             if node.is_element() {
-                return Some(BlitzNode(node));
+                return Some(self.with(node.id));
             }
             n += 1;
         }
@@ -248,7 +354,9 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn first_element_child(&self) -> Option<Self> {
-        self.0.first_element_child().map(BlitzNode)
+        self.node()
+            .first_element_child(self.tree())
+            .map(|n| self.with(n.id))
     }
 
     fn is_html_element_in_html_document(&self) -> bool {
@@ -409,14 +517,14 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn is_html_slot_element(&self) -> bool {
-        self.0.is_html_slot()
+        self.node().is_html_slot()
     }
 
     // https://dom.spec.whatwg.org/#find-a-slot
     fn assigned_slot(&self) -> Option<Self> {
-        self.0
-            .assigned_slot_id()
-            .map(|id| BlitzNode(self.0.with(id)))
+        self.node()
+            .assigned_slot_id(self.tree())
+            .map(|id| self.with(id))
     }
 
     fn has_id(
@@ -447,7 +555,7 @@ impl selectors::Element for BlitzNode<'_> {
         &self,
         name: &<Self::Impl as selectors::SelectorImpl>::Identifier,
     ) -> Option<<Self::Impl as selectors::SelectorImpl>::Identifier> {
-        let attr = self.0.attr(local_name!("exportparts"))?;
+        let attr = self.node().attr(local_name!("exportparts"))?;
         let target: &str = name.as_ref();
         parse_exportparts(attr)
             .find(|(_, exported)| *exported == target)
@@ -456,7 +564,7 @@ impl selectors::Element for BlitzNode<'_> {
 
     fn is_part(&self, name: &<Self::Impl as selectors::SelectorImpl>::Identifier) -> bool {
         let target: &str = name.as_ref();
-        self.0
+        self.node()
             .attr(local_name!("part"))
             .is_some_and(|attr| attr.split_ascii_whitespace().any(|token| token == target))
     }
@@ -495,7 +603,7 @@ impl selectors::Element for BlitzNode<'_> {
 /// `lang` or `xml:lang` attribute. An inherited empty value means the language
 /// is unknown
 /// (<https://drafts.csswg.org/selectors-4/#the-lang-pseudo>).
-fn inherited_lang(element: &BlitzNode<'_>) -> Option<style::selector_parser::AttrValue> {
+fn inherited_lang(element: &StyleNode<'_>) -> Option<style::selector_parser::AttrValue> {
     let mut current = Some(*element);
     while let Some(node) = current {
         if let Some(lang) = node.lang_attr() {
@@ -520,8 +628,8 @@ fn language_tag_matches(tag: &str, range: &str) -> bool {
             && tag[..range.len()].eq_ignore_ascii_case(range))
 }
 
-impl<'a> TElement for BlitzNode<'a> {
-    type ConcreteNode = BlitzNode<'a>;
+impl<'a> TElement for StyleNode<'a> {
+    type ConcreteNode = StyleNode<'a>;
 
     type TraversalChildrenIterator = Traverser<'a>;
 
@@ -537,14 +645,15 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     fn traversal_children(&self) -> style::dom::LayoutIterator<Self::TraversalChildrenIterator> {
+        let tree = self.tree();
         let children = if let Some(sr_id) = self.element_data().and_then(|el| el.shadow_root) {
-            let sr_children = &self.0.with(sr_id).children;
+            let sr_children = &tree[sr_id].children;
             let unslotted: Vec<_> = self
-                .0
+                .node()
                 .children
                 .iter()
                 .copied()
-                .filter(|&id| self.0.with(id).assigned_slot_id().is_none())
+                .filter(|&id| tree[id].assigned_slot_id(tree).is_none())
                 .collect();
             if unslotted.is_empty() {
                 std::borrow::Cow::Borrowed(sr_children.as_slice())
@@ -555,7 +664,7 @@ impl<'a> TElement for BlitzNode<'a> {
                 std::borrow::Cow::Owned(combined)
             }
         } else {
-            self.0.flat_children()
+            self.node().flat_children(tree)
         };
         LayoutIterator(Traverser {
             parent: *self,
@@ -591,14 +700,14 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     fn has_part_attr(&self) -> bool {
-        self.0.attr(local_name!("part")).is_some()
+        self.node().attr(local_name!("part")).is_some()
     }
 
     fn each_part<F>(&self, mut callback: F)
     where
         F: FnMut(&style::values::AtomIdent),
     {
-        if let Some(attr) = self.0.attr(local_name!("part")) {
+        if let Some(attr) = self.node().attr(local_name!("part")) {
             for token in attr.split_ascii_whitespace() {
                 let atom = style::Atom::from(token);
                 callback(AtomIdent::cast(&atom));
@@ -608,7 +717,7 @@ impl<'a> TElement for BlitzNode<'a> {
 
     // https://drafts.csswg.org/css-shadow-parts/#exportparts-attr
     fn exports_any_part(&self) -> bool {
-        self.0.attr(local_name!("exportparts")).is_some()
+        self.node().attr(local_name!("exportparts")).is_some()
     }
 
     // https://drafts.csswg.org/css-shadow-parts/#exportparts-attr
@@ -616,7 +725,7 @@ impl<'a> TElement for BlitzNode<'a> {
     where
         F: FnMut(&style::values::AtomIdent),
     {
-        if let Some(attr) = self.0.attr(local_name!("exportparts")) {
+        if let Some(attr) = self.node().attr(local_name!("exportparts")) {
             let target: &str = name.as_ref();
             for (inner, exported) in parse_exportparts(attr) {
                 if inner == target {
@@ -692,13 +801,11 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     unsafe fn ensure_data(&self) -> ElementDataMut<'_> {
-        // SAFETY: stylo traversal has exclusive access to nodes
-        unsafe { self.stylo_element_data().ensure_init() }
+        self.stylo_element_data().ensure_init()
     }
 
     unsafe fn clear_data(&self) {
-        // SAFETY: stylo traversal has exclusive access to nodes
-        unsafe { self.stylo_element_data().clear() }
+        self.stylo_element_data().clear()
     }
 
     fn has_data(&self) -> bool {
@@ -710,8 +817,7 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     fn mutate_data(&self) -> Option<ElementDataMut<'_>> {
-        self.try_stylo_element_data()
-            .and_then(|s| unsafe { s.unsafe_stylo_only_mut() })
+        self.try_stylo_element_data().and_then(|s| s.borrow_mut())
     }
 
     fn skip_item_display_fixup(&self) -> bool {
@@ -788,8 +894,8 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
-        let id = self.0.data.downcast_element()?.shadow_root?;
-        Some(BlitzNode(self.0.with(id)))
+        let id = self.node().data.downcast_element()?.shadow_root?;
+        Some(self.with(id))
     }
 
     fn containing_shadow(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
@@ -857,7 +963,12 @@ impl<'a> TElement for BlitzNode<'a> {
         }
 
         // If it is then check if it is a child of the root (<html>) element
-        let root_element = self.0.owner_doc().first_element_child().unwrap();
+        let tree = self.tree();
+        let root_element = self
+            .node()
+            .owner_doc(tree)
+            .first_element_child(tree)
+            .unwrap();
         root_element.children.contains(&self.id)
     }
 
@@ -866,7 +977,7 @@ impl<'a> TElement for BlitzNode<'a> {
         V: Push<ApplicableDeclarationBlock<'h>>,
         Self: 'h,
     {
-        super::presentational_hints::synthesize(self.0, hints);
+        super::presentational_hints::synthesize(self.node(), self.tree(), self.guard(), hints);
     }
 
     fn local_name(&self) -> &LocalName {
@@ -975,22 +1086,22 @@ fn parse_exportparts(input: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 pub(crate) struct Traverser<'a> {
-    parent: BlitzNode<'a>,
+    parent: StyleNode<'a>,
     children: std::borrow::Cow<'a, [blitz_traits::node_id::NodeId]>,
     child_index: usize,
 }
 
 impl<'a> Iterator for Traverser<'a> {
-    type Item = BlitzNode<'a>;
+    type Item = StyleNode<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let node_id = *self.children.get(self.child_index)?;
         self.child_index += 1;
-        Some(BlitzNode(self.parent.0.with(node_id)))
+        Some(self.parent.with(node_id))
     }
 }
 
-impl std::hash::Hash for BlitzNode<'_> {
+impl std::hash::Hash for StyleNode<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         state.write_u64(self.id.as_u64())
     }

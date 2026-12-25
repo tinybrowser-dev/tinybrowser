@@ -186,7 +186,7 @@ impl BaseDocument {
                 break;
             }
             ancestors.push(id);
-            maybe_id = node.flat_parent();
+            maybe_id = node.flat_parent(&self.nodes);
         }
         ancestors.reverse();
         ancestors

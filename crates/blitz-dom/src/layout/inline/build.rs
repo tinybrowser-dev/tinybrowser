@@ -176,7 +176,7 @@ pub(crate) fn build_inline_layout_into(
         if let Some(before_id) = node.before() {
             build_inline_layout_recursive(builder, text_layout, nodes, before_id);
         }
-        for &child_id in node.flat_children().iter() {
+        for &child_id in node.flat_children(nodes).iter() {
             build_inline_layout_recursive(builder, text_layout, nodes, child_id);
         }
         if let Some(after_id) = node.after() {
@@ -256,7 +256,7 @@ pub(crate) fn build_inline_layout_into(
                         }
                         let follows_pending_space = builder.has_pending_whitespace();
                         if node.before().is_some()
-                            || !node.flat_children().is_empty()
+                            || !node.flat_children(nodes).is_empty()
                             || node.after().is_some()
                         {
                             let style = style
@@ -340,7 +340,7 @@ pub(crate) fn build_inline_layout_into(
 
 /// Whether `node` has a rendered text descendant that isn't empty.
 fn has_text(nodes: &crate::NodeTree, node: &crate::Node) -> bool {
-    node.flat_children().iter().any(|&child_id| {
+    node.flat_children(nodes).iter().any(|&child_id| {
         let child = &nodes[child_id];
         match &child.data {
             NodeData::Text(data) => !data.content.is_empty(),
@@ -389,7 +389,7 @@ pub(crate) fn drop_down_select_shown_text(
             .element_data()
             .is_some_and(|element| element.selectedness())
         {
-            return Some(option_label(node));
+            return Some(option_label(nodes, node));
         }
     }
     Some(String::new())
@@ -413,7 +413,7 @@ fn select_labels(nodes: &crate::NodeTree, select: &crate::Node) -> Vec<String> {
         };
         if element.name.local == local_name!("option") {
             let indent = if grouped { "    " } else { "" };
-            labels.push(format!("{indent}{}", option_label(node)));
+            labels.push(format!("{indent}{}", option_label(nodes, node)));
             continue;
         }
         let is_group = element.name.local == local_name!("optgroup");
@@ -440,13 +440,13 @@ pub(crate) fn option_shown_text(nodes: &crate::NodeTree, option_id: NodeId) -> O
     if element.name.local != local_name!("option") {
         return None;
     }
-    Some(option_label(option))
+    Some(option_label(nodes, option))
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-label
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-text
 // https://infra.spec.whatwg.org/#strip-and-collapse-ascii-whitespace
-fn option_label(node: &crate::node::Node) -> String {
+fn option_label(nodes: &crate::NodeTree, node: &crate::node::Node) -> String {
     if let Some(label) = node
         .element_data()
         .and_then(|element| element.attr(local_name!("label")))
@@ -455,7 +455,7 @@ fn option_label(node: &crate::node::Node) -> String {
         return label.to_owned();
     }
     let mut raw = String::new();
-    collect_option_text(node, &mut raw);
+    collect_option_text(nodes, node, &mut raw);
     let mut collapsed = String::with_capacity(raw.len());
     let mut pending_space = false;
     for ch in raw.chars() {
@@ -474,13 +474,13 @@ fn option_label(node: &crate::node::Node) -> String {
     collapsed
 }
 
-fn collect_option_text(node: &crate::node::Node, out: &mut String) {
+fn collect_option_text(nodes: &crate::NodeTree, node: &crate::node::Node, out: &mut String) {
     for &child_id in &node.children {
-        let child = node.with(child_id);
+        let child = &nodes[child_id];
         match &child.data {
             NodeData::Text(text) => out.push_str(text.content.as_lossy_str()),
             NodeData::Element(el) if el.name.local != local_name!("script") => {
-                collect_option_text(child, out);
+                collect_option_text(nodes, child, out);
             }
             _ => {}
         }

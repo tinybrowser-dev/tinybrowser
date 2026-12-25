@@ -19,6 +19,7 @@ use style::values::specified::{
     NoCalcPercentage, XLang,
 };
 
+use crate::NodeTree;
 use crate::node::{ElementData, Node, NodeData};
 use crate::{matches_tag, nsname};
 
@@ -71,15 +72,19 @@ pub(crate) struct PresentationalHints {
 }
 
 /// Push the declaration blocks of the node's presentational hints into `hints`.
-pub(crate) fn synthesize<'a, V>(node: &'a Node, hints: &mut V)
-where
+pub(crate) fn synthesize<'a, V>(
+    node: &'a Node,
+    tree: &'a NodeTree,
+    guard: &SharedRwLock,
+    hints: &mut V,
+) where
     V: Push<ApplicableDeclarationBlock<'a>>,
 {
     let Some(elem) = node.data.downcast_element() else {
         return;
     };
     if elem.name.expanded() == nsname!(html:"body")
-        && let NodeData::Document(doc) = &node.owner_doc().data
+        && let NodeData::Document(doc) = &node.owner_doc(tree).data
     {
         let has_width = elem.attr(local_name!("marginwidth")).is_some()
             || elem
@@ -103,10 +108,17 @@ where
             ));
         }
     }
-    let element_hints = presentational_hints(node, elem);
+    let element_hints = presentational_hints(node, elem, tree, guard);
     let cell_padding = if matches_tag!(&elem.name.local, "td" | "th") {
-        table_of_cell(node)
-            .and_then(|table| Some(presentational_hints(table, table.data.downcast_element()?)))
+        table_of_cell(node, tree)
+            .and_then(|table| {
+                Some(presentational_hints(
+                    table,
+                    table.data.downcast_element()?,
+                    tree,
+                    guard,
+                ))
+            })
             .and_then(|table| table.cell_padding.as_ref())
     } else {
         None
@@ -124,27 +136,37 @@ where
 }
 
 /// The element's presentational hints, built on first use.
-fn presentational_hints<'a>(node: &'a Node, elem: &'a ElementData) -> &'a PresentationalHints {
+fn presentational_hints<'a>(
+    node: &'a Node,
+    elem: &'a ElementData,
+    tree: &NodeTree,
+    guard: &SharedRwLock,
+) -> &'a PresentationalHints {
     elem.presentational_hints
-        .get_or_init(|| compute_presentational_hints(node, elem))
+        .get_or_init(|| compute_presentational_hints(node, elem, tree, guard))
 }
 
 /// The table whose `cellpadding` applies to a cell: its first ancestor that isn't a row or row
 /// group, if that is a `table`.
 /// https://html.spec.whatwg.org/multipage/rendering.html#tables-2
-fn table_of_cell(cell: &Node) -> Option<&Node> {
-    let mut ancestor = cell.parent_node();
+fn table_of_cell<'a>(cell: &Node, tree: &'a NodeTree) -> Option<&'a Node> {
+    let mut ancestor = cell.parent_node(tree);
     while let Some(node) = ancestor {
         let name = &node.data.downcast_element()?.name.local;
         if !matches_tag!(name, "tr" | "tbody" | "thead" | "tfoot") {
             return (*name == local_name!("table")).then_some(node);
         }
-        ancestor = node.parent_node();
+        ancestor = node.parent_node(tree);
     }
     None
 }
 
-fn compute_presentational_hints(node: &Node, elem: &ElementData) -> PresentationalHints {
+fn compute_presentational_hints(
+    node: &Node,
+    elem: &ElementData,
+    tree: &NodeTree,
+    guard: &SharedRwLock,
+) -> PresentationalHints {
     let tag = &elem.name.local;
     let expanded_name = elem.name.expanded();
 
@@ -324,7 +346,7 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
     #[cfg(feature = "svg")]
     let is_outermost_svg = expanded_name == nsname!(svg:"svg")
         && node
-            .parent_node()
+            .parent_node(tree)
             .and_then(|parent| parent.data.downcast_element())
             .is_none_or(|parent| parent.name.ns != ns!(svg));
 
@@ -675,7 +697,7 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
     }
 
     let wrap = |block: PropertyDeclarationBlock| {
-        (!block.is_empty()).then(|| ServoArc::new(node.guard().wrap(block)))
+        (!block.is_empty()).then(|| ServoArc::new(guard.wrap(block)))
     };
 
     // A table's `cellpadding` attribute maps to the padding of its cells (not

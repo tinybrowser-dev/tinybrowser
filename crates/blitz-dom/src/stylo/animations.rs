@@ -57,7 +57,7 @@ impl AnimationDriver {
             }
 
             if set.needs_animation_ticks() {
-                nodes[node_id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
+                nodes.set_restyle_hint(node_id, RestyleHint::RESTYLE_SELF);
             }
 
             if !set.animations.is_empty() {

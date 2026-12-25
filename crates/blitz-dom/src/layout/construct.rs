@@ -16,7 +16,7 @@ use style::{
 };
 use thin_vec::ThinVec;
 
-use crate::stylo::BlitzNode;
+use crate::stylo::StyleNode;
 
 use crate::{
     BaseDocument, ElementData, Node, NodeData,
@@ -91,7 +91,7 @@ impl LayoutChildren {
         fn block_is_only_whitespace(doc: &BaseDocument, node_id: NodeId) -> bool {
             for child_id in doc.nodes[node_id].children.iter().copied() {
                 let child = &doc.nodes[child_id];
-                if !child.is_collapsible_whitespace_node() {
+                if !child.is_collapsible_whitespace_node(&doc.nodes) {
                     return false;
                 }
             }
@@ -160,7 +160,7 @@ pub(crate) fn create_anonymous_block_node(
         .unwrap();
     let read_guard = doc.guard.read();
     let guards = StylesheetGuards::same(&read_guard);
-    let style = doc.stylist.style_for_anonymous::<BlitzNode>(
+    let style = doc.stylist.style_for_anonymous::<StyleNode>(
         &guards,
         &PseudoElement::ServoAnonymousBox,
         &parent_style,
@@ -192,12 +192,16 @@ pub(crate) fn create_anonymous_block_node(
     node_id
 }
 
-fn push_children_and_pseudos(layout_children: &mut ThinVec<NodeId>, node: &Node) {
+fn push_children_and_pseudos(
+    layout_children: &mut ThinVec<NodeId>,
+    tree: &crate::NodeTree,
+    node: &Node,
+) {
     if let Some(before) = node.before() {
         layout_children.push(before);
     }
-    layout_children.extend(node.flat_children().iter().copied().filter(|child_id| {
-        let child_node = node.with(*child_id);
+    layout_children.extend(node.flat_children(tree).iter().copied().filter(|child_id| {
+        let child_node = &tree[*child_id];
         child_node.data.kind() != NodeKind::Comment
     }));
     if let Some(after) = node.after() {
@@ -277,7 +281,7 @@ fn push_hoisted_child(
         return;
     }
     if let Some(wrap_ctx) = wrap {
-        let display_outside = if child.is_or_contains_block() {
+        let display_outside = if child.is_or_contains_block(&doc.nodes) {
             DisplayOutside::Block
         } else {
             child_display.outside()
@@ -302,10 +306,14 @@ fn push_hoisted_children_and_pseudos(
     if let Some(before) = doc.nodes[container_node_id].before() {
         push_hoisted_child(doc, before, out, wrap);
     }
-    let children = doc.nodes[container_node_id].flat_children().into_owned();
+    let children = doc.nodes[container_node_id]
+        .flat_children(&doc.nodes)
+        .into_owned();
     for child_id in children {
         let child = &doc.nodes[child_id];
-        if child.data.kind() == NodeKind::Comment || child.is_collapsible_whitespace_node() {
+        if child.data.kind() == NodeKind::Comment
+            || child.is_collapsible_whitespace_node(&doc.nodes)
+        {
             continue;
         }
         push_hoisted_child(doc, child_id, out, wrap);
@@ -315,12 +323,16 @@ fn push_hoisted_children_and_pseudos(
     }
 }
 
-fn push_non_whitespace_children_and_pseudos(layout_children: &mut ThinVec<NodeId>, node: &Node) {
+fn push_non_whitespace_children_and_pseudos(
+    layout_children: &mut ThinVec<NodeId>,
+    tree: &crate::NodeTree,
+    node: &Node,
+) {
     if let Some(before) = node.before() {
         layout_children.push(before);
     }
-    layout_children.extend(node.flat_children().iter().copied().filter(|child_id| {
-        let child_node = node.with(*child_id);
+    layout_children.extend(node.flat_children(tree).iter().copied().filter(|child_id| {
+        let child_node = &tree[*child_id];
         !child_node.is_whitespace_node() && child_node.data.kind() != NodeKind::Comment
     }));
     if let Some(after) = node.after() {
@@ -366,7 +378,7 @@ fn classify_flow_children(
     // in the container's formatting context, and any other pseudo generates its own
     // inline or block box in that formatting context.
     let pseudo_ids = node.before().into_iter().chain(node.after());
-    let flat_children = node.flat_children();
+    let flat_children = node.flat_children(&doc.nodes);
     let child_ids = flat_children.iter().copied().chain(pseudo_ids);
     for child_id in child_ids {
         let child = &doc.nodes[child_id];
@@ -400,7 +412,7 @@ fn classify_flow_children(
             let float = style.map(|s| s.clone_float()).unwrap_or(Float::None);
 
             // Ignore nodes whose whitespace is entirely collapsed away
-            if child.is_collapsible_whitespace_node() {
+            if child.is_collapsible_whitespace_node(&doc.nodes) {
                 continue;
             }
 
@@ -428,7 +440,7 @@ fn classify_flow_children(
                     classification.all_block = false;
 
                     // We need the "complex" tree fixing when an inline contains a block
-                    if child.is_or_contains_block() {
+                    if child.is_or_contains_block(&doc.nodes) {
                         classification.all_inline = false;
                     } else {
                         classification.has_inline_level = true;
@@ -508,7 +520,10 @@ fn collect_layout_children_with_wrap(
 
         #[cfg(feature = "svg")]
         if matches!(tag_name, "svg") {
-            let outer_html = doc.get_node(container_node_id).unwrap().svg_source();
+            let outer_html = doc
+                .get_node(container_node_id)
+                .unwrap()
+                .svg_source(&doc.nodes);
 
             // Remove contruction damage from subtree
             doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
@@ -550,7 +565,7 @@ fn collect_layout_children_with_wrap(
     // Skip further construction if the node has no children or psuedo-children
     {
         let node = &doc.nodes[container_node_id];
-        if node.flat_children().is_empty()
+        if node.flat_children(&doc.nodes).is_empty()
             && node.before().is_none()
             && node.after().is_none()
             && option_shown_text(&doc.nodes, container_node_id)
@@ -587,7 +602,7 @@ fn collect_layout_children_with_wrap(
             // display:contents hoists its text content into the container.
             let container = &doc.nodes[container_node_id];
             let has_text_node_or_contents = container
-                .flat_children()
+                .flat_children(&doc.nodes)
                 .iter()
                 .copied()
                 .chain(container.before())
@@ -602,6 +617,7 @@ fn collect_layout_children_with_wrap(
             if !has_text_node_or_contents {
                 push_non_whitespace_children_and_pseudos(
                     &mut out.children,
+                    &doc.nodes,
                     &doc.nodes[container_node_id],
                 );
             } else {
@@ -730,10 +746,15 @@ fn collect_layout_children_with_wrap(
             if classification.all_block & !classification.has_contents {
                 return push_non_whitespace_children_and_pseudos(
                     &mut out.children,
+                    &doc.nodes,
                     &doc.nodes[container_node_id],
                 );
             } else if classification.all_inline & !classification.has_contents {
-                return push_children_and_pseudos(&mut out.children, &doc.nodes[container_node_id]);
+                return push_children_and_pseudos(
+                    &mut out.children,
+                    &doc.nodes,
+                    &doc.nodes[container_node_id],
+                );
             }
 
             collect_complex_layout_children(
@@ -797,9 +818,8 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
         // Delete psuedo element if it exists but shouldn't
         if let (Some(pe_node_id), None) = (pe_node_id, &pe_style) {
             doc.remove_and_drop_pe(pe_node_id);
-            let node = &mut doc.nodes[node_id];
-            node.set_pe_by_index(idx, None);
-            node.insert_damage(ALL_DAMAGE);
+            doc.nodes[node_id].set_pe_by_index(idx, None);
+            doc.nodes.insert_damage(node_id, ALL_DAMAGE);
         }
 
         // Create pseudo element if it should exist but doesn't
@@ -831,9 +851,8 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                 .stylo_element_data_mut()
                 .ensure_init_mut() = element_data;
 
-            let node = &mut doc.nodes[node_id];
-            node.set_pe_by_index(idx, Some(new_node_id));
-            node.insert_damage(ALL_DAMAGE);
+            doc.nodes[node_id].set_pe_by_index(idx, Some(new_node_id));
+            doc.nodes.insert_damage(node_id, ALL_DAMAGE);
 
             doc.pending_style_image_nodes.push(new_node_id);
         }
@@ -858,7 +877,7 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                     let text_data = doc.nodes[text_node_id].text_data_mut().unwrap();
                     if text_data.content != new_text {
                         text_data.content = crate::DomString::from(new_text);
-                        doc.nodes[node_id].insert_damage(ALL_DAMAGE);
+                        doc.nodes.insert_damage(node_id, ALL_DAMAGE);
                     }
                 }
                 (None, Some(new_text)) => {
@@ -866,7 +885,7 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                     doc.nodes[text_node_id].parent = Some(pe_node_id);
                     doc.nodes[text_node_id].child_idx = doc.nodes[pe_node_id].children.len();
                     doc.nodes[pe_node_id].children.push(text_node_id);
-                    doc.nodes[node_id].insert_damage(ALL_DAMAGE);
+                    doc.nodes.insert_damage(node_id, ALL_DAMAGE);
                 }
                 (Some(text_node_id), None) => {
                     let index = doc.nodes[pe_node_id]
@@ -877,7 +896,7 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                         .retain(|&child_id| child_id != text_node_id);
                     doc.renumber_children_from(pe_node_id, index);
                     doc.remove_node_from_tree(text_node_id);
-                    doc.nodes[node_id].insert_damage(ALL_DAMAGE);
+                    doc.nodes.insert_damage(node_id, ALL_DAMAGE);
                 }
                 (None, None) => {}
             }
@@ -925,7 +944,7 @@ fn iter_flat_children_and_pseudos_mut(
     if let Some(before_id) = doc.nodes[node_id].before() {
         cb(before_id, doc);
     }
-    let children = doc.nodes[node_id].flat_children().into_owned();
+    let children = doc.nodes[node_id].flat_children(&doc.nodes).into_owned();
     for child_id in children {
         cb(child_id, doc);
     }
@@ -946,7 +965,7 @@ fn collect_complex_layout_children(
         let child_node_kind = doc.nodes[child_id].data.kind();
 
         // Get Display style. Default to inline because nodes without styles are probably text nodes
-        let contains_block = doc.nodes[child_id].is_or_contains_block();
+        let contains_block = doc.nodes[child_id].is_or_contains_block(&doc.nodes);
         let child_display = &doc.nodes[child_id]
             .display_style()
             .unwrap_or(Display::inline());
@@ -1034,9 +1053,13 @@ fn create_text_editor(
         .map(|element| element.form_state.value().to_string());
     let initial_text = match dirty_value {
         Some(value) => value,
-        None if is_multiline => node.text_content(),
-        None => node.attr(local_name!("value")).unwrap_or("").to_string(),
+        None if is_multiline => doc.nodes[input_element_id].text_content(&doc.nodes),
+        None => doc.nodes[input_element_id]
+            .attr(local_name!("value"))
+            .unwrap_or("")
+            .to_string(),
     };
+    let node = &mut doc.nodes[input_element_id];
     let element = &mut node.data.downcast_element_mut().unwrap();
     if !matches!(element.special_data, SpecialElementData::TextInput(_)) {
         let mut text_input_data = TextInputData::new(is_multiline);
@@ -1120,7 +1143,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
     });
 
     fn flush_inline_pseudos_recursive(doc: &mut BaseDocument, node_id: NodeId) {
-        let children = doc.nodes[node_id].flat_children().into_owned();
+        let children = doc.nodes[node_id].flat_children(&doc.nodes).into_owned();
         for child_id in children {
             flush_pseudo_elements(doc, child_id);
             let display = doc.nodes[child_id]

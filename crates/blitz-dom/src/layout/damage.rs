@@ -6,7 +6,7 @@ use stylo_taffy::CopyStyleGetters;
 use crate::document::{ImageKey, PendingImage};
 use crate::net::ResourceHandler;
 use crate::node::NodeFlags;
-use crate::stylo::BlitzNode;
+use crate::stylo::StyleNode;
 use crate::tree::NodeTree;
 use crate::{
     BaseDocument, net::ImageHandler, node::ImageResourceData, node::Status, util::ImageLayerKind,
@@ -85,7 +85,7 @@ impl BaseDocument {
 
         // https://drafts.csswg.org/css-scoping-1/#flattening
         let mut damage_from_children = RestyleDamage::empty();
-        let children = self.nodes[node_id].flat_children().into_owned();
+        let children = self.nodes[node_id].flat_children(&self.nodes).into_owned();
         for child in children {
             damage_from_children |= self.propagate_damage_flags(child);
         }
@@ -225,7 +225,7 @@ impl BaseDocument {
             };
             let read_guard = self.guard.read();
             let guards = StylesheetGuards::same(&read_guard);
-            self.stylist.style_for_anonymous::<BlitzNode>(
+            self.stylist.style_for_anonymous::<StyleNode>(
                 &guards,
                 &PseudoElement::ServoAnonymousBox,
                 &parent_style,
@@ -250,7 +250,7 @@ impl BaseDocument {
                 };
 
                 // Compute precise damage, retaining the old style allocation if unchanged.
-                let diff = RestyleDamage::compute_style_difference::<BlitzNode>(old_style, &style);
+                let diff = RestyleDamage::compute_style_difference::<StyleNode>(old_style, &style);
                 let changed = matches!(diff.change, StyleChange::Changed { .. });
                 if changed {
                     data.styles.primary = Some(style.clone());
@@ -280,7 +280,7 @@ impl BaseDocument {
             // Store remaining damage and mark the ancestor path when needed.
             node.set_damage(damage);
             if !damage.is_empty() {
-                node.mark_damaged();
+                self.nodes.mark_damaged(anonymous_id);
             }
         }
 
@@ -295,8 +295,9 @@ impl BaseDocument {
     /// without special-casing them. Detached nodes get marked too, which is
     /// harmless: they are reconstructed on re-attachment anyway.
     pub(crate) fn mark_all_damaged(&mut self) {
-        for (_, node) in self.nodes.iter_mut() {
-            node.insert_damage(ALL_DAMAGE);
+        let ids: Vec<NodeId> = self.nodes.iter().map(|(id, _)| id).collect();
+        for id in ids {
+            self.nodes.insert_damage(id, ALL_DAMAGE);
         }
     }
 
@@ -513,7 +514,8 @@ impl BaseDocument {
 
         let mut anon_nodes = Vec::new();
 
-        for (_, node) in self.nodes.iter_mut() {
+        let mut damaged = Vec::new();
+        for (id, node) in self.nodes.iter_mut() {
             if !(node.flags.contains(NodeFlags::IS_IN_DOCUMENT)) {
                 continue;
             }
@@ -524,9 +526,9 @@ impl BaseDocument {
 
             if element.inline_layout_data.is_some() {
                 if node.is_anonymous() {
-                    anon_nodes.push(node.id);
+                    anon_nodes.push(id);
                 } else {
-                    node.insert_damage(ALL_DAMAGE);
+                    damaged.push((id, ALL_DAMAGE));
                 }
             } else if let Some(input) = element.text_input_data_mut() {
                 input.set_scale(scale);
@@ -535,13 +537,17 @@ impl BaseDocument {
                     let mut font_ctx = font_ctx.lock().unwrap();
                     input.editor.refresh_layout(&mut font_ctx, layout_ctx);
                 }
-                node.insert_damage(ONLY_RELAYOUT);
+                damaged.push((id, ONLY_RELAYOUT));
             }
+        }
+
+        for (id, damage) in damaged {
+            self.nodes.insert_damage(id, damage);
         }
 
         for node_id in anon_nodes {
             if let Some(parent_id) = *(self.nodes[node_id].layout_parent.get_mut()) {
-                self.nodes[parent_id].insert_damage(ALL_DAMAGE);
+                self.nodes.insert_damage(parent_id, ALL_DAMAGE);
             }
         }
     }

@@ -164,13 +164,13 @@ pub fn is_in_flat_tree(base: &blitz_dom::BaseDocument, id: BlitzNodeId) -> bool 
             .downcast_element()
             .is_some_and(|element| element.shadow_root.is_some())
         {
-            let Some(slot_id) = node.assigned_slot_id() else {
+            let Some(slot_id) = node.assigned_slot_id(base.tree()) else {
                 return false;
             };
             current = base.get_node(slot_id);
             continue;
         }
-        if parent.is_html_slot() && !parent.assigned_slottables().is_empty() {
+        if parent.is_html_slot() && !parent.assigned_slottables(base.tree()).is_empty() {
             return false;
         }
         current = Some(parent);

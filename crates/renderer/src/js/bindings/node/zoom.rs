@@ -1,10 +1,10 @@
 // https://drafts.csswg.org/css-viewport/#zoom-dom-cssom
 
-use blitz_dom::Node;
+use blitz_dom::{Node, NodeTree};
 
 // https://drafts.csswg.org/cssom-view/#dom-element-currentcsszoom
-pub(super) fn effective_zoom(node: &Node) -> f64 {
-    if !node.has_boxes() {
+pub(super) fn effective_zoom(tree: &NodeTree, node: &Node) -> f64 {
+    if !node.has_boxes(tree) {
         return 1.0;
     }
     rendered_zoom(node)
@@ -17,11 +17,11 @@ pub(super) fn rendered_zoom(node: &Node) -> f64 {
 }
 
 // https://drafts.csswg.org/css-viewport/#unscaled
-pub(super) fn unscaled(node: &Node, value: f64) -> f64 {
-    value / effective_zoom(node)
+pub(super) fn unscaled(tree: &NodeTree, node: &Node, value: f64) -> f64 {
+    value / effective_zoom(tree, node)
 }
 
 // https://drafts.csswg.org/css-viewport/#unscaled
-pub(super) fn scaled(node: &Node, value: f64) -> f64 {
-    value * effective_zoom(node)
+pub(super) fn scaled(tree: &NodeTree, node: &Node, value: f64) -> f64 {
+    value * effective_zoom(tree, node)
 }

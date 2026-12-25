@@ -11,8 +11,8 @@ use crate::node::{
     TextBrush,
 };
 use crate::scrolling::{ScrollAnimations, ScrollTarget};
-use crate::stylo::{BlitzNode, UserAgentStylesheet, init_stylo_prefs};
 use crate::stylo::{DeviceChanges, make_device, make_media_data};
+use crate::stylo::{StyleView, UserAgentStylesheet, init_stylo_prefs};
 use crate::traversal::TreeTraverser;
 use crate::url::DocumentUrl;
 use crate::util::ImageType;
@@ -101,7 +101,7 @@ pub struct BaseDocument {
     pub(crate) tx: Sender<DocumentEvent>,
     pub(crate) rx: Option<Receiver<DocumentEvent>>,
 
-    pub(crate) nodes: Box<NodeTree>,
+    pub(crate) nodes: NodeTree,
     pub(crate) root_node_id: NodeId,
 
     pub(crate) stylist: Stylist,
@@ -399,7 +399,7 @@ impl BaseDocument {
         if matches!(node.taffy_display(), taffy::Display::None) {
             return false;
         }
-        let position = node.absolute_position(0.0, 0.0);
+        let position = node.absolute_position(&self.nodes, 0.0, 0.0);
         let size = node.final_layout().size;
         let rect = self.transformed_below(
             node_id,
@@ -482,7 +482,7 @@ impl BaseDocument {
         let quirks_locked = config.quirks_mode.is_some();
         let stylist = Stylist::new(device, quirks_mode);
         let snapshots = SnapshotMap::new();
-        let mut nodes = Box::new(NodeTree::new());
+        let mut nodes = NodeTree::new();
         nodes.set_quirks_mode(quirks_mode);
         if quirks_locked {
             nodes.lock_quirks_mode();
@@ -810,8 +810,8 @@ impl BaseDocument {
                 if let Some(el) = node.element_data_mut() {
                     el.store_checkedness(checked, dirtiness);
                 }
-                node.mark_ancestors_dirty();
             });
+            self.nodes.mark_ancestors_dirty(i);
         }
     }
 
@@ -944,7 +944,8 @@ impl BaseDocument {
                 quirks,
             );
         if did_change {
-            node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+            self.nodes
+                .set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
             self.has_changes = true;
         }
     }
@@ -959,7 +960,8 @@ impl BaseDocument {
             quirks,
         );
         if did_change {
-            node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+            self.nodes
+                .set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
             self.has_changes = true;
         }
     }
@@ -1047,7 +1049,8 @@ impl BaseDocument {
             quirks,
             CssRuleType::Style,
         ))));
-        node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+        self.nodes
+            .set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
         self.has_changes = true;
     }
 
@@ -1119,12 +1122,13 @@ impl BaseDocument {
             })
             .map(|body| body.id);
         if let Some(body_id) = body_id {
-            self.nodes[body_id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
+            self.nodes
+                .set_restyle_hint(body_id, RestyleHint::RESTYLE_SELF);
         }
     }
 
     pub fn try_root_element(&self) -> Option<&Node> {
-        self.root_node().first_element_child()
+        self.root_node().first_element_child(&self.nodes)
     }
 
     pub fn root_element(&self) -> &Node {
@@ -1132,12 +1136,7 @@ impl BaseDocument {
     }
 
     pub fn create_node(&mut self, node_data: NodeData) -> NodeId {
-        let tree_ptr = self.nodes.as_mut() as *mut NodeTree;
-        let guard = self.guard.clone();
-
-        let id = self
-            .nodes
-            .insert_with_key(|id| Node::new(tree_ptr, id, guard, node_data));
+        let id = self.nodes.insert_with_key(|id| Node::new(id, node_data));
 
         self.has_changes = true;
         id
@@ -1177,8 +1176,8 @@ impl BaseDocument {
                 &detached,
                 &[],
                 ElementState::HOVER,
-                Node::hover,
-                Node::unhover,
+                NodeTree::hover,
+                NodeTree::unhover,
             );
             self.hover_node_id = self.hover_chain.last().copied();
             self.hover_node_is_text = false;
@@ -1192,24 +1191,28 @@ impl BaseDocument {
                 &detached,
                 &[],
                 ElementState::ACTIVE,
-                Node::active,
-                Node::unactive,
+                NodeTree::active,
+                NodeTree::unactive,
             );
             self.active_node_id = self.active_chain.last().copied();
         }
         if self.focus_node_id == Some(node_id) {
             let shell_provider = self.shell_provider.clone();
-            self.nodes[node_id].blur(shell_provider);
+            self.nodes.blur(node_id, shell_provider);
             let mut maybe_id = Some(node_id);
             while let Some(node) = maybe_id.and_then(|id| self.get_node(id)) {
                 let id = node.id;
+                let in_doc = node.flags.is_in_document();
                 maybe_id = node.parent;
-                if node.flags.is_in_document() {
+                if in_doc {
                     self.snapshot_node_and(id, ElementState::FOCUS_WITHIN, |node| {
-                        node.remove_focus_within()
+                        if let Some(data) = node.element_data_mut() {
+                            data.element_state.remove(ElementState::FOCUS_WITHIN);
+                        }
                     });
+                    self.nodes.mark_ancestors_dirty(id);
                 } else {
-                    self.nodes[id].remove_focus_within();
+                    self.nodes.remove_focus_within(id);
                 }
             }
             self.focus_node_id = None;
@@ -1450,11 +1453,11 @@ impl BaseDocument {
     }
 
     pub fn print_tree(&self) {
-        crate::util::walk_tree(0, self.root_node());
+        crate::util::walk_tree(&self.nodes, 0, self.root_node());
     }
 
     pub fn print_subtree(&self, node_id: NodeId) {
-        crate::util::walk_tree(0, &self.nodes[node_id]);
+        crate::util::walk_tree(&self.nodes, 0, &self.nodes[node_id]);
     }
 
     pub fn reload_resource_by_href(&mut self, href_to_reload: &str) {
@@ -1526,7 +1529,7 @@ impl BaseDocument {
     pub fn process_style_element(&mut self, target_id: NodeId) {
         // The document parser already supplies the style element's text.
         // HTML raw text and XML CDATA must retain literal entity spellings.
-        let css = self.nodes[target_id].text_content();
+        let css = self.nodes[target_id].text_content(&self.nodes);
         let sheet = self.make_stylesheet(&css, Origin::Author);
         self.add_stylesheet_for_node(sheet, target_id);
     }
@@ -1612,7 +1615,7 @@ impl BaseDocument {
     }
 
     pub fn upsert_stylesheet_for_node(&mut self, node_id: NodeId) {
-        let raw_styles = self.nodes[node_id].text_content();
+        let raw_styles = self.nodes[node_id].text_content(&self.nodes);
         let sheet = self.make_stylesheet(raw_styles, Origin::Author);
         self.add_stylesheet_for_node(sheet, node_id);
     }
@@ -1713,20 +1716,20 @@ impl BaseDocument {
             .get(host)
             .map(|node| node.children.clone())
             .unwrap_or_default();
-        if let Some(host_node) = self.nodes.get_mut(host) {
-            host_node.set_restyle_hint(
+        if self.nodes.contains_key(host) {
+            self.nodes.set_restyle_hint(
+                host,
                 style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
             );
-            host_node.insert_damage(ALL_DAMAGE);
-            host_node.mark_ancestors_dirty();
+            self.nodes.insert_damage(host, ALL_DAMAGE);
         }
         for child in shadow_children.into_iter().chain(light_children) {
-            if let Some(node) = self.nodes.get_mut(child) {
-                node.set_restyle_hint(
+            if self.nodes.contains_key(child) {
+                self.nodes.set_restyle_hint(
+                    child,
                     style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
                 );
-                node.insert_damage(ALL_DAMAGE);
-                node.mark_ancestors_dirty();
+                self.nodes.insert_damage(child, ALL_DAMAGE);
             }
         }
         self.has_changes = true;
@@ -2669,7 +2672,8 @@ impl BaseDocument {
 
                 // Font-relative CSS units can have been computed with the fallback face.
                 if let Some(root_id) = self.try_root_element().map(|root| root.id) {
-                    self.nodes[root_id].set_restyle_hint(RestyleHint::recascade_subtree());
+                    self.nodes
+                        .set_restyle_hint(root_id, RestyleHint::recascade_subtree());
                 }
                 // A font arrival changes the fonts inline layouts can use. A
                 // batch of arrivals in one `handle_messages` pass shares one
@@ -2719,7 +2723,7 @@ impl BaseDocument {
                     element.special_data = SpecialElementData::Image(Box::new(image.clone()));
 
                     node.clear_layout_cache();
-                    node.insert_damage(ALL_DAMAGE);
+                    self.nodes.insert_damage(node_id, ALL_DAMAGE);
                     if let Some(request) = self.image_requests.get_mut(&node_id) {
                         request.status = ImageRequestStatus::Loaded;
                         request.final_url = final_url.clone();
@@ -2777,7 +2781,7 @@ impl BaseDocument {
             element.special_data = SpecialElementData::Image(Box::new(image));
         }
         node.clear_layout_cache();
-        node.insert_damage(ALL_DAMAGE);
+        self.nodes.insert_damage(node_id, ALL_DAMAGE);
         if let Some(request) = self.image_requests.get_mut(&node_id) {
             request.status = ImageRequestStatus::Loaded;
             request.final_url = final_url;
@@ -2831,7 +2835,7 @@ impl BaseDocument {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         // The style traversal only reaches a snapshot below dirty ancestors, and
         // the flush discards the snapshots it did not reach.
-        node.mark_ancestors_dirty();
+        self.nodes.mark_ancestors_dirty(node_id);
         self.has_changes = true;
 
         // A snapshot records the element's state/attributes as they were *before the first
@@ -2979,7 +2983,8 @@ impl BaseDocument {
                 ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
                     | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
             ) {
-                node.set_restyle_hint(RestyleHint::restyle_subtree());
+                self.nodes
+                    .set_restyle_hint(id, RestyleHint::restyle_subtree());
             }
         }
     }
@@ -2998,8 +3003,8 @@ impl BaseDocument {
                 if let Some(element) = node.element_data_mut() {
                     element.element_state.remove(ElementState::URLTARGET);
                 }
-                node.mark_ancestors_dirty();
             });
+            self.nodes.mark_ancestors_dirty(previous);
             self.has_changes = true;
         }
         let Some(fragment) = fragment.filter(|fragment| !fragment.is_empty()) else {
@@ -3012,8 +3017,8 @@ impl BaseDocument {
             if let Some(element) = node.element_data_mut() {
                 element.element_state.insert(ElementState::URLTARGET);
             }
-            node.mark_ancestors_dirty();
         });
+        self.nodes.mark_ancestors_dirty(target);
         self.url_target = Some(target);
         self.has_changes = true;
     }
@@ -3042,10 +3047,11 @@ impl BaseDocument {
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
-        self.root_node().first_element_child()?;
+        self.root_node().first_element_child(&self.nodes)?;
         let scroll = self.viewport_scroll();
         let mut collector = crate::node::HitCollector::first();
         self.root_element().hit_inner(
+            &self.nodes,
             x + scroll.x as f32,
             y + scroll.y as f32,
             self.viewport().scale_f64(),
@@ -3093,13 +3099,14 @@ impl BaseDocument {
         if x < 0.0 || y < 0.0 || x > viewport_width || y > viewport_height {
             return Vec::new();
         }
-        if self.root_node().first_element_child().is_none() {
+        if self.root_node().first_element_child(&self.nodes).is_none() {
             return Vec::new();
         }
 
         let scroll = self.viewport_scroll();
         let mut collector = crate::node::HitCollector::all();
         self.root_element().hit_inner(
+            &self.nodes,
             x + scroll.x as f32,
             y + scroll.y as f32,
             self.viewport().scale_f64(),
@@ -3180,12 +3187,20 @@ impl BaseDocument {
         if let Some(id) = self.focus_node_id {
             let shell_provider = self.shell_provider.clone();
             self.snapshot_node_and(id, ElementState::FOCUS | ElementState::FOCUSRING, |node| {
-                node.blur(shell_provider)
+                if let Some(data) = node.element_data_mut() {
+                    data.element_state
+                        .remove(ElementState::FOCUS | ElementState::FOCUSRING);
+                }
+                let _ = shell_provider;
             });
+            self.nodes.mark_ancestors_dirty(id);
             for &ancestor in self.node_element_ancestors(id).iter() {
                 self.snapshot_node_and(ancestor, ElementState::FOCUS_WITHIN, |node| {
-                    node.remove_focus_within()
+                    if let Some(data) = node.element_data_mut() {
+                        data.element_state.remove(ElementState::FOCUS_WITHIN);
+                    }
                 });
+                self.nodes.mark_ancestors_dirty(ancestor);
             }
             self.focus_node_id = None;
             self.has_changes = true;
@@ -3217,8 +3232,8 @@ impl BaseDocument {
                         data.element_state
                             .set(ElementState::FOCUSRING, focus_visible);
                     }
-                    node.mark_ancestors_dirty();
                 });
+                self.nodes.mark_ancestors_dirty(focus_node_id);
             }
             return false;
         }
@@ -3229,16 +3244,30 @@ impl BaseDocument {
         let shell_provider = self.shell_provider.clone();
         let old_focus_node_id = self.focus_node_id;
         if let Some(id) = old_focus_node_id {
+            let sp = shell_provider.clone();
             self.snapshot_node_and(id, ElementState::FOCUS | ElementState::FOCUSRING, |node| {
-                node.blur(shell_provider.clone())
+                if let Some(data) = node.element_data_mut() {
+                    data.element_state
+                        .remove(ElementState::FOCUS | ElementState::FOCUSRING);
+                }
+                let _ = sp;
             });
+            self.nodes.mark_ancestors_dirty(id);
         }
 
         self.snapshot_node_and(
             focus_node_id,
             ElementState::FOCUS | ElementState::FOCUSRING,
-            |node| node.focus(shell_provider, focus_visible),
+            |node| {
+                if let Some(data) = node.element_data_mut() {
+                    data.element_state.insert(ElementState::FOCUS);
+                    data.element_state
+                        .set(ElementState::FOCUSRING, focus_visible);
+                }
+                let _ = shell_provider;
+            },
         );
+        self.nodes.mark_ancestors_dirty(focus_node_id);
 
         let old_node_path = self.maybe_node_element_ancestors(self.focus_node_id);
         let new_node_path = self.node_element_ancestors(focus_node_id);
@@ -3249,13 +3278,19 @@ impl BaseDocument {
             .count();
         for &id in old_node_path.iter().skip(same_count) {
             self.snapshot_node_and(id, ElementState::FOCUS_WITHIN, |node| {
-                node.remove_focus_within()
+                if let Some(data) = node.element_data_mut() {
+                    data.element_state.remove(ElementState::FOCUS_WITHIN);
+                }
             });
+            self.nodes.mark_ancestors_dirty(id);
         }
         for &id in new_node_path.iter().skip(same_count) {
             self.snapshot_node_and(id, ElementState::FOCUS_WITHIN, |node| {
-                node.add_focus_within()
+                if let Some(data) = node.element_data_mut() {
+                    data.element_state.insert(ElementState::FOCUS_WITHIN);
+                }
             });
+            self.nodes.mark_ancestors_dirty(id);
         }
 
         self.focus_node_id = Some(focus_node_id);
@@ -3271,8 +3306,8 @@ impl BaseDocument {
         old_chain: &[NodeId],
         new_chain: &[NodeId],
         state: ElementState,
-        set: fn(&mut Node),
-        clear: fn(&mut Node),
+        set: fn(&mut NodeTree, NodeId),
+        clear: fn(&mut NodeTree, NodeId),
     ) {
         let shared = old_chain
             .iter()
@@ -3286,9 +3321,13 @@ impl BaseDocument {
                 continue;
             };
             if node.flags.is_in_document() {
-                self.snapshot_node_and(id, state, apply);
+                if self.style_depends_on_state(state) {
+                    self.snapshot_node_state_only(id);
+                }
+                apply(&mut self.nodes, id);
+                self.restyle_relative_selector_anchors(id);
             } else {
-                apply(&mut self.nodes[id]);
+                apply(&mut self.nodes, id);
             }
         }
     }
@@ -3320,8 +3359,8 @@ impl BaseDocument {
             &old_chain,
             &new_chain,
             ElementState::ACTIVE,
-            Node::active,
-            Node::unactive,
+            NodeTree::active,
+            NodeTree::unactive,
         );
         self.active_chain = new_chain;
         self.active_node_id = Some(node_id);
@@ -3333,8 +3372,8 @@ impl BaseDocument {
             &old_chain,
             &[],
             ElementState::ACTIVE,
-            Node::active,
-            Node::unactive,
+            NodeTree::active,
+            NodeTree::unactive,
         );
         self.active_node_id.take().is_some()
     }
@@ -3377,8 +3416,8 @@ impl BaseDocument {
             &old_chain,
             &new_chain,
             ElementState::HOVER,
-            Node::hover,
-            Node::unhover,
+            NodeTree::hover,
+            NodeTree::unhover,
         );
         self.hover_chain = new_chain;
         self.hover_node_id = hover_node_id;
@@ -3397,8 +3436,8 @@ impl BaseDocument {
             &old_chain,
             &[],
             ElementState::HOVER,
-            Node::hover,
-            Node::unhover,
+            NodeTree::hover,
+            NodeTree::unhover,
         );
         if self.hover_node_id.take().is_none() {
             return false;
@@ -3633,7 +3672,8 @@ impl BaseDocument {
         if changes.contains(DeviceChanges::COLOR_SCHEME)
             && let Some(root_id) = self.try_root_element().map(|el| el.id)
         {
-            self.nodes[root_id].set_restyle_hint(RestyleHint::recascade_subtree());
+            self.nodes
+                .set_restyle_hint(root_id, RestyleHint::recascade_subtree());
         }
     }
 
@@ -3701,8 +3741,10 @@ impl BaseDocument {
             {
                 self.stylist.rebuild_initial_values_for_custom_properties();
             }
-            if let Some(root) = self.try_root_element() {
-                style::invalidation::viewport_units::invalidate(BlitzNode(root));
+            if let Some(root_id) = self.try_root_element().map(|root| root.id) {
+                StyleView::enter(&self.nodes, &self.guard, |view| {
+                    style::invalidation::viewport_units::invalidate(view.node(root_id));
+                });
             }
         }
     }
@@ -3778,7 +3820,7 @@ impl BaseDocument {
     /// box anchored to the viewport (see [`Node::is_viewport_anchored`]), which does not move
     /// with the page.
     pub(crate) fn client_scroll_offset(&self, node: &Node) -> crate::Point<f64> {
-        match node.is_viewport_anchored() {
+        match node.is_viewport_anchored(&self.nodes) {
             true => crate::Point::ZERO,
             false => self.viewport_scroll(),
         }
@@ -3797,8 +3839,8 @@ impl BaseDocument {
         let node = self.get_node(node_id)?;
 
         // Nodes with their own layout box: use it directly
-        let Some(fragments) = node.inline_fragment_boxes() else {
-            let pos = node.offset_top_left();
+        let Some(fragments) = node.inline_fragment_boxes(&self.nodes) else {
+            let pos = node.offset_top_left(&self.nodes);
             // A table with captions measures as its wrapper box, which starts at
             // the top captions and ends after the grid or the bottom captions.
             if let Some((grid_offset, wrapper_size)) = node.table_wrapper() {
@@ -3835,7 +3877,7 @@ impl BaseDocument {
             right: bounds.right.max(rect.right),
             bottom: bounds.bottom.max(rect.bottom),
         })?;
-        let pos = node.offset_top_left();
+        let pos = node.offset_top_left(&self.nodes);
         Some(BoundingRect {
             x: f64::from(pos.x),
             y: f64::from(pos.y),
@@ -4376,8 +4418,8 @@ mod hover_invalidation_tests {
             if let Some(el) = node.element_data_mut() {
                 BaseDocument::toggle_checkbox(el);
             }
-            node.mark_ancestors_dirty();
         });
+        doc.nodes.mark_ancestors_dirty(input);
         doc.resolve_at_frame_time();
         assert_ne!(
             text_color(&doc, input),
@@ -4395,8 +4437,8 @@ mod hover_invalidation_tests {
             if let Some(el) = node.element_data_mut() {
                 BaseDocument::toggle_checkbox(el);
             }
-            node.mark_ancestors_dirty();
         });
+        doc.nodes.mark_ancestors_dirty(input);
         doc.resolve_at_frame_time();
         assert_eq!(
             text_color(&doc, input),
