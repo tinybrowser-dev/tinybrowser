@@ -144,6 +144,24 @@ fn a_blob_document_fires_one_load() {
     );
 }
 
+// https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-delete
+#[test]
+fn deleting_through_a_window_proxy_deletes_from_its_window() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-frame-delete");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "frame.src = '/child';
+             await loaded();
+             frame.contentWindow.marker = 1;
+             const deleted = delete frame.contentWindow.marker;
+             return [deleted, 'marker' in frame.contentWindow, delete frame.contentWindow[0]];"
+        ),
+        json!([true, false, true])
+    );
+}
+
 // https://html.spec.whatwg.org/multipage/browsers.html#crossoriginset-(-o,-p,-v,-receiver-)
 #[test]
 fn a_cross_origin_window_takes_a_new_location_and_nothing_else() {
@@ -161,6 +179,7 @@ fn a_cross_origin_window_takes_a_new_location_and_nothing_else() {
                      () => {{ frame.contentWindow.other = 1; }},
                      () => frame.contentWindow.location.reload(),
                      () => frame.contentWindow.location.href,
+                     () => {{ delete frame.contentWindow.other; }},
                  ]) {{
                      try {{ attempt(); }} catch (error) {{ refused.push(error.name); }}
                  }}
@@ -170,7 +189,12 @@ fn a_cross_origin_window_takes_a_new_location_and_nothing_else() {
             )
         ),
         json!([
-            ["SecurityError", "SecurityError", "SecurityError"],
+            [
+                "SecurityError",
+                "SecurityError",
+                "SecurityError",
+                "SecurityError"
+            ],
             "/child"
         ])
     );
