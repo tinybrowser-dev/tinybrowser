@@ -412,6 +412,16 @@ fn a_percentage_sized_field_contributes_its_size_against_zero() {
     assert_eq!(vertical, json!(100));
 }
 
+const FIELD_OVERFLOW: &[u8] = b"<!doctype html><input id=field value=X style='font: 100px/1 monospace; height: 100px; padding: 10px'>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-text-entry-widget
+#[test]
+fn a_single_line_field_does_not_scroll_in_the_block_axis() {
+    let mut page = Page::open("tinybrowser-field-overflow", FIELD_OVERFLOW);
+    let height = page.evaluate("document.getElementById('field').scrollHeight");
+    assert_eq!(height, json!(120));
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 #[test]
 fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
