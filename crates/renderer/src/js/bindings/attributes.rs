@@ -18,7 +18,8 @@ use markup5ever::{LocalName, QualName};
 use crate::documents::{JournalEntry, ReferenceKey, ReferenceSource};
 use crate::dom::tree::{NodeId, qualified_name};
 use crate::js::world::{
-    AttrAttachError, AttrState, EventTargetKey, FrameNavigation, Handle, NavigationTarget, World,
+    AttrAttachError, AttrState, DocumentLifecycle, EventTargetKey, FrameNavigation, Handle,
+    NavigationTarget, World,
 };
 use crate::names::qualified_name_eq;
 use crate::task_queue::RealmId;
@@ -2069,13 +2070,18 @@ fn navigate_from_attribute_change(
         world.borrow_mut().queue_script(element, run);
         return Ok(());
     }
-    if let Some(markup) = srcdoc {
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#navigate-an-iframe-or-frame
+    let replace = {
+        let world = world.borrow();
         world
-            .borrow_mut()
-            .queue_frame_navigation(FrameNavigation::srcdoc(
-                NavigationTarget::Container(element),
-                markup,
-            ));
+            .frame_for_container(element)
+            .and_then(|frame| world.frame_world(frame))
+            .is_some_and(|child| child.borrow().doc().lifecycle == DocumentLifecycle::Loading)
+    };
+    if let Some(markup) = srcdoc {
+        let mut navigation = FrameNavigation::srcdoc(NavigationTarget::Container(element), markup);
+        navigation.replace = replace;
+        world.borrow_mut().queue_frame_navigation(navigation);
         return Ok(());
     }
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-referrerpolicy
@@ -2083,10 +2089,11 @@ fn navigate_from_attribute_change(
         crate::dom::tree::attr(&parsed.document.base, element.node, "referrerpolicy")
             .and_then(net::ReferrerPolicy::parse)
     });
-    world.borrow_mut().queue_frame_navigation(
+    let mut navigation =
         FrameNavigation::get(NavigationTarget::Container(element), spec.to_owned())
-            .with_referrer_policy(referrer_policy),
-    );
+            .with_referrer_policy(referrer_policy);
+    navigation.replace = replace;
+    world.borrow_mut().queue_frame_navigation(navigation);
     Ok(())
 }
 

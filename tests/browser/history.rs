@@ -439,10 +439,17 @@ fn open_history_pages() -> (TestServer, cdp::Client, String, crate::fixture::Fix
                 ),
             ),
             (
+                "/reframe",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script>parent.frame.src = '/done';</script>",
+                ),
+            ),
+            (
                 "/done",
                 ok(
                     "text/html",
-                    b"<!doctype html><script>window.__marker = 'done';</script>",
+                    b"<!doctype html><script>onload = () => setTimeout(() => window.__marker = 'done');</script>",
                 ),
             ),
             (
@@ -521,6 +528,7 @@ fn a_navigation_before_the_load_event_ends_replaces_its_entry() {
         ("/assign", 6),
         ("/replace", 7),
         ("/redirect", 8),
+        ("/reframe", 9),
     ] {
         evaluate(
             &mut client,
