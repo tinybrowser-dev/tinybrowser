@@ -800,8 +800,8 @@ pub fn option_text(base: &BaseDocument, option: BlitzId) -> String {
             continue;
         };
         match &node.data {
-            NodeData::Text(data) => text.push_str(&data.content),
-            NodeData::CDataSection { contents } => text.push_str(contents),
+            NodeData::Text(data) => text.push_str(data.content.as_lossy_str()),
+            NodeData::CDataSection { contents } => text.push_str(contents.as_lossy_str()),
             NodeData::Element(element) => {
                 let is_script = element.name.local.as_str().eq_ignore_ascii_case("script")
                     && (element.name.ns == html_namespace()

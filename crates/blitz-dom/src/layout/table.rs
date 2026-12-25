@@ -788,7 +788,7 @@ impl TableCollector<'_> {
             | NodeData::Fragment { .. }
             | NodeData::ShadowRoot { .. } => return,
             NodeData::Text(text) => {
-                if text.content.chars().all(char::is_whitespace) {
+                if text.content.as_lossy_str().chars().all(char::is_whitespace) {
                     if run.anon_cell.is_some() {
                         run.pending_ws.push(node_id);
                     }
@@ -798,7 +798,7 @@ impl TableCollector<'_> {
                 return;
             }
             NodeData::CDataSection { contents } => {
-                if contents.chars().all(char::is_whitespace) {
+                if contents.as_lossy_str().chars().all(char::is_whitespace) {
                     if run.anon_cell.is_some() {
                         run.pending_ws.push(node_id);
                     }

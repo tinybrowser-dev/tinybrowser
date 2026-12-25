@@ -920,10 +920,10 @@ fn append_attributes(ctx: &Ctx<'_>, element: NodeId, attributes: &[Attribute]) -
         return Ok(());
     };
     for attribute in attributes {
-        parsed.document.base.mutate().set_attribute(
+        parsed.document.base.mutate().set_attribute_dom(
             element.node,
             attribute.name.clone(),
-            &attribute.value,
+            attribute.value.clone(),
         );
         parsed.document.record(JournalEntry::Attributes {
             target: element,
@@ -1379,7 +1379,10 @@ fn attributes<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Array<'js>> {
     for (index, (name, value, namespace)) in found.into_iter().enumerate() {
         let attribute = Array::new(ctx.clone())?;
         attribute.set(0, name)?;
-        attribute.set(1, value)?;
+        attribute.set(
+            1,
+            rquickjs::String::from_utf16(ctx.clone(), &value.units())?,
+        )?;
         attribute.set(
             2,
             nullable(&ctx, (!namespace.is_empty()).then_some(&*namespace))?,

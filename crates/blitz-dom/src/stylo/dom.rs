@@ -289,7 +289,7 @@ impl selectors::Element for BlitzNode<'_> {
                     NamespaceConstraint::Any => true,
                     NamespaceConstraint::Specific(ns) => attr.name.ns == ns.0,
                 }
-                && operation.eval_str(&attr.value)
+                && operation.eval_str(attr.value.as_lossy_str())
         })
     }
 
@@ -812,7 +812,7 @@ impl<'a> TElement for BlitzNode<'a> {
         self.attrs()?
             .iter()
             .find(|a| a.name.local == attr.0 && a.name.ns == ns.0)
-            .map(|a| a.value.clone())
+            .map(|a| a.value.as_lossy_str().to_owned())
     }
 
     fn lang_attr(&self) -> Option<style::selector_parser::AttrValue> {
@@ -828,7 +828,7 @@ impl<'a> TElement for BlitzNode<'a> {
                     .iter()
                     .find(|attr| attr.name.local == local_name!("lang") && attr.name.ns.is_empty())
             })
-            .map(|attr| style::selector_parser::AttrValue::from(attr.value.as_str()))
+            .map(|attr| style::selector_parser::AttrValue::from(attr.value.as_lossy_str()))
     }
 
     fn match_element_lang(

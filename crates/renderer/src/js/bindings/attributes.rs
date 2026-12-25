@@ -2150,14 +2150,14 @@ pub(crate) fn remove_attribute_sync(
                             qualified_name_eq(&attribute.name, local)
                         }
                     })
-                    .map(|attribute| (attribute.name.clone(), attribute.value.clone()))
+                    .map(|attribute| {
+                        (
+                            attribute.name.clone(),
+                            attribute.value.as_lossy_str().to_owned(),
+                        )
+                    })
             });
         if let Some((name, value)) = removed.as_ref() {
-            parsed.document.remember_attribute(
-                element.node,
-                local,
-                crate::dom_string::DomString::default(),
-            );
             // https://w3c.github.io/aria/#enumerated-attribute-values-html
             // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
             parsed.document.clear_enumerated_null(element.node, local);
@@ -2238,7 +2238,7 @@ fn element_attribute(
             .filter(|prefix| !prefix.is_empty())
             .map(ToString::to_string),
         qualified_name(&attribute.name),
-        attribute.value.clone(),
+        attribute.value.as_lossy_str().to_owned(),
     ))
 }
 
@@ -2300,11 +2300,6 @@ pub(crate) fn set_attribute_sync(
         .base
         .mutate()
         .set_attribute(element.node, name.clone(), value);
-    parsed.document.remember_attribute(
-        element.node,
-        local,
-        crate::dom_string::DomString::from(value),
-    );
     // https://w3c.github.io/aria/#enumerated-attribute-values-html
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
     parsed.document.clear_enumerated_null(element.node, local);

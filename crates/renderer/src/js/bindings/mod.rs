@@ -2126,7 +2126,6 @@ pub(super) fn set_pi_attributes(
             .mutate()
             .set_processing_instruction_attributes(id.node, attributes),
     );
-    parsed.document.remember_character_data(id.node, &data);
     crate::dom::range::adjust_for_replace_data(
         &mut parsed.document.side.ranges,
         id,
@@ -2145,13 +2144,17 @@ pub(super) fn set_pi_attributes(
     schedule_mutation_delivery(ctx)
 }
 
-fn write_character_data(base: &mut blitz_dom::BaseDocument, id: NodeId, utf8: &str) -> bool {
+fn write_character_data(
+    base: &mut blitz_dom::BaseDocument,
+    id: NodeId,
+    data: crate::dom_string::DomString,
+) -> bool {
     let Some(node) = base.get_node(id.node) else {
         return false;
     };
     match &node.data {
         NodeData::Text(_) => {
-            base.mutate().set_node_text(id.node, utf8);
+            base.mutate().set_node_text_dom(id.node, data);
             true
         }
         NodeData::Comment { .. } => {
@@ -2162,15 +2165,15 @@ fn write_character_data(base: &mut blitz_dom::BaseDocument, id: NodeId, utf8: &s
                     _ => None,
                 })
                 .is_some_and(|contents| {
-                    contents.clear();
-                    contents.push_str(utf8);
+                    *contents = data;
                     true
                 })
         }
         NodeData::ProcessingInstruction { .. } => {
             base.snapshot_node_state_only(id.node);
             // https://www.w3.org/TR/xml-stylesheet/#dt-parsing
-            base.mutate().set_processing_instruction_data(id.node, utf8);
+            base.mutate()
+                .set_processing_instruction_data_dom(id.node, data);
             true
         }
         NodeData::CDataSection { .. } => {
@@ -2181,8 +2184,7 @@ fn write_character_data(base: &mut blitz_dom::BaseDocument, id: NodeId, utf8: &s
                     _ => None,
                 })
                 .is_some_and(|contents| {
-                    contents.clear();
-                    contents.push_str(utf8);
+                    *contents = data;
                     true
                 })
         }
@@ -2225,12 +2227,9 @@ fn replace_character_data_inner(
     let mut units = old_units;
     units.splice(offset..offset + count, replacement.iter().copied());
     let exact = crate::dom_string::DomString::from_utf16(units);
-    let utf8 = exact.to_string_lossy().into_owned();
-    if !write_character_data(&mut parsed.document.base, id, &utf8) {
+    if !write_character_data(&mut parsed.document.base, id, exact) {
         return Ok(());
     }
-    // https://infra.spec.whatwg.org/#javascript-string-convert
-    parsed.document.remember_character_data(id.node, &exact);
     crate::dom::range::adjust_for_replace_data(
         &mut parsed.document.side.ranges,
         id,

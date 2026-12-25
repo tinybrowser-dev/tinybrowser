@@ -258,7 +258,7 @@ fn collect_axis_nodes(
                         ns: attr.name.ns.to_string(),
                         local: attr.name.local.to_string(),
                         prefix: attr.name.prefix.as_ref().map(ToString::to_string),
-                        value: attr.value.clone(),
+                        value: attr.value.as_lossy_str().to_owned(),
                     };
                     if matches_node_test(ctx, &cand, axis, test) {
                         out.push(cand);

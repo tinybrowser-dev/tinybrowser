@@ -644,7 +644,7 @@ impl ElementData {
         let classes = attrs
             .iter()
             .find(|attr| attr.name.expanded() == nsname!("class"))
-            .map(|attr| parse_classes(&attr.value))
+            .map(|attr| parse_classes(attr.value.as_lossy_str()))
             .unwrap_or_default();
 
         let is = attrs
@@ -739,7 +739,7 @@ impl ElementData {
             .attrs
             .iter()
             .find(|attr| attr.name.ns == markup5ever::ns!() && name == attr.name.local)?;
-        Some(&attr.value)
+        Some(attr.value.as_lossy_str())
     }
 
     /// The element's `crossorigin` CORS settings state. An absent attribute is
@@ -762,7 +762,7 @@ impl ElementData {
 
     pub fn attr_parsed<T: FromStr>(&self, name: impl PartialEq<LocalName>) -> Option<T> {
         let attr = self.attrs.iter().find(|attr| name == attr.name.local)?;
-        attr.value.parse::<T>().ok()
+        attr.value.as_lossy_str().parse::<T>().ok()
     }
 
     /// Detects the presence of the attribute, treating *any* value as truthy.
@@ -779,7 +779,7 @@ impl ElementData {
             self.attrs
                 .iter()
                 .find(|attr| attr.name.expanded() == name)
-                .map(|attr| &*attr.value)
+                .map(|attr| attr.value.as_lossy_str())
         };
         href(nsname!("href")).or_else(|| href(nsname!(xlink:"href")))
     }
@@ -801,7 +801,7 @@ impl ElementData {
                 "hidden", "range", "color", "submit", "image", "reset", "button",
             ]
             .iter()
-            .any(|name| ty.value.eq_ignore_ascii_case(name));
+            .any(|name| ty.value.as_lossy_str().eq_ignore_ascii_case(name));
         }
 
         self.element_state.set(ElementState::REQUIRED, required);
@@ -1317,7 +1317,7 @@ impl ElementData {
             .find(|attr| attr.name.expanded() == nsname!("style"));
         self.style_attribute = style.map(|attr| {
             ServoArc::new(guard.wrap(parse_style_attribute(
-                &attr.value,
+                attr.value.as_lossy_str(),
                 url_extra_data,
                 None,
                 quirks_mode,

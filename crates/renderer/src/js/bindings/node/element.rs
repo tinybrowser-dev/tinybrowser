@@ -925,14 +925,22 @@ impl<'js> element_generated::Element<'js> for JsNode {
             WebIdlString(name.clone()),
             WebIdlString(js_string_to_utf8(&arg_1)?),
         )?;
-        // https://infra.spec.whatwg.org/#javascript-string-convert
         if units.has_unpaired_surrogate() {
             let local = attribute_local_name(&ctx, self.handle.get().0, &name);
             let world = world(&ctx)?;
-            if let Some(mut parsed) = world.borrow().document_mut(self.handle.get().0) {
-                parsed
+            if let Some(mut parsed) = world.borrow().document_mut(self.handle.get().0)
+                && let Some(attr) = parsed
                     .document
-                    .remember_attribute(self.handle.get().0.node, &local, units);
+                    .base
+                    .get_node_mut(self.handle.get().0.node)
+                    .and_then(|node| node.data.downcast_element_mut())
+                    .and_then(|el| {
+                        el.attrs.iter_mut().find(|attr| {
+                            attr.name.ns.is_empty() && attr.name.local.as_str() == local
+                        })
+                    })
+            {
+                attr.value = units;
             }
         }
         Ok(())
@@ -2098,19 +2106,17 @@ impl JsNode {
             let Some(parsed) = borrowed.document(self.handle.get().0) else {
                 return Ok(Value::new_null(ctx));
             };
-            if let Some(exact) = parsed
+            parsed
                 .document
-                .attribute_units(self.handle.get().0.node, &local)
-            {
-                Some(exact.units().into_owned())
-            } else {
-                crate::dom::tree::attr_by_qualified_name(
-                    &parsed.document.base,
-                    self.handle.get().0.node,
-                    &local,
-                )
-                .map(|value| value.encode_utf16().collect::<Vec<_>>())
-            }
+                .base
+                .get_node(self.handle.get().0.node)
+                .and_then(|node| node.data.downcast_element())
+                .and_then(|el| {
+                    el.attrs
+                        .iter()
+                        .find(|attr| crate::names::qualified_name_eq(&attr.name, &local))
+                })
+                .map(|attr| attr.value.units().into_owned())
         };
         match found {
             Some(units) => Ok(rquickjs::String::from_utf16(ctx, &units)?.into_value()),
@@ -2894,7 +2900,7 @@ pub(super) fn attr_ns_value(
                     attribute.name.ns.as_str() == namespace
                         && attribute.name.local.as_str() == local
                 })
-                .map(|attribute| attribute.value.clone())
+                .map(|attribute| attribute.value.as_lossy_str().to_owned())
         })
 }
 

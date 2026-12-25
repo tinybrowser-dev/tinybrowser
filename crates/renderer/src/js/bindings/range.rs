@@ -349,13 +349,13 @@ fn xml_scope(
                         if attribute.name.local.as_str() != "xmlns" {
                             prefixes
                                 .entry(attribute.name.local.to_string())
-                                .or_insert_with(|| attribute.value.clone());
+                                .or_insert_with(|| attribute.value.as_lossy_str().to_owned());
                         }
                     }
                     None if attribute.name.local.as_str() == "xmlns" && !default_seen => {
                         default_seen = true;
                         if !attribute.value.is_empty() {
-                            default = Some(attribute.value.clone());
+                            default = Some(attribute.value.as_lossy_str().to_owned());
                         }
                     }
                     _ => {}

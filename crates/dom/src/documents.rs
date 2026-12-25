@@ -42,9 +42,6 @@ pub struct SideTables {
     // https://html.spec.whatwg.org/multipage/form-elements.html#pending-selectedcontent-update
     pending_selectedcontent: Vec<blitz_traits::node_id::NodeId>,
     pub ranges: crate::dom::range::RangeTable,
-    // https://infra.spec.whatwg.org/#javascript-string-convert
-    exact_text: HashMap<blitz_traits::node_id::NodeId, DomString>,
-    exact_attrs: HashMap<(blitz_traits::node_id::NodeId, String), DomString>,
     // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
     template_owners: HashMap<blitz_traits::node_id::NodeId, (u32, blitz_traits::node_id::NodeId)>,
     // https://w3c.github.io/aria/#enumerated-attribute-values-html
@@ -53,8 +50,6 @@ pub struct SideTables {
     element_references: HashMap<ReferenceKey, ElementReference>,
     // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
     template_host: Option<(u32, blitz_traits::node_id::NodeId)>,
-    // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
-    active_element: Option<blitz_traits::node_id::NodeId>,
     // https://html.spec.whatwg.org/multipage/interaction.html#activation
     key_press: Option<blitz_traits::node_id::NodeId>,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
@@ -471,49 +466,12 @@ impl BlitzDocument {
 
     // https://dom.spec.whatwg.org/#create-a-text-node
     pub fn create_text(&mut self, data: &DomString) -> blitz_traits::node_id::NodeId {
-        let id = self.base.mutate().create_text_node(&data.to_string_lossy());
-        self.remember_character_data(id, data);
-        id
+        self.base.mutate().create_text_node_dom(data.clone())
     }
 
     // https://dom.spec.whatwg.org/#create-a-comment-node
     pub fn create_comment(&mut self, data: &DomString) -> blitz_traits::node_id::NodeId {
-        let id = self
-            .base
-            .mutate()
-            .create_comment_node(&data.to_string_lossy());
-        self.remember_character_data(id, data);
-        id
-    }
-
-    pub fn remember_character_data(&mut self, id: blitz_traits::node_id::NodeId, data: &DomString) {
-        if data.has_unpaired_surrogate() {
-            self.side.exact_text.insert(id, data.clone());
-        } else {
-            self.side.exact_text.remove(&id);
-        }
-    }
-
-    pub fn remember_attribute(
-        &mut self,
-        id: blitz_traits::node_id::NodeId,
-        name: &str,
-        value: DomString,
-    ) {
-        let key = (id, name.to_owned());
-        if value.has_unpaired_surrogate() {
-            self.side.exact_attrs.insert(key, value);
-        } else {
-            self.side.exact_attrs.remove(&key);
-        }
-    }
-
-    pub fn attribute_units(
-        &self,
-        id: blitz_traits::node_id::NodeId,
-        name: &str,
-    ) -> Option<&DomString> {
-        self.side.exact_attrs.get(&(id, name.to_owned()))
+        self.base.mutate().create_comment_node_dom(data.clone())
     }
 
     pub fn set_template_owner(
@@ -556,7 +514,7 @@ impl BlitzDocument {
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     #[must_use]
     pub fn active_element(&self) -> Option<blitz_traits::node_id::NodeId> {
-        self.side.active_element
+        self.base.get_focussed_node_id()
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#activation
@@ -572,7 +530,6 @@ impl BlitzDocument {
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     // https://drafts.csswg.org/selectors-4/#the-focus-pseudo
     pub fn set_active_element(&mut self, node: Option<blitz_traits::node_id::NodeId>) {
-        self.side.active_element = node;
         if self.side.key_press.is_some() && self.side.key_press != node {
             self.side.key_press = None;
             self.base.unactive_node();
@@ -726,16 +683,13 @@ impl BlitzDocument {
 
     // https://dom.spec.whatwg.org/#characterdata
     pub fn character_data(&self, id: blitz_traits::node_id::NodeId) -> DomString {
-        if let Some(exact) = self.side.exact_text.get(&id) {
-            return exact.clone();
-        }
         match self.base.get_node(id).map(|node| &node.data) {
-            Some(NodeData::Text(text)) => DomString::from(text.content.clone()),
+            Some(NodeData::Text(text)) => text.content.clone(),
             Some(
                 NodeData::Comment { contents }
                 | NodeData::ProcessingInstruction { contents, .. }
                 | NodeData::CDataSection { contents },
-            ) => DomString::from(contents.clone()),
+            ) => contents.clone(),
             _ => DomString::default(),
         }
     }

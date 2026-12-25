@@ -105,7 +105,7 @@ impl AxBuilder<'_> {
                 html: false,
                 local: String::new(),
             }),
-            NodeData::Text(text) => Some(Kind::Text(text.content.clone())),
+            NodeData::Text(text) => Some(Kind::Text(text.content.as_lossy_str().to_owned())),
             NodeData::Element(element) => Some(Kind::Container {
                 html: element.name.ns == html_namespace(),
                 local: element.name.local.to_string(),
@@ -529,7 +529,7 @@ impl AxBuilder<'_> {
                     if is_root {
                         continue;
                     }
-                    out.push_str(&text.content);
+                    out.push_str(text.content.as_lossy_str());
                     out.push(' ');
                 }
                 NodeData::Element(element) => {
@@ -1636,7 +1636,7 @@ fn raw_text(base: &BaseDocument, root: BlitzId) -> String {
             continue;
         };
         match &tree.data {
-            NodeData::Text(data) => text.push_str(&data.content),
+            NodeData::Text(data) => text.push_str(data.content.as_lossy_str()),
             NodeData::Element(_) => {
                 if current != root && is_pruned(base, current) {
                     continue;

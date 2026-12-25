@@ -19,7 +19,7 @@ enum EqualKind {
     Fragment,
     Element {
         name: QualName,
-        attributes: Vec<(QualName, String)>,
+        attributes: Vec<(QualName, DomString)>,
     },
     Text(DomString),
     Comment(DomString),

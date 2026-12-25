@@ -221,7 +221,7 @@ fn attr_find(
         .attrs
         .iter()
         .find(|attribute| match_name(&attribute.name))
-        .map(|attribute| attribute.value.as_str())
+        .map(|attribute| attribute.value.as_lossy_str())
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name

@@ -1,5 +1,6 @@
 use std::ops::{Deref, DerefMut};
 
+use blitz_traits::dom_string::DomString;
 use markup5ever::QualName;
 use thin_vec::ThinVec;
 
@@ -9,7 +10,7 @@ pub struct Attribute {
     /// The name of the attribute (e.g. the `class` in `<div class="test">`)
     pub name: QualName,
     /// The value of the attribute (e.g. the `"test"` in `<div class="test">`)
-    pub value: String,
+    pub value: DomString,
 }
 
 #[derive(Clone, Debug)]
@@ -31,13 +32,21 @@ impl Attributes {
     pub fn set(&mut self, name: QualName, value: &str) {
         let existing_attr = self.inner.iter_mut().find(|a| a.name == name);
         if let Some(existing_attr) = existing_attr {
-            existing_attr.value.clear();
-            existing_attr.value.push_str(value);
+            existing_attr.value.set_str(value);
         } else {
             self.push(Attribute {
-                name: name.clone(),
-                value: value.to_string(),
+                name,
+                value: DomString::from(value),
             });
+        }
+    }
+
+    pub fn set_dom(&mut self, name: QualName, value: DomString) {
+        let existing_attr = self.inner.iter_mut().find(|a| a.name == name);
+        if let Some(existing_attr) = existing_attr {
+            existing_attr.value = value;
+        } else {
+            self.push(Attribute { name, value });
         }
     }
 

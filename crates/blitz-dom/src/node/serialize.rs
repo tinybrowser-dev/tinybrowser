@@ -212,9 +212,9 @@ impl Node {
                             )
                     });
                 if in_raw_text_element {
-                    writer.push_str(data.content.as_str());
+                    writer.push_str(data.content.as_lossy_str());
                 } else {
-                    encode_text_to_string(data.content.as_str(), writer);
+                    encode_text_to_string(data.content.as_lossy_str(), writer);
                 }
                 if matches!(style, OutputStyle::Pretty) {
                     writer.push('\n');
@@ -264,19 +264,20 @@ impl Node {
                         write_attr_name(&attr.name, writer);
                     }
                     writer.push_str("=\"");
+                    let attr_value = attr.value.as_lossy_str();
                     if let Some(color) = current_color.as_ref()
-                        && attr.value.contains("currentColor")
+                        && attr_value.contains("currentColor")
                     {
-                        let value = attr.value.replace("currentColor", color);
+                        let value = attr_value.replace("currentColor", color);
                         encode_quoted_attribute_to_string(&value, writer);
                     } else {
-                        encode_quoted_attribute_to_string(&attr.value, writer);
+                        encode_quoted_attribute_to_string(attr_value, writer);
                     }
                     if opts.skip_root_background
                         && nesting == 0
                         && attr.name.expanded() == nsname!("style")
                     {
-                        if !attr.value.trim().is_empty() {
+                        if !attr_value.trim().is_empty() {
                             writer.push(';');
                         }
                         writer.push_str("background-color:initial!important");

@@ -26,7 +26,6 @@ use blitz_dom::node::{
 };
 use blitz_dom::{BaseDocument, ElementData, HighlightColors, Highlights, Node, NodeId, local_name};
 
-use style::color::AbsoluteColor;
 use style::values::computed::{BorderCornerRadius, ColorOrAuto};
 use style::{
     properties::{
@@ -146,7 +145,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let scale = dom.viewport().scale_f64();
         let highlights = match dom.highlights() {
             Some(highlights) => Cow::Borrowed(highlights),
-            None => Cow::Owned(own_selection_highlights(dom)),
+            None => Cow::Owned(Highlights::default()),
         };
 
         let layer_manager = LayerManager::default();
@@ -826,23 +825,6 @@ struct ElementCx<'dom, 'a> {
     text_input: Option<&'dom TextInputData>,
     list_item: Option<&'dom ListItemLayout>,
     canvas_background_paint_area: Option<Rect>,
-}
-
-/// The highlights of the selection Blitz tracks itself.
-fn own_selection_highlights(dom: &BaseDocument) -> Highlights {
-    let colors = HighlightColors {
-        background: AbsoluteColor::srgb_legacy(180, 213, 255, 1.0),
-        color: None,
-    };
-    Highlights {
-        text: dom
-            .get_text_selection_ranges()
-            .into_iter()
-            .map(|(node_id, start, end)| (node_id, vec![(start..end, colors)]))
-            .collect(),
-        replaced: Default::default(),
-        text_input: dom.get_focussed_node_id().map(|node_id| (node_id, colors)),
-    }
 }
 
 /// Converts parley BoundingBox into peniko Rect
