@@ -1282,3 +1282,52 @@ fn a_listener_of_user_input_runs_its_microtasks_before_the_next_one_is_called() 
         json!("click-handler click-listener other custom nested-returned")
     );
 }
+
+// https://w3c.github.io/input-events/#interface-InputEvent-Attributes
+#[test]
+fn a_step_and_enter_in_a_field_fire_beforeinput() {
+    const FIELDS: &[u8] = b"<!doctype html><input id=number type=number value=5 max=6>\
+        <form><input id=text value=a><button>go</button></form><input id=fixed value=a readonly>\
+        <script>globalThis.log = [];\
+        for (const node of document.querySelectorAll('input, form')) {\
+          for (const type of ['beforeinput', 'input', 'change', 'submit']) {\
+            node.addEventListener(type, event => {\
+              if (event.target !== node) return;\
+              log.push([type, event.inputType, event.data].filter(part => part !== undefined).join(':'));\
+              if (type === 'submit' || type === globalThis.cancel) event.preventDefault();\
+            });\
+          }\
+        }</script>";
+    let mut page = Page::open("tinybrowser-beforeinput", FIELDS);
+    let step = |value: u32| {
+        json!(format!(
+            "beforeinput:insertReplacementText:{value} input:insertReplacementText:{value} change"
+        ))
+    };
+    assert_eq!(page.press("number", "ArrowUp"), step(6));
+    assert_eq!(page.press("number", "ArrowUp"), json!(""));
+    page.evaluate("globalThis.cancel = 'beforeinput'");
+    assert_eq!(
+        page.press("number", "ArrowDown"),
+        json!("beforeinput:insertReplacementText:5")
+    );
+    assert_eq!(
+        page.evaluate("document.getElementById('number').value"),
+        json!("6")
+    );
+    page.evaluate("globalThis.cancel = null");
+    assert_eq!(
+        page.press("number", "Enter"),
+        json!("beforeinput:insertLineBreak:")
+    );
+    assert_eq!(page.press("fixed", "Enter"), json!(""));
+    page.evaluate(
+        "const text = document.getElementById('text'); text.focus(); text.setSelectionRange(1, 1)",
+    );
+    page.input("Input.insertText", &json!({"text": "b"}));
+    page.evaluate("log = []; globalThis.cancel = 'beforeinput'");
+    assert_eq!(
+        page.press("text", "Enter"),
+        json!("beforeinput:insertLineBreak: change submit")
+    );
+}
