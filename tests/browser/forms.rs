@@ -446,6 +446,68 @@ fn a_range_control_has_an_intrinsic_size() {
     assert_eq!(shrink, json!(133), "the control and its margins");
 }
 
+const CONTROL_BASELINES: &[u8] = b"<!doctype html><style>body { font: 16px/20px sans-serif } div { margin-bottom: 4px }\
+    .flex { display: flex; align-items: baseline } i { display: inline-block } input, textarea, select { margin: 0; font: inherit }</style>\
+    <div><span id=text style='display: inline-block'>x</span><i></i></div>\
+    <div><input id=empty><i></i></div>\
+    <div><input id=valued value=v><i></i></div>\
+    <div><input id=tall style='height: 60px'><i></i></div>\
+    <div><input id=clipped style='overflow: hidden'><i></i></div>\
+    <div><textarea id=area></textarea><i></i></div>\
+    <div class=flex><textarea id=flexarea></textarea><i></i></div>\
+    <div><select id=select style='height: 60px'><option>a</option></select><i></i></div>\
+    <div><input type=checkbox id=check><i></i></div>\
+    <div><input type=radio id=radio><i></i></div>\
+    <div><input type=range id=range><i></i></div>\
+    <div><input type=checkbox id=bare style='appearance: none; width: 30px; height: 30px; margin: 3px'><i></i></div>";
+
+// https://drafts.csswg.org/css-inline-3/#baseline-source
+#[test]
+fn a_control_sits_on_the_baseline_of_its_text() {
+    let mut page = Page::open("tinybrowser-control-baselines", CONTROL_BASELINES);
+    let mut baseline = |id: &str| {
+        page.evaluate(&format!(
+            "(() => {{ const c = document.getElementById('{id}'); \
+             return c.nextElementSibling.getBoundingClientRect().top - \
+             c.getBoundingClientRect().top; }})()"
+        ))
+        .as_f64()
+        .expect("a length")
+    };
+    let text = baseline("text");
+    let field = baseline("empty");
+    assert!(
+        (field - text - 3.0).abs() <= 1.0,
+        "got {field}, text {text}"
+    );
+    for id in ["valued", "clipped", "flexarea"] {
+        assert_eq!(baseline(id), field, "{id}");
+    }
+    let tall = baseline("tall");
+    assert!(
+        (tall - field - 20.0).abs() <= 1.0,
+        "centred text, got {tall}"
+    );
+    let select = baseline("select");
+    assert!(
+        (select - text - 20.0).abs() <= 1.0,
+        "centred label, got {select}"
+    );
+    assert_eq!(
+        baseline("area"),
+        46.0,
+        "an inline textarea sits on its bottom edge"
+    );
+    assert_eq!(baseline("check"), 20.0, "the border box of a checkbox");
+    assert_eq!(baseline("radio"), 18.0, "the border box of a radio button");
+    assert_eq!(baseline("range"), 16.0, "the border box of a range control");
+    assert_eq!(
+        baseline("bare"),
+        39.0,
+        "the margin box without an appearance"
+    );
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 #[test]
 fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
