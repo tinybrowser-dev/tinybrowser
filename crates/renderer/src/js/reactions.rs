@@ -64,6 +64,15 @@ impl CustomElementReactions {
             }
         }
     }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn collect_roots(&self, out: &mut Vec<NodeId>) {
+        out.extend(self.element_reactions.keys().copied());
+        for queue in &self.stack {
+            out.extend(queue.iter().copied());
+        }
+        out.extend(self.backup.iter().copied());
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#cereactions

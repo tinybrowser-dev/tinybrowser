@@ -1638,13 +1638,19 @@ pub(crate) fn destroy_child_navigables(ctx: &Ctx<'_>, containers: &[NodeId]) -> 
             continue;
         };
         let child = world.borrow().frame_world(frame);
-        if let Some(child) = child {
-            fire_frame_unload(&child);
+        if let Some(child) = &child {
+            fire_frame_unload(child);
         }
         let shared = world.borrow().shared();
         let mut shared = shared.lock();
         if shared.tree.frame_for_container(*container) == Some(frame) {
             shared.remove_child_navigable(frame, *container);
+        }
+        drop(shared);
+        if let Some(child) = child
+            && let Some(mut parsed) = child.borrow().main_document_mut()
+        {
+            parsed.document.drop_rendering_state();
         }
     }
     Ok(())
@@ -2475,15 +2481,18 @@ pub(super) fn live_collection<'js>(
     kind: CollectionKind,
     brand: Option<&str>,
 ) -> Result<Value<'js>> {
-    let query = CollectionQuery::new(Handle(scope), kind);
+    if brand.is_none()
+        && let CollectionKind::Static(handles) = &kind
+    {
+        return static_node_list(ctx, handles);
+    }
+    let scope_pin = world(ctx)?.borrow().wrappers.pin(scope);
+    let query = CollectionQuery::new(Handle(scope), kind, scope_pin);
     match brand {
-        None => match &query.kind {
-            CollectionKind::Static(handles) => static_node_list(ctx, handles),
-            _ => Ok(Class::into_value(host::instance_in_world(
-                ctx,
-                JsNodeList { query },
-            )?)),
-        },
+        None => Ok(Class::into_value(host::instance_in_world(
+            ctx,
+            JsNodeList { query },
+        )?)),
         Some("HTMLCollection") => Ok(Class::into_value(host::instance_in_world(
             ctx,
             JsHtmlCollection { query },
@@ -3674,6 +3683,211 @@ mod realm_tests {
             assert_no_pending_exception(&ctx);
         });
         drop(realm);
+        drop(shared);
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    #[test]
+    fn unreachable_detached_subtrees_are_reclaimed() {
+        let (shared, _stop, world, realm) = realm_with(
+            Arc::new(NullServices::default()),
+            "https://gc.test/",
+            "<!doctype html><body><div id='keep'>ok</div></body>",
+        );
+        let initial_nodes = world
+            .borrow()
+            .with_main_document(|parsed| parsed.document.base.node_count())
+            .expect("main doc");
+
+        realm
+            .eval(
+                "(() => {\
+                   for (let i = 0; i < 200; i++) {\
+                     const el = document.createElement('div');\
+                     el.appendChild(document.createTextNode('x'));\
+                   }\
+                 })();",
+            )
+            .expect("create detached");
+        let after_create = world
+            .borrow()
+            .with_main_document(|parsed| parsed.document.base.node_count())
+            .expect("main doc");
+        assert!(
+            after_create >= initial_nodes + 400,
+            "expected detached nodes in tree before sweep: {after_create} vs {initial_nodes}"
+        );
+
+        realm.context.with(|ctx| ctx.run_gc());
+        let swept = world.borrow().reclaim_unreachable_nodes();
+        assert!(swept >= 400, "expected >= 400 nodes reclaimed, got {swept}");
+        let after_sweep = world
+            .borrow()
+            .with_main_document(|parsed| parsed.document.base.node_count())
+            .expect("main doc");
+        assert_eq!(
+            after_sweep, initial_nodes,
+            "connected tree stays intact while detached nodes are reclaimed"
+        );
+
+        drop(realm);
+        drop(world);
+        drop(shared);
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    #[test]
+    fn pinned_detached_trees_and_inert_documents_follow_gc_roots() {
+        let (shared, _stop, world, realm) = realm_with(
+            Arc::new(NullServices::default()),
+            "https://gc.test/",
+            "<!doctype html><body><div id='keep'>ok</div></body>",
+        );
+        let initial_nodes = world
+            .borrow()
+            .with_main_document(|parsed| parsed.document.base.node_count())
+            .expect("main doc");
+
+        realm
+            .eval(
+                "(() => {\
+                   const host = document.createElement('section');\
+                   const child = document.createElement('span');\
+                   child.textContent = 'alive';\
+                   host.appendChild(child);\
+                   const sr = host.attachShadow({ mode: 'open' });\
+                   const srChild = document.createElement('em');\
+                   srChild.textContent = 'shadow';\
+                   sr.appendChild(srChild);\
+                   const tpl = document.createElement('template');\
+                   tpl.content.appendChild(document.createElement('b'));\
+                   host.appendChild(tpl);\
+                   window.__heldList = child.classList;\
+                   window.__heldList.add('pinned');\
+                   window.__hostRef = new WeakRef(host);\
+                 })();",
+            )
+            .expect("build pinned detached tree");
+        realm.context.with(|ctx| ctx.run_gc());
+        let _ = world.borrow().reclaim_unreachable_nodes();
+        assert_eq!(
+            realm
+                .eval("window.__heldList.contains('pinned')")
+                .expect("pinned classList"),
+            "true",
+            "live DOMTokenList pin keeps detached host-including tree alive"
+        );
+        let pinned_nodes = world
+            .borrow()
+            .with_main_document(|parsed| parsed.document.base.node_count())
+            .expect("main doc");
+        assert!(
+            pinned_nodes > initial_nodes,
+            "pinned detached subtree must not be swept while classList is alive"
+        );
+
+        realm
+            .eval("window.__heldList = null; window.__hostRef = null;")
+            .expect("drop pin");
+        realm.context.with(|ctx| ctx.run_gc());
+        let _ = world.borrow().reclaim_unreachable_nodes();
+        let after_unpin = world
+            .borrow()
+            .with_main_document(|parsed| parsed.document.base.node_count())
+            .expect("main doc");
+        assert_eq!(
+            after_unpin, initial_nodes,
+            "dropping DOMTokenList pin lets the entire detached subtree be reclaimed"
+        );
+
+        realm
+            .eval(
+                "(() => {\
+                   const d1 = document.implementation.createHTMLDocument('dead');\
+                   for (let i = 0; i < 50; i++) d1.body.appendChild(d1.createElement('p'));\
+                   const d2 = document.implementation.createHTMLDocument('kept');\
+                   const marker = d2.createElement('span');\
+                   marker.id = 'm';\
+                   d2.body.appendChild(marker);\
+                   window.__detachedFromInert = d2.createElement('div');\
+                 })();",
+            )
+            .expect("create inert docs");
+        realm.context.with(|ctx| ctx.run_gc());
+        let swept_inert = world.borrow().reclaim_unreachable_nodes();
+        assert!(
+            swept_inert >= 50,
+            "dead inert document nodes must be reclaimed: {swept_inert}"
+        );
+        assert_eq!(
+            realm
+                .eval("window.__detachedFromInert.ownerDocument.getElementById('m').tagName")
+                .expect("ownerDocument preserved"),
+            "SPAN",
+            "holding a detached node from an inert document keeps its ownerDocument tree intact"
+        );
+
+        drop(realm);
+        drop(world);
+        drop(shared);
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    #[test]
+    fn drop_rendering_state_clears_style_and_layout_while_preserving_dom() {
+        let (shared, _stop, world, realm) = realm_with(
+            Arc::new(NullServices::default()),
+            "https://detach.test/",
+            "<!doctype html><style>p::before { content: 'x'; } p { color: red; }</style><body><p id='t' data-k='v'>hello</p></body>",
+        );
+        {
+            let world_ref = world.borrow();
+            let mut parsed = world_ref.main_document_mut().expect("main doc");
+            parsed.document.base.resolve_if_needed(0.0);
+            assert!(
+                parsed
+                    .document
+                    .base
+                    .tree()
+                    .iter()
+                    .any(|(_, node)| node.primary_styles().is_some()),
+                "resolved document should carry style data"
+            );
+            parsed.document.drop_rendering_state();
+            assert!(
+                !parsed.document.base.tree().iter().any(|(_, node)| {
+                    node.element_data().is_some() && node.primary_styles().is_some()
+                }),
+                "drop_rendering_state must clear element stylo data"
+            );
+            assert!(
+                !parsed
+                    .document
+                    .base
+                    .tree()
+                    .iter()
+                    .any(|(_, node)| node.try_layout_data().is_some()
+                        || !node.anonymous_blocks.is_empty()),
+                "drop_rendering_state must clear layout data and anonymous blocks"
+            );
+            parsed.document.base.resolve_if_needed(0.0);
+            assert!(
+                parsed.document.base.tree().iter().any(|(_, node)| {
+                    node.element_data().is_some() && node.primary_styles().is_some()
+                }),
+                "resolve_if_needed must cleanly restyle after drop_rendering_state"
+            );
+        }
+        assert_eq!(
+            realm
+                .eval("const p = document.getElementById('t'); `${p.getAttribute('data-k')}:${p.textContent}`")
+                .expect("dom intact"),
+            "v:hello",
+            "DOM attributes and text remain intact after dropping rendering state"
+        );
+
+        drop(realm);
+        drop(world);
         drop(shared);
     }
 }

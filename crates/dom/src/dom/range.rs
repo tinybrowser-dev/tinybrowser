@@ -155,6 +155,17 @@ impl RangeTable {
         self.live == 0
     }
 
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub fn live_nodes(&self, out: &mut Vec<NodeId>) {
+        for entry in self.slots.iter().flatten() {
+            out.push(entry.state.start.node);
+            out.push(entry.state.end.node);
+            if let Some(attr) = entry.state.attr {
+                out.push(attr.scope);
+            }
+        }
+    }
+
     pub fn adjust(&mut self, mut change: impl FnMut(&mut RangeState)) {
         let before = self.watched.and_then(|slot| self.get(slot));
         for entry in self.slots.iter_mut().flatten() {

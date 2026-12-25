@@ -19,6 +19,7 @@ use rquickjs::{Ctx, Exception, Result, Value, class::Trace};
 #[derive(Trace, rquickjs::JsLifetime)]
 pub struct JsImplementation {
     pub(crate) document: Handle,
+    pub(crate) pin: crate::js::node_wrappers::NodePin,
 }
 
 include!(concat!(env!("OUT_DIR"), "/DOMImplementation.rs"));

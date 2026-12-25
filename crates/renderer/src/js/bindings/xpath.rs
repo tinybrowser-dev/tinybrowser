@@ -38,6 +38,7 @@ pub(crate) struct JsXPathResult {
     string_value: String,
     boolean_value: bool,
     nodes: Vec<XPathNode>,
+    _pins: Vec<crate::js::node_wrappers::NodePin>,
     doc_id: u32,
     iterator_index: Cell<usize>,
     snapshot_generation: u64,
@@ -506,6 +507,7 @@ fn evaluate_compiled<'js>(
         .map_err(|err| xpath_error_to_js(ctx, err))?;
     let js_result = build_result(
         ctx,
+        &borrowed.wrappers,
         &parsed.document.base,
         doc_id,
         snapshot_generation,
@@ -519,6 +521,7 @@ fn evaluate_compiled<'js>(
 
 fn build_result(
     ctx: &Ctx<'_>,
+    wrappers: &std::rc::Rc<crate::js::node_wrappers::NodeWrappers>,
     base: &blitz_dom::BaseDocument,
     doc_id: u32,
     snapshot_generation: u64,
@@ -535,20 +538,15 @@ fn build_result(
     } else {
         requested_type
     };
-    let mut out = JsXPathResult {
-        result_type: resolved_type,
-        number_value: f64::NAN,
-        string_value: String::new(),
-        boolean_value: false,
-        nodes: Vec::new(),
-        doc_id,
-        iterator_index: Cell::new(0),
-        snapshot_generation,
-    };
+    let mut number_value = f64::NAN;
+    let mut string_value = String::new();
+    let mut boolean_value = false;
+    let mut result_nodes = Vec::new();
+    let mut pins = Vec::new();
     match resolved_type {
-        NUMBER_TYPE => out.number_value = to_number(base, &value),
-        STRING_TYPE => out.string_value = to_string(base, &value),
-        BOOLEAN_TYPE => out.boolean_value = to_boolean(&value),
+        NUMBER_TYPE => number_value = to_number(base, &value),
+        STRING_TYPE => string_value = to_string(base, &value),
+        BOOLEAN_TYPE => boolean_value = to_boolean(&value),
         UNORDERED_NODE_ITERATOR_TYPE
         | ORDERED_NODE_ITERATOR_TYPE
         | UNORDERED_NODE_SNAPSHOT_TYPE
@@ -561,7 +559,19 @@ fn build_result(
                     "XPath expression did not evaluate to a node-set",
                 ));
             };
-            out.nodes = nodes;
+            pins = nodes
+                .iter()
+                .map(|node| {
+                    let blitz_id = match node {
+                        XPathNode::Tree(id) | XPathNode::Attr { owner: id, .. } => *id,
+                    };
+                    wrappers.pin(NodeId {
+                        document: doc_id,
+                        node: blitz_id,
+                    })
+                })
+                .collect();
+            result_nodes = nodes;
         }
         _ => {
             return Err(throw_dom(
@@ -571,7 +581,17 @@ fn build_result(
             ));
         }
     }
-    Ok(out)
+    Ok(JsXPathResult {
+        result_type: resolved_type,
+        number_value,
+        string_value,
+        boolean_value,
+        nodes: result_nodes,
+        _pins: pins,
+        doc_id,
+        iterator_index: Cell::new(0),
+        snapshot_generation,
+    })
 }
 
 fn wrap_xpath_node<'js>(ctx: &Ctx<'js>, doc_id: u32, node: &XPathNode) -> Result<Value<'js>> {

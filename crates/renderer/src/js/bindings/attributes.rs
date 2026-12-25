@@ -40,6 +40,7 @@ pub struct JsTokenList {
     // https://dom.spec.whatwg.org/#concept-dtl-update
     #[qjs(skip_trace)]
     pub(crate) attribute: LocalName,
+    pub(crate) pin: crate::js::node_wrappers::NodePin,
 }
 
 include!(concat!(env!("OUT_DIR"), "/DOMTokenList.rs"));
@@ -1032,6 +1033,7 @@ impl<'js> named_node_map_generated::NamedNodeMap<'js> for JsNamedNodeMap {
 #[derive(Trace, rquickjs::JsLifetime)]
 pub struct JsNamedNodeMap {
     pub(crate) element: Handle,
+    pub(crate) pin: crate::js::node_wrappers::NodePin,
 }
 
 include!(concat!(env!("OUT_DIR"), "/NamedNodeMap.rs"));

@@ -20,7 +20,9 @@ struct Entry {
 pub(crate) struct NodeWrappers {
     documents: Rc<RefCell<DocumentStore>>,
     entries: RefCell<FxHashMap<NodeId, Entry>>,
+    pins: RefCell<FxHashMap<NodeId, usize>>,
     next_serial: Cell<u64>,
+    released_since_sweep: Cell<usize>,
 }
 
 impl NodeWrappers {
@@ -28,8 +30,51 @@ impl NodeWrappers {
         Rc::new(Self {
             documents: Rc::clone(documents),
             entries: RefCell::new(FxHashMap::default()),
+            pins: RefCell::new(FxHashMap::default()),
             next_serial: Cell::new(0),
+            released_since_sweep: Cell::new(0),
         })
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn pin(self: &Rc<Self>, node: NodeId) -> NodePin {
+        self.add_pin(node);
+        NodePin {
+            cache: Rc::downgrade(self),
+            node,
+        }
+    }
+
+    fn add_pin(&self, node: NodeId) {
+        *self.pins.borrow_mut().entry(node).or_insert(0) += 1;
+    }
+
+    fn release_pin(&self, node: NodeId) {
+        let Ok(mut pins) = self.pins.try_borrow_mut() else {
+            return;
+        };
+        if let Some(count) = pins.get_mut(&node) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pins.remove(&node);
+                self.released_since_sweep
+                    .set(self.released_since_sweep.get().saturating_add(1));
+            }
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn live_nodes(&self, out: &mut Vec<NodeId>) {
+        out.extend(self.entries.borrow().keys().copied());
+        out.extend(self.pins.borrow().keys().copied());
+    }
+
+    pub(crate) fn released_since_sweep(&self) -> usize {
+        self.released_since_sweep.get()
+    }
+
+    pub(crate) fn reset_released_since_sweep(&self) {
+        self.released_since_sweep.set(0);
     }
 
     pub(crate) fn issue_slot(self: &Rc<Self>) -> WrapperSlot {
@@ -117,8 +162,43 @@ impl NodeWrappers {
                 .then(|| entries.remove(&node))
                 .flatten()
         });
+        if released.is_some() {
+            self.released_since_sweep
+                .set(self.released_since_sweep.get().saturating_add(1));
+        }
         drop(released);
     }
+}
+
+// https://dom.spec.whatwg.org/#garbage-collection
+#[derive(rquickjs::JsLifetime)]
+pub(crate) struct NodePin {
+    cache: Weak<NodeWrappers>,
+    node: NodeId,
+}
+
+impl Clone for NodePin {
+    fn clone(&self) -> Self {
+        if let Some(cache) = self.cache.upgrade() {
+            cache.add_pin(self.node);
+        }
+        Self {
+            cache: Weak::clone(&self.cache),
+            node: self.node,
+        }
+    }
+}
+
+impl Drop for NodePin {
+    fn drop(&mut self) {
+        if let Some(cache) = self.cache.upgrade() {
+            cache.release_pin(self.node);
+        }
+    }
+}
+
+impl<'js> Trace<'js> for NodePin {
+    fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
 }
 
 #[derive(rquickjs::JsLifetime)]

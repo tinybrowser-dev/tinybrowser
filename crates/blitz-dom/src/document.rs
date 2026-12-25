@@ -1290,6 +1290,248 @@ impl BaseDocument {
         self.remove_node_from_tree(anon_id);
     }
 
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    pub fn drop_rendering_state(&mut self) {
+        let mut anon_blocks = Vec::new();
+        let mut pseudos = Vec::new();
+        for (_, node) in self.nodes.iter_mut() {
+            anon_blocks.extend(std::mem::take(&mut node.anonymous_blocks));
+            if let Some(el) = node.data.downcast_element_mut() {
+                if let Some(before) = el.before.take() {
+                    pseudos.push(before);
+                }
+                if let Some(after) = el.after.take() {
+                    pseudos.push(after);
+                }
+            }
+        }
+        for anon_id in anon_blocks {
+            self.deallocate_anonymous_block(anon_id);
+        }
+        for pseudo_id in pseudos {
+            self.drop_node_ignoring_parent(pseudo_id);
+        }
+        for (_, node) in self.nodes.iter_mut() {
+            node.layout_parent.set(None);
+            node.oof_containing_block.set(None);
+            node.layout_children.borrow_mut().take();
+            node.hoisted_children.borrow_mut().clear();
+            node.paint_children.borrow_mut().take();
+            node.stacking_context = None;
+            node.sc_contribution_cache.borrow_mut().clear();
+            node.flags.reset_construction_flags();
+            node.out_of_flow.store(false, Ordering::Relaxed);
+            match &mut node.data {
+                NodeData::Element(el) => {
+                    el.stylo_element_data.clear();
+                    el.layout_data = None;
+                    el.inline_layout_data = None;
+                    el.list_item_data = None;
+                    el.table_root = None;
+                    el.transform = None;
+                    el.detailed_layout_info = taffy::DetailedLayoutInfo::None;
+                    el.background_images.clear();
+                    el.mask_images.clear();
+                    el.content_images.clear();
+                    el.presentational_hints = OnceLock::new();
+                    el.has_snapshot = false;
+                    el.snapshot_handled.store(false, Ordering::Relaxed);
+                    el.dirty_descendants.store(true, Ordering::Relaxed);
+                    el.damaged_descendants.store(true, Ordering::Relaxed);
+                    el.may_have_animations.store(false, Ordering::Relaxed);
+                }
+                NodeData::Document(doc) => {
+                    if let Some(mut data) = doc.stylo_element_data.get_mut() {
+                        data.damage = ALL_DAMAGE;
+                    }
+                    doc.layout_data = None;
+                    doc.transform = None;
+                    doc.has_snapshot = false;
+                    doc.snapshot_handled.store(false, Ordering::Relaxed);
+                    doc.dirty_descendants.store(true, Ordering::Relaxed);
+                    doc.damaged_descendants.store(true, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+        self.snapshots.clear();
+        self.animations = DocumentAnimationSet::default();
+        self.scroll_animations = ScrollAnimations::default();
+        self.pending_scrolls.clear();
+        self.pending_scrollends.clear();
+        self.active_scroll_nodes.clear();
+        self.pending_animation_events.clear();
+        self.pending_font_face_events.clear();
+        self.deferred_construction_nodes.clear();
+        self.pending_style_image_nodes.clear();
+        self.scratch.keyed_children.clear();
+        self.inline_scratch = InlineBuilderScratch::default();
+        self.layout_ctx = parley::LayoutContext::new();
+        self.highlights = None;
+        self.image_cache.clear();
+        self.pending_images.clear();
+        self.pending_critical_resources.clear();
+        self.hover_node_id = None;
+        self.hover_chain.clear();
+        self.hover_refresh_pending = false;
+        self.hover_hit_node_id = None;
+        self.hover_override = None;
+        self.hover_node_is_text = false;
+        self.active_node_id = None;
+        self.active_chain.clear();
+        self.has_active_animations = false;
+        self.has_changes = true;
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub fn mark_live_nodes(&self, roots: &[NodeId], live: &mut HashSet<NodeId>) -> bool {
+        let mut added = false;
+        let mut stack = Vec::new();
+        for &root in roots {
+            if !self.nodes.contains_key(root) || live.contains(&root) {
+                continue;
+            }
+            let mut top = root;
+            let mut climbed = 0usize;
+            while climbed < self.nodes.len() {
+                let Some(node) = self.nodes.get(top) else {
+                    break;
+                };
+                let next = match node.data {
+                    NodeData::ShadowRoot { host, .. } => Some(host),
+                    NodeData::Fragment { host: Some(host) } => Some(host),
+                    _ => node.parent,
+                };
+                let Some(parent) = next else {
+                    break;
+                };
+                if !self.nodes.contains_key(parent) {
+                    break;
+                }
+                top = parent;
+                climbed += 1;
+                if live.contains(&top) {
+                    break;
+                }
+            }
+            if !live.contains(&top) {
+                stack.push(top);
+            }
+            if !live.contains(&root) {
+                stack.push(root);
+            }
+        }
+        while let Some(id) = stack.pop() {
+            if !self.nodes.contains_key(id) || !live.insert(id) {
+                continue;
+            }
+            added = true;
+            let node = &self.nodes[id];
+            if let Some(before) = node.before() {
+                stack.push(before);
+            }
+            if let Some(after) = node.after() {
+                stack.push(after);
+            }
+            stack.extend(node.anonymous_blocks.iter().copied());
+            match &node.data {
+                NodeData::AnonymousBlock(el) => {
+                    stack.extend(el.anon_children.iter().copied());
+                }
+                NodeData::Element(el) => {
+                    stack.extend(node.children_iter(&self.nodes));
+                    if let Some(shadow_root) = el.shadow_root {
+                        stack.push(shadow_root);
+                    }
+                    if let Some(contents) = el.template_contents {
+                        stack.push(contents);
+                    }
+                    if let SpecialElementData::Slot(assigned) = &el.special_data {
+                        stack.extend(assigned.iter().copied());
+                    }
+                }
+                _ => {
+                    stack.extend(node.children_iter(&self.nodes));
+                }
+            }
+        }
+        added
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub fn sweep_unreachable(&mut self, live: &HashSet<NodeId>) -> usize {
+        if !live.contains(&self.root_node_id) {
+            self.drop_rendering_state();
+            self.nodes.detach_all_children(self.root_node_id);
+        }
+        let dead: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter_map(|(id, _)| (id != self.root_node_id && !live.contains(&id)).then_some(id))
+            .collect();
+        if dead.is_empty() {
+            return 0;
+        }
+        for &id in &dead {
+            self.remove_node_from_tree(id);
+        }
+        self.prune_dead_node_tables();
+        dead.len()
+    }
+
+    fn prune_dead_node_tables(&mut self) {
+        let nodes = &self.nodes;
+        self.nodes_to_id.retain(|_, ids| {
+            ids.retain(|id| nodes.contains_key(*id));
+            !ids.is_empty()
+        });
+        self.shadow_roots.retain(|id| nodes.contains_key(*id));
+        self.nodes_to_stylesheet
+            .retain(|id, _| nodes.contains_key(*id));
+        self.shadow_nodes_to_stylesheet
+            .retain(|id, (shadow_root, _)| {
+                nodes.contains_key(*id) && nodes.contains_key(*shadow_root)
+            });
+        self.node_cssom_sheet
+            .retain(|id, _| nodes.contains_key(*id));
+        self.controls_to_form
+            .retain(|control, form| nodes.contains_key(*control) && nodes.contains_key(*form));
+        self.pi_stylesheet_requests
+            .retain(|id, _| nodes.contains_key(*id));
+        self.image_requests.retain(|id, _| nodes.contains_key(*id));
+        self.object_elements.retain(|id, _| nodes.contains_key(*id));
+        self.pending_style_image_nodes
+            .retain(|id| nodes.contains_key(*id));
+        self.deferred_construction_nodes
+            .retain(|task| nodes.contains_key(task.node_id));
+        self.pending_critical_resources
+            .retain(|_, id| nodes.contains_key(*id));
+        for by_cors in self.pending_images.values_mut() {
+            for pending in by_cors.values_mut() {
+                pending.waiters.retain(|(id, _)| nodes.contains_key(*id));
+            }
+        }
+        if self.url_target.is_some_and(|id| !nodes.contains_key(id)) {
+            self.url_target = None;
+        }
+        self.active_scroll_nodes.retain(|target| match target {
+            ScrollTarget::Viewport => true,
+            ScrollTarget::Node(id) => nodes.contains_key(*id),
+        });
+        self.pending_scrolls.retain(|target| match target {
+            crate::scrolling::ScrollEventTarget::Viewport => true,
+            crate::scrolling::ScrollEventTarget::Element(id) => nodes.contains_key(*id),
+        });
+        self.pending_scrollends.retain(|target| match target {
+            crate::scrolling::ScrollEventTarget::Viewport => true,
+            crate::scrolling::ScrollEventTarget::Element(id) => nodes.contains_key(*id),
+        });
+    }
+
     /// Whether the tree has pending style or layout work. [`Self::resolve`]
     /// consumes the flag at the start of a pass, so a change made while that
     /// pass runs is still reported afterwards.

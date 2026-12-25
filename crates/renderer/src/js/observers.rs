@@ -296,4 +296,52 @@ impl MutationObservers {
             records,
         })
     }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn collect_roots(&self, out: &mut Vec<NodeId>) {
+        for observer in self.observers.values() {
+            out.extend(observer.observations.keys().map(|target| target.scope()));
+            out.extend(observer.transient.keys().map(|(target, _)| target.scope()));
+            for record in &observer.queue {
+                out.push(record.target.0);
+                out.extend(record.added.iter().map(|handle| handle.0));
+                out.extend(record.removed.iter().map(|handle| handle.0));
+                if let Some(previous) = record.previous {
+                    out.push(previous.0);
+                }
+                if let Some(next) = record.next {
+                    out.push(next.0);
+                }
+            }
+        }
+        if let Some(changes) = &self.custom_element_changes {
+            for entry in changes {
+                match entry {
+                    JournalEntry::ChildList {
+                        target,
+                        added,
+                        removed,
+                        previous,
+                        next,
+                    } => {
+                        out.push(*target);
+                        out.extend(added.iter().copied());
+                        out.extend(removed.iter().copied());
+                        if let Some(previous) = previous {
+                            out.push(*previous);
+                        }
+                        if let Some(next) = next {
+                            out.push(*next);
+                        }
+                    }
+                    JournalEntry::Attributes { target, .. }
+                    | JournalEntry::CharacterData { target, .. } => out.push(*target),
+                    JournalEntry::Adopted { node, old_document } => {
+                        out.push(*node);
+                        out.push(*old_document);
+                    }
+                }
+            }
+        }
+    }
 }
