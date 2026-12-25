@@ -1,0 +1,19 @@
+---
+import CodeBlock from "@/components/CodeBlock.astro"
+
+interface Props {
+  label: string
+  code: string
+  lang: "bash" | "powershell" | "js"
+}
+
+const { label, code, lang } = Astro.props
+---
+
+<div class="snippet">
+  <div class="install-head">
+    <span class="install-label">{label}</span>
+    <button type="button" class="copy-btn" data-copy={code} data-label="Copy">Copy</button>
+  </div>
+  <CodeBlock code={code} lang={lang} />
+</div>

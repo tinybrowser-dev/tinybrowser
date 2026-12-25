@@ -1,0 +1,81 @@
+---
+import CodeBlock from "@/components/CodeBlock.astro"
+
+interface Props {
+  label: string
+  effect: string
+  promise: string
+}
+
+const { label, effect, promise } = Astro.props
+const apis = [
+  { id: "effect", name: "Effect", code: effect },
+  { id: "promise", name: "Promise", code: promise },
+]
+const [initial] = apis
+---
+
+<div class="snippet" data-api-snippet>
+  <div class="install-head">
+    <span class="install-label">{label}</span>
+    <div class="api-tabs" role="tablist" aria-label={`${label} API`}>
+      {apis.map((api) => <button
+        type="button"
+        role="tab"
+        data-api={api.id}
+        aria-selected={String(api === initial)}
+        tabindex={api === initial ? 0 : -1}
+      >
+        {api.name}
+      </button>)}
+    </div>
+    {apis.map((api) => <button
+      type="button"
+      class="copy-btn"
+      data-api-only={api.id}
+      data-copy={api.code}
+      data-label="Copy"
+      hidden={api !== initial}
+    >
+      Copy
+    </button>)}
+  </div>
+  {apis.map((api) => <div
+    role="tabpanel"
+    aria-label={api.name}
+    data-api-only={api.id}
+    hidden={api !== initial}
+  >
+    <CodeBlock code={api.code} lang="js" />
+  </div>)}
+</div>
+
+<script>
+  const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-api]"))
+  const panels = Array.from(document.querySelectorAll<HTMLElement>("[data-api-only]"))
+
+  function selectApi(tab: HTMLButtonElement): void {
+    const before = tab.getBoundingClientRect().top
+    for (const other of tabs) {
+      const selected = other.dataset.api === tab.dataset.api
+      other.setAttribute("aria-selected", String(selected))
+      other.tabIndex = selected ? 0 : -1
+    }
+    for (const panel of panels) panel.hidden = panel.dataset.apiOnly !== tab.dataset.api
+    window.scrollBy({ top: tab.getBoundingClientRect().top - before, behavior: "instant" })
+  }
+
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => selectApi(tab))
+    tab.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
+      const other = tab.parentElement?.querySelector<HTMLButtonElement>(
+        '[data-api][aria-selected="false"]',
+      )
+      if (!other) return
+      event.preventDefault()
+      selectApi(other)
+      other.focus()
+    })
+  }
+</script>

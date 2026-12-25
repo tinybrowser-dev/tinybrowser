@@ -1,0 +1,20 @@
+---
+interface Props {
+  id: string
+  title: string
+  links: ReadonlyArray<{ label: string; href: string }>
+}
+
+const { id, title, links } = Astro.props
+---
+
+<section class="feature" id={id}>
+  <div class="feature-copy">
+    <h2>{title}</h2>
+    <slot />
+    <p class="links">{links.map((link) => <a href={link.href}>{link.label}</a>)}</p>
+  </div>
+  <div class="feature-show">
+    <slot name="show" />
+  </div>
+</section>

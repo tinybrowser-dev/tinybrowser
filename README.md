@@ -8,6 +8,11 @@ It speaks the Chrome DevTools Protocol and W3C WebDriver (Classic and BiDi), so
 Playwright and Selenium can drive it. It also compiles to WebAssembly, which is
 how the [live demo](https://tinybrowser.ericc.ch/) runs inside your browser.
 
+- [WebAssembly](docs/wasm.md): runs in Cloudflare Workers, Node, Bun, and browsers.
+- [Snapshots](docs/snapshots.md): save a running browser to bytes, then restore or fork it later.
+- [Automation](docs/automation.md): Playwright, Selenium, or the typed SDK.
+- [Extensions](docs/extensions.md): Manifest V3, from the Chrome Web Store, a `.crx`, or a folder.
+
 tinybrowser is experimental:
 
 - Not every Web API is implemented yet. The [WPT page](https://tinybrowser.ericc.ch/wpt)
@@ -17,8 +22,6 @@ tinybrowser is experimental:
 - There is no out-of-process iframe isolation yet, and OS sandboxing is not
   battle-tested.
 - Rendering is headless, one-shot screenshots only.
-
-Full documentation: <https://tinybrowser.ericc.ch/#documentation>
 
 ## Sponsors
 
@@ -42,37 +45,24 @@ npm install @tinybrowser/wasm
 bun add @tinybrowser/wasm
 ```
 
-macOS and Linux:
+Native binary:
 
 ```sh
+# macOS and Linux
 curl -fsSL https://raw.githubusercontent.com/tinybrowser-dev/tinybrowser/main/install.sh | sh
-```
 
-Windows (PowerShell):
-
-```powershell
+# Windows (PowerShell)
 irm https://raw.githubusercontent.com/tinybrowser-dev/tinybrowser/main/install.ps1 | iex
-```
 
-npm:
-
-```sh
+# npm launcher
 npx tinybrowser --help
-npx tinybrowser daemon start
-
-# or install globally
-npm install -g tinybrowser
 ```
 
-Archives for every platform are on
-[GitHub Releases](https://github.com/tinybrowser-dev/tinybrowser/releases).
+See [docs/installation.md](docs/installation.md) for platforms, `@tinybrowser/sdk`, environment overrides, and building from source.
 
-## WebAssembly
+## Quickstart
 
-`@tinybrowser/wasm` ships as a WASI Preview 2 component. You pass the
-component, the core module bytes, the WASI sinks, the `fetch` the engine uses,
-and the in-memory file map protocol file reads answer from. Nothing reads the
-filesystem or a global on your behalf.
+### WebAssembly (`@tinybrowser/wasm`)
 
 ```js
 import { readFile } from "node:fs/promises"
@@ -80,17 +70,13 @@ import { readFile } from "node:fs/promises"
 import { instantiate } from "@tinybrowser/wasm/instantiate"
 import { createTinyBrowser, headerWebSocket } from "@tinybrowser/wasm/promise"
 
-const core = new URL(import.meta.resolve("@tinybrowser/wasm/core.wasm"))
-const names = [
-  "tinybrowser.core.wasm",
-  "tinybrowser.core2.wasm",
-  "tinybrowser.core3.wasm",
-]
+const coreUrl = new URL(import.meta.resolve("@tinybrowser/wasm/core.wasm"))
+const names = ["tinybrowser.core.wasm", "tinybrowser.core2.wasm", "tinybrowser.core3.wasm"]
 const bytes = Object.fromEntries(
-  await Promise.all(names.map(async (name) => [name, await readFile(new URL(name, core))])),
+  await Promise.all(names.map(async (name) => [name, await readFile(new URL(name, coreUrl))])),
 )
 
-const browser = await createTinyBrowser({
+await using browser = await createTinyBrowser({
   instantiate,
   module: { bytes },
   fetch,
@@ -100,46 +86,15 @@ const browser = await createTinyBrowser({
 
 const tab = browser.createUserContext().createTab()
 const result = await tab.navigate("https://example.com/", { waitUntil: "networkidle" })
-
 console.log(result.ok, result.reason, tab.title())
-await browser.close()
 ```
 
-`headerWebSocket` opens page sockets with the `{ headers, protocols }`
-constructor form Bun and Node accept, so the engine's `Origin` and `Cookie`
-reach the server. Browsers, Deno, and Workers pass `domWebSocket` instead, which
-uses the DOM constructor and cannot set either header; an embedder that needs
-them supplies a factory that goes through its own relay.
-
-The same engine is available as Effect services: `TinyBrowser.layer`,
-`WasmModule`, `Network`, `WebSocketFactory`, `Wasi`, and Effect's
-`FileSystem.FileSystem` for protocol file reads. The Promise entry is a
-`ManagedRuntime` over that layer.
-
-The `waitUntil` modes and the full API are in
-[packages/wasm/README.md](packages/wasm/README.md) and on the
-[website](https://tinybrowser.ericc.ch/#documentation).
-
-## Daemon
-
-Start the daemon. It prints its endpoint as JSON:
+### Native daemon & Playwright
 
 ```sh
 tinybrowser daemon start
 # {"profile":"default","pid":12345,"host":"127.0.0.1","port":41234,"url":"http://127.0.0.1:41234"}
-
-tinybrowser daemon status
-tinybrowser daemon stop
 ```
-
-Open a tab with the DevTools HTTP endpoint:
-
-```sh
-curl -X PUT "http://127.0.0.1:41234/json/new?https://example.com/"
-```
-
-To connect Playwright over CDP, pass the printed URL to
-`chromium.connectOverCDP`:
 
 ```js
 import { chromium } from "playwright-core"
@@ -150,88 +105,21 @@ await page.goto("https://example.com")
 console.log(await page.title())
 ```
 
-For WebDriver Classic, send `POST /session` to the same port. For BiDi, connect
-to `ws://127.0.0.1:<port>/session`.
+## Documentation
 
-## Extensions
+| Guide | Covers |
+| --- | --- |
+| [docs/README.md](docs/README.md) | Documentation index and master source map |
+| [docs/installation.md](docs/installation.md) | Packages, native installers, platforms, building from source |
+| [docs/wasm.md](docs/wasm.md) | Embedding in Node, Bun, Cloudflare Workers, and browsers; Effect & Promise APIs |
+| [docs/snapshots.md](docs/snapshots.md) | Linear-memory snapshots for serverless/cloning, plus portable `storageState` & `tabState` |
+| [docs/automation.md](docs/automation.md) | Daemon, Playwright/Selenium over CDP & WebDriver (Classic + BiDi), `@tinybrowser/sdk` |
+| [docs/extensions.md](docs/extensions.md) | Manifest V3 extensions on native CLI and Wasm, explicit permission grants |
 
-tinybrowser runs Manifest V3 extensions. Install one into the profile from the
-Chrome Web Store, a `.crx` archive, or an unpacked directory, before or while
-the daemon runs. Nothing is granted implicitly: pass `--grant-declared` to grant
-what the manifest declares, or `--grant <PERM>` once per permission.
-
-```sh
-# uBlock Origin Lite
-tinybrowser extension install --web-store ddkjiahejlhfcafbddmgiahcphecmpfh --grant-declared
-tinybrowser extension list
-tinybrowser daemon start
-```
-
-Live tests in CI install uBlock Origin Lite (native and WebAssembly), OpenCode
-Browse (native), and Dark Reader (native) from the Web Store and drive them end
-to end.
-
-To pair [OpenCode Browse](https://chromewebstore.google.com/detail/mfnicocicmmlkpjnaffgihfjhdgjkdjg),
-install it, start the daemon, run `browse pair`, and open its pairing page with
-the code and relay port `browse pair` prints (`#` and `&` percent-encoded):
-
-```sh
-tinybrowser extension install --web-store mfnicocicmmlkpjnaffgihfjhdgjkdjg --grant-declared
-tinybrowser daemon start
-browse pair
-curl -X PUT "http://127.0.0.1:41234/json/new?chrome-extension://mfnicocicmmlkpjnaffgihfjhdgjkdjg/onboarding.html%23code=<CODE>%26port=19990"
-```
-
-`@tinybrowser/wasm` installs extensions from `.crx` bytes or an in-memory file
-map with `browser.installExtension`; see
-[packages/wasm/README.md](packages/wasm/README.md#extensions).
-
-## SDK
-
-`@tinybrowser/sdk` is a typed Chrome DevTools Protocol and WebDriver BiDi
-client, generated from the protocol files. The Effect API is at the package root
-and the Promise API at `@tinybrowser/sdk/promise`. It drives the daemon over a
-WebSocket and `@tinybrowser/wasm` over in-process sockets:
-
-```js
-import { Cdp } from "@tinybrowser/sdk/promise"
-
-const cdp = await Cdp.connect({ url: "ws://127.0.0.1:41234/devtools/page/<id>" })
-await cdp.Page.navigate({ url: "https://example.com" })
-const { result } = await cdp.Runtime.evaluate({ expression: "document.title", returnByValue: true })
-console.log(result.value)
-await cdp.close()
-```
-
-See [packages/sdk/README.md](packages/sdk/README.md).
-
-## Source reference
-
-| Need                                                                   | File                                                                                    |
-| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Exact WIT interface: types, resources, host imports                    | [`crates/wasm/wit/browser.wit`](crates/wasm/wit/browser.wit)                            |
-| Wasm driver internals: `waitUntil`, pump budgets, wakeups, public types | [`packages/wasm/src/driver.ts`](packages/wasm/src/driver.ts), [`types.ts`](packages/wasm/src/types.ts) |
-| Browser loader, Workers loader, hop proxy, storage state schemas       | [`packages/wasm/README.md`](packages/wasm/README.md)                                    |
-| Every CLI subcommand, flag, environment variable, and path             | [`src/cli.rs`](src/cli.rs) or `tinybrowser --help`                                      |
-| npm CLI platform packages, target mapping, SHA-256 fallback, cache     | [`packages/cli/README.md`](packages/cli/README.md)                                      |
-| Hosted Executor MCP app: Cloudflare Workers, SQLite persistence        | [`apps/executor/README.md`](apps/executor/README.md)                                    |
-| Web Platform Tests coverage and failing tests                          | <https://tinybrowser.ericc.ch/wpt>                                                      |
-
-## Building from source
-
-```sh
-git clone https://github.com/tinybrowser-dev/tinybrowser
-cd tinybrowser
-git submodule update --init third_party/blitz third_party/rquickjs third_party/html5ever
-git -C third_party/rquickjs submodule update --init sys/quickjs
-nix develop          # or rustup; rust-toolchain.toml selects the pinned nightly
-cargo build --release
-```
-
-The release profile needs the pinned nightly (`build-std`,
-`force-unwind-tables=no`). The WPT harness also needs `third_party/wpt`; see
-[tools/wpt/README.md](tools/wpt/README.md). Before you change engine code, read
-[CONTRIBUTING.md](CONTRIBUTING.md).
+Packages in this repository: [`@tinybrowser/wasm`](packages/wasm/README.md),
+[`@tinybrowser/sdk`](packages/sdk/README.md), [`tinybrowser`](packages/cli/README.md),
+and the reference Workers app in [`apps/executor`](apps/executor/README.md).
+Contributor docs live in [CONTRIBUTING.md](CONTRIBUTING.md) and [`docs/internal/`](docs/internal/).
 
 ## License and credits
 

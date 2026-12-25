@@ -1,0 +1,31 @@
+---
+import { DemoApp } from "@/demo/DemoApp"
+import { LABS, type LabDefinition } from "@/demo/labs"
+import { CORE_WASM_URL } from "@/demo/wasm-assets"
+import Base from "@/layouts/Base.astro"
+
+export const prerender = true
+
+export function getStaticPaths() {
+  return LABS.map((demo) => ({ params: { demo: demo.id }, props: { demo } }))
+}
+
+interface Props {
+  demo: LabDefinition
+}
+
+const { demo } = Astro.props
+---
+
+<Base title={`${demo.title} - tinybrowser`}>
+  <Fragment slot="head">
+    <link rel="preload" as="fetch" type="application/wasm" href={CORE_WASM_URL} crossorigin />
+  </Fragment>
+  <section class="demo-section" id="demo">
+    <header class="demo-hero">
+      <h1 class="demo-hero-title">{demo.title}</h1>
+      <p class="demo-hero-line"><a href="/demos">All demos</a></p>
+    </header>
+    <DemoApp client:load lab={demo.id} />
+  </section>
+</Base>

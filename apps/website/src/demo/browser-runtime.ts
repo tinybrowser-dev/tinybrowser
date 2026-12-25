@@ -2,9 +2,27 @@ import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Atom from "effect/reactivity/Atom"
 import * as AtomRegistry from "effect/reactivity/AtomRegistry"
+import sans from "@fontsource-variable/plus-jakarta-sans/files/plus-jakarta-sans-latin-wght-normal.woff2"
+import symbols from "@fontsource/noto-sans-symbols-2/files/noto-sans-symbols-2-symbols-400-normal.woff2"
 
 import { hopsAtom } from "./hops"
-import { createWorkerBrowser, type WorkerExtension } from "./worker/client"
+import {
+  createWorkerBrowser,
+  type WorkerBrowser,
+  type WorkerExtension,
+  type WorkerPushHandlers,
+} from "./worker/client"
+
+export async function startBrowser(handlers: WorkerPushHandlers = {}): Promise<WorkerBrowser> {
+  const browser = createWorkerBrowser(handlers)
+  try {
+    await browser.init([sans, symbols])
+  } catch (cause: unknown) {
+    browser.terminate()
+    throw cause
+  }
+  return browser
+}
 
 export const browserRuntime = Atom.runtime(Layer.empty)
 
@@ -12,11 +30,12 @@ export const browserAtom = browserRuntime
   .atom(
     Effect.gen(function* () {
       const registry = yield* AtomRegistry.AtomRegistry
-      const browser = createWorkerBrowser({
+      const handlers: WorkerPushHandlers = {
         onHopStart: (info) => {
           registry.update(hopsAtom, (hops) =>
             new Map(hops).set(info.id, {
               id: info.id,
+              tabId: info.tabId,
               owner: info.owner,
               method: info.method,
               url: info.url,
@@ -27,6 +46,7 @@ export const browserAtom = browserRuntime
           registry.update(hopsAtom, (hops) =>
             new Map(hops).set(record.id, {
               id: record.id,
+              tabId: record.tabId,
               owner: record.owner,
               method: record.method,
               url: record.url,
@@ -34,15 +54,11 @@ export const browserAtom = browserRuntime
             }),
           )
         },
-      })
-      const fontUrl = document.querySelector<HTMLLinkElement>(
-        'link[rel="preload"][as="font"]',
-      )?.href
-      yield* Effect.tryPromise({
-        try: () => (fontUrl === undefined ? browser.init() : browser.init({ fontUrl })),
+      }
+      return yield* Effect.tryPromise({
+        try: () => startBrowser(handlers),
         catch: (cause: unknown) => cause,
       })
-      return browser
     }),
   )
   .pipe(Atom.keepAlive)

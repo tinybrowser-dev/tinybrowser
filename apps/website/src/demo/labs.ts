@@ -2,33 +2,33 @@ export type LabId =
   | "browse"
   | "snapshot"
   | "iframe"
-  | "ax-tree"
+  | "accessibility"
   | "html"
   | "profiles"
   | "viewports"
   | "screenshot"
-  | "web-extension"
+  | "extensions"
 
 export interface LabDefinition {
-  id: LabId
+  id: Exclude<LabId, "browse">
   title: string
 }
 
 export const LABS: ReadonlyArray<LabDefinition> = [
   {
-    id: "browse",
-    title: "Basic Browsing",
-  },
-  {
     id: "snapshot",
     title: "Snapshot & Fork",
+  },
+  {
+    id: "extensions",
+    title: "Web Extension",
   },
   {
     id: "iframe",
     title: "iframe vs tinybrowser",
   },
   {
-    id: "ax-tree",
+    id: "accessibility",
     title: "Accessibility Tree View",
   },
   {
@@ -47,31 +47,7 @@ export const LABS: ReadonlyArray<LabDefinition> = [
     id: "screenshot",
     title: "Screenshot",
   },
-  {
-    id: "web-extension",
-    title: "Web Extension",
-  },
 ]
-
-export const DEFAULT_LAB: LabId = "browse"
-
-export function isLabId(value: string): value is LabId {
-  return LABS.some((lab) => lab.id === value)
-}
-
-export function parseLabFromHash(hash: string): LabId | null {
-  const raw = hash.replace(/^#/, "").trim()
-  if (raw.length === 0) return null
-  if (raw.startsWith("demo=")) {
-    const candidate = raw.slice("demo=".length)
-    return isLabId(candidate) ? candidate : null
-  }
-  return isLabId(raw) ? raw : null
-}
-
-export function labHash(id: LabId): string {
-  return id === DEFAULT_LAB ? "" : `#${id}`
-}
 
 export interface QuickSite {
   label: string

@@ -16,11 +16,14 @@ import type {
 } from "@tinybrowser/wasm"
 
 import type {
+  AutomationStep,
   CanGoBackForward,
   ExtensionInfoWire,
   FitPopupResult,
   ForkInfoWire,
+  HopStartInfo,
   OpenedTabWire,
+  SnapshotInFlightIo,
   SnapshotMetaWire,
   RenderResult,
   RequestFields,
@@ -93,7 +96,7 @@ function optionFields<Wait extends string>(
 export type TabEventListener = (entry: FrameEvent) => void
 
 export interface WorkerPushHandlers {
-  onHopStart?: (info: { id: number; owner: number; method: string; url: string }) => void
+  onHopStart?: (info: HopStartInfo) => void
   onHopSettled?: (record: WireHopRecord) => void
   onTabEvent?: (tabId: number, entry: FrameEvent) => void
 }
@@ -109,6 +112,7 @@ export class WorkerBrowser {
 
   private readonly worker: Worker
   private readonly pending = new Map<number, PendingRequest>()
+  private readonly replacedListeners = new Set<() => void>()
   private readonly tabListeners = new Map<number, Set<TabEventListener>>()
   private nextRequestId = 1
   private extension: WorkerExtension | null = null
@@ -176,6 +180,10 @@ export class WorkerBrowser {
         this.handlers.onTabEvent?.(message.tabId, message.entry)
         return
       }
+      case "browser-replaced": {
+        for (const listener of Array.from(this.replacedListeners)) listener()
+        return
+      }
       default: {
         const _exhaustive: never = message
         throw new Error(`unhandled worker message: ${String(_exhaustive)}`)
@@ -223,10 +231,17 @@ export class WorkerBrowser {
     this.tabListeners.set(tabId, listeners)
   }
 
-  async init(options?: { fontUrl?: string }): Promise<void> {
-    const fields: RequestFields<"init"> = {}
-    if (options?.fontUrl !== undefined) fields.fontUrl = options.fontUrl
-    await this.request("init", fields)
+  onReplaced(listener: () => void): () => void {
+    this.replacedListeners.add(listener)
+    return () => this.replacedListeners.delete(listener)
+  }
+
+  async automate(step: AutomationStep): Promise<Uint8Array> {
+    return this.request("automate", { step })
+  }
+
+  async init(fontUrls: ReadonlyArray<string>): Promise<void> {
+    await this.request("init", { fontUrls })
   }
 
   async setUbolEnabled(enabled: boolean): Promise<WorkerExtension | null> {
@@ -248,8 +263,11 @@ export class WorkerBrowser {
     return this.extension
   }
 
-  async captureSnapshot(tab: WorkerTab): Promise<SnapshotMetaWire> {
-    return this.request("captureSnapshot", { tabId: tab.tabId })
+  async captureSnapshot(
+    tab: WorkerTab,
+    options: { inFlightIo: SnapshotInFlightIo },
+  ): Promise<SnapshotMetaWire> {
+    return this.request("captureSnapshot", { tabId: tab.tabId, inFlightIo: options.inFlightIo })
   }
 
   async exportSnapshot(snapshotId: number): Promise<Uint8Array> {
@@ -306,10 +324,6 @@ export class WorkerBrowser {
     const context = new WorkerUserContext(this, result.contextId)
     const tab = context.wrapTab(result.tabId)
     return { context, tab, url: result.url, title: result.title }
-  }
-
-  async disposeAllForks(): Promise<void> {
-    await this.request("disposeAllForks", {})
   }
 
   async disposeSnapshot(snapshotId: number): Promise<void> {

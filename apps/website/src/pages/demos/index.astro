@@ -1,0 +1,15 @@
+---
+import { LABS } from "@/demo/labs"
+import Base from "@/layouts/Base.astro"
+
+export const prerender = true
+---
+
+<Base title="Demos - tinybrowser">
+  <h1>Demos</h1>
+  <ul class="demo-list">
+    {LABS.map((demo) => <li>
+      <a href={`/demos/${demo.id}`}>{demo.title}</a>
+    </li>)}
+  </ul>
+</Base>

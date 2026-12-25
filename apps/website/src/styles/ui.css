@@ -86,18 +86,6 @@ html:not([data-js]) #theme-toggle {
   color: var(--fg-0);
 }
 
-.hook-note {
-  color: var(--fg-1);
-}
-
-.install-list {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-4);
-  margin-top: var(--space-4);
-  margin-bottom: var(--space-5);
-}
-
 .install-head {
   display: flex;
   align-items: baseline;
@@ -129,11 +117,14 @@ html:not([data-js]) #theme-toggle {
 .prompt-details summary {
   display: flex;
   align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-3);
+  gap: var(--space-4);
   cursor: pointer;
   list-style: none;
   color: var(--fg-1);
+}
+
+.prompt-details .copy-btn {
+  margin-inline-start: 0;
 }
 
 .prompt-details summary::-webkit-details-marker {
@@ -248,88 +239,6 @@ html:not([data-js]) #theme-toggle {
 
 .section > h2 {
   margin-bottom: var(--space-3);
-}
-
-.docs > * + * {
-  margin-top: var(--space-4);
-}
-
-.docs .install-head + .code-block {
-  margin-top: 0;
-}
-
-.docs h3 {
-  margin-top: var(--space-6);
-}
-
-.docs h3 + * {
-  margin-top: var(--space-2);
-}
-
-.docs h4 {
-  margin-top: var(--space-5);
-}
-
-.docs h4 + * {
-  margin-top: var(--space-2);
-}
-
-.reviews {
-  display: grid;
-  gap: var(--space-5);
-  margin-top: var(--space-4);
-}
-
-.review {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  grid-template-areas:
-    ". name"
-    "avatar bubble";
-  align-items: end;
-  column-gap: var(--space-2);
-  row-gap: var(--space-1);
-}
-
-.review-by {
-  grid-area: name;
-  color: var(--fg-1);
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-}
-
-.review-avatar {
-  grid-area: avatar;
-  display: inline-flex;
-  color: var(--fg-0);
-}
-
-.review-avatar svg {
-  width: 1.25rem;
-  height: 1.25rem;
-}
-
-.review-quote {
-  grid-area: bubble;
-  position: relative;
-  justify-self: start;
-  max-inline-size: 85%;
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--fg-2);
-  background: var(--bg-1);
-}
-
-.review-quote::before {
-  content: "";
-  position: absolute;
-  bottom: 1px;
-  left: -5px;
-  width: 8px;
-  height: 8px;
-  border-top: 1px solid var(--fg-2);
-  border-left: 1px solid var(--fg-2);
-  background: var(--bg-1);
-  transform: rotate(-45deg);
 }
 
 .section-head {
@@ -637,7 +546,7 @@ body:has(.demo) astro-dev-toolbar {
 /* Engine playground */
 
 /* Below the wide breakpoint the windows stack, so the canvas and DevTools
-   take fixed heights. From the breakpoint up, the hero, lab tabs and both
+   take fixed heights. From the breakpoint up, the hero and both
    windows share exactly one screen below the site header, and the canvas
    and DevTools stretch to the same bottom edge. */
 .demo-section {
@@ -673,42 +582,6 @@ body:has(.demo) astro-dev-toolbar {
   color: var(--fg-1);
   font-size: var(--text-base);
   line-height: 1.45;
-}
-
-/* Lab switcher */
-
-.lab-switch {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2) var(--space-5);
-  padding-block: var(--space-1);
-}
-
-.lab-switch button {
-  flex: none;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--fg-1);
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  text-decoration: underline;
-  text-decoration-thickness: 1px;
-  text-underline-offset: 0.18em;
-  text-decoration-color: color-mix(in oklab, currentcolor 40%, transparent);
-  white-space: nowrap;
-}
-
-.lab-switch button:hover {
-  color: var(--fg-0);
-  text-decoration-color: currentcolor;
-}
-
-.lab-switch button[aria-selected="true"] {
-  color: var(--fg-0);
-  font-weight: 600;
-  text-decoration-color: currentcolor;
-  text-decoration-thickness: 2px;
 }
 
 /* Workspace */
@@ -759,7 +632,7 @@ body:has(.demo) astro-dev-toolbar {
   .demo-workspace[data-lab="iframe"],
   .demo-workspace[data-lab="profiles"],
   .demo-workspace[data-lab="viewports"],
-  .demo-workspace[data-lab="web-extension"] {
+  .demo-workspace[data-lab="extensions"] {
     grid-template-columns: minmax(0, 1fr) minmax(18rem, 24rem);
   }
 
@@ -772,22 +645,22 @@ body:has(.demo) astro-dev-toolbar {
     grid-template-rows: minmax(0, 1fr);
   }
 
-  .demo-section:has(.demo-workspace[data-lab="snapshot"]) {
+  .demo-section:has(.demo-workspace[data-forks="true"]) {
     height: auto;
     min-height: max(34rem, calc(100svh - var(--header-h) - var(--main-pad-top) - var(--gutter)));
   }
 
-  .demo-workspace[data-lab="snapshot"] {
+  .demo-workspace[data-forks="true"] {
     grid-template-rows: auto;
     align-items: start;
   }
 
-  .demo-workspace[data-lab="snapshot"] .demo-stage-col > .lab-panes {
+  .demo-workspace[data-forks="true"] .demo-stage-col > .lab-panes {
     flex: none;
     height: clamp(26rem, 62svh, 40rem);
   }
 
-  .demo-workspace[data-lab="snapshot"] .demo-devtools {
+  .demo-workspace[data-forks="true"] .demo-devtools {
     height: clamp(26rem, 62svh, 40rem);
     position: sticky;
     top: var(--space-4);

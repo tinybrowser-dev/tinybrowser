@@ -1,0 +1,158 @@
+.feature {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-6);
+  margin-top: calc(var(--space-12) * 2);
+}
+
+.feature h2 {
+  font-size: var(--text-display);
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+}
+
+.feature-copy {
+  display: grid;
+  gap: var(--space-4);
+  align-content: start;
+}
+
+.feature-copy > p {
+  max-width: var(--measure);
+}
+
+.feature-show {
+  display: grid;
+  gap: var(--space-4);
+  align-content: start;
+  min-width: 0;
+}
+
+@media (min-width: 68.75rem) {
+  .feature {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 8fr);
+    gap: var(--space-12);
+  }
+}
+
+.start-paths {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-12);
+  margin-top: var(--space-6);
+}
+
+.start-path {
+  display: grid;
+  gap: var(--space-4);
+  align-content: start;
+  min-width: 0;
+}
+
+.snippet {
+  min-width: 0;
+}
+
+@media (min-width: 60rem) {
+  .start-paths {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.demo-list {
+  display: grid;
+  gap: var(--space-3);
+  margin: var(--space-6) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.feature-start {
+  margin-top: calc(var(--space-12) * 2);
+}
+
+.start-links {
+  margin-top: var(--space-6);
+}
+
+/* Scenes */
+
+.scene {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-4);
+}
+
+.scene-snapshots {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.scene-snapshots > :first-child {
+  grid-column: 1 / -1;
+}
+
+.scene-extensions {
+  grid-template-columns: minmax(0, 11fr) minmax(0, 4fr);
+}
+
+.api-tabs {
+  display: flex;
+  gap: var(--space-3);
+  margin-inline-start: var(--space-2);
+}
+
+.api-tabs button {
+  color: var(--fg-1);
+  text-decoration-color: transparent;
+}
+
+.api-tabs button[aria-selected="true"] {
+  color: var(--fg-0);
+  text-decoration-color: currentcolor;
+}
+
+.scene-window {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--fg-1);
+}
+
+.scene-bar {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--fg-2);
+  background: var(--bg-1);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.scene-bar > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scene canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.scene-controls {
+  display: flex;
+  grid-column: 1 / -1;
+  justify-content: flex-end;
+  gap: var(--space-3);
+  min-height: 1lh;
+  font-size: var(--text-sm);
+}
+
+@media (max-width: 40rem) {
+  .scene {
+    gap: var(--space-2);
+  }
+}

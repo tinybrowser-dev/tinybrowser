@@ -31,6 +31,7 @@ export interface SessionPump {
 
 export interface HopEntry {
   id: number
+  tabId: number | null
   owner: number
   method: string
   url: string
