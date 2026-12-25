@@ -1234,3 +1234,17 @@ fn a_frame_takes_the_selection_and_capture_of_its_own_pointer_input() {
     page.mouse_at("mouseReleased", &json!([20, 300]), 1);
     assert_eq!(page.evaluate("frames[0].log.at(-1)"), json!("p"));
 }
+
+// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+#[test]
+fn a_display_contents_element_takes_focus_and_one_under_display_none_does_not() {
+    let mut page = Page::open(
+        "tinybrowser-contents-focus",
+        b"<!doctype html><div id=shown tabindex=0 style='display: contents'>shown</div>\
+          <div style='display: none'><div id=hidden tabindex=0 style='display: contents'></div></div>",
+    );
+    assert_eq!(
+        page.evaluate("shown.focus(); hidden.focus(); document.activeElement.id"),
+        json!("shown")
+    );
+}

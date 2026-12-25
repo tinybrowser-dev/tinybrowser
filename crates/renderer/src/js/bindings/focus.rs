@@ -122,7 +122,7 @@ pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> 
         return false;
     }
     // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-    if !is_rendered(base, node) || !has_box(base, node) {
+    if !is_rendered(base, node) {
         return false;
     }
     // https://html.spec.whatwg.org/multipage/interaction.html#attr-tabindex
@@ -151,13 +151,6 @@ pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> 
             .is_some_and(|parent| is_first_summary_child(base, parent, node)),
         _ => false,
     }
-}
-
-// https://html.spec.whatwg.org/multipage/rendering.html#being-rendered — as in Chromium, an element with no box of its own takes no focus
-fn has_box(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
-    !base
-        .resolved_style_value(node, "display")
-        .eq_ignore_ascii_case("contents")
 }
 
 // https://drafts.csswg.org/css-display-3/#valdef-display-none
@@ -1631,8 +1624,9 @@ fn webdriver_set_active_element<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Resu
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute
+// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-order — as in Chromium and Firefox, a slot takes focus() but is never a stop of its own
 fn sequential_tabindex(base: &blitz_dom::BaseDocument, node: BlitzId) -> Option<i64> {
-    if !is_focusable_in(base, node) {
+    if !is_focusable_in(base, node) || node_local_name(base, node).as_deref() == Some("slot") {
         return None;
     }
     let Some(raw) = attr(base, node, "tabindex") else {
