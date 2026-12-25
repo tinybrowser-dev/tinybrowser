@@ -263,12 +263,15 @@ import {
   };
   const dragRange = (element, x, y) => {
     const { vertical, reversed, style } = inlineAxis(element);
-    const rect = element.getBoundingClientRect();
+    const rect = host.__tbLayoutRect(element);
+    const point = host.__tbLocalPoint(element, x, y);
+    if (point === null) return;
     const [startSide, endSide] = vertical ? ['Top', 'Bottom'] : ['Left', 'Right'];
     const inset = side => __tbNumberParseFloat(style['border' + side + 'Width'])
       + __tbNumberParseFloat(style['padding' + side]);
-    const length = (vertical ? rect.height : rect.width) - inset(startSide) - inset(endSide);
-    const offset = (vertical ? y - rect.top : x - rect.left) - inset(startSide);
+    const length = (vertical ? rect.bottom - rect.top : rect.right - rect.left)
+      - inset(startSide) - inset(endSide);
+    const offset = (vertical ? point[1] : point[0]) - inset(startSide);
     const { min, max } = rangeBounds(element);
     if (!(length > 0) || max < min) return;
     const ratio = Math.min(1, Math.max(0, offset / length));

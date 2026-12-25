@@ -36,7 +36,7 @@ pub(super) fn image_edge(ctx: &Ctx<'_>, id: NodeId, vertical: bool) -> i32 {
         if !node.has_boxes() {
             return None;
         }
-        let rect = base.get_client_bounding_rect(node.id)?;
+        let rect = base.get_layout_bounding_rect(node.id)?;
         let scroll = base.viewport_scroll();
         Some(if vertical {
             rect.y + scroll.y
@@ -53,7 +53,7 @@ pub(super) fn rendered_image_size(ctx: &Ctx<'_>, id: NodeId) -> Option<(u32, u32
         if !node.has_boxes() {
             return None;
         }
-        let rect = unscaled(node, base.get_client_bounding_rect(node.id)?);
+        let rect = unscaled(node, base.get_layout_bounding_rect(node.id)?);
         Some((
             u32::try_from(cssom_round(rect.width)).unwrap_or(u32::MAX),
             u32::try_from(cssom_round(rect.height)).unwrap_or(u32::MAX),

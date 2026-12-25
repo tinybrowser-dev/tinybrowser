@@ -3557,21 +3557,42 @@ impl From<element_generated::ScrollIntoViewContainer> for blitz_dom::ScrollIntoV
 
 // https://drafts.csswg.org/cssom-view/#dom-element-getclientrects
 pub(crate) fn element_client_rects(world: &World, id: NodeId) -> Vec<(f64, f64, f64, f64)> {
-    let Some(mut parsed) = world.document_mut(id) else {
-        return Vec::new();
-    };
+    with_boxes(world, id, |base| {
+        base.node_client_rects(id.node)
+            .into_iter()
+            .map(|rect| (rect.x, rect.y, rect.width, rect.height))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+// https://drafts.csswg.org/cssom-view/#dom-geometryutils-getboxquads
+pub(crate) fn element_client_quads(
+    world: &World,
+    id: NodeId,
+    area: blitz_dom::BoxArea,
+) -> Vec<[f64; 8]> {
+    with_boxes(world, id, |base| {
+        base.node_client_quads(id.node, area)
+            .into_iter()
+            .map(|quad| {
+                let [a, b, c, d] = quad.0;
+                [a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y]
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+pub(crate) fn with_boxes<T>(
+    world: &World,
+    id: NodeId,
+    read: impl FnOnce(&blitz_dom::BaseDocument) -> T,
+) -> Option<T> {
+    let mut parsed = world.document_mut(id)?;
     let base = &mut parsed.document.base;
     base.resolve_if_needed(world.runtime.animation_seconds());
-    let Some(node) = base.get_node(id.node) else {
-        return Vec::new();
-    };
-    if !node.has_boxes() {
-        return Vec::new();
-    }
-    base.node_client_rects(id.node)
-        .into_iter()
-        .map(|rect| (rect.x, rect.y, rect.width, rect.height))
-        .collect()
+    base.get_node(id.node)?.has_boxes().then(|| read(base))
 }
 
 pub(crate) fn bounding_rect(rects: &[(f64, f64, f64, f64)]) -> Option<(f64, f64, f64, f64)> {

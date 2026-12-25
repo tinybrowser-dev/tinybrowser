@@ -24,23 +24,24 @@ import {
 
   const liveObservers = PrivateSet();
 
-  const lengthPx = value => {
-    const number = parseFloatValue(value);
-    return number === number ? number : 0;
-  };
   const borderBox = element => {
     const rect = element.getBoundingClientRect();
     return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
   };
   // https://drafts.csswg.org/css-overflow-3/#scrollport
   const paddingBox = element => {
-    const style = computedStyle(element);
-    const rect = element.getBoundingClientRect();
+    const xs = [];
+    const ys = [];
+    for (const quad of host.__tbBoxQuads(element, 'padding')) {
+      xs.push(quad[0], quad[2], quad[4], quad[6]);
+      ys.push(quad[1], quad[3], quad[5], quad[7]);
+    }
+    if (xs.length === 0) return { left: 0, top: 0, right: 0, bottom: 0 };
     return {
-      left: rect.left + lengthPx(style.borderLeftWidth),
-      top: rect.top + lengthPx(style.borderTopWidth),
-      right: rect.right - lengthPx(style.borderRightWidth),
-      bottom: rect.bottom - lengthPx(style.borderBottomWidth),
+      left: min(...xs),
+      top: min(...ys),
+      right: max(...xs),
+      bottom: max(...ys),
     };
   };
   // https://drafts.csswg.org/css-overflow-3/#overflow-properties
@@ -477,7 +478,7 @@ import {
     || style.writingMode === 'sideways-rl' || style.writingMode === 'sideways-lr';
   // https://drafts.csswg.org/resize-observer/#resize-observer-entry-interface
   const measure = element => {
-    const rect = element.getBoundingClientRect();
+    const rect = host.__tbLayoutRect(element);
     const style = computedStyle(element);
     const borderWidth = rect.right - rect.left;
     const borderHeight = rect.bottom - rect.top;

@@ -36,6 +36,7 @@ mod script_worlds;
 mod scripts;
 mod secure_context;
 mod stylesheets;
+mod transforms;
 mod user_input;
 mod webdriver;
 mod websocket;
