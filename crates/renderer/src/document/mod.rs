@@ -4292,6 +4292,10 @@ impl Document {
                 ParseStep::Meta(id) => {
                     self.world.borrow_mut().apply_meta_referrer(id);
                     self.apply_meta_csp(id);
+                    let refresh = self.world.borrow().meta_refresh(id);
+                    if let Some(value) = refresh {
+                        self.start_declarative_refresh(&value);
+                    }
                     continue;
                 }
                 ParseStep::Script(id) => id,
@@ -6128,10 +6132,12 @@ impl Document {
     }
 
     fn fire_refresh(&mut self, target: &Url) {
-        let navigation = FrameNavigation::get(
+        let mut navigation = FrameNavigation::get(
             crate::js::NavigationTarget::Target(crate::protocol::TargetName::Current),
             target.to_string(),
         );
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#shared-declarative-refresh-steps — Chromium adds an entry for a delay over one second; this follows the spec.
+        navigation.replace = true;
         self.world.borrow_mut().queue_frame_navigation(navigation);
     }
 

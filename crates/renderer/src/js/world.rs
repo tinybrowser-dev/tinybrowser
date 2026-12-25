@@ -4004,6 +4004,22 @@ impl World {
     }
 
     // https://w3c.github.io/webappsec-csp/#meta-element
+    // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh
+    pub(crate) fn meta_refresh(&self, id: NodeId) -> Option<String> {
+        let parsed = self.document(id)?;
+        let base = &parsed.document.base;
+        if !crate::dom::tree::is_connected(base, id.node) {
+            return None;
+        }
+        let equiv = crate::dom::tree::attr(base, id.node, "http-equiv")?;
+        if !equiv.eq_ignore_ascii_case("refresh") {
+            return None;
+        }
+        crate::dom::tree::attr(base, id.node, "content")
+            .filter(|content| !content.is_empty())
+            .map(str::to_owned)
+    }
+
     pub(crate) fn apply_meta_policy(&mut self, id: NodeId) {
         if self.doc.borrow().state.applied_csp_metas.contains(&id) {
             return;

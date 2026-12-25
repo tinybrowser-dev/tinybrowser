@@ -895,3 +895,13 @@ fn a_script_redirect_before_the_load_event_ends_replaces_the_clicked_entry() {
         assert_redirect(&mut page, link, 3);
     }
 }
+
+// https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#shared-declarative-refresh-steps
+#[test]
+fn a_meta_refresh_in_served_html_replaces_its_entry() {
+    let mut page = open_redirecting_pages();
+    for link in ["head", "body"] {
+        assert_redirect(&mut page, link, 2);
+    }
+}
