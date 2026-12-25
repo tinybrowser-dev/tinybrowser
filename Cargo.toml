@@ -5,8 +5,12 @@ cargo-features = [
 ]
 
 [workspace]
-exclude = ["third_party/rquickjs", "third_party/weedle4", "third_party/fontconfig-parser", "third_party/blitz", "third_party/html5ever"]
+exclude = ["third_party/rquickjs", "third_party/weedle4", "third_party/fontconfig-parser", "third_party/html5ever"]
 members = [
+    "crates/blitz-dom",
+    "crates/blitz-html",
+    "crates/blitz-paint",
+    "crates/blitz-traits",
     "crates/browser",
     "crates/cdp",
     "crates/bidi-protocol",
@@ -19,11 +23,13 @@ members = [
     "crates/extensions",
     "crates/logging",
     "crates/net",
+    "crates/parley-web",
     "crates/renderer",
     "crates/rt",
     "crates/secure-context",
     "crates/server",
     "crates/service-workers",
+    "crates/stylo-taffy",
     "crates/test-support",
     "crates/web-origin",
     "crates/webstorage",
@@ -45,6 +51,10 @@ authors = ["Erick Christian <erickchristian48@gmail.com>"]
 
 [workspace.dependencies]
 bidi-protocol = { path = "crates/bidi-protocol" }
+blitz-dom = { path = "crates/blitz-dom", default-features = false }
+blitz-html = { path = "crates/blitz-html", default-features = false }
+blitz-paint = { path = "crates/blitz-paint", default-features = false }
+blitz-traits = { path = "crates/blitz-traits", default-features = false }
 browser = { path = "crates/browser" }
 cdp = { path = "crates/cdp" }
 cdp-protocol = { path = "crates/cdp-protocol" }
@@ -58,12 +68,14 @@ logging = { path = "crates/logging" }
 # The fetch core. `native` adds the hyper/native-tls socket transport; only a
 # host with sockets enables it, so the core alone builds for wasm.
 net = { path = "crates/net", default-features = false }
+parley_web = { path = "crates/parley-web", default-features = false }
 renderer = { path = "crates/renderer" }
 rt = { path = "crates/rt" }
 wpt-report = { path = "tools/wpt-report" }
 secure-context = { path = "crates/secure-context" }
 server = { path = "crates/server" }
 service-workers = { path = "crates/service-workers" }
+stylo_taffy = { path = "crates/stylo-taffy", default-features = false }
 test-support = { path = "crates/test-support" }
 webdriver = { path = "crates/webdriver" }
 web-origin = { path = "crates/web-origin" }
@@ -80,15 +92,6 @@ wuff = "0.2"
 # fontconfig-parser 0.5.8 pins roxmltree 0.20; usvg and fontique pin 0.21.
 # The vendored crate is that release with the requirement moved to 0.21.1.
 fontconfig-parser = { path = "third_party/fontconfig-parser" }
-# anyrender_tiny_skia depends on the published debug_timer; Blitz uses its own
-# path copy of the same version. One source keeps one crate in the graph.
-debug_timer = { path = "third_party/blitz/packages/debug_timer" }
-blitz-dom = { path = "third_party/blitz/packages/blitz-dom" }
-blitz-html = { path = "third_party/blitz/packages/blitz-html" }
-blitz-paint = { path = "third_party/blitz/packages/blitz-paint" }
-blitz-traits = { path = "third_party/blitz/packages/blitz-traits" }
-# Patched to the blitz fork's copy for `saturating_px` length clamping.
-stylo_taffy = { path = "third_party/blitz/packages/stylo_taffy" }
 # The html5ever fork's tokenizer discards the document BOM exactly once across
 # streaming feeds; the registry release re-strips a U+FEFF at every feed boundary.
 html5ever = { path = "third_party/html5ever/html5ever" }

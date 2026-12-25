@@ -39,6 +39,10 @@ ignores:
   - src/daemon.rs
   - tests/browser/daemon.rs
   - tests/browser/modes.rs
+  - crates/blitz-dom/src/**
+  - crates/blitz-paint/src/**
+  - crates/parley-web/**
+  - crates/stylo-taffy/src/**
 metadata:
   ignore-reasons:
     crates/browser/src/download/file.rs: "platform boundary: a download is saved to the file system, which WASI embedders do not have"
@@ -68,6 +72,10 @@ metadata:
     src/daemon.rs: "platform boundary: CLI daemon OS process, signal, and socket management"
     tests/browser/daemon.rs: "platform boundary: Linux-only daemon integration tests"
     tests/browser/modes.rs: "platform boundary: Linux-only sandbox and process-mode integration tests"
+    crates/blitz-dom/src/**: "transitional Blitz crate feature/target gates being replaced in #859"
+    crates/blitz-paint/src/**: "transitional Blitz crate feature/target gates being replaced in #859"
+    crates/parley-web/**: "transitional Blitz crate feature/target gates being replaced in #859"
+    crates/stylo-taffy/src/**: "transitional Blitz crate feature/target gates being replaced in #859"
 rule:
   any:
     - all:

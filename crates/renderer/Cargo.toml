@@ -99,28 +99,17 @@ svgtypes = "0.16"
 # the resolver builds a second servo_style_crate and fails.
 style = { package = "stylo", version = "0.26.0" }
 style_traits = { package = "stylo_traits", version = "0.26.0" }
-# Full Blitz adoption: DOM + parse + paint replace the in-tree pipeline.
-# Pinned exact: beta drift is fast, and Cargo.lock pins the rest. The pin
-# must track `version.workspace` in third_party/blitz/Cargo.toml, or
-# [patch.crates-io] stops matching and the registry beta compiles instead.
-# `floats` is not a Blitz default but the published stylo_taffy only
-# initializes `float`/`clear` with it. `writing-mode` turns on vertical
-# `writing-mode` layout (each box laid out in its own writing-mode frame) and
-# the Stylo pref that generates the property; the renderer enables it because
-# CSSOM View's geometry and scrolling algorithms depend on it.
-blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = [
+blitz-dom = { workspace = true, features = [
     "svg",
     "woff",
-    "accessibility",
     "file-input",
-    "custom-widget",
     "text-transform-icu",
     "floats",
     "writing-mode",
 ] }
-blitz-html = "=0.3.0-beta.8"
-blitz-paint = "=0.3.0-beta.8"
-stylo_taffy = "=0.3.0-beta.8"
+blitz-html = { workspace = true }
+blitz-paint = { workspace = true, features = ["svg"] }
+stylo_taffy = { workspace = true }
 anyrender_tiny_skia = "0.2.0"
 # `PaintScene`'s signatures name `peniko`'s `Fill`, `StyleRef`, and `FontData`,
 # so the culling wrapper names that crate directly too. Both are already in
@@ -148,13 +137,13 @@ skrifa = "0.50"
 # feature the engine opts into: WPT's security-features endpoints encode their
 # payloads as BMP, and the choice belongs to the embedder, not the Blitz fork.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-blitz-traits = "=0.3.0-beta.8"
+blitz-traits = { workspace = true }
 # Inflates the build-compressed ICU blob (`js::intl`). Already in the dependency graph through `net`'s
 # `async-compression`, so this adds no new crate to the binary.
 brotli-decompressor = "6"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["system-fonts"] }
+blitz-dom = { workspace = true, features = ["system-fonts"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fontconfig-parser = "0.5"

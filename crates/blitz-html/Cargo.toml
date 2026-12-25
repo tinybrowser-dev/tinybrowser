@@ -1,0 +1,12 @@
+[package]
+name = "blitz-html"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+blitz-dom = { workspace = true }
+html5ever = { workspace = true }
+xml5ever = { workspace = true }
+
+[lints]

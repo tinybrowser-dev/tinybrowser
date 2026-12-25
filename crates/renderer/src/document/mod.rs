@@ -3627,18 +3627,12 @@ impl Document {
             allow_declarative_shadow_roots: true,
             net_provider: Some(std::sync::Arc::clone(&self.net_provider)
                 as std::sync::Arc<dyn blitz_traits::net::NetProvider>),
-            navigation_provider: Some(std::sync::Arc::new(
-                blitz_traits::navigation::DummyNavigationProvider,
-            )
-                as std::sync::Arc<dyn blitz_traits::navigation::NavigationProvider>),
             shell_provider: Some(std::sync::Arc::clone(&self.blitz_shell)
                 as std::sync::Arc<dyn blitz_traits::shell::ShellProvider>),
             base_url: Some(crate::render::blitz_base_url(&base_url)),
             font_ctx: Some(self.shared_font_ctx()),
             image_settle: Some(std::sync::Arc::clone(&self.net_provider)
                 as std::sync::Arc<dyn blitz_dom::ImageSettleObserver>),
-            // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes — the engine navigates every frame; at this depth Blitz loads none itself.
-            subdocument_depth: usize::MAX,
             ..blitz_dom::DocumentConfig::default()
         }
     }

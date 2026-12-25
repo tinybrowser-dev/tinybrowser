@@ -4,10 +4,6 @@
 [submodule "third_party/rquickjs"]
 	path = third_party/rquickjs
 	url = https://github.com/tinybrowser-dev/rquickjs.git
-[submodule "third_party/blitz"]
-	path = third_party/blitz
-	url = https://github.com/tinybrowser-dev/blitz.git
-	branch = master
 [submodule "third_party/html5ever"]
 	path = third_party/html5ever
 	url = https://github.com/tinybrowser-dev/html5ever.git

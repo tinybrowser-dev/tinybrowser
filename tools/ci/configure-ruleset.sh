@@ -67,7 +67,6 @@ required_checks=(
   "rust tests (asan & lsan, units)"
   "rust tests (asan & lsan, browser-1)"
   "rust tests (asan & lsan, browser-2)"
-  "third_party/blitz tests"
   "wpt: score & publish"
   "wpt: blink cdp corpus"
   "wpt: chromium extension corpus"

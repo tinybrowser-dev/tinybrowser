@@ -296,8 +296,7 @@ Four workflows split fast feedback, conformance, and platform checks:
   request: `tools/check lint` and JS packages always run; when changed paths
   reach the engine (listed in the `changes` job), it also runs `tools/check build`,
   `cargo test --workspace`, wasm and Android cross-checks, ASan/LSan, and
-  Playwright. `third_party/blitz tests` runs when the Blitz submodule,
-  `Cargo.lock`, or CI config changes.
+  Playwright.
 - `.github/workflows/sandbox.yml` runs macOS and Windows clippy plus
   `child::sandbox` tests on platform-sensitive path changes and nightly.
 - `.github/workflows/wpt.yml` runs the full WPT suite on pushes to `main` that

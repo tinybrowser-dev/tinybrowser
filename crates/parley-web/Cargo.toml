@@ -1,0 +1,19 @@
+[package]
+name = "parley_web"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["text-transform-icu"]
+text-transform-icu = ["dep:icu_casemap", "dep:writeable"]
+
+[dependencies]
+icu_casemap = { version = "2.4.0", default-features = false, features = ["compiled_data"], optional = true }
+icu_locale_core = { version = "2.4.0", default-features = false }
+icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+parley = { version = "0.14", default-features = false, features = ["std"] }
+writeable = { version = "0.6", default-features = false, optional = true }
+
+[lints]

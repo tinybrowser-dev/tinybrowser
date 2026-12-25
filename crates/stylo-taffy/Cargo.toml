@@ -1,0 +1,33 @@
+[package]
+name = "stylo_taffy"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0 OR MPL-2.0"
+
+[features]
+default = ["std", "block", "flexbox", "grid", "grid-lanes"]
+std = ["taffy/std"]
+block = ["taffy/block_layout"]
+flexbox = ["taffy/flexbox", "taffy/flexbox_balance"]
+grid = ["taffy/grid"]
+grid-lanes = ["grid", "taffy/grid_lanes"]
+floats = ["taffy/float_layout"]
+writing-mode = []
+
+[dependencies]
+bitflags = "2.8"
+style = { package = "stylo", version = "0.26.0" }
+style_atoms = { package = "stylo_atoms", version = "0.26.0" }
+taffy = { version = "0.17", default-features = false, features = [
+    "std",
+    "flexbox",
+    "flexbox_balance",
+    "grid",
+    "grid_lanes",
+    "block_layout",
+    "content_size",
+    "calc",
+    "detailed_layout_info",
+] }
+
+[lints]

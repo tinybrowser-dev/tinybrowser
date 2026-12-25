@@ -27,7 +27,7 @@ We are building the smallest, lightest, and fastest browser for infrastructure: 
 
 ## Forks
 
-- Never open a pull request to an upstream project. No exceptions. Our fixes to `DioxusLabs/blitz`, `servo/html5ever`, `DelSkayn/rquickjs`, and `quickjs-ng/quickjs` stay as commits in our `tinybrowser-dev/*` forks. `git log upstream/<branch>..HEAD` lists them.
+- Never open a pull request to an upstream project. No exceptions. Our fixes to `servo/html5ever`, `DelSkayn/rquickjs`, and `quickjs-ng/quickjs` stay as commits in our `tinybrowser-dev/*` forks. `git log upstream/<branch>..HEAD` lists them.
 - Keep fork changes small so pulling from upstream stays easy. No micro-optimizations and no big rewrites in forks. Every fork commit message gives a spec reason or a crash reason. Track unfixed engine bugs and missing features as GitHub issues.
 - When you sync a fork, upstream wins every conflict: take upstream's code and re-apply our patch on top, even if upstream rewrote code we had fixed.
 

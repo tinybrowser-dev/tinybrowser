@@ -40,6 +40,12 @@ ignores:
   - crates/server/src/guard.rs
   - crates/server/src/lib.rs
   - crates/server/src/ws.rs
+  - crates/blitz-dom/src/**
+  - crates/blitz-html/src/**
+  - crates/blitz-paint/src/**
+  - crates/blitz-traits/src/**
+  - crates/parley-web/src/**
+  - crates/stylo-taffy/src/**
 metadata:
   ignore-reasons:
     crates/browser/src/actor.rs: "process isolation: what a renderer may claim about its document, origin and site"
@@ -76,6 +82,12 @@ metadata:
     crates/server/src/guard.rs: "sockets: the loopback guard refuses a foreign Host and Origin"
     crates/server/src/lib.rs: "sockets: request limits, timeouts and shutdown over real sockets"
     crates/server/src/ws.rs: "sockets: WebSocket upgrade and close over real sockets"
+    crates/blitz-dom/src/**: "transitional Blitz crate unit tests kept during #859 refactor"
+    crates/blitz-html/src/**: "transitional Blitz crate unit tests kept during #859 refactor"
+    crates/blitz-paint/src/**: "transitional Blitz crate unit tests kept during #859 refactor"
+    crates/blitz-traits/src/**: "transitional Blitz crate unit tests kept during #859 refactor"
+    crates/parley-web/src/**: "transitional Blitz crate unit tests kept during #859 refactor"
+    crates/stylo-taffy/src/**: "transitional Blitz crate unit tests kept during #859 refactor"
 rule:
   all:
     - any:

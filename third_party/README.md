@@ -12,7 +12,7 @@ run:
 
     tools/worktree-init
 
-It initializes blitz, html5ever, rquickjs, and rquickjs's nested
+It initializes html5ever, rquickjs, and rquickjs's nested
 sys/quickjs with the canonical checkout's clones as git alternates: the
 worktree keeps its own checkouts and refs, while immutable objects are
 read from the canonical store. It also sets
@@ -31,8 +31,6 @@ which clones each submodule's object store again.
 
 - rquickjs + QuickJS-NG at third_party/rquickjs (nested sys/quickjs).
   [patch.crates-io] paths; own workspace, excluded from ours.
-- blitz at third_party/blitz, branch master (main tracks upstream).
-  [patch.crates-io] blitz-dom, blitz-html, blitz-paint, blitz-traits.
 - html5ever at third_party/html5ever, branch master.
   [patch.crates-io] html5ever, xml5ever, markup5ever, tendril and web_atoms.
   They share types, so all of them come from the fork.

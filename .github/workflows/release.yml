@@ -170,7 +170,7 @@ jobs:
       - name: Submodules (build inputs only, shallow)
         run: |
           git submodule update --init --depth 1 --jobs 4 \
-            third_party/blitz third_party/rquickjs third_party/html5ever
+            third_party/rquickjs third_party/html5ever
           git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
       - name: Cargo cache
         uses: actions/cache@v6
