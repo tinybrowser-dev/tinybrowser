@@ -2286,6 +2286,8 @@ impl World {
         self.clear_outbox();
         match window {
             WindowObject::New => {
+                // https://html.spec.whatwg.org/multipage/interaction.html#user-activation-data-model
+                self.forget_user_activation();
                 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handlers
                 self.win.borrow_mut().events.reset_for_navigation();
                 self.handles.pending_timings = crate::js::bindings::PendingTimings::default();
@@ -4675,6 +4677,12 @@ impl World {
         let mut win = self.win.borrow_mut();
         win.transient_activation = Some(Instant::now() + Duration::from_secs(5));
         win.sticky_activation = true;
+    }
+
+    fn forget_user_activation(&self) {
+        let mut win = self.win.borrow_mut();
+        win.transient_activation = None;
+        win.sticky_activation = false;
     }
 
     pub(crate) fn user_activation_active(&self) -> bool {

@@ -1,7 +1,7 @@
 // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history
 
-use crate::fixture::{TestServer, evaluate, navigate, ok, open_page, poll_until};
+use crate::fixture::{Page, TestServer, evaluate, navigate, ok, open_page, poll_until};
 
 fn wait_for_value(
     client: &mut cdp::Client,
@@ -803,4 +803,95 @@ fn a_replaced_parent_document_takes_its_nested_history_with_it() {
         "history.length",
         &serde_json::json!(1),
     );
+}
+
+fn open_redirecting_pages() -> Page {
+    let script = |source: &str| {
+        let page =
+            format!("<!doctype html><body><a id=other href=/other>x</a><script>{source}</script>");
+        ok("text/html", page.as_bytes())
+    };
+    Page::serve(
+        "tinybrowser-history-redirects",
+        vec![
+            (
+                "/",
+                ok(
+                    "text/html",
+                    b"<!doctype html><a id=href href=/href>x</a> <a id=assign href=/assign>x</a> \
+                      <a id=dcl href=/dcl>x</a> <a id=load href=/load>x</a> \
+                      <a id=form href=/form>x</a> <a id=anchor href=/anchor>x</a> \
+                      <a id=later href=/later>x</a> <a id=head href=/head>x</a> \
+                      <a id=body href=/body>x</a>",
+                ),
+            ),
+            ("/href", script("location.href = '/other'")),
+            ("/assign", script("location.assign('/other')")),
+            (
+                "/dcl",
+                script("addEventListener('DOMContentLoaded', () => location.href = '/other')"),
+            ),
+            ("/load", script("onload = () => location.href = '/other'")),
+            (
+                "/form",
+                script(
+                    "const form = document.body.appendChild(document.createElement('form')); form.action = '/other'; form.method = 'post'; form.submit()",
+                ),
+            ),
+            ("/anchor", script("other.click()")),
+            (
+                "/later",
+                script("onload = () => setTimeout(() => location.href = '/other')"),
+            ),
+            (
+                "/head",
+                ok(
+                    "text/html",
+                    b"<!doctype html><head><meta http-equiv=refresh content='0;url=/other'></head>",
+                ),
+            ),
+            (
+                "/body",
+                ok(
+                    "text/html",
+                    b"<!doctype html><body><template><meta http-equiv=refresh content='0;url=/'></template>\
+                    <meta http-equiv=Refresh content='1; URL=/other'>",
+                ),
+            ),
+            ("/other", ok("text/html", b"<!doctype html><body>other")),
+        ],
+    )
+}
+
+fn assert_redirect(page: &mut Page, link: &str, length: u64) {
+    page.click(&format!("#{link}"));
+    poll_until("the redirect to finish", || {
+        (page.evaluate("location.pathname === '/other' && document.readyState === 'complete'")
+            == true)
+            .then_some(())
+    });
+    assert_eq!(page.evaluate("history.length"), length, "{link}");
+    page.evaluate(&format!(
+        "history.go({})",
+        1 - i64::try_from(length).expect("length")
+    ));
+    poll_until("the first page to come back", || {
+        (page.evaluate("location.pathname === '/' && document.readyState === 'complete'") == true)
+            .then_some(())
+    });
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#location-object-navigate
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm
+// https://html.spec.whatwg.org/multipage/links.html#following-hyperlinks-2
+// https://html.spec.whatwg.org/multipage/interaction.html#user-activation-data-model
+#[test]
+fn a_script_redirect_before_the_load_event_ends_replaces_the_clicked_entry() {
+    let mut page = open_redirecting_pages();
+    for link in ["href", "assign", "dcl", "load", "form"] {
+        assert_redirect(&mut page, link, 2);
+    }
+    for link in ["anchor", "later"] {
+        assert_redirect(&mut page, link, 3);
+    }
 }
