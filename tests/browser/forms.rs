@@ -394,6 +394,24 @@ fn a_drop_down_box_is_as_wide_wherever_it_is_placed() {
     assert_eq!(widths, json!(1));
 }
 
+const PERCENTAGE_CONTRIBUTIONS: &[u8] = b"<!doctype html><style>input { appearance: none; border: 0; margin: 0; padding: 0 }</style>\
+    <div id=shrink style='width: min-content'><input style='width: calc(40px + 100%)'></div>\
+    <div style='display: flex; flex-direction: column; height: 300px'><div style='flex: 0 0 200px'></div>\
+        <input id=vertical style='writing-mode: vertical-lr; height: 100%'></div>";
+
+// https://drafts.csswg.org/css-sizing-3/#min-content-zero
+#[test]
+fn a_percentage_sized_field_contributes_its_size_against_zero() {
+    let mut page = Page::open(
+        "tinybrowser-percentage-contributions",
+        PERCENTAGE_CONTRIBUTIONS,
+    );
+    let shrink = page.evaluate("document.getElementById('shrink').offsetWidth");
+    assert_eq!(shrink, json!(40));
+    let vertical = page.evaluate("document.getElementById('vertical').offsetHeight");
+    assert_eq!(vertical, json!(100));
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 #[test]
 fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
