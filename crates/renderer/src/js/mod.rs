@@ -34,7 +34,10 @@ mod reactions;
 pub(crate) use bindings::ResourceTiming;
 pub(crate) use bindings::selector_matching_elements;
 pub(crate) use bindings::{HandlerUpdate, install_parsed_handlers};
-pub(crate) use bindings::{bounding_rect, element_at_point, element_client_rects};
+pub(crate) use bindings::{
+    bounding_rect, element_at_point, element_client_quads, element_client_rects, quads_bounds,
+    with_boxes,
+};
 pub(crate) use bindings::{custom_elements, host};
 
 // https://w3c.github.io/IntersectionObserver/#compute-the-intersection

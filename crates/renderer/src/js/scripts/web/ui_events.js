@@ -93,17 +93,18 @@ const __tbFreshMouseEvent = () => ({
   ...__tbModifierDefaults(),
   button: 0, buttons: 0, relatedTarget: null,
 });
-// https://w3c.github.io/uievents/#dom-mouseevent-offsetx
-const __tbPaddingEdge = event => {
+// https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
+const __tbOffset = (event, clientX, clientY) => {
   const target = event.target;
-  if (target === null || target === undefined || target.nodeType !== 1) return null;
-  const rect = target.getBoundingClientRect();
+  if (target === null || target === undefined || target.nodeType !== 1) return [clientX, clientY];
+  const point = host.__tbLocalPoint(target, clientX, clientY);
+  if (point === null) return [clientX, clientY];
   const style = globalThis.getComputedStyle(target);
   const pixels = value => {
     const number = globalThis.parseFloat(value);
     return globalThis.Number.isNaN(number) ? 0 : number;
   };
-  return [rect.left + pixels(style.borderLeftWidth), rect.top + pixels(style.borderTopWidth)];
+  return [point[0] - pixels(style.borderLeftWidth), point[1] - pixels(style.borderTopWidth)];
 };
 export const __tbMouseEventConstructor = globalThis.MouseEvent = class MouseEvent extends UIEvent {
   constructor(type, init) {
@@ -161,14 +162,12 @@ export const __tbMouseEventConstructor = globalThis.MouseEvent = class MouseEven
   }
   // https://w3c.github.io/uievents/#dom-mouseevent-offsetx
   get offsetX() {
-    const edge = __tbPaddingEdge(this);
-    const clientX = __tbEventEntry(this, __tbMouseEventData, __tbFreshMouseEvent).clientX;
-    return edge === null ? clientX : clientX - edge[0];
+    const data = __tbEventEntry(this, __tbMouseEventData, __tbFreshMouseEvent);
+    return __tbOffset(this, data.clientX, data.clientY)[0];
   }
   get offsetY() {
-    const edge = __tbPaddingEdge(this);
-    const clientY = __tbEventEntry(this, __tbMouseEventData, __tbFreshMouseEvent).clientY;
-    return edge === null ? clientY : clientY - edge[1];
+    const data = __tbEventEntry(this, __tbMouseEventData, __tbFreshMouseEvent);
+    return __tbOffset(this, data.clientX, data.clientY)[1];
   }
   get ctrlKey() { return __tbEventEntry(this, __tbMouseEventData, __tbFreshMouseEvent).ctrlKey; }
   get shiftKey() { return __tbEventEntry(this, __tbMouseEventData, __tbFreshMouseEvent).shiftKey; }

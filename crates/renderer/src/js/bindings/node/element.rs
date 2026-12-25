@@ -3552,21 +3552,58 @@ impl From<element_generated::ScrollIntoViewContainer> for blitz_dom::ScrollIntoV
 
 // https://drafts.csswg.org/cssom-view/#dom-element-getclientrects
 pub(crate) fn element_client_rects(world: &World, id: NodeId) -> Vec<(f64, f64, f64, f64)> {
-    let Some(mut parsed) = world.document_mut(id) else {
-        return Vec::new();
-    };
+    with_boxes(world, id, |base| {
+        base.node_client_rects(id.node)
+            .into_iter()
+            .map(|rect| (rect.x, rect.y, rect.width, rect.height))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+// https://drafts.csswg.org/cssom-view/#dom-geometryutils-getboxquads
+pub(crate) fn element_client_quads(
+    world: &World,
+    id: NodeId,
+    area: blitz_dom::BoxArea,
+) -> Vec<[f64; 8]> {
+    with_boxes(world, id, |base| {
+        base.node_client_quads(id.node, area)
+            .into_iter()
+            .map(|quad| {
+                let [a, b, c, d] = quad.0;
+                [a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y]
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+// https://drafts.fxtf.org/geometry/#dom-domquad-getbounds — as `[left, top, right, bottom]` over all the quads
+pub(crate) fn quads_bounds(quads: &[[f64; 8]]) -> Option<[f64; 4]> {
+    let rects: Vec<_> = quads
+        .iter()
+        .map(|&[ax, ay, bx, by, cx, cy, dx, dy]| {
+            let left = ax.min(bx).min(cx).min(dx);
+            let top = ay.min(by).min(cy).min(dy);
+            let right = ax.max(bx).max(cx).max(dx);
+            let bottom = ay.max(by).max(cy).max(dy);
+            (left, top, right - left, bottom - top)
+        })
+        .collect();
+    let (left, top, width, height) = bounding_rect(&rects)?;
+    Some([left, top, left + width, top + height])
+}
+
+pub(crate) fn with_boxes<T>(
+    world: &World,
+    id: NodeId,
+    read: impl FnOnce(&blitz_dom::BaseDocument) -> T,
+) -> Option<T> {
+    let mut parsed = world.document_mut(id)?;
     let base = &mut parsed.document.base;
     base.resolve_if_needed(world.runtime.animation_seconds());
-    let Some(node) = base.get_node(id.node) else {
-        return Vec::new();
-    };
-    if !node.has_boxes() {
-        return Vec::new();
-    }
-    base.node_client_rects(id.node)
-        .into_iter()
-        .map(|rect| (rect.x, rect.y, rect.width, rect.height))
-        .collect()
+    base.get_node(id.node)?.has_boxes().then(|| read(base))
 }
 
 // https://drafts.csswg.org/cssom-view/#element-get-the-bounding-box — Chromium also leaves a rect with one zero side out of the union

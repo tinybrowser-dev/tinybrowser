@@ -160,6 +160,7 @@ pub enum RendererNotice {
     WaiterSettled {
         assignment: RendererAssignmentId,
         id: u64,
+        value: renderer::RemoteValue,
     },
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-screencastFrame
     ScreencastFrame {

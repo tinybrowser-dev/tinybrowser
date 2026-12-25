@@ -86,10 +86,10 @@ impl RealmHost {
         &self,
         state: &Arc<BidiState>,
         source: browser::ScriptSource<&str>,
-    ) -> Result<bool, BidiError> {
+    ) -> Result<Option<RemoteValue>, BidiError> {
         match self {
             Self::Tab { tab, target } => {
-                tab.run_until_js_true(browser::RunUntilJsTrueOptions {
+                tab.run_until_js_value(browser::RunUntilJsTrueOptions {
                     target: *target,
                     source,
                     timeout: None,
@@ -269,8 +269,7 @@ pub(crate) async fn evaluate(
     let run_script = format!(
         "(() => {{ {runtime}\n\
          if (!host.__tbBidiSlots) host.__tbBidiSlots = {{ __proto__: null }};\n\
-         const slot = {{ __proto__: null, done: false, result: null }};\n\
-         host.__tbBidiSlots[{slot_id}] = slot;\n\
+         const slots = host.__tbBidiSlots;\n\
          // https://w3c.github.io/webdriver-bidi/#command-script-evaluate\n\
          if ({user_activation} && host.__tbWebDriverActivateUser) host.__tbWebDriverActivateUser();\n\
          const contextId = {};\n\
@@ -282,7 +281,7 @@ pub(crate) async fn evaluate(
          const awaitPromise = {};\n\
          function finishOk(val) {{\n\
            try {{\n\
-             slot.result = __tbBidi.stringify({{\n\
+             slots[{slot_id}] = __tbBidi.stringify({{\n\
                __proto__: null,\n\
                type: 'success',\n\
                realm: realmId,\n\
@@ -290,18 +289,15 @@ pub(crate) async fn evaluate(
              }});\n\
            }} catch (err) {{\n\
              finishErr(err);\n\
-             return;\n\
            }}\n\
-           slot.done = true;\n\
          }}\n\
          function finishErr(err) {{\n\
-           slot.result = __tbBidi.stringify({{\n\
+           slots[{slot_id}] = __tbBidi.stringify({{\n\
              __proto__: null,\n\
              type: 'exception',\n\
              realm: realmId,\n\
              exceptionDetails: __tbBidi.exceptionDetails(err, contextId, ownership),\n\
            }});\n\
-           slot.done = true;\n\
          }}\n\
          try {{\n\
            const value = host.evaluatePage({});\n\
@@ -311,7 +307,7 @@ pub(crate) async fn evaluate(
          }} catch (err) {{\n\
            finishErr(err);\n\
          }}\n\
-         return slot.done ? slot.result : null;\n\
+         return slots[{slot_id}] ?? null;\n\
          }})()",
         json!(resolved.context),
         json!(resolved.realm),
@@ -354,8 +350,7 @@ pub(crate) async fn call_function(
     let run_script = format!(
         "(() => {{ {runtime}\n\
          if (!host.__tbBidiSlots) host.__tbBidiSlots = {{ __proto__: null }};\n\
-         const slot = {{ __proto__: null, done: false, result: null }};\n\
-         host.__tbBidiSlots[{slot_id}] = slot;\n\
+         const slots = host.__tbBidiSlots;\n\
          // https://w3c.github.io/webdriver-bidi/#command-script-callFunction\n\
          if ({user_activation} && host.__tbWebDriverActivateUser) host.__tbWebDriverActivateUser();\n\
          const contextId = {};\n\
@@ -369,7 +364,7 @@ pub(crate) async fn call_function(
          const rawThis = {};\n\
          function finishOk(val) {{\n\
            try {{\n\
-             slot.result = __tbBidi.stringify({{\n\
+             slots[{slot_id}] = __tbBidi.stringify({{\n\
                __proto__: null,\n\
                type: 'success',\n\
                realm: realmId,\n\
@@ -377,27 +372,23 @@ pub(crate) async fn call_function(
              }});\n\
            }} catch (err) {{\n\
              finishErr(err);\n\
-             return;\n\
            }}\n\
-           slot.done = true;\n\
          }}\n\
          function finishErr(err) {{\n\
-           slot.result = __tbBidi.stringify({{\n\
+           slots[{slot_id}] = __tbBidi.stringify({{\n\
              __proto__: null,\n\
              type: 'exception',\n\
              realm: realmId,\n\
              exceptionDetails: __tbBidi.exceptionDetails(err, contextId, ownership),\n\
            }});\n\
-           slot.done = true;\n\
          }}\n\
          let decodedArgs, decodedThis;\n\
          try {{\n\
            decodedArgs = __tbBidi.mapItems(rawArgs, a => __tbBidi.deserialize(a, contextId, realmId));\n\
            decodedThis = rawThis === null ? undefined : __tbBidi.deserialize(rawThis, contextId, realmId);\n\
          }} catch (err) {{\n\
-           slot.result = __tbBidi.stringify({{ __proto__: null, __tbBidiError: host.__tbIntrinsics.String(err && err.message ? err.message : err) }});\n\
-           slot.done = true;\n\
-           return slot.result;\n\
+           slots[{slot_id}] = __tbBidi.stringify({{ __proto__: null, __tbBidiError: host.__tbIntrinsics.String(err && err.message ? err.message : err) }});\n\
+           return slots[{slot_id}];\n\
          }}\n\
          try {{\n\
            const fn = host.evaluatePage({});\n\
@@ -408,7 +399,7 @@ pub(crate) async fn call_function(
          }} catch (err) {{\n\
            finishErr(err);\n\
          }}\n\
-         return slot.done ? slot.result : null;\n\
+         return slots[{slot_id}] ?? null;\n\
          }})()",
         json!(resolved.context),
         json!(resolved.realm),
@@ -446,48 +437,65 @@ fn internal_source<'a>(
     }
 }
 
-// https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+// https://w3c.github.io/webdriver-bidi/#await-a-promise
 // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
-async fn collect_promise(
+async fn run_and_await(
     state: &Arc<BidiState>,
     target: &ResolvedTarget,
+    script: &str,
     slot_id: u64,
 ) -> Result<String, BidiError> {
     let realm = &target.realm;
     let sandbox = target.sandbox.as_deref();
+    let destroyed = || {
+        BidiError::unknown_error(format!(
+            "realm {realm} was destroyed before the awaited promise settled"
+        ))
+    };
     let realm_lost = state.realms.lock().await.watch(realm, slot_id);
-    let settled = match realm_lost {
-        None => Ok(false),
-        Some(realm_lost) => {
-            let done_expr = format!(
-                "Boolean(host.__tbBidiSlots && host.__tbBidiSlots[{slot_id}] && host.__tbBidiSlots[{slot_id}].done)"
-            );
-            let settled = tokio::select! {
-                settled = target.host.settled(state, internal_source(sandbox, &done_expr)) => settled,
-                _ = realm_lost => Ok(false),
-            };
-            state.realms.lock().await.unwatch(realm, slot_id);
-            settled
+    let poll = format!("host.__tbBidiSlots?.[{slot_id}] ?? null");
+    let settled = target.host.settled(state, internal_source(sandbox, &poll));
+    let executed = target.host.execute(
+        state,
+        evaluation_source(sandbox, script),
+        Duration::from_secs(30),
+    );
+    tokio::pin!(settled, executed);
+    let mut early = None;
+    let executed = loop {
+        tokio::select! {
+            biased;
+            value = &mut settled, if early.is_none() => early = Some(value),
+            executed = &mut executed => break executed,
         }
     };
-    if !settled? {
-        return Err(BidiError::unknown_error(format!(
-            "realm {realm} was destroyed before the awaited promise settled"
-        )));
-    }
-    let read_expr = format!("host.__tbBidiSlots[{slot_id}].result");
-    match target
-        .host
-        .execute(
-            state,
-            internal_source(sandbox, &read_expr),
-            Duration::from_secs(10),
-        )
-        .await?
-    {
-        RemoteValue::String(result) => Ok(result),
-        _ => Err(BidiError::unknown_error("missing script result")),
-    }
+    let outcome = match executed {
+        Ok(RemoteValue::String(result)) => Ok(result),
+        Ok(_) => {
+            let settled = if let Some(value) = early {
+                value
+            } else {
+                let realm_lost = async {
+                    if let Some(realm_lost) = realm_lost {
+                        let _ = realm_lost.await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    value = settled => value,
+                    () = realm_lost => Ok(None),
+                }
+            };
+            match settled {
+                Ok(Some(RemoteValue::String(result))) => Ok(result),
+                Ok(_) => Err(destroyed()),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    };
+    state.realms.lock().await.unwatch(realm, slot_id);
+    outcome
 }
 
 async fn execute_and_collect(
@@ -497,18 +505,7 @@ async fn execute_and_collect(
     slot_id: u64,
 ) -> BidiResult<EvaluationResult> {
     let sandbox = target.sandbox.as_deref();
-    let initial = target
-        .host
-        .execute(
-            state,
-            evaluation_source(sandbox, script),
-            Duration::from_secs(30),
-        )
-        .await?;
-    let raw_result = match initial {
-        RemoteValue::String(result) => Ok(result),
-        _ => collect_promise(state, target, slot_id).await,
-    };
+    let raw_result = run_and_await(state, target, script, slot_id).await;
     let cleanup = format!("host.__tbBidiSlots && delete host.__tbBidiSlots[{slot_id}]");
     let cleanup_source = internal_source(sandbox, &cleanup);
     let _ = target

@@ -741,7 +741,7 @@ impl BrowserHandle {
         &self,
         worker: u64,
         source: renderer::ScriptSource,
-    ) -> Result<bool, renderer::TabError> {
+    ) -> Result<Option<renderer::RemoteValue>, renderer::TabError> {
         let Some(partition) = self
             .services
             .context

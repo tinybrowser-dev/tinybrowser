@@ -236,63 +236,30 @@ import { Number, Object, String, Symbol, TypeError } from '../primordials.js';
     if (!frame) {
       throw new DOMException('The documents are not same origin', 'SecurityError');
     }
-    const rect = frame.getBoundingClientRect();
-    const edges = __tbEdges(frame);
+    const [quad] = host.__tbBoxQuads(frame, 'content');
     const parent = __tbViewportOffset(frame.ownerDocument);
-    return {
-      x: parent.x + rect.left + edges.borderLeft + edges.paddingLeft,
-      y: parent.y + rect.top + edges.borderTop + edges.paddingTop,
-    };
+    if (quad === undefined) return parent;
+    return { x: parent.x + quad[0], y: parent.y + quad[1] };
   };
-  const __tbOrigin = node => {
-    const document = __tbDocumentOf(node);
-    const offset = __tbViewportOffset(document);
-    if (node.nodeType === 9) return offset;
-    const rects = __tbRectsFor(node);
-    if (rects.length === 0) return null;
-    return { x: offset.x + rects[0].left, y: offset.y + rects[0].top };
+  const __tbMatrixOf = node => {
+    const offset = __tbViewportOffset(__tbDocumentOf(node));
+    if (node.nodeType === 9) return [1, 0, 0, 1, offset.x, offset.y];
+    const matrix = __tbDisplayed(node) ? host.__tbClientMatrix(node) : null;
+    if (matrix === null) return null;
+    const [a, b, c, d, e, f] = matrix;
+    return [a, b, c, d, e + offset.x, f + offset.y];
   };
-  // https://drafts.csswg.org/cssom-view/#the-geometryutils-interface
-  const __tbLocalBox = (node, box, rect, index, count) => {
-    if (node.nodeType !== 1 || box === 'border') {
-      return { x: 0, y: 0, width: rect.width, height: rect.height };
-    }
-    const edges = __tbEdges(node);
-    const first = index === 0;
-    const last = index === count - 1;
-    if (box === 'margin') {
-      const left = first ? edges.marginLeft : 0;
-      const right = last ? edges.marginRight : 0;
-      return {
-        x: -left,
-        y: -edges.marginTop,
-        width: rect.width + left + right,
-        height: rect.height + edges.marginTop + edges.marginBottom,
-      };
-    }
-    if (box === 'padding') {
-      const left = first ? edges.borderLeft : 0;
-      const right = last ? edges.borderRight : 0;
-      return {
-        x: left,
-        y: edges.borderTop,
-        width: rect.width - left - right,
-        height: rect.height - edges.borderTop - edges.borderBottom,
-      };
-    }
-    const left = first ? edges.borderLeft + edges.paddingLeft : 0;
-    const right = last ? edges.borderRight + edges.paddingRight : 0;
-    return {
-      x: left,
-      y: edges.borderTop + edges.paddingTop,
-      width: rect.width - left - right,
-      height: rect.height - edges.borderTop - edges.borderBottom
-        - edges.paddingTop - edges.paddingBottom,
-    };
+  const __tbMap = ([a, b, c, d, e, f], x, y) => ({ x: a * x + c * y + e, y: b * x + d * y + f });
+  const __tbInvert = ([a, b, c, d, e, f]) => {
+    const determinant = a * d - b * c;
+    return [
+      d / determinant, -b / determinant, -c / determinant, a / determinant,
+      (c * f - d * e) / determinant, (b * e - a * f) / determinant,
+    ];
   };
 
   // https://drafts.csswg.org/cssom-view/#dom-geometryutils-convertpointfromnode
-  const __tbOrigins = (target, from, fromRects) => {
+  const __tbMatrices = (target, from) => {
     const thisDocument = __tbDocumentOf(target);
     const fromDocument = __tbDocumentOf(from);
     if (thisDocument !== fromDocument) {
@@ -302,25 +269,19 @@ import { Number, Object, String, Symbol, TypeError } from '../primordials.js';
         throw new DOMException('The documents are not same origin', 'SecurityError');
       }
     }
-    const thisOrigin = __tbOrigin(target);
-    let fromOrigin;
-    if (fromRects !== undefined && fromRects.length !== 0) {
-      const offset = __tbViewportOffset(fromDocument);
-      fromOrigin = { x: offset.x + fromRects[0].left, y: offset.y + fromRects[0].top };
-    } else {
-      fromOrigin = __tbOrigin(from);
-    }
-    if (thisOrigin === null || fromOrigin === null) {
+    const thisMatrix = __tbMatrixOf(target);
+    const fromMatrix = __tbMatrixOf(from);
+    if (thisMatrix === null || fromMatrix === null) {
       throw new DOMException('The node generates no box', 'NotFoundError');
     }
-    return { thisOrigin, fromOrigin };
+    return { toThis: __tbInvert(thisMatrix), fromMatrix };
   };
-  const __tbPointIn = (origins, point, target, from, fromBox, toBox) => {
+  const __tbPointIn = (matrices, point, target, from, fromBox, toBox) => {
     const fromOffset = __tbBoxOffset(from, fromBox);
     const toOffset = __tbBoxOffset(target, toBox);
-    return new __tbDOMPoint(
-      origins.fromOrigin.x + point.x + fromOffset.x - origins.thisOrigin.x - toOffset.x,
-      origins.fromOrigin.y + point.y + fromOffset.y - origins.thisOrigin.y - toOffset.y);
+    const client = __tbMap(matrices.fromMatrix, point.x + fromOffset.x, point.y + fromOffset.y);
+    const local = __tbMap(matrices.toThis, client.x, client.y);
+    return new __tbDOMPoint(local.x - toOffset.x, local.y - toOffset.y);
   };
   const __tbOptions = (options, what) => __tbDictionary(options, what);
   // https://drafts.csswg.org/cssom-view/#dom-geometryutils-convertquadfromnode
@@ -328,13 +289,13 @@ import { Number, Object, String, Symbol, TypeError } from '../primordials.js';
     const dictionary = __tbOptions(options, 'ConvertCoordinateOptions');
     const fromBox = __tbBoxType(dictionary.fromBox, 'fromBox');
     const toBox = __tbBoxType(dictionary.toBox, 'toBox');
-    const origins = __tbOrigins(target, from);
+    const matrices = __tbMatrices(target, from);
     const source = DOMQuad.fromQuad(quad);
     return new DOMQuad(
-      __tbPointIn(origins, source.p1, target, from, fromBox, toBox),
-      __tbPointIn(origins, source.p2, target, from, fromBox, toBox),
-      __tbPointIn(origins, source.p3, target, from, fromBox, toBox),
-      __tbPointIn(origins, source.p4, target, from, fromBox, toBox));
+      __tbPointIn(matrices, source.p1, target, from, fromBox, toBox),
+      __tbPointIn(matrices, source.p2, target, from, fromBox, toBox),
+      __tbPointIn(matrices, source.p3, target, from, fromBox, toBox),
+      __tbPointIn(matrices, source.p4, target, from, fromBox, toBox));
   };
 
   // https://drafts.csswg.org/cssom-view/#dom-geometryutils-getboxquads
@@ -343,25 +304,16 @@ import { Number, Object, String, Symbol, TypeError } from '../primordials.js';
     const document = __tbDocumentOf(node);
     const relativeTo = dictionary.relativeTo === undefined ? document : dictionary.relativeTo;
     const box = __tbBoxType(dictionary.box, 'box');
-    const rects = __tbRectsFor(node);
-    if (rects.length === 0) return [];
-    const origins = __tbOrigins(relativeTo, node, rects);
-    const base = { x: rects[0].left, y: rects[0].top };
-    const quads = [];
-    for (let index = 0; index < rects.length; index += 1) {
-      const rect = rects[index];
-      const local = __tbLocalBox(node, box, rect, index, rects.length);
-      const left = origins.fromOrigin.x + rect.left - base.x + local.x
-        - origins.thisOrigin.x;
-      const top = origins.fromOrigin.y + rect.top - base.y + local.y
-        - origins.thisOrigin.y;
-      quads.push(new DOMQuad(
-        { x: left, y: top },
-        { x: left + local.width, y: top },
-        { x: left + local.width, y: top + local.height },
-        { x: left, y: top + local.height }));
-    }
-    return quads;
+    const offset = __tbViewportOffset(document);
+    const corners = node.nodeType === 9
+      ? __tbRectsFor(node).map(rect => [
+        rect.left, rect.top, rect.right, rect.top, rect.right, rect.bottom, rect.left, rect.bottom,
+      ])
+      : host.__tbBoxQuads(node, box);
+    if (corners.length === 0 || !__tbDisplayed(node)) return [];
+    const { toThis } = __tbMatrices(relativeTo, node);
+    return corners.map(quad => new DOMQuad(...[0, 2, 4, 6].map(
+      index => __tbMap(toThis, quad[index] + offset.x, quad[index + 1] + offset.y))));
   };
 
   // https://drafts.csswg.org/cssom-view/#dom-geometryutils-convertquadfromnode
@@ -389,9 +341,8 @@ import { Number, Object, String, Symbol, TypeError } from '../primordials.js';
         const dictionary = __tbOptions(options, 'ConvertCoordinateOptions');
         const fromBox = __tbBoxType(dictionary.fromBox, 'fromBox');
         const toBox = __tbBoxType(dictionary.toBox, 'toBox');
-        const origins = __tbOrigins(this, from);
         return __tbPointIn(
-          origins, __tbPointInit(point), this, from, fromBox, toBox);
+          __tbMatrices(this, from), __tbPointInit(point), this, from, fromBox, toBox);
       },
     });
   };

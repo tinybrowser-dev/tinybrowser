@@ -1382,7 +1382,7 @@ impl ServiceWorkerBroker {
         self: &Arc<Self>,
         worker: u64,
         source: ScriptSource,
-    ) -> Result<bool, TabError> {
+    ) -> Result<Option<renderer::RemoteValue>, TabError> {
         let (port, assignment, mut wakes, mut stopped, id) = {
             let mut state = self.lock();
             let (renderer, assignment, wakes) = {
@@ -1410,11 +1410,13 @@ impl ServiceWorkerBroker {
         let settled = loop {
             tokio::select! {
                 wake = wakes.recv() => match wake {
-                    Some(RendererWake::WaiterSettled(settled)) if settled == id => break true,
+                    Some(RendererWake::WaiterSettled(settled, value)) if settled == id => {
+                        break Some(value);
+                    }
                     Some(_) => {}
-                    None => break false,
+                    None => break None,
                 },
-                _ = &mut stopped => break false,
+                _ = &mut stopped => break None,
             }
         };
         self.forget_js_waiter(worker, id);

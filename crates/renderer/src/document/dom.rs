@@ -1,5 +1,6 @@
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/
 
+use blitz_dom::BoxArea;
 use std::collections::HashMap;
 
 use blitz_dom::NodeData;
@@ -548,23 +549,25 @@ impl Document {
             return DomReply::BoxModel { model: None };
         };
         let world = self.world.borrow();
-        let rects = crate::js::element_client_rects(&world, node);
-        let Some((left, top, width, height)) = crate::js::bounding_rect(&rects) else {
-            return DomReply::BoxModel { model: None };
+        let quad = |area| {
+            let quads = crate::js::element_client_quads(&world, node, area);
+            enclosing_quad(&quads)
         };
-        let right = left + width;
-        let bottom = top + height;
-        let quad = [left, top, right, top, right, bottom, left, bottom];
-        DomReply::BoxModel {
-            model: Some(DomBoxModel {
-                content: quad,
-                padding: quad,
-                border: quad,
-                margin: quad,
-                width: round_extent(width),
-                height: round_extent(height),
-            }),
-        }
+        let size = crate::js::with_boxes(&world, node, |base| {
+            base.get_layout_bounding_rect(node.node)
+        })
+        .flatten();
+        let model = size.and_then(|size| {
+            Some(DomBoxModel {
+                content: quad(BoxArea::Content)?,
+                padding: quad(BoxArea::Padding)?,
+                border: quad(BoxArea::Border)?,
+                margin: quad(BoxArea::Margin)?,
+                width: round_extent(size.width),
+                height: round_extent(size.height),
+            })
+        });
+        DomReply::BoxModel { model }
     }
 
     fn dom_content_quads(&self, remote: u64) -> DomReply {
@@ -572,14 +575,7 @@ impl Document {
             return DomReply::ContentQuads { quads: Vec::new() };
         };
         let world = self.world.borrow();
-        let quads = crate::js::element_client_rects(&world, node)
-            .into_iter()
-            .map(|(left, top, width, height)| {
-                let right = left + width;
-                let bottom = top + height;
-                [left, top, right, top, right, bottom, left, bottom]
-            })
-            .collect();
+        let quads = crate::js::element_client_quads(&world, node, BoxArea::Border);
         DomReply::ContentQuads { quads }
     }
 
@@ -1179,4 +1175,13 @@ fn describe_node(parsed: &Parsed, node: NodeId, id: u64) -> Option<DomNode> {
         base_url: None,
         compatibility_mode: None,
     })
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-BoxModel — one quad per area, so the boxes of a split inline element share the upright rectangle around them
+fn enclosing_quad(quads: &[[f64; 8]]) -> Option<[f64; 8]> {
+    if let [quad] = quads {
+        return Some(*quad);
+    }
+    let [left, top, right, bottom] = crate::js::quads_bounds(quads)?;
+    Some([left, top, right, top, right, bottom, left, bottom])
 }

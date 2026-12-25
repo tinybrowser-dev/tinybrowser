@@ -2319,6 +2319,89 @@ fn bidi_lists_and_evaluates_in_an_extension_service_worker_realm() {
     });
 }
 
+// https://w3c.github.io/webdriver-bidi/#await-a-promise
+#[test]
+fn bidi_an_awaited_promise_keeps_its_value_when_the_page_reloads_around_it() {
+    let (addr, _fixture) = start(Vec::new());
+    bidi_runtime().block_on(async {
+        let mut bidi = Bidi::connect(&addr).await;
+        let context = bidi.context().await;
+        bidi.navigate(&context, "data:text/html,<p>reloads</p>")
+            .await;
+        bidi.subscribe(&["browsingContext.load"]).await;
+        let target = json!({"context": context});
+        let reloaded = async |bidi: &mut Bidi| {
+            bidi.expect_events(&["browsingContext.load"], 1, Duration::from_millis(100))
+                .await;
+        };
+        for _ in 0..5 {
+            let evaluated = bidi
+                .ok(
+                    "script.evaluate",
+                    json!({
+                        "expression": "Promise.resolve((location.reload(), 1)).then(v => JSON.stringify(v))",
+                        "target": target,
+                        "awaitPromise": true,
+                    }),
+                )
+                .await;
+            assert_eq!(evaluated["result"]["value"], json!("1"), "{evaluated}");
+            reloaded(&mut bidi).await;
+            let called = bidi
+                .ok(
+                    "script.callFunction",
+                    json!({
+                        "functionDeclaration": "() => new Promise(resolve => setTimeout(() => { resolve(2); location.reload(); }, 10))",
+                        "target": target,
+                        "awaitPromise": true,
+                    }),
+                )
+                .await;
+            assert_eq!(called["result"]["value"], json!(2), "{called}");
+            reloaded(&mut bidi).await;
+        }
+        let same_turn = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "Promise.resolve((location.hash = 'here', 4))",
+                    "target": target,
+                    "awaitPromise": true,
+                }),
+            )
+            .await;
+        assert_eq!(same_turn["result"]["value"], json!(4), "{same_turn}");
+        let fragment = bidi
+            .ok(
+                "script.evaluate",
+                json!({
+                    "expression": "new Promise(resolve => { location.hash = 'there'; setTimeout(() => resolve(3), 50); })",
+                    "target": target,
+                    "awaitPromise": true,
+                }),
+            )
+            .await;
+        assert_eq!(fragment["result"]["value"], json!(3), "{fragment}");
+        let abandoned = bidi
+            .call(
+                "script.evaluate",
+                json!({
+                    "expression": "(location.reload(), new Promise(() => {}))",
+                    "target": target,
+                    "awaitPromise": true,
+                }),
+            )
+            .await;
+        assert_eq!(abandoned["error"], json!("unknown error"), "{abandoned}");
+        assert!(
+            abandoned["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("was destroyed before")),
+            "{abandoned}"
+        );
+    });
+}
+
 // https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
 // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
 #[test]

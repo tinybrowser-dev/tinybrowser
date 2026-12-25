@@ -317,6 +317,7 @@ pub(crate) enum WorkerRequest {
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
     JsWaiterSettled {
         id: u64,
+        value: crate::RemoteValue,
     },
     // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
     Stopped {
@@ -1890,17 +1891,20 @@ impl Worker {
         let waiters = std::mem::take(&mut self.waiters);
         let mut pending = Vec::with_capacity(waiters.len());
         for (id, source) in waiters {
-            let settled = matches!(
-                self.js.eval_value_deadline(source.as_ref(), None),
-                Ok(ScriptValue::Bool(true))
-            );
-            if settled {
-                self.world
-                    .borrow()
-                    .runtime
-                    .push_worker_request_waking(WorkerRequest::JsWaiterSettled { id });
-            } else {
-                pending.push((id, source));
+            match self
+                .js
+                .eval_value_deadline(source.as_ref(), None)
+                .map(remote_value)
+            {
+                Ok(Ok(
+                    value @ (crate::RemoteValue::Bool(true) | crate::RemoteValue::String(_)),
+                )) => {
+                    self.world
+                        .borrow()
+                        .runtime
+                        .push_worker_request_waking(WorkerRequest::JsWaiterSettled { id, value });
+                }
+                _ => pending.push((id, source)),
             }
         }
         self.waiters = pending;

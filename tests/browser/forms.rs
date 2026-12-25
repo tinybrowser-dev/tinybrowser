@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::fixture::{Page, Screenshot, TestServer, evaluate, ok, open_page, server};
 
@@ -498,12 +498,12 @@ fn a_control_sits_on_the_baseline_of_its_text() {
         46.0,
         "an inline textarea sits on its bottom edge"
     );
-    assert_eq!(baseline("check"), 20.0, "the border box of a checkbox");
-    assert_eq!(baseline("radio"), 18.0, "the border box of a radio button");
+    assert_eq!(baseline("check"), 13.0, "the border box of a checkbox");
+    assert_eq!(baseline("radio"), 13.0, "the border box of a radio button");
     assert_eq!(baseline("range"), 16.0, "the border box of a range control");
     assert_eq!(
         baseline("bare"),
-        39.0,
+        33.0,
         "the margin box without an appearance"
     );
 }
@@ -581,6 +581,399 @@ fn a_drop_down_box_is_as_wide_as_its_widest_label() {
         grown.as_f64() >= Some(long),
         "an option added to a group relays out"
     );
+}
+
+const TOGGLES: &[u8] = b"<!doctype html><style>body { margin: 0 } div { height: 30px }\
+    #custom { appearance: none; width: 13px; height: 13px; background: rgb(255, 0, 0) }</style>\
+    <div><input type=checkbox id=check></div>\
+    <div><input type=radio id=radio></div>\
+    <div><input type=CHECKBOX id=ticked checked></div>\
+    <div><input type=radio id=dotted checked></div>\
+    <div><input type=checkbox id=custom checked></div>\
+    <div><input type=checkbox id=bare style='appearance: none' checked></div>\
+    <div><input type=checkbox id=zoomed style='zoom: 2'></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-checkbox-and-radio-button-widgets
+#[test]
+fn checkboxes_and_radio_buttons_are_thirteen_pixel_widgets() {
+    let mut page = Page::open("tinybrowser-toggles", TOGGLES);
+    let boxes = page.evaluate(
+        "['check', 'radio', 'ticked', 'dotted', 'custom', 'bare', 'zoomed'].map(id => { \
+         const c = document.getElementById(id), r = c.getBoundingClientRect(), s = getComputedStyle(c); \
+         return `${r.x} ${r.width}x${r.height} ${s.margin}`; })",
+    );
+    assert_eq!(
+        boxes,
+        json!([
+            "4 13x13 3px 3px 3px 4px",
+            "5 13x13 3px 3px 0px 5px",
+            "4 13x13 3px 3px 3px 4px",
+            "5 13x13 3px 3px 0px 5px",
+            "4 13x13 3px 3px 3px 4px",
+            "4 0x0 3px 3px 3px 4px",
+            "8 26x26 3px 3px 3px 4px"
+        ])
+    );
+    let shot = page.screenshot();
+    let dark = |pixel: [u8; 4]| pixel[0] < 128;
+    let top = |row: u32| row * 30 + 3;
+    assert!(dark(shot.pixel(4, top(0) + 6)), "the outline of a checkbox");
+    assert!(!dark(shot.pixel(10, top(0) + 6)), "an empty checkbox");
+    assert!(!dark(shot.pixel(11, top(1) + 6)), "an empty radio button");
+    assert!(
+        dark(shot.pixel(6, top(2) + 2)),
+        "a ticked checkbox is filled"
+    );
+    let ticked = shot.region(4, top(2), 13, 13);
+    assert!(
+        ticked.iter().filter(|pixel| !dark(**pixel)).count() > 10,
+        "a tick"
+    );
+    assert!(
+        dark(shot.pixel(11, top(3) + 6)),
+        "the dot of a radio button"
+    );
+    assert!(!dark(shot.pixel(15, top(3) + 6)), "the gap around the dot");
+    assert!(
+        shot.region(4, top(4), 13, 13)
+            .iter()
+            .all(|pixel| *pixel == [255, 0, 0, 255]),
+        "no widget is painted without an appearance"
+    );
+    let checked = "['check', 'radio'].map(id => document.getElementById(id).checked)";
+    for point in [json!([17.5, 9]), json!([18.5, 39])] {
+        page.mouse_at("mousePressed", &point, 1);
+        page.mouse_at("mouseReleased", &point, 1);
+    }
+    assert_eq!(page.evaluate(checked), json!([false, false]), "beside");
+    for point in [json!([16, 15]), json!([11.5, 39.5])] {
+        page.mouse_at("mousePressed", &point, 1);
+        page.mouse_at("mouseReleased", &point, 1);
+    }
+    assert_eq!(page.evaluate(checked), json!([true, true]), "on the widget");
+}
+
+const RANGE_PAINT: &[u8] = b"<!doctype html><style>body { margin: 0 } div { height: 30px }\
+    input { width: 200px; height: 20px; margin: 0; color: rgb(255, 0, 0) }</style>\
+    <div><input type=range id=low value=25></div>\
+    <div><input type=range id=rtl value=25 dir=rtl></div>\
+    <div><input type=range id=scaled min=-10 max=10 value=10></div>\
+    <div><input type=range id=bare style='appearance: none'></div>\
+    <div style='height: 210px'><input type=range id=vertical value=25 style='writing-mode: vertical-lr; width: 20px; height: 200px'></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-range-control
+#[test]
+fn a_range_control_paints_a_track_and_a_thumb_at_its_value() {
+    let mut page = Page::open("tinybrowser-range-paint", RANGE_PAINT);
+    let red = [255, 0, 0, 255];
+    let white = [255, 255, 255, 255];
+    let track = [209, 209, 209, 255];
+    let shot = page.screenshot();
+    assert_eq!(shot.pixel(54, 4), red, "the thumb, a quarter of the way");
+    assert_eq!(shot.pixel(150, 4), white, "beside the thumb");
+    assert_eq!(shot.pixel(20, 10), red, "the track up to the value");
+    assert_eq!(shot.pixel(150, 10), track, "the track past the value");
+    assert_eq!(shot.pixel(146, 34), red, "the thumb, from the right");
+    assert_eq!(shot.pixel(180, 40), red, "the filled track, from the right");
+    assert_eq!(shot.pixel(50, 40), track, "the track past the value");
+    assert_eq!(shot.pixel(192, 64), red, "the thumb at the maximum");
+    assert!(
+        shot.region(0, 90, 200, 20)
+            .iter()
+            .all(|pixel| *pixel == white),
+        "no widget is painted without an appearance"
+    );
+    assert_eq!(shot.pixel(4, 174), red, "a vertical thumb");
+    assert_eq!(shot.pixel(10, 300), track, "a vertical track");
+
+    page.evaluate("document.getElementById('low').value = 75");
+    let shot = page.screenshot();
+    assert_eq!(shot.pixel(146, 4), red, "the thumb follows the value");
+    assert_eq!(shot.pixel(54, 4), white, "and leaves its old place");
+}
+
+const SELECT_ARROW: &[u8] =
+    b"<!doctype html><style>body { margin: 0; font: 16px/20px sans-serif } div { height: 40px }\
+    select { width: 100px; height: 30px; color: rgb(255, 0, 0); margin: 0 }</style>\
+    <div><select id=plain><option></select></div>\
+    <div><select id=rtl dir=rtl><option></select></div>\
+    <div><select id=none style='appearance: none'><option></select></div>\
+    <div><select id=list size=2><option></select></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+#[test]
+fn a_drop_down_box_paints_an_arrow_at_its_inline_end() {
+    let mut page = Page::open("tinybrowser-select-arrow", SELECT_ARROW);
+    let shot = page.screenshot();
+    let inked = |x: u32, y: u32| {
+        shot.region(x, y, 14, 20)
+            .iter()
+            .filter(|pixel| pixel[0] > 200 && pixel[1] < 128)
+            .count()
+    };
+    assert!(inked(84, 5) > 8, "an arrow at the right");
+    assert_eq!(inked(2, 5), 0, "nothing at the left");
+    assert!(inked(2, 45) > 8, "an arrow at the left when right-to-left");
+    assert_eq!(inked(84, 45), 0, "nothing at the right when right-to-left");
+    assert_eq!(inked(84, 85), 0, "no arrow without an appearance");
+    assert_eq!(inked(84, 125), 0, "no arrow on a list box");
+}
+
+const LIST_BOXES: &[u8] = b"<!doctype html><style>body { margin: 0; font: 16px/20px sans-serif }\
+    select, option { font: 16px/20px sans-serif } .tall option { padding: 5px 0 }</style>\
+    <select multiple id=many><option>a<option>b<option>c<option>d<option>e<option>f</select>\
+    <select multiple id=empty></select>\
+    <select size=2 id=two><option>abcdefghij<option>b</select>\
+    <select size=3 id=padded class=tall><option>a</select>\
+    <select multiple id=authored style='height: 50px'><option>a</select>\
+    <select multiple id=capped style='max-height: 30px'><option>a</select>\
+    <select multiple id=bare style='appearance: none'><option>a</select>\
+    <select size=2 id=grouped><optgroup label=Group><option>a</optgroup></select>\
+    <div style='display: flex; flex-direction: column; align-items: flex-start'><select multiple id=column><option>a</select></div>\
+    <div style='display: flex; height: 120px'><select multiple id=stretched><option>a</select></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+#[test]
+fn a_list_box_is_as_tall_as_its_display_size() {
+    let mut page = Page::open("tinybrowser-list-box", LIST_BOXES);
+    let heights = page.evaluate(
+        "['many', 'empty', 'two', 'padded', 'authored', 'capped', 'bare', 'grouped', 'column', \
+          'stretched'].map(id => document.getElementById(id).offsetHeight)",
+    );
+    assert_eq!(heights, json!([86, 86, 44, 92, 50, 30, 86, 44, 86, 120]));
+    let widths =
+        page.evaluate("['two', 'grouped'].map(id => document.getElementById(id).offsetWidth > 40)");
+    assert_eq!(widths, json!([true, true]), "the width of the labels");
+    let scroll = page.evaluate(
+        "(() => { const s = document.getElementById('many'); s.scrollTop = 1000; \
+         return [s.scrollHeight, s.scrollTop]; })()",
+    );
+    assert_eq!(scroll, json!([126, 42]), "the other rows are scrolled to");
+    page.evaluate("document.getElementById('many').scrollTop = 0");
+    assert_eq!(
+        page.evaluate(
+            "(() => { const o = document.getElementById('many').options[2], \
+             r = o.getBoundingClientRect(); \
+             return document.elementFromPoint(r.x + 1, r.y + r.height / 2) === o; })()"
+        ),
+        json!(true),
+        "a row is hit"
+    );
+    let corner = page.evaluate(
+        "(() => { const s = document.getElementById('many'); s.options[1].selected = true; \
+         const r = s.options[1].getBoundingClientRect(); \
+         return [Math.round(r.x), Math.round(r.y)]; })()",
+    );
+    let at = |axis: usize| {
+        u32::try_from(corner[axis].as_u64().expect("a position")).expect("in the page")
+    };
+    let shot = page.screenshot();
+    assert_eq!(
+        shot.pixel(at(0), at(1) + 2),
+        [206, 206, 206, 255],
+        "a selected row"
+    );
+}
+
+const LIST_BOX_MOUSE: &[u8] = b"<!doctype html><style>select, option { font: 16px/20px sans-serif }</style>\
+    <select multiple id=many><option>a<option>b<option disabled>c<option>d<optgroup label=g><option>e</optgroup>\
+    <optgroup label=off disabled><option>f</optgroup><option>h</select>\
+    <select size=4 id=single><option>a<option>b<option>c</select>\
+    <select multiple id=off disabled><option>a</select>\
+    <select multiple id=stopped><option>a</select>\
+    <script>\
+    globalThis.log = [];\
+    for (const select of document.querySelectorAll('select')) {\
+      for (const type of ['input', 'change']) {\
+        select.addEventListener(type, () => log.push(type));\
+      }\
+    }\
+    document.getElementById('stopped').addEventListener('mousedown', event => event.preventDefault());\
+    </script>";
+
+const CONTROL: u32 = 2;
+const META: u32 = 4;
+const SHIFT: u32 = 8;
+
+fn row(page: &mut Page, id: &str, value: &str) -> Value {
+    page.evaluate(&format!(
+        "(() => {{ const o = Array.from(document.getElementById('{id}').options)\
+         .find(o => o.value === '{value}'); o.scrollIntoView({{ block: 'nearest' }}); \
+         const r = o.getBoundingClientRect(); return [r.x + 3, r.y + r.height / 2]; }})()"
+    ))
+}
+
+fn mouse(page: &mut Page, kind: &str, point: &Value, modifiers: u32) {
+    page.input(
+        "Input.dispatchMouseEvent",
+        &json!({"type": kind, "x": point[0], "y": point[1], "button": "left",
+                "clickCount": 1, "modifiers": modifiers}),
+    );
+}
+
+fn key(page: &mut Page, name: &str, modifiers: u32) {
+    for kind in ["keyDown", "keyUp"] {
+        page.input(
+            "Input.dispatchKeyEvent",
+            &json!({"type": kind, "key": name, "modifiers": modifiers}),
+        );
+    }
+}
+
+fn selection(page: &mut Page, id: &str) -> Value {
+    page.evaluate(&format!(
+        "[Array.from(document.getElementById('{id}').selectedOptions, o => o.value).join(''), \
+         log.splice(0).join(' ')]"
+    ))
+}
+
+fn click_row(page: &mut Page, id: &str, value: &str, modifiers: u32) -> Value {
+    let point = row(page, id, value);
+    mouse(page, "mousePressed", &point, modifiers);
+    mouse(page, "mouseReleased", &point, modifiers);
+    selection(page, id)
+}
+
+// https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
+#[test]
+fn the_mouse_selects_the_rows_of_a_list_box() {
+    let mut page = Page::open("tinybrowser-list-box-mouse", LIST_BOX_MOUSE);
+    let changed = |selected: &str| json!([selected, "input change"]);
+    let kept = |selected: &str| json!([selected, ""]);
+
+    assert_eq!(click_row(&mut page, "many", "b", 0), changed("b"));
+    assert_eq!(page.evaluate("document.activeElement.id"), json!("many"));
+    assert_eq!(click_row(&mut page, "many", "b", 0), kept("b"));
+    assert_eq!(
+        click_row(&mut page, "many", "h", CONTROL),
+        changed("bh"),
+        "scrolled"
+    );
+    assert_eq!(click_row(&mut page, "many", "a", META), changed("abh"));
+    assert_eq!(click_row(&mut page, "many", "a", CONTROL), changed("bh"));
+    assert_eq!(click_row(&mut page, "many", "b", 0), changed("b"));
+    assert_eq!(click_row(&mut page, "many", "e", SHIFT), changed("bde"));
+    assert_eq!(
+        click_row(&mut page, "many", "d", SHIFT),
+        changed("bd"),
+        "from the anchor"
+    );
+    assert_eq!(click_row(&mut page, "many", "c", 0), kept("bd"), "disabled");
+    assert_eq!(
+        click_row(&mut page, "many", "f", 0),
+        kept("bd"),
+        "disabled group"
+    );
+    let label = page.evaluate(
+        "(() => { const g = document.querySelector('optgroup'); g.scrollIntoView(); \
+         const r = g.getBoundingClientRect(); return [r.x + 3, r.y + 5]; })()",
+    );
+    mouse(&mut page, "mousePressed", &label, 0);
+    mouse(&mut page, "mouseReleased", &label, 0);
+    assert_eq!(selection(&mut page, "many"), kept("bd"), "a group label");
+
+    assert_eq!(click_row(&mut page, "many", "d", 0), changed("d"));
+    key(&mut page, "ArrowUp", 0);
+    assert_eq!(
+        selection(&mut page, "many"),
+        changed("b"),
+        "from the clicked row"
+    );
+    assert_eq!(click_row(&mut page, "many", "a", 0), changed("a"));
+    key(&mut page, "ArrowDown", SHIFT);
+    assert_eq!(selection(&mut page, "many"), changed("ab"));
+    assert_eq!(
+        click_row(&mut page, "many", "d", SHIFT),
+        changed("abd"),
+        "one anchor"
+    );
+
+    page.evaluate("document.getElementById('many').scrollTop = 0");
+    let start = row(&mut page, "many", "a");
+    let end = row(&mut page, "many", "d");
+    let back = row(&mut page, "many", "b");
+    mouse(&mut page, "mousePressed", &start, 0);
+    mouse(&mut page, "mouseMoved", &end, 0);
+    assert_eq!(
+        selection(&mut page, "many"),
+        kept("abd"),
+        "no event before the release"
+    );
+    mouse(&mut page, "mouseMoved", &back, 0);
+    mouse(&mut page, "mouseReleased", &back, 0);
+    assert_eq!(selection(&mut page, "many"), changed("ab"));
+
+    assert_eq!(click_row(&mut page, "single", "b", CONTROL), changed("b"));
+    assert_eq!(click_row(&mut page, "single", "b", CONTROL), kept("b"));
+    let start = row(&mut page, "single", "a");
+    let end = row(&mut page, "single", "c");
+    mouse(&mut page, "mousePressed", &start, 0);
+    mouse(&mut page, "mouseMoved", &end, 0);
+    mouse(&mut page, "mouseReleased", &end, 0);
+    assert_eq!(selection(&mut page, "single"), changed("c"));
+
+    assert_eq!(click_row(&mut page, "off", "a", 0), kept(""));
+    assert_eq!(click_row(&mut page, "stopped", "a", 0), kept(""));
+}
+
+const FOREIGN_INPUT: &[u8] = b"<!doctype html><div id=host></div>";
+
+// https://html.spec.whatwg.org/multipage/input.html#the-input-element
+#[test]
+fn only_an_html_input_is_a_control() {
+    let mut page = Page::open("tinybrowser-foreign-input", FOREIGN_INPUT);
+    let children = page.evaluate(
+        "['file', 'submit'].map(type => { \
+         const input = document.createElementNS('urn:other', 'input'); \
+         input.setAttribute('value', 'v'); input.setAttribute('type', type); \
+         document.getElementById('host').append(input); \
+         return input.childNodes.length; })",
+    );
+    assert_eq!(children, json!([0, 0]));
+}
+
+const LIST_BOX_COLORS: &[u8] = b"<!doctype html><style>body { margin: 0 } option { background-color: rgb(0, 128, 0); color: rgb(0, 0, 255) }\
+    select { display: block; width: 100px }</style>\
+    <select multiple id=list><option selected>a</select>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+#[test]
+fn a_focused_list_box_shows_its_selection_over_author_colors() {
+    let mut page = Page::open("tinybrowser-list-box-colors", LIST_BOX_COLORS);
+    let style = "(() => { const s = getComputedStyle(document.getElementById('list').options[0]); \
+                 return [s.backgroundColor, s.color]; })()";
+    let authored = json!(["rgb(0, 128, 0)", "rgb(0, 0, 255)"]);
+    assert_eq!(page.evaluate(style), authored);
+    page.evaluate("document.getElementById('list').focus()");
+    let focused = page.evaluate(style);
+    assert_ne!(focused[0], authored[0]);
+    assert_ne!(focused[1], authored[1]);
+    let system = "(() => { const probe = document.createElement('div'); \
+                  probe.style.cssText = 'background: SelectedItem; color: SelectedItemText'; \
+                  document.body.append(probe); const s = getComputedStyle(probe); \
+                  return [s.backgroundColor, s.color]; })()";
+    assert_eq!(focused, page.evaluate(system));
+}
+
+const CONTROL_RESETS: &[u8] = b"<!doctype html><div style='text-align: right'><button id=button style='width: 100px; height: 40px'>b</button>\
+    <input type=submit id=submit style='width: 100px; height: 40px'>\
+    <input type=search id=search style='width: 100px'>\
+    <textarea id=area></textarea><marquee id=marquee>m</marquee></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#form-controls
+#[test]
+fn form_controls_take_the_user_agent_box_and_alignment_resets() {
+    let mut page = Page::open("tinybrowser-control-resets", CONTROL_RESETS);
+    let sizes = page.evaluate(
+        "['button', 'submit', 'search'].map(id => document.getElementById(id).offsetWidth)",
+    );
+    assert_eq!(sizes, json!([100, 100, 100]));
+    let styles = page.evaluate(
+        "(() => { const style = id => getComputedStyle(document.getElementById(id)); \
+         return [style('area').display, style('area').textAlign, style('search').textAlign, \
+         style('marquee').overflow]; })()",
+    );
+    assert_eq!(styles, json!(["inline-block", "start", "start", "hidden"]));
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value

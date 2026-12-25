@@ -834,7 +834,11 @@ jobs:
         run: |
           set -euo pipefail
           for attempt in $(seq 1 60); do
-            if npm view "@tinybrowser/wasm@$VERSION" version >/dev/null 2>&1; then
+            # The install metadata is what `bun install` reads. npm can list a version for
+            # `npm view` before it appears there.
+            if curl -fsS -H 'Accept: application/vnd.npm.install-v1+json' \
+              https://registry.npmjs.org/@tinybrowser/wasm |
+              jq -e --arg version "$VERSION" '.versions[$version]' >/dev/null; then
               echo "@tinybrowser/wasm@$VERSION is live on npm"
               exit 0
             fi
