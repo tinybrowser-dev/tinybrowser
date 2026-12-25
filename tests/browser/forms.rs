@@ -508,6 +508,81 @@ fn a_control_sits_on_the_baseline_of_its_text() {
     );
 }
 
+const SELECT_WIDTHS: &[u8] = b"<!doctype html><style>.plain { appearance: none }</style>\
+    <select id=empty></select>\
+    <select id=bare class=plain></select>\
+    <select id=contained style='contain: size'><option>a much longer label than that</option></select>\
+    <select id=short><option>abc</option></select>\
+    <select id=long><option>abc</option><option>a much longer label than that</option></select>\
+    <select id=group><optgroup label='a much longer label than that'><option>abc</option></optgroup></select>\
+    <select id=padded style='padding: 10px'><option>abc</option></select>\
+    <select id=authored style='width: 60px'><option>a much longer label than that</option></select>\
+    <div style='width: min-content'><select id=shrink><option>abc</option></select></div>\
+    <div style='display: flex'><select id=flex><option>abc</option></select></div>\
+    <div style='display: grid; width: 300px'><select id=grid><option>abc</option></select></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+#[test]
+fn a_drop_down_box_is_as_wide_as_its_widest_label() {
+    let mut page = Page::open("tinybrowser-select-widths", SELECT_WIDTHS);
+    let mut read = |expression: &str| page.evaluate(expression).as_f64().expect("a length");
+    let size = |id: &str, side: &str| format!("document.getElementById('{id}').offset{side}");
+    let empty = read(&size("empty", "Width"));
+    assert_eq!(empty, 22.0, "the border and the room for the arrow");
+    assert_eq!(
+        read(&size("bare", "Width")),
+        2.0,
+        "no arrow without an appearance"
+    );
+    assert_eq!(read(&size("contained", "Width")), 22.0, "size containment");
+    let short = read(&size("short", "Width"));
+    assert!(short > 35.0 && short < 55.0, "got {short}");
+    let height = read(&size("short", "Height"));
+    assert_eq!(
+        read(&size("empty", "Height")),
+        height,
+        "an empty box is a line tall"
+    );
+    let long = read(&size("long", "Width"));
+    assert!(
+        long > short + 100.0,
+        "the widest option, not the selected one: {long}"
+    );
+    assert!(
+        read(&size("group", "Width")) >= long,
+        "an optgroup label counts"
+    );
+    assert_eq!(read(&size("padded", "Width")), short + 20.0);
+    assert_eq!(read(&size("authored", "Width")), 60.0);
+    assert_eq!(read(&size("authored", "Height")), height, "one line");
+    assert_eq!(read(&size("shrink", "Width")), short);
+    assert_eq!(read(&size("flex", "Width")), short);
+    assert_eq!(read(&size("grid", "Width")), 300.0);
+
+    let grow = "(() => {{ const s = document.getElementById('short'); \
+        s.add(new Option('a much longer label than that')); return s.offsetWidth; }})()";
+    assert_eq!(read(&grow.replace("{{", "{").replace("}}", "}")), long);
+    read("document.getElementById('short').options[1].text = 'x', 0");
+    assert_eq!(
+        read(&size("short", "Width")),
+        short,
+        "a changed label relays out"
+    );
+    read("document.getElementById('group').firstChild.label = 'x', 0");
+    assert!(
+        read(&size("group", "Width")) < long,
+        "a changed group label relays out"
+    );
+    let nested = "const group = document.getElementById('group'); \
+        group.firstChild.append(new Option('a much longer label than that'));";
+    page.evaluate(nested);
+    let grown = page.evaluate("document.getElementById('group').offsetWidth");
+    assert!(
+        grown.as_f64() >= Some(long),
+        "an option added to a group relays out"
+    );
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 #[test]
 fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
