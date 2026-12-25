@@ -448,13 +448,13 @@ enum Command {
     },
     RunUntilLoadTimeout {
         timeout: Duration,
-        reply: ReplySender<bool>,
+        reply: ReplySender<Option<RemoteValue>>,
     },
-    RunUntilJsTrue {
+    RunUntilJsValue {
         target: ExecutionTarget,
         source: renderer::ScriptSource,
         timeout: Option<Duration>,
-        reply: ReplySender<bool>,
+        reply: ReplySender<Option<RemoteValue>>,
     },
     Inspect(InspectionCommand),
     AdoptRenderer {
@@ -790,7 +790,7 @@ struct Waiter {
     id: RequestId,
     deadline: Option<Instant>,
     kind: WaiterKind,
-    reply: ReplySender<bool>,
+    reply: ReplySender<Option<RemoteValue>>,
 }
 
 enum WaiterKind {
@@ -1365,20 +1365,29 @@ impl TabHandle {
     }
 
     pub async fn run_until_load_timeout(&self, timeout: Duration) -> Result<bool, TabError> {
-        self.ask(|reply| Command::RunUntilLoadTimeout { timeout, reply })
-            .await
+        let loaded = self
+            .ask(|reply| Command::RunUntilLoadTimeout { timeout, reply })
+            .await?;
+        Ok(loaded.is_some())
     }
 
     pub async fn run_until_js_true(
         &self,
         options: RunUntilJsTrueOptions<'_>,
     ) -> Result<bool, TabError> {
+        Ok(self.run_until_js_value(options).await?.is_some())
+    }
+
+    pub async fn run_until_js_value(
+        &self,
+        options: RunUntilJsTrueOptions<'_>,
+    ) -> Result<Option<RemoteValue>, TabError> {
         let RunUntilJsTrueOptions {
             target,
             source,
             timeout,
         } = options;
-        self.ask(|reply| Command::RunUntilJsTrue {
+        self.ask(|reply| Command::RunUntilJsValue {
             target,
             source: source.into_owned(),
             timeout,
@@ -4881,8 +4890,8 @@ async fn handle_renderer_wake(
     wake: Option<RendererWake>,
 ) {
     match wake {
-        Some(RendererWake::WaiterSettled(id)) => {
-            settle_waiter(server, waiters, id).await;
+        Some(RendererWake::WaiterSettled(id, value)) => {
+            settle_waiter(server, waiters, id, value).await;
         }
         Some(RendererWake::Events(generation, events)) => {
             if generation == tab.mount_generation {
@@ -4986,7 +4995,7 @@ impl Command {
             ReleaseHeldBindings, AddBinding, RemoveInitScript, SetViewport, Identity,
             SetExtraHeaders, Viewport, ContentSize, ScheduleState, ReseedRandom,
             Screenshot, Render,
-            DocumentGeneration, RunUntilLoadTimeout, RunUntilJsTrue, AdoptRenderer
+            DocumentGeneration, RunUntilLoadTimeout, RunUntilJsValue, AdoptRenderer
         )
     }
 
@@ -5002,7 +5011,7 @@ impl Command {
             Command::RunUntilLoadTimeout { timeout, reply } => {
                 return retained(retain_load_waiter(waiters, id, timeout, reply));
             }
-            Command::RunUntilJsTrue {
+            Command::RunUntilJsValue {
                 target,
                 source,
                 timeout,
@@ -5588,7 +5597,7 @@ async fn serve_js_waiter(
     target: ExecutionTarget,
     source: renderer::ScriptSource,
     timeout: Option<Duration>,
-    reply: ReplySender<bool>,
+    reply: ReplySender<Option<RemoteValue>>,
 ) -> bool {
     let renderer_id = id.get();
     let registered = tab
@@ -5627,7 +5636,7 @@ fn retain_load_waiter(
     waiters: &mut Vec<Waiter>,
     id: RequestId,
     timeout: Duration,
-    reply: ReplySender<bool>,
+    reply: ReplySender<Option<RemoteValue>>,
 ) -> bool {
     retain_waiter(
         waiters,
@@ -5646,7 +5655,7 @@ fn retain_js_waiter(
     target: ExecutionTarget,
     renderer_id: u64,
     timeout: Option<Duration>,
-    reply: ReplySender<bool>,
+    reply: ReplySender<Option<RemoteValue>>,
 ) -> bool {
     retain_waiter(
         waiters,
@@ -5711,7 +5720,7 @@ async fn resolve_frame_waiters(
         );
         if navigated {
             cancel_renderer_waiter(tab, &waiter).await;
-            let _result = waiter.reply.send(Ok(false));
+            let _result = waiter.reply.send(Ok(None));
             let _ack = server.reply(waiter.id, (), Queue::Data).await;
         } else {
             pending.push(waiter);
@@ -5729,16 +5738,16 @@ async fn resolve_waiters(tab: &mut Tab, server: &TabServer, waiters: &mut Vec<Wa
             continue;
         }
         let result = match waiter.kind {
-            WaiterKind::Load if !tab.waiting_for_load() => Some(Ok(true)),
+            WaiterKind::Load if !tab.waiting_for_load() => Some(Ok(Some(RemoteValue::Bool(true)))),
             WaiterKind::Load | WaiterKind::Js { .. }
                 if waiter.deadline.is_some_and(|deadline| now >= deadline) =>
             {
-                Some(Ok(false))
+                Some(Ok(None))
             }
             WaiterKind::Load | WaiterKind::Js { .. } => None,
         };
         if let Some(result) = result {
-            if result == Ok(false) {
+            if result == Ok(None) {
                 cancel_renderer_waiter(tab, &waiter).await;
             }
             let _result = waiter.reply.send(result);
@@ -5750,7 +5759,12 @@ async fn resolve_waiters(tab: &mut Tab, server: &TabServer, waiters: &mut Vec<Wa
     *waiters = pending;
 }
 
-async fn settle_waiter(server: &TabServer, waiters: &mut Vec<Waiter>, renderer_id: u64) {
+async fn settle_waiter(
+    server: &TabServer,
+    waiters: &mut Vec<Waiter>,
+    renderer_id: u64,
+    value: RemoteValue,
+) {
     let Some(index) = waiters
         .iter()
         .position(|waiter| waiter.renderer_waiter() == Some(renderer_id))
@@ -5758,7 +5772,7 @@ async fn settle_waiter(server: &TabServer, waiters: &mut Vec<Waiter>, renderer_i
         return;
     };
     let waiter = waiters.remove(index);
-    let _result = waiter.reply.send(Ok(true));
+    let _result = waiter.reply.send(Ok(Some(value)));
     let _ack = server.reply(waiter.id, (), Queue::Data).await;
 }
 

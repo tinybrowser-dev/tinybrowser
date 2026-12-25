@@ -172,7 +172,7 @@ pub struct Engine {
     // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
     pending_worker_scripts: BTreeMap<u64, PendingWorkerScript>,
     worker_script_results: Vec<(u64, Result<RemoteValue, TabError>)>,
-    worker_waiters_settled: Vec<u64>,
+    settled_waiters: Vec<(u64, RemoteValue)>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
     inline_workers: BTreeMap<WorkerId, InlineWorker>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — the next slice starts after the last worker stepped, so a worker that spends every slice cannot starve the others.
@@ -255,7 +255,7 @@ impl Engine {
             service_workers: HashMap::new(),
             pending_worker_scripts: BTreeMap::new(),
             worker_script_results: Vec::new(),
-            worker_waiters_settled: Vec::new(),
+            settled_waiters: Vec::new(),
             inline_workers: BTreeMap::new(),
             last_stepped_inline_worker: None,
             scene: crate::render::ScenePainter::new(),
@@ -466,9 +466,9 @@ impl Engine {
                 WorkerRequest::ExecuteDone { id, result } => {
                     self.finish_worker_script(id, result);
                 }
-                WorkerRequest::JsWaiterSettled { id } => {
+                WorkerRequest::JsWaiterSettled { id, value } => {
                     if self.worker_js_waiters.remove(&id).is_some() {
-                        self.worker_waiters_settled.push(id);
+                        self.settled_waiters.push((id, value));
                     }
                 }
                 WorkerRequest::Stopped { worker } => {
@@ -770,13 +770,13 @@ impl Engine {
         let mut settled = Vec::new();
         self.worker_js_waiters.retain(|id, owner| {
             if *owner == worker {
-                settled.push(*id);
+                settled.push((*id, RemoteValue::Bool(true)));
                 false
             } else {
                 true
             }
         });
-        self.worker_waiters_settled.extend(settled);
+        self.settled_waiters.extend(settled);
     }
 
     fn finish_worker_script(&mut self, id: u64, result: Result<RemoteValue, TabError>) {
@@ -2140,26 +2140,28 @@ impl Engine {
         self.js_waiters.retain(|waiter| waiter.id != id);
     }
 
-    pub fn settle_js_waiters(&mut self) -> Vec<u64> {
-        let mut settled = std::mem::take(&mut self.worker_waiters_settled);
-        if self.js_waiters.is_empty() {
-            return settled;
+    pub fn settle_js_waiters(&mut self) -> Vec<(u64, RemoteValue)> {
+        if !self.js_waiters.is_empty() {
+            self.reconcile_frames();
         }
+        std::mem::take(&mut self.settled_waiters)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#await-a-promise — polled before queued navigations apply, so a settled promise is read while its realm is alive
+    fn poll_js_waiters(&mut self) {
         let waiters = std::mem::take(&mut self.js_waiters);
-        let mut pending = Vec::with_capacity(waiters.len());
         for waiter in waiters {
-            let hit = matches!(
-                self.execute_remote_in(waiter.frame, waiter.source.as_ref(), None),
-                Ok(RemoteValue::Bool(true))
-            );
-            if hit {
-                settled.push(waiter.id);
-            } else {
-                pending.push(waiter);
+            let value = self
+                .frames
+                .get_mut(&waiter.frame)
+                .map(|document| document.execute_remote(waiter.source.as_ref(), None));
+            match value {
+                Some(Ok(value @ (RemoteValue::Bool(true) | RemoteValue::String(_)))) => {
+                    self.settled_waiters.push((waiter.id, value));
+                }
+                _ => self.js_waiters.push(waiter),
             }
         }
-        self.js_waiters = pending;
-        settled
     }
 
     #[must_use]
@@ -2759,6 +2761,7 @@ impl Engine {
     fn reconcile_frames(&mut self) -> bool {
         let mut applied = false;
         loop {
+            self.poll_js_waiters();
             let workers = self.adopt_worker_requests();
             let inline = self.adopt_inline_workers();
             // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable — removals are reported before the frames created after them, which start at the step the removals leave.
@@ -5545,7 +5548,11 @@ mod messaging_tests {
             std::time::Duration::from_secs(10),
             || {
                 let _ready = engine.drain_ready();
-                engine.settle_js_waiters().contains(&1).then_some(())
+                engine
+                    .settle_js_waiters()
+                    .iter()
+                    .any(|(id, _)| *id == 1)
+                    .then_some(())
             },
         );
         assert_eq!(
@@ -5608,7 +5615,11 @@ mod messaging_tests {
             std::time::Duration::from_secs(10),
             || {
                 let _ready = engine.drain_ready();
-                engine.settle_js_waiters().contains(&7).then_some(())
+                engine
+                    .settle_js_waiters()
+                    .iter()
+                    .any(|(id, _)| *id == 7)
+                    .then_some(())
             },
         );
         assert!(

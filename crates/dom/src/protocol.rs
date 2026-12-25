@@ -591,6 +591,17 @@ pub enum BrowserEvent {
 }
 
 impl BrowserEvent {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    #[must_use]
+    pub const fn starts_navigation(&self) -> bool {
+        matches!(
+            self,
+            Self::NavigationStarted { .. }
+                | Self::MainNavigationStarted { .. }
+                | Self::HistoryTraversal { .. }
+        )
+    }
+
     // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
     #[must_use]
     pub const fn changes_history(&self) -> bool {

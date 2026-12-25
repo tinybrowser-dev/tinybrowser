@@ -631,8 +631,12 @@ async fn reader_task(
                     break;
                 }
             }
-            Frame::Notify(RendererNotice::WaiterSettled { assignment, id }) => {
-                if route_waiter_settled(&failure.registry, failure.renderer, assignment, id)
+            Frame::Notify(RendererNotice::WaiterSettled {
+                assignment,
+                id,
+                value,
+            }) => {
+                if route_waiter_settled(&failure.registry, failure.renderer, assignment, id, value)
                     .is_err()
                 {
                     break;
@@ -705,9 +709,10 @@ fn route_waiter_settled(
     renderer: RendererId,
     assignment: RendererAssignmentId,
     id: u64,
+    value: renderer::RemoteValue,
 ) -> Result<(), RendererViolation> {
     if let Some(assignment) = live_assignment(registry, renderer, assignment)?
-        && assignment.publish_waiter_settled(id)
+        && assignment.publish_waiter_settled(id, value)
     {
         return Err(RendererViolation);
     }
