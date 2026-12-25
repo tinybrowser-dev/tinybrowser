@@ -10,6 +10,7 @@ import {
 } from './messaging.js';
 
 const __tbFrameId = host.__tb_frameId;
+const __tbDeleteProperty = Reflect.deleteProperty;
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window
 const __tbFrameProxies = Object.create(null);
 // https://html.spec.whatwg.org/multipage/window-object.html#the-windowproxy-exotic-object
@@ -229,6 +230,16 @@ const __tbFrameProxy = frame => {
       return sameOrigin == null ? [] : __tbApply(__tbOwnKeys, null, [sameOrigin]);
     },
     getOwnPropertyDescriptor() { return undefined; },
+    // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-delete
+    deleteProperty(target, property) {
+      const sameOrigin = host.__tbFrameGlobal(frame);
+      if (sameOrigin == null) crossOrigin();
+      const index = typeof property === 'string' ? Number(property) >>> 0 : 0;
+      if (__tbStringCtor(index) === property && index !== 4294967295) {
+        return host.__tbFrameChild(frame, index) == null;
+      }
+      return __tbDeleteProperty(sameOrigin, property);
+    },
   };
   proxy = new Proxy({}, handler);
   __tbWindowData.set(proxy, { frame });

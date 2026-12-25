@@ -792,6 +792,8 @@ pub(crate) struct FrameNavigation {
     pub(crate) cache: net::RequestCache,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the source chose historyHandling "replace".
     pub(crate) replace: bool,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-persisted-state — what the new document restores.
+    pub(crate) persisted: crate::protocol::PersistedState,
 }
 
 impl FrameNavigation {
@@ -811,6 +813,7 @@ impl FrameNavigation {
             planned: None,
             cache: net::RequestCache::Default,
             replace: false,
+            persisted: crate::protocol::PersistedState::default(),
         }
     }
 
@@ -1168,6 +1171,8 @@ pub(crate) struct DocumentData {
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxing-flag-set
     pub(crate) sandbox: SandboxFlags,
     pub(crate) history: crate::tab_history::DocumentHistory,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data — the position still to restore in this document.
+    pub(crate) scroll_restore: Option<crate::protocol::ScrollPositionData>,
     pub(crate) lifecycle: DocumentLifecycle,
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-files
     pub(crate) input_files: HashMap<NodeId, Vec<Persistent<Value<'static>>>>,
@@ -1482,6 +1487,7 @@ pub(crate) enum RealmRequest {
         // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — the parser decided the script kind and source before later scripts could mutate the element.
         prepared: Option<super::Script>,
     },
+    Record(Box<crate::protocol::BrowserEvent>),
     HistoryPush {
         url: String,
         state: Option<String>,
@@ -1960,6 +1966,7 @@ impl World {
             import_map: crate::js::modules::ImportMap::default(),
             sandbox: SandboxFlags::default(),
             history: crate::tab_history::DocumentHistory::new(runtime.shared.clone(), target),
+            scroll_restore: None,
             lifecycle: DocumentLifecycle::InitialAboutBlank,
             input_files: HashMap::new(),
             input_file_list: HashMap::new(),
@@ -3237,6 +3244,31 @@ impl World {
         (old_url, handling)
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-position-data
+    pub(crate) fn scroll_position_data(&self) -> Option<crate::protocol::ScrollPositionData> {
+        self.main_document()
+            .map(|parsed| crate::scroll_position::capture(&parsed))
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state — a position still being restored is not the user's, so the entry keeps the saved one.
+    pub(crate) fn leaving_scroll_position(&self) -> Option<crate::protocol::ScrollPositionData> {
+        if self.doc.borrow().scroll_restore.is_some() {
+            return None;
+        }
+        self.scroll_position_data()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state
+    pub(crate) fn queue_scroll_report(&self) {
+        if let Some(scroll) = self.leaving_scroll_position() {
+            self.outbox
+                .borrow_mut()
+                .push_back(RealmRequest::Record(Box::new(
+                    crate::protocol::BrowserEvent::ScrollPositionChanged { scroll },
+                )));
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-the-fragment-identifier
     pub(crate) fn scroll_to_document_fragment(&self) {
         let url = self.doc.borrow().document_url.clone();
@@ -3245,7 +3277,7 @@ impl World {
 
     // https://drafts.csswg.org/selectors-4/#the-target-pseudo
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-fragid
-    pub(crate) fn apply_fragment_target(&self, url: &Url) {
+    pub(crate) fn mark_fragment_target(&self, url: &Url) {
         let Some(mut parsed) = self.main_document_mut() else {
             return;
         };
@@ -3255,6 +3287,14 @@ impl World {
                 .into_owned()
         });
         parsed.document.base.set_url_target(target.as_deref());
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-fragid
+    pub(crate) fn apply_fragment_target(&self, url: &Url) {
+        self.mark_fragment_target(url);
+        let Some(mut parsed) = self.main_document_mut() else {
+            return;
+        };
         let Some(fragment) = url.fragment() else {
             return;
         };

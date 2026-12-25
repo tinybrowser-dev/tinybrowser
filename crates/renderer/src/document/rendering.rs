@@ -64,7 +64,7 @@ impl Document {
     }
 
     // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
-    fn scroll_events_pending(&self) -> bool {
+    pub(super) fn scroll_events_pending(&self) -> bool {
         let world = self.world.borrow();
         let Some(doc_id) = world.main_document_id() else {
             return false;
@@ -110,6 +110,10 @@ impl Document {
 
     // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
     pub(crate) fn run_scroll_steps(&mut self) {
+        self.attempt_scroll_restore(crate::scroll_position::RestoreAttempt::WhenReachable);
+        if self.scroll_events_pending() {
+            self.report_scroll();
+        }
         let (events, observed) = {
             let world = self.world.borrow();
             match (world.main_document_id(), world.main_document_mut()) {

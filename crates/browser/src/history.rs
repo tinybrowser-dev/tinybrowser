@@ -8,7 +8,7 @@ pub use renderer::EntryId;
 use renderer::HistorySnapshot as RendererHistorySnapshot;
 use renderer::{
     FrameId, HistoryHandling, JointHistory, JointHistorySnapshot, MAX_HISTORY_STATE_BYTES,
-    MAX_HISTORY_URL_BYTES,
+    MAX_HISTORY_URL_BYTES, MAX_SCROLL_REGIONS,
 };
 use url::Url;
 
@@ -185,6 +185,8 @@ struct Entry {
     local_html: Option<String>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state
     document: u64,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-position-data
+    persisted: renderer::PersistedState,
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
@@ -245,6 +247,7 @@ impl SessionHistory {
             state: None,
             local_html: None,
             document: 0,
+            persisted: renderer::PersistedState::default(),
         });
         history.frames.insert(FrameId::MAIN, vec![EntryId::new(0)]);
         history
@@ -315,6 +318,7 @@ impl SessionHistory {
         Some(RendererHistorySnapshot {
             joint: self.joint_snapshot_at(target_step, self.frames.keys().copied()),
             state: self.state_of(Some(entry)),
+            persisted: self.persisted_of(Some(entry)),
         })
     }
 
@@ -323,6 +327,7 @@ impl SessionHistory {
         RendererHistorySnapshot {
             joint: self.joint_snapshot_at(self.current_step, std::iter::once(FrameId::MAIN)),
             state: self.state_of(self.active_entry(FrameId::MAIN)),
+            persisted: self.persisted_of(self.active_entry(FrameId::MAIN)),
         }
     }
 
@@ -412,6 +417,7 @@ impl SessionHistory {
             state: None,
             local_html: None,
             document,
+            persisted: renderer::PersistedState::default(),
         });
         self.frames.insert(frame, vec![id]);
         self.evict_excess_entries(id);
@@ -525,6 +531,35 @@ impl SessionHistory {
             .and_then(|entry| self.names.get(&entry.document).cloned())
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scroll-restoration
+    pub(crate) fn persist(&mut self, frame: FrameId, event: &renderer::BrowserEvent) {
+        let Some(entry) = self.active_entry_mut(frame) else {
+            return;
+        };
+        match event {
+            renderer::BrowserEvent::ScrollPositionChanged { scroll } => {
+                let mut scroll = scroll.clone();
+                scroll.elements.truncate(MAX_SCROLL_REGIONS);
+                entry.persisted.scroll = Some(scroll);
+            }
+            renderer::BrowserEvent::ScrollRestorationChanged { restoration } => {
+                entry.persisted.restoration = *restoration;
+            }
+            _ => {}
+        }
+    }
+
+    fn active_entry_mut(&mut self, frame: FrameId) -> Option<&mut Entry> {
+        let active = self.active_entry(frame)?;
+        self.entries.iter_mut().find(|entry| entry.id == active)
+    }
+
+    fn persisted_of(&self, id: Option<EntryId>) -> renderer::PersistedState {
+        id.and_then(|id| self.locate(id))
+            .map_or_default(|entry| entry.persisted.clone())
+    }
+
     pub(crate) fn update(
         &mut self,
         frame: FrameId,
@@ -560,6 +595,8 @@ impl SessionHistory {
                 let local_html = self
                     .locate(active)
                     .and_then(|entry| entry.local_html.clone());
+                // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+                let persisted = self.persisted_of(Some(active));
                 self.truncate_forward();
                 let step = self.current_step.saturating_add(1);
                 let id = self.insert_entry(frame, step, None, url, None, state);
@@ -567,6 +604,7 @@ impl SessionHistory {
                     entry.document = document;
                     entry.title = title;
                     entry.local_html = local_html;
+                    entry.persisted = persisted;
                 }
                 self.current_step = step;
             }
@@ -594,6 +632,7 @@ impl SessionHistory {
             self.entries[index].local_html = Some(html);
             self.entries[index].title = String::new();
             self.entries[index].state = None;
+            self.entries[index].persisted = renderer::PersistedState::default();
             self.entries[index].document = document;
             if let Some(name) = name {
                 self.names.insert(document, name);
@@ -696,6 +735,7 @@ impl SessionHistory {
                 state: None,
                 local_html,
                 document,
+                persisted: renderer::PersistedState::default(),
             });
         }
         let previous: Vec<EntryId> = self.entries.iter().map(|entry| entry.id).collect();
@@ -723,6 +763,16 @@ impl SessionHistory {
                 let step = self.entries[index].step;
                 let next = self.take_document();
                 let name = self.names.get(&document).cloned();
+                // https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state — the entries that share the repopulated document state get the new document with it, unless a redirect moved it elsewhere.
+                if self.entries[index].url.as_url()[..url::Position::AfterQuery]
+                    == url.as_url()[..url::Position::AfterQuery]
+                {
+                    for entry in &mut self.entries {
+                        if entry.document == document {
+                            entry.document = next;
+                        }
+                    }
+                }
                 self.entries[index].url = url;
                 self.entries[index].document = next;
                 if let Some(name) = name {
@@ -985,6 +1035,7 @@ impl SessionHistory {
             state,
             local_html: None,
             document,
+            persisted: renderer::PersistedState::default(),
         });
         self.frames.entry(frame).or_default().push(id);
         self.evict_excess_entries(id);

@@ -372,6 +372,7 @@ fn navigate_to_fragment(
     }
     let user_activated = caller.borrow().user_activation_active();
     let replace = force_replace || location_must_replace(owner, user_activated);
+    owner.borrow().queue_scroll_report();
     let (old_url, handling) = owner.borrow_mut().apply_fragment_url(url, replace);
     owner.borrow_mut().outbox.borrow_mut().push_back(
         crate::js::world::RealmRequest::FragmentNavigation {

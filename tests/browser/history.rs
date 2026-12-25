@@ -1,7 +1,7 @@
 // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history
 
-use crate::fixture::{TestServer, evaluate, ok, open_page, poll_until};
+use crate::fixture::{TestServer, evaluate, navigate, ok, open_page, poll_until};
 
 fn wait_for_value(
     client: &mut cdp::Client,
@@ -432,10 +432,24 @@ fn open_history_pages() -> (TestServer, cdp::Client, String, crate::fixture::Fix
                 ),
             ),
             (
+                "/redirect",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script>location.replace('/done');</script>",
+                ),
+            ),
+            (
+                "/reframe",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script>parent.frame.src = '/done';</script>",
+                ),
+            ),
+            (
                 "/done",
                 ok(
                     "text/html",
-                    b"<!doctype html><script>window.__marker = 'done';</script>",
+                    b"<!doctype html><script>onload = () => setTimeout(() => window.__marker = 'done');</script>",
                 ),
             ),
             (
@@ -509,7 +523,13 @@ fn a_navigation_before_the_load_event_ends_replaces_its_entry() {
                   frame.contentWindow.location.pathname === '/done'";
     wait_for_value(&mut client, &session, marker, &serde_json::json!(true));
     assert_eq!(evaluate(&mut client, &session, "history.length"), 4);
-    for (page, length) in [("/submit", 5), ("/assign", 6), ("/replace", 7)] {
+    for (page, length) in [
+        ("/submit", 5),
+        ("/assign", 6),
+        ("/replace", 7),
+        ("/redirect", 8),
+        ("/reframe", 9),
+    ] {
         evaluate(
             &mut client,
             &session,
@@ -517,6 +537,64 @@ fn a_navigation_before_the_load_event_ends_replaces_its_entry() {
         );
         wait_for_value(&mut client, &session, marker, &serde_json::json!(true));
         assert_eq!(evaluate(&mut client, &session, "history.length"), length);
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+#[test]
+fn a_navigation_to_the_current_url_replaces_its_entry() {
+    let (server, mut client, session, _fixture) = open_history_pages();
+    let done = format!("http://{}/done", server.address());
+    let arrived = "location.pathname === '/done' && window.__marker === 'done'";
+    let load = |client: &mut cdp::Client, start: &str| {
+        evaluate(
+            client,
+            &session,
+            &format!("delete window.__marker; {start}"),
+        );
+        wait_for_value(client, &session, arrived, &serde_json::json!(true));
+        assert_eq!(evaluate(client, &session, "history.length"), 2);
+    };
+    load(&mut client, "location.href = '/done'");
+    load(&mut client, "location.href = '/done'");
+    load(
+        &mut client,
+        "const form = document.body.appendChild(document.createElement('form'));\
+         form.method = 'post';\
+         form.submit()",
+    );
+    navigate(
+        &mut client,
+        &session,
+        &done,
+        std::time::Duration::from_secs(10),
+    );
+    wait_for_value(&mut client, &session, arrived, &serde_json::json!(true));
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
+
+    evaluate(
+        &mut client,
+        &session,
+        "window.frame = document.body.appendChild(document.createElement('iframe'));\
+         frame.src = '/done';",
+    );
+    let marker = "frame.contentWindow.__marker === 'done'";
+    wait_for_value(&mut client, &session, marker, &serde_json::json!(true));
+    for start in [
+        "frame.src = '/done'",
+        "frame.contentWindow.location.href = '/done'",
+        "frame.contentWindow.location.href = 'javascript:void 0';\\
+         location.href = 'javascript:void 0'",
+    ] {
+        evaluate(
+            &mut client,
+            &session,
+            &format!("delete frame.contentWindow.__marker; {start}"),
+        );
+        if !start.contains("javascript:") {
+            wait_for_value(&mut client, &session, marker, &serde_json::json!(true));
+        }
+        assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
     }
 }
 
@@ -551,6 +629,174 @@ fn a_nested_history_outlives_its_document_but_not_its_iframe_element() {
     assert_eq!(evaluate(&mut client, &session, "history.length"), 3);
 
     evaluate(&mut client, &session, "frame.remove()");
+    wait_for_value(
+        &mut client,
+        &session,
+        "history.length",
+        &serde_json::json!(1),
+    );
+}
+
+const TALL: &[u8] = b"<!doctype html><body style='height:3000px;margin:0'>\
+    <a id=x href='#x'>x</a>\
+    <div id=box style='height:100px;overflow:auto'><div style='height:900px'></div></div>";
+
+fn open_tall_pages() -> (
+    TestServer,
+    cdp::Client,
+    String,
+    crate::fixture::Fixture,
+    String,
+) {
+    let server = TestServer::start(
+        vec![
+            ("/p", ok("text/html", TALL)),
+            ("/other", ok("text/html", TALL)),
+        ],
+        None,
+    );
+    let port = server.address().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let (fixture, client, session) = open_page("tinybrowser-scroll", &format!("{origin}/p"));
+    (
+        server,
+        client,
+        session,
+        fixture,
+        format!("http://localhost:{port}"),
+    )
+}
+
+fn go_to(client: &mut cdp::Client, session: &str, script: &str, path: &str) {
+    evaluate(client, session, "window.leaving = true");
+    evaluate(client, session, script);
+    let arrived = format!(
+        "location.pathname === '{path}' && !window.leaving && document.readyState === 'complete'"
+    );
+    wait_for_value(client, session, &arrived, &serde_json::json!(true));
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data
+#[test]
+fn going_back_to_a_document_restores_its_scroll_position() {
+    let (_server, mut client, session, _fixture, other_site) = open_tall_pages();
+    for away in ["/other".to_owned(), format!("{other_site}/other")] {
+        evaluate(
+            &mut client,
+            &session,
+            "scrollTo(0, 700); box.scrollTop = 300",
+        );
+        go_to(
+            &mut client,
+            &session,
+            &format!("location.href = '{away}'"),
+            "/other",
+        );
+        go_to(&mut client, &session, "history.back()", "/p");
+        assert_eq!(
+            evaluate(&mut client, &session, "[scrollY, box.scrollTop].join()"),
+            "700,300"
+        );
+    }
+
+    evaluate(
+        &mut client,
+        &session,
+        "scrollTo(0, 500); window.leaving = true",
+    );
+    go_to(&mut client, &session, "location.reload()", "/p");
+    assert_eq!(evaluate(&mut client, &session, "scrollY"), 500);
+
+    evaluate(
+        &mut client,
+        &session,
+        "history.scrollRestoration = 'manual'; scrollTo(0, 600)",
+    );
+    go_to(&mut client, &session, "location.href = '/other'", "/other");
+    go_to(&mut client, &session, "history.back()", "/p");
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "[scrollY, history.scrollRestoration].join()"
+        ),
+        "0,manual"
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+#[test]
+fn a_traversal_in_one_document_restores_scroll_between_popstate_and_hashchange() {
+    let (_server, mut client, session, _fixture, _other_site) = open_tall_pages();
+    evaluate(
+        &mut client,
+        &session,
+        "scrollTo(0, 700); history.pushState(1, '', '#a')",
+    );
+    evaluate(
+        &mut client,
+        &session,
+        "scrollTo(0, 100);\
+         window.log = [];\
+         addEventListener('popstate', () => log.push(`popstate ${scrollY}`));\
+         addEventListener('hashchange', () => log.push(`hashchange ${scrollY}`));\
+         history.back();",
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        "log.join()",
+        &serde_json::json!("popstate 100,hashchange 700"),
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state
+#[test]
+fn entries_of_one_document_stay_one_document_after_it_is_loaded_again() {
+    let (_server, mut client, session, _fixture, _other_site) = open_tall_pages();
+    evaluate(&mut client, &session, "x.click()");
+    go_to(&mut client, &session, "location.href = '/other'", "/other");
+    go_to(&mut client, &session, "history.back()", "/p");
+    evaluate(
+        &mut client,
+        &session,
+        "window.log = [];\
+         addEventListener('popstate', () => log.push('popstate'));\
+         addEventListener('hashchange', () => log.push('hashchange'));\
+         history.back();",
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        "window.log?.join()",
+        &serde_json::json!("popstate,hashchange"),
+    );
+    assert_eq!(evaluate(&mut client, &session, "location.hash"), "");
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+#[test]
+fn a_replaced_parent_document_takes_its_nested_history_with_it() {
+    let (_server, mut client, session, _fixture) = open_history_pages();
+    evaluate(
+        &mut client,
+        &session,
+        "window.frame = document.body.appendChild(document.createElement('iframe'));\
+         frame.src = '/outer';",
+    );
+    let nested = "frame.contentWindow.frames[0]?.__marker === 'done'";
+    wait_for_value(&mut client, &session, nested, &serde_json::json!(true));
+    evaluate(
+        &mut client,
+        &session,
+        "frame.contentWindow.frames[0].history.pushState(1, '', '#one')",
+    );
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 2);
+    evaluate(
+        &mut client,
+        &session,
+        "frame.contentWindow.location.replace('data:text/html,replaced')",
+    );
     wait_for_value(
         &mut client,
         &session,
