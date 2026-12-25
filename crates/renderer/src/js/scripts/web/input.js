@@ -1499,6 +1499,7 @@ import {
         return !!(range && element.contains(range.commonAncestorContainer));
       };
       if (!alreadyFocused) {
+        const heldSelection = selectionInside();
         try { element.focus(); } catch (error) {}
         if (!holdsFocus()) return 'not_interactable';
         const editable = (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA')
@@ -1507,7 +1508,8 @@ import {
         if (editable) {
           if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') {
             try { element.setSelectionRange(element.value.length, element.value.length); } catch (error) {}
-          } else {
+          } else if (!heldSelection) {
+            // https://w3c.github.io/webdriver/#element-send-keys — like ChromeDriver and geckodriver, a selection already inside the host stays
             placeContentEditableCaret(element, false);
           }
         }
