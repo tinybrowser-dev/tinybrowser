@@ -719,6 +719,62 @@ fn a_drop_down_box_paints_an_arrow_at_its_inline_end() {
     assert_eq!(inked(84, 125), 0, "no arrow on a list box");
 }
 
+const LIST_BOXES: &[u8] = b"<!doctype html><style>body { margin: 0; font: 16px/20px sans-serif }\
+    select, option { font: 16px/20px sans-serif } .tall option { padding: 5px 0 }</style>\
+    <select multiple id=many><option>a<option>b<option>c<option>d<option>e<option>f</select>\
+    <select multiple id=empty></select>\
+    <select size=2 id=two><option>abcdefghij<option>b</select>\
+    <select size=3 id=padded class=tall><option>a</select>\
+    <select multiple id=authored style='height: 50px'><option>a</select>\
+    <select multiple id=capped style='max-height: 30px'><option>a</select>\
+    <select multiple id=bare style='appearance: none'><option>a</select>\
+    <select size=2 id=grouped><optgroup label=Group><option>a</optgroup></select>\
+    <div style='display: flex; flex-direction: column; align-items: flex-start'><select multiple id=column><option>a</select></div>\
+    <div style='display: flex; height: 120px'><select multiple id=stretched><option>a</select></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+#[test]
+fn a_list_box_is_as_tall_as_its_display_size() {
+    let mut page = Page::open("tinybrowser-list-box", LIST_BOXES);
+    let heights = page.evaluate(
+        "['many', 'empty', 'two', 'padded', 'authored', 'capped', 'bare', 'grouped', 'column', \
+          'stretched'].map(id => document.getElementById(id).offsetHeight)",
+    );
+    assert_eq!(heights, json!([86, 86, 44, 92, 50, 30, 86, 44, 86, 120]));
+    let widths =
+        page.evaluate("['two', 'grouped'].map(id => document.getElementById(id).offsetWidth > 40)");
+    assert_eq!(widths, json!([true, true]), "the width of the labels");
+    let scroll = page.evaluate(
+        "(() => { const s = document.getElementById('many'); s.scrollTop = 1000; \
+         return [s.scrollHeight, s.scrollTop]; })()",
+    );
+    assert_eq!(scroll, json!([126, 42]), "the other rows are scrolled to");
+    page.evaluate("document.getElementById('many').scrollTop = 0");
+    assert_eq!(
+        page.evaluate(
+            "(() => { const o = document.getElementById('many').options[2], \
+             r = o.getBoundingClientRect(); \
+             return document.elementFromPoint(r.x + 1, r.y + r.height / 2) === o; })()"
+        ),
+        json!(true),
+        "a row is hit"
+    );
+    let corner = page.evaluate(
+        "(() => { const s = document.getElementById('many'); s.options[1].selected = true; \
+         const r = s.options[1].getBoundingClientRect(); \
+         return [Math.round(r.x), Math.round(r.y)]; })()",
+    );
+    let at = |axis: usize| {
+        u32::try_from(corner[axis].as_u64().expect("a position")).expect("in the page")
+    };
+    let shot = page.screenshot();
+    assert_eq!(
+        shot.pixel(at(0), at(1) + 2),
+        [206, 206, 206, 255],
+        "a selected row"
+    );
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 #[test]
 fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
