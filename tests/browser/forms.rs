@@ -916,6 +916,22 @@ fn the_mouse_selects_the_rows_of_a_list_box() {
     assert_eq!(click_row(&mut page, "stopped", "a", 0), kept(""));
 }
 
+const FOREIGN_INPUT: &[u8] = b"<!doctype html><div id=host></div>";
+
+// https://html.spec.whatwg.org/multipage/input.html#the-input-element
+#[test]
+fn only_an_html_input_is_a_control() {
+    let mut page = Page::open("tinybrowser-foreign-input", FOREIGN_INPUT);
+    let children = page.evaluate(
+        "['file', 'submit'].map(type => { \
+         const input = document.createElementNS('urn:other', 'input'); \
+         input.setAttribute('value', 'v'); input.setAttribute('type', type); \
+         document.getElementById('host').append(input); \
+         return input.childNodes.length; })",
+    );
+    assert_eq!(children, json!([0, 0]));
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 #[test]
 fn a_value_set_before_the_first_layout_is_the_text_that_paints() {
