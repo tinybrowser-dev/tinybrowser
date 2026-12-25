@@ -498,12 +498,12 @@ fn a_control_sits_on_the_baseline_of_its_text() {
         46.0,
         "an inline textarea sits on its bottom edge"
     );
-    assert_eq!(baseline("check"), 20.0, "the border box of a checkbox");
-    assert_eq!(baseline("radio"), 18.0, "the border box of a radio button");
+    assert_eq!(baseline("check"), 13.0, "the border box of a checkbox");
+    assert_eq!(baseline("radio"), 13.0, "the border box of a radio button");
     assert_eq!(baseline("range"), 16.0, "the border box of a range control");
     assert_eq!(
         baseline("bare"),
-        39.0,
+        33.0,
         "the margin box without an appearance"
     );
 }
@@ -581,6 +581,76 @@ fn a_drop_down_box_is_as_wide_as_its_widest_label() {
         grown.as_f64() >= Some(long),
         "an option added to a group relays out"
     );
+}
+
+const TOGGLES: &[u8] = b"<!doctype html><style>body { margin: 0 } div { height: 30px }\
+    #custom { appearance: none; width: 13px; height: 13px; background: rgb(255, 0, 0) }</style>\
+    <div><input type=checkbox id=check></div>\
+    <div><input type=radio id=radio></div>\
+    <div><input type=CHECKBOX id=ticked checked></div>\
+    <div><input type=radio id=dotted checked></div>\
+    <div><input type=checkbox id=custom checked></div>\
+    <div><input type=checkbox id=bare style='appearance: none' checked></div>\
+    <div><input type=checkbox id=zoomed style='zoom: 2'></div>";
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-checkbox-and-radio-button-widgets
+#[test]
+fn checkboxes_and_radio_buttons_are_thirteen_pixel_widgets() {
+    let mut page = Page::open("tinybrowser-toggles", TOGGLES);
+    let boxes = page.evaluate(
+        "['check', 'radio', 'ticked', 'dotted', 'custom', 'bare', 'zoomed'].map(id => { \
+         const c = document.getElementById(id), r = c.getBoundingClientRect(), s = getComputedStyle(c); \
+         return `${r.x} ${r.width}x${r.height} ${s.margin}`; })",
+    );
+    assert_eq!(
+        boxes,
+        json!([
+            "4 13x13 3px 3px 3px 4px",
+            "5 13x13 3px 3px 0px 5px",
+            "4 13x13 3px 3px 3px 4px",
+            "5 13x13 3px 3px 0px 5px",
+            "4 13x13 3px 3px 3px 4px",
+            "4 0x0 3px 3px 3px 4px",
+            "8 26x26 3px 3px 3px 4px"
+        ])
+    );
+    let shot = page.screenshot();
+    let dark = |pixel: [u8; 4]| pixel[0] < 128;
+    let top = |row: u32| row * 30 + 3;
+    assert!(dark(shot.pixel(4, top(0) + 6)), "the outline of a checkbox");
+    assert!(!dark(shot.pixel(10, top(0) + 6)), "an empty checkbox");
+    assert!(!dark(shot.pixel(11, top(1) + 6)), "an empty radio button");
+    assert!(
+        dark(shot.pixel(6, top(2) + 2)),
+        "a ticked checkbox is filled"
+    );
+    let ticked = shot.region(4, top(2), 13, 13);
+    assert!(
+        ticked.iter().filter(|pixel| !dark(**pixel)).count() > 10,
+        "a tick"
+    );
+    assert!(
+        dark(shot.pixel(11, top(3) + 6)),
+        "the dot of a radio button"
+    );
+    assert!(!dark(shot.pixel(15, top(3) + 6)), "the gap around the dot");
+    assert!(
+        shot.region(4, top(4), 13, 13)
+            .iter()
+            .all(|pixel| *pixel == [255, 0, 0, 255]),
+        "no widget is painted without an appearance"
+    );
+    let checked = "['check', 'radio'].map(id => document.getElementById(id).checked)";
+    for point in [json!([17.5, 9]), json!([18.5, 39])] {
+        page.mouse_at("mousePressed", &point, 1);
+        page.mouse_at("mouseReleased", &point, 1);
+    }
+    assert_eq!(page.evaluate(checked), json!([false, false]), "beside");
+    for point in [json!([16, 15]), json!([11.5, 39.5])] {
+        page.mouse_at("mousePressed", &point, 1);
+        page.mouse_at("mouseReleased", &point, 1);
+    }
+    assert_eq!(page.evaluate(checked), json!([true, true]), "on the widget");
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
