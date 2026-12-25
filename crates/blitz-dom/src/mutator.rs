@@ -1625,14 +1625,18 @@ impl DocumentMutator<'_> {
     /// content just changed. Attribute edits snapshot in `set_attribute` /
     /// `clear_attribute` before they sync the bit.
     fn note_placeholder_shown(&mut self, node_id: NodeId) {
+        let is_control = self.doc.nodes[node_id]
+            .element_data()
+            .is_some_and(|element| matches!(element.name.local.as_ref(), "input" | "textarea"));
+        if !is_control {
+            return;
+        }
         let text_empty = self.doc.nodes[node_id]
             .text_content(&self.doc.nodes)
             .is_empty();
         self.doc
             .snapshot_node_and(node_id, ElementState::PLACEHOLDER_SHOWN, |node| {
-                if let Some(element) = node.element_data_mut()
-                    && matches!(element.name.local.as_ref(), "input" | "textarea")
-                {
+                if let Some(element) = node.element_data_mut() {
                     element.sync_placeholder_shown(text_empty);
                 }
             });

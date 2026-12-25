@@ -273,19 +273,6 @@ impl NodeTree {
         }
     }
 
-    pub fn flush_placeholder_shown(&mut self, id: NodeId) {
-        let is_control = self[id]
-            .element_data()
-            .is_some_and(|element| matches!(element.name.local.as_ref(), "input" | "textarea"));
-        if !is_control {
-            return;
-        }
-        let text_empty = self[id].text_content(self).is_empty();
-        if let Some(element) = self[id].element_data_mut() {
-            element.sync_placeholder_shown(text_empty);
-        }
-    }
-
     pub fn hover(&mut self, id: NodeId) {
         if let Some(data) = self[id].element_data_mut() {
             data.element_state.insert(style_dom::ElementState::HOVER);
