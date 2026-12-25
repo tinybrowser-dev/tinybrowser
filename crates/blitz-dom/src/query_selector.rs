@@ -30,7 +30,7 @@ impl BaseDocument {
             if candidates.contains(&node_id) {
                 return Some(node_id);
             }
-            stack.extend(self.nodes[node_id].children.iter().rev().copied());
+            stack.extend(self.nodes[node_id].children_iter(&self.nodes).rev());
         }
         None
     }

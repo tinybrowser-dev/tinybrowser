@@ -1204,7 +1204,7 @@ fn initialize<'js>(ctx: Ctx<'js>, id: i32, root: Value<'js>) -> Result<Array<'js
             let Some(current) = parsed.document.base.get_node(node) else {
                 continue;
             };
-            pending.extend(current.children.iter().rev());
+            pending.extend(current.children_iter(parsed.document.base.tree()).rev());
             let is_element = matches!(current.data, NodeData::Element(_));
             let is_shadow_root = matches!(current.data, NodeData::ShadowRoot { .. });
             if (is_element || is_shadow_root) && is_null(&parsed.document, found) {
@@ -1323,7 +1323,7 @@ fn accept_constructed<'js>(
         return Err(not_an_element());
     };
     let attached = node.parent.is_some();
-    let has_children = !node.children.is_empty();
+    let has_children = node.has_children();
     let Some(data) = node
         .element_data_mut()
         .filter(|data| data.name.ns == html_namespace())

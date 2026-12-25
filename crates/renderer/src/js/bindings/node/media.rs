@@ -39,8 +39,8 @@ impl<'js> html_media_element_generated::HTMLMediaElement<'js> for JsNode {
                         return true;
                     }
                     base.get_node(self.handle.get().0.node).is_some_and(|node| {
-                        node.children.iter().any(|kid| {
-                            base.get_node(*kid).is_some_and(|candidate| {
+                        node.children_iter(base.tree()).any(|kid| {
+                            base.get_node(kid).is_some_and(|candidate| {
                                 candidate.data.downcast_element().is_some_and(|element| {
                                     element.name.ns == html_namespace()
                                         && element.name.local.as_str() == "source"

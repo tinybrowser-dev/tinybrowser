@@ -105,7 +105,7 @@ pub fn shadow_including_inclusive_descendants(
             let Some(node) = base.get_node(id) else {
                 continue;
             };
-            pending.extend(node.children.iter().rev());
+            pending.extend(node.children_iter(base.tree()).rev());
             pending.extend(node.element_data().and_then(|element| element.shadow_root));
             return Some(node);
         }
@@ -200,11 +200,10 @@ pub fn is_stylesheet_link(base: &blitz_dom::BaseDocument, id: BlitzNodeId) -> bo
 
 pub fn child_ids(base: &blitz_dom::BaseDocument, document: u32, id: BlitzNodeId) -> Vec<NodeId> {
     base.get_node(id).map_or_else(Vec::new, |node| {
-        node.children
-            .iter()
+        node.children_iter(base.tree())
             .map(|child| NodeId {
                 document,
-                node: *child,
+                node: child,
             })
             .collect()
     })
@@ -326,7 +325,7 @@ pub fn first_element_with_id(
                 node: current,
             });
         }
-        stack.extend(node.children.iter().rev().copied());
+        stack.extend(node.children_iter(base.tree()).rev());
     }
     None
 }
@@ -443,18 +442,9 @@ pub enum Sibling {
 // https://dom.spec.whatwg.org/#concept-tree-previous-sibling
 pub fn sibling(base: &blitz_dom::BaseDocument, id: BlitzId, direction: Sibling) -> Option<BlitzId> {
     let node = base.get_node(id)?;
-    let parent = node.parent?;
-    let siblings = &base.get_node(parent)?.children;
-    let position = if siblings.get(node.child_idx) == Some(&id) {
-        node.child_idx
-    } else {
-        siblings.iter().position(|sibling| *sibling == id)?
-    };
     match direction {
-        Sibling::Next => siblings.get(position + 1).copied(),
-        Sibling::Previous => position
-            .checked_sub(1)
-            .and_then(|index| siblings.get(index).copied()),
+        Sibling::Next => node.next_sibling,
+        Sibling::Previous => node.prev_sibling,
     }
 }
 
@@ -516,16 +506,8 @@ pub fn tree_order(
     };
     let child_a = chain_a[chain_a.len() - 1 - common];
     let child_b = chain_b[chain_b.len() - 1 - common];
-    let kids: Vec<NodeId> = base.get_node(parent.node).map_or_default(|node| {
-        node.children
-            .iter()
-            .map(|child| NodeId {
-                document,
-                node: *child,
-            })
-            .collect()
-    });
-    let position_a = kids.iter().position(|&kid| kid == child_a);
-    let position_b = kids.iter().position(|&kid| kid == child_b);
+    let parent_node = base.get_node(parent.node);
+    let position_a = parent_node.and_then(|node| node.index_of_child(base.tree(), child_a.node));
+    let position_b = parent_node.and_then(|node| node.index_of_child(base.tree(), child_b.node));
     position_a.cmp(&position_b)
 }

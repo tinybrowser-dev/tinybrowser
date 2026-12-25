@@ -134,7 +134,7 @@ impl Collector<'_> {
                 if self.is_replaced(id) {
                     self.add_replaced(id);
                 }
-                pending.extend(node.children.iter().rev());
+                pending.extend(node.children_iter(self.base.tree()).rev());
             }
         }
     }
@@ -145,21 +145,33 @@ impl Collector<'_> {
 
     // https://dom.spec.whatwg.org/#concept-tree-following — the roots of the subtrees after the point, the nearest one last
     fn after(&self, point: BoundaryPoint) -> Vec<BlitzId> {
-        let mut levels = Vec::new();
-        let mut current = self.base.get_node(point.node.node);
-        let mut index = point.offset as usize;
+        let mut levels: Vec<Vec<BlitzId>> = Vec::new();
+        let Some(start) = self.base.get_node(point.node.node) else {
+            return Vec::new();
+        };
+        levels.push(
+            start
+                .children_iter(self.base.tree())
+                .skip(point.offset as usize)
+                .collect(),
+        );
+        let mut current = Some(start);
         while let Some(node) = current {
-            levels.push(node.children.get(index..).unwrap_or_default());
+            let mut following = Vec::new();
+            let mut sib = node.next_sibling;
+            while let Some(sib_id) = sib {
+                following.push(sib_id);
+                sib = self.base.get_node(sib_id).and_then(|n| n.next_sibling);
+            }
+            if !following.is_empty() {
+                levels.push(following);
+            }
             current = node.parent.and_then(|parent| self.base.get_node(parent));
-            index = current
-                .and_then(|parent| parent.index_of_child(node.id))
-                .map_or(0, |index| index + 1);
         }
         levels
-            .iter()
+            .into_iter()
             .rev()
-            .flat_map(|siblings| siblings.iter().rev())
-            .copied()
+            .flat_map(|siblings| siblings.into_iter().rev())
             .collect()
     }
 

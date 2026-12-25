@@ -251,7 +251,7 @@ fn tree_elements(base: &blitz_dom::BaseDocument, form: NodeId) -> Vec<NodeId> {
     let mut elements = Vec::new();
     let mut stack: Vec<BlitzId> = base
         .get_node(tree::root_of(base, form.node))
-        .map_or_default(|node| node.children.iter().rev().copied().collect());
+        .map_or_default(|node| node.children_iter(base.tree()).rev().collect());
     while let Some(node) = stack.pop() {
         if let Some(tree) = base.get_node(node) {
             if tree.data.downcast_element().is_some() {
@@ -260,7 +260,7 @@ fn tree_elements(base: &blitz_dom::BaseDocument, form: NodeId) -> Vec<NodeId> {
                     node,
                 });
             }
-            stack.extend(tree.children.iter().rev().copied());
+            stack.extend(tree.children_iter(base.tree()).rev());
         }
     }
     elements

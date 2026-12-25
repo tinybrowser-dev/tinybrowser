@@ -162,9 +162,8 @@ impl HostingTrees<'_> {
 
     fn first_child(&self, id: NodeId) -> Option<NodeId> {
         self.node(id)?
-            .children
-            .first()
-            .map(|&child| same_document(id, child))
+            .first_child_id()
+            .map(|child| same_document(id, child))
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#template-contents

@@ -181,7 +181,7 @@ impl Node {
     ) {
         const INDENT: &str = "  ";
         let style = opts.style;
-        let has_children = !self.children.is_empty();
+        let has_children = self.has_children();
         let current_color = opts
             .resolve_current_color
             .then(|| self.primary_styles())
@@ -305,7 +305,7 @@ impl Node {
                 }
 
                 if has_children {
-                    for &child_id in &self.children {
+                    for child_id in self.children_iter(tree) {
                         tree[child_id].write_outer_html_in_style(tree, writer, opts, nesting + 1);
                     }
 

@@ -246,9 +246,8 @@ pub(crate) fn build_table_context(
     let mut cursor = ColumnCursor::default();
 
     let wm = table_wm(doc, table_root_node_id);
-    let root_node = &mut doc.nodes[table_root_node_id];
-
-    let children = std::mem::take(&mut root_node.children);
+    let children: Vec<NodeId> = doc.nodes.children(table_root_node_id).collect();
+    let root_node = &doc.nodes[table_root_node_id];
 
     let Some(stylo_styles) = root_node.primary_styles() else {
         panic!("Ignoring table because it has no styles");
@@ -529,9 +528,6 @@ pub(crate) fn build_table_context(
         }
     }
 
-    let root_node = &mut doc.nodes[table_root_node_id];
-    root_node.children = children;
-
     // Rows and row groups are laid out as part of the grid, so their boxes are
     // relative to the table's box. This also gives an attribute change on a row
     // a path to damage the table's layout.
@@ -590,11 +586,12 @@ fn collect_columns(
     match display.inside() {
         DisplayInside::TableColumnGroup => {
             let first_column = columns.len();
-            let children = std::mem::take(&mut doc.nodes[node_id].children);
-            for child_id in children.iter().copied() {
+            let mut child = doc.nodes[node_id].first_child;
+            while let Some(child_id) = child {
+                let next = doc.nodes[child_id].next_sibling;
                 collect_columns(doc, child_id, wm, is_fixed, columns, column_sizes);
+                child = next;
             }
-            doc.nodes[node_id].children = children;
             for column in &mut columns[first_column..] {
                 column.group.get_or_insert(node_id);
             }
@@ -774,7 +771,7 @@ impl TableCollector<'_> {
                 anon_id
             }
         };
-        let anon_children = &mut self.doc.nodes[anon_id].children;
+        let anon_children = self.doc.nodes[anon_id].anon_children_mut();
         anon_children.extend(run.pending_ws.drain(..));
         anon_children.push(child_id);
     }
@@ -832,11 +829,12 @@ impl TableCollector<'_> {
         match display.inside() {
             DisplayInside::Contents => {
                 node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                let children = std::mem::take(&mut self.doc.nodes[node_id].children);
-                for child_id in children.iter().copied() {
+                let mut child = self.doc.nodes[node_id].first_child;
+                while let Some(child_id) = child {
+                    let next = self.doc.nodes[child_id].next_sibling;
                     self.collect_child(node_id, child_id, run);
+                    child = next;
                 }
-                self.doc.nodes[node_id].children = children;
             }
             DisplayInside::TableRowGroup
             | DisplayInside::TableHeaderGroup
@@ -844,12 +842,13 @@ impl TableCollector<'_> {
                 run.flush_row();
                 node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 let first_row = self.rows.len();
-                let children = std::mem::take(&mut self.doc.nodes[node_id].children);
                 let mut group_run = AnonymousRun::new(false);
-                for child_id in children.iter().copied() {
+                let mut child = self.doc.nodes[node_id].first_child;
+                while let Some(child_id) = child {
+                    let next = self.doc.nodes[child_id].next_sibling;
                     self.collect_child(node_id, child_id, &mut group_run);
+                    child = next;
                 }
-                self.doc.nodes[node_id].children = children;
                 for row in &mut self.rows[first_row..] {
                     row.group.get_or_insert(node_id);
                 }
@@ -871,12 +870,13 @@ impl TableCollector<'_> {
                     is_constrained: height.is_some(),
                 });
 
-                let children = std::mem::take(&mut self.doc.nodes[node_id].children);
                 let mut row_run = AnonymousRun::new(true);
-                for child_id in children.iter().copied() {
+                let mut child = self.doc.nodes[node_id].first_child;
+                while let Some(child_id) = child {
+                    let next = self.doc.nodes[child_id].next_sibling;
                     self.collect_child(node_id, child_id, &mut row_run);
+                    child = next;
                 }
-                self.doc.nodes[node_id].children = children;
             }
             DisplayInside::TableCell => {
                 run.flush_cell();

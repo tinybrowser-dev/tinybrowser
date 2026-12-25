@@ -55,7 +55,7 @@ pub(crate) fn build_doc_order(base: &BaseDocument, root: BlitzId) -> HashMap<Bli
         map.insert(id, next);
         next += 1;
         if let Some(node) = base.get_node(id) {
-            for &child in node.children.iter().rev() {
+            for child in node.children_iter(base.tree()).rev() {
                 stack.push(child);
             }
         }
@@ -236,7 +236,7 @@ fn collect_axis_nodes(
             if let XPathNode::Tree(id) = origin
                 && let Some(node) = ctx.base.get_node(*id)
             {
-                for &child_id in &node.children {
+                for child_id in node.children_iter(ctx.base.tree()) {
                     let cand = XPathNode::Tree(child_id);
                     if matches_node_test(ctx, &cand, axis, test) {
                         out.push(cand);
@@ -340,7 +340,7 @@ fn collect_descendants(
     let Some(node) = ctx.base.get_node(id) else {
         return;
     };
-    for &child in &node.children {
+    for child in node.children_iter(ctx.base.tree()) {
         collect_descendants(ctx, child, true, axis, test, out);
     }
 }
@@ -356,25 +356,26 @@ fn collect_siblings(
     let XPathNode::Tree(id) = origin else {
         return;
     };
-    let Some(parent_id) = ctx.base.get_node(*id).and_then(|n| n.parent) else {
+    let Some(node) = ctx.base.get_node(*id) else {
         return;
     };
-    let Some(parent) = ctx.base.get_node(parent_id) else {
-        return;
-    };
-    let Some(pos) = parent.children.iter().position(|&c| c == *id) else {
-        return;
-    };
-    let slice = if forward {
-        parent.children.get(pos + 1..).unwrap_or(&[])
+    let mut cursor = if forward {
+        node.next_sibling
     } else {
-        parent.children.get(..pos).unwrap_or(&[])
+        node.prev_sibling
     };
-    for &sib in slice {
+    while let Some(sib) = cursor {
         let cand = XPathNode::Tree(sib);
         if matches_node_test(ctx, &cand, axis, test) {
             out.push(cand);
         }
+        cursor = ctx.base.get_node(sib).and_then(|n| {
+            if forward {
+                n.next_sibling
+            } else {
+                n.prev_sibling
+            }
+        });
     }
 }
 
@@ -392,14 +393,16 @@ fn collect_following(
             *owner
         }
     };
-    while let Some(parent_id) = ctx.base.get_node(cur).and_then(|n| n.parent) {
-        if let Some(parent) = ctx.base.get_node(parent_id)
-            && let Some(pos) = parent.children.iter().position(|&c| c == cur)
-        {
-            for &sib in parent.children.get(pos + 1..).unwrap_or(&[]) {
-                collect_descendants(ctx, sib, true, axis, test, out);
-            }
+    while let Some(node) = ctx.base.get_node(cur) {
+        let parent_id = node.parent;
+        let mut sib = node.next_sibling;
+        while let Some(sib_id) = sib {
+            collect_descendants(ctx, sib_id, true, axis, test, out);
+            sib = ctx.base.get_node(sib_id).and_then(|n| n.next_sibling);
         }
+        let Some(parent_id) = parent_id else {
+            break;
+        };
         cur = parent_id;
     }
 }
@@ -415,14 +418,16 @@ fn collect_preceding(
         XPathNode::Tree(id) => *id,
         XPathNode::Attr { owner, .. } => *owner,
     };
-    while let Some(parent_id) = ctx.base.get_node(cur).and_then(|n| n.parent) {
-        if let Some(parent) = ctx.base.get_node(parent_id)
-            && let Some(pos) = parent.children.iter().position(|&c| c == cur)
-        {
-            for &sib in parent.children.get(..pos).unwrap_or(&[]).iter().rev() {
-                collect_descendants(ctx, sib, true, axis, test, out);
-            }
+    while let Some(node) = ctx.base.get_node(cur) {
+        let parent_id = node.parent;
+        let mut sib = node.prev_sibling;
+        while let Some(sib_id) = sib {
+            collect_descendants(ctx, sib_id, true, axis, test, out);
+            sib = ctx.base.get_node(sib_id).and_then(|n| n.prev_sibling);
         }
+        let Some(parent_id) = parent_id else {
+            break;
+        };
         cur = parent_id;
     }
 }

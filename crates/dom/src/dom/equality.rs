@@ -39,7 +39,7 @@ enum EqualKind {
 fn equal_view(doc: &BlitzDocument, id: BlitzId) -> Option<EqualView> {
     let (kind, children) = {
         let node = doc.base.get_node(id)?;
-        let children = node.children.iter().copied().collect();
+        let children = node.children_iter(doc.base.tree()).collect();
         let kind = match &node.data {
             NodeData::Document(_) => EqualKind::Document,
             NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => EqualKind::Fragment,

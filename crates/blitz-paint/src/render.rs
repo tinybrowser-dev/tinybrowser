@@ -1463,9 +1463,8 @@ fn canvas_background_node(dom: &BaseDocument, root_id: Option<NodeId>) -> Option
     let node = if root_has_background(root) {
         root
     } else {
-        root.children
-            .iter()
-            .filter_map(|id| dom.get_node(*id))
+        root.children_iter(dom.tree())
+            .filter_map(|id| dom.get_node(id))
             .find(|node| node.data.is_element_with_tag_name(&local_name!("body")))
             .unwrap_or(root)
     };

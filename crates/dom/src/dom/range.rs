@@ -177,7 +177,9 @@ pub fn node_length(base: &blitz_dom::BaseDocument, id: NodeId) -> u32 {
         | NodeData::Element(_)
         | NodeData::AnonymousBlock(_)
         | NodeData::Fragment { .. }
-        | NodeData::ShadowRoot { .. } => u32::try_from(node.children.len()).unwrap_or(u32::MAX),
+        | NodeData::ShadowRoot { .. } => {
+            u32::try_from(node.child_count(base.tree())).unwrap_or(u32::MAX)
+        }
         NodeData::Text(text) => u32::try_from(text.content.len()).unwrap_or(u32::MAX),
         NodeData::Comment { contents }
         | NodeData::ProcessingInstruction { contents, .. }
@@ -262,19 +264,15 @@ pub fn nodes_in_range(
 ) -> Vec<BlitzId> {
     let child = |id: BlitzId, offset: u32| {
         base.get_node(id)?
-            .children
-            .get(usize::try_from(offset).ok()?)
-            .copied()
+            .child_at(base.tree(), usize::try_from(offset).ok()?)
     };
     // https://dom.spec.whatwg.org/#concept-tree-following
     let following = |mut id: BlitzId| loop {
-        let parent = base.get_node(id)?.parent?;
-        let siblings = &base.get_node(parent)?.children;
-        let index = siblings.iter().position(|&sibling| sibling == id)?;
-        if let Some(&next) = siblings.get(index + 1) {
+        let node = base.get_node(id)?;
+        if let Some(next) = node.next_sibling {
             return Some(next);
         }
-        id = parent;
+        id = node.parent?;
     };
     let (start_node, end_node) = (start.node.node, end.node.node);
     let first = if is_character_data(base, start.node) {

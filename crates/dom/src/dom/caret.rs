@@ -473,8 +473,7 @@ impl<'a> Scope<'a> {
         }
         self.node(id)?
             .flat_children(self.base.tree())
-            .iter()
-            .filter_map(|&child| self.object_range(root, child))
+            .filter_map(|child| self.object_range(root, child))
             .reduce(|first, next| first.start.min(next.start)..first.end.max(next.end))
     }
 
@@ -521,8 +520,7 @@ impl<'a> Scope<'a> {
         {
             let index = self
                 .children(parent)
-                .iter()
-                .position(|&child| child == current)
+                .position(|child| child == current)
                 .unwrap_or_default();
             path.push((parent, index));
             current = parent;
@@ -544,9 +542,11 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn children(&self, id: BlitzId) -> std::borrow::Cow<'a, [BlitzId]> {
-        self.node(id)
-            .map_or_default(|node| node.flat_children(self.base.tree()))
+    fn children(&self, id: BlitzId) -> blitz_dom::FlatChildren<'a> {
+        self.node(id).map_or_else(
+            || blitz_dom::FlatChildren::Owned(Vec::new().into_iter()),
+            |node| node.flat_children(self.base.tree()),
+        )
     }
 
     fn edge(&self, forward: bool) -> Option<Caret> {
@@ -593,15 +593,18 @@ impl<'a> Scope<'a> {
         } else {
             (id, point.offset as usize)
         };
-        let children = &self.node(container)?.children;
-        let next = match children.get(offset) {
-            Some(&child) => self
+        let container_node = self.node(container)?;
+        let next = match container_node.child_at(self.base.tree(), offset) {
+            Some(child) => self
                 .leaf(child)
                 .or_else(|| self.leaves_within(child, true).next()),
             None => self.leaves_from(container, true).next(),
         };
-        let previous = match offset.checked_sub(1).and_then(|index| children.get(index)) {
-            Some(&child) => self
+        let previous = match offset
+            .checked_sub(1)
+            .and_then(|index| container_node.child_at(self.base.tree(), index))
+        {
+            Some(child) => self
                 .leaf(child)
                 .or_else(|| self.leaves_within(child, false).next()),
             None => self.leaves_from(container, false).next(),
@@ -631,10 +634,7 @@ impl<'a> Scope<'a> {
 
     fn child_index(&self, id: BlitzId) -> Option<usize> {
         let parent = self.node(id)?.parent?;
-        self.node(parent)?
-            .children
-            .iter()
-            .position(|&child| child == id)
+        self.node(parent)?.index_of_child(self.base.tree(), id)
     }
 
     // https://dom.spec.whatwg.org/#concept-range-bp
@@ -1437,12 +1437,12 @@ impl Leaves<'_, '_> {
     fn advance(&mut self) -> Option<()> {
         if self.descend {
             let children = self.scope.children(self.current);
-            let index = if self.forward {
-                0
+            let chosen = if self.forward {
+                children.into_iter().next().map(|child| (0, child))
             } else {
-                children.len().saturating_sub(1)
+                children.enumerate().last()
             };
-            if let Some(&child) = children.get(index) {
+            if let Some((index, child)) = chosen {
                 self.path.push((self.current, index));
                 self.current = child;
                 return Some(());
@@ -1456,7 +1456,7 @@ impl Leaves<'_, '_> {
                 index.checked_sub(1)
             };
             if let Some(index) = next
-                && let Some(&sibling) = self.scope.children(parent).get(index)
+                && let Some(sibling) = self.scope.children(parent).nth(index)
             {
                 self.path.push((parent, index));
                 self.current = sibling;

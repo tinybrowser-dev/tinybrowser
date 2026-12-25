@@ -28,8 +28,8 @@ pub fn classify_inserted(doc: &crate::documents::BlitzDocument, id: BlitzId) -> 
         };
         let mut elements = 0;
         let mut has_text = false;
-        for child in &fragment.children {
-            match doc.base.get_node(*child).map(|node| &node.data) {
+        for child in fragment.children_iter(doc.base.tree()) {
+            match doc.base.get_node(child).map(|node| &node.data) {
                 Some(NodeData::Element(_)) => elements += 1,
                 Some(NodeData::Text(_) | NodeData::CDataSection { .. }) => has_text = true,
                 Some(_) | None => {}
@@ -61,9 +61,8 @@ pub fn parent_has_doctype(
     excluded: &[BlitzId],
 ) -> bool {
     doc.base.get_node(parent).is_some_and(|root| {
-        root.children
-            .iter()
-            .any(|child| !excluded.contains(child) && is_doctype(doc, *child))
+        root.children_iter(doc.base.tree())
+            .any(|child| !excluded.contains(&child) && is_doctype(doc, child))
     })
 }
 
@@ -72,16 +71,20 @@ pub fn sibling_doctype_follows(
     parent: BlitzId,
     child: BlitzId,
 ) -> bool {
-    let Some(node) = doc.base.get_node(parent) else {
+    let Some(node) = doc.base.get_node(child) else {
         return false;
     };
-    let Some(position) = node.children.iter().position(|kid| *kid == child) else {
+    if node.parent != Some(parent) {
         return false;
-    };
-    node.children
-        .iter()
-        .skip(position + 1)
-        .any(|kid| is_doctype(doc, *kid))
+    }
+    let mut cursor = node.next_sibling;
+    while let Some(kid) = cursor {
+        if is_doctype(doc, kid) {
+            return true;
+        }
+        cursor = doc.base.get_node(kid).and_then(|n| n.next_sibling);
+    }
+    false
 }
 
 pub fn sibling_element_precedes(
@@ -89,16 +92,20 @@ pub fn sibling_element_precedes(
     parent: BlitzId,
     child: BlitzId,
 ) -> bool {
-    let Some(node) = doc.base.get_node(parent) else {
+    let Some(node) = doc.base.get_node(child) else {
         return false;
     };
-    let Some(position) = node.children.iter().position(|kid| *kid == child) else {
+    if node.parent != Some(parent) {
         return false;
-    };
-    node.children
-        .iter()
-        .take(position)
-        .any(|kid| is_element(&doc.base, *kid))
+    }
+    let mut cursor = node.prev_sibling;
+    while let Some(kid) = cursor {
+        if is_element(&doc.base, kid) {
+            return true;
+        }
+        cursor = doc.base.get_node(kid).and_then(|n| n.prev_sibling);
+    }
+    false
 }
 
 // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insert-validity
@@ -108,9 +115,8 @@ pub fn parent_has_element(
     excluded: &[BlitzId],
 ) -> bool {
     doc.base.get_node(parent).is_some_and(|root| {
-        root.children
-            .iter()
-            .any(|child| !excluded.contains(child) && is_element(&doc.base, *child))
+        root.children_iter(doc.base.tree())
+            .any(|child| !excluded.contains(&child) && is_element(&doc.base, child))
     })
 }
 
@@ -120,29 +126,14 @@ pub fn siblings_around(
     parent: BlitzId,
     child: BlitzId,
 ) -> (Option<NodeId>, Option<NodeId>) {
-    let mut previous = None;
-    let mut next = None;
-    if let Some(node) = base.get_node(parent) {
-        let mut seen = false;
-        for &kid in &node.children {
-            if kid == child {
-                seen = true;
-                continue;
-            }
-            let id = NodeId {
-                document,
-                node: kid,
-            };
-            if seen && next.is_none() {
-                next = Some(id);
-                break;
-            }
-            if !seen {
-                previous = Some(id);
-            }
-        }
+    let Some(node) = base.get_node(child) else {
+        return (None, None);
+    };
+    if node.parent != Some(parent) {
+        return (None, None);
     }
-    (previous, next)
+    let id = |node| NodeId { document, node };
+    (node.prev_sibling.map(id), node.next_sibling.map(id))
 }
 
 #[must_use = "destroy these child navigables after releasing the tree borrow"]
@@ -158,7 +149,7 @@ pub fn iframe_containers_in_subtrees(parsed: &crate::Parsed, roots: &[NodeId]) -
                 });
             }
             if let Some(node) = parsed.document.base.get_node(id) {
-                stack.extend(node.children.iter().rev().copied());
+                stack.extend(node.children_iter(parsed.document.base.tree()).rev());
             }
         }
     }
@@ -180,15 +171,9 @@ pub fn unlink_journaled(parsed: &mut crate::Parsed, target: NodeId) {
         None
     } else {
         parent.and_then(|parent| {
-            parsed
-                .document
-                .base
-                .get_node(parent)
-                .and_then(|node| {
-                    node.children
-                        .iter()
-                        .position(|sibling| *sibling == target.node)
-                })
+            let base = &parsed.document.base;
+            base.get_node(parent)
+                .and_then(|node| node.index_of_child(base.tree(), target.node))
                 .and_then(|index| u32::try_from(index).ok())
                 .map(|index| (parent, index))
         })
@@ -247,15 +232,10 @@ pub fn place_journaled(
     if reference.is_none() || parsed.document.side.ranges.is_empty() {
         return;
     }
-    let index = parsed
-        .document
-        .base
+    let base = &parsed.document.base;
+    let index = base
         .get_node(parent.node)
-        .and_then(|node| {
-            node.children
-                .iter()
-                .position(|sibling| *sibling == child.node)
-        })
+        .and_then(|node| node.index_of_child(base.tree(), child.node))
         .and_then(|index| u32::try_from(index).ok());
     if let Some(index) = index {
         let ranges = &mut parsed.document.side.ranges;
@@ -283,7 +263,7 @@ fn place_inner(
             .document
             .base
             .get_node(parent.node)
-            .and_then(|node| node.children.last().copied())
+            .and_then(blitz_dom::Node::last_child_id)
             .map(|node| NodeId {
                 document: parent.document,
                 node,
@@ -343,11 +323,10 @@ pub fn splice_parsed(
         .base
         .get_node(fragment.node)
         .map_or_default(|node| {
-            node.children
-                .iter()
+            node.children_iter(parsed.document.base.tree())
                 .map(|child| NodeId {
                     document: fragment.document,
-                    node: *child,
+                    node: child,
                 })
                 .collect()
         });
@@ -365,15 +344,9 @@ pub fn splice_parsed(
     });
     // https://dom.spec.whatwg.org/#concept-node-insert
     let reference_index = reference.and_then(|reference| {
-        parsed
-            .document
-            .base
-            .get_node(parent.node)
-            .and_then(|node| {
-                node.children
-                    .iter()
-                    .position(|sibling| *sibling == reference.node)
-            })
+        let base = &parsed.document.base;
+        base.get_node(parent.node)
+            .and_then(|node| node.index_of_child(base.tree(), reference.node))
             .and_then(|index| u32::try_from(index).ok())
     });
     let previous = match reference {
@@ -390,7 +363,7 @@ pub fn splice_parsed(
             .document
             .base
             .get_node(parent.node)
-            .and_then(|node| node.children.last().copied())
+            .and_then(blitz_dom::Node::last_child_id)
             .map(|node| NodeId {
                 document: parent.document,
                 node,
@@ -464,11 +437,10 @@ pub fn replace_all_journaled(
         .base
         .get_node(parent.node)
         .map_or_default(|node| {
-            node.children
-                .iter()
+            node.children_iter(parsed.document.base.tree())
                 .map(|child| NodeId {
                     document: parent.document,
-                    node: *child,
+                    node: child,
                 })
                 .collect()
         });
@@ -520,7 +492,7 @@ pub fn collect_nonce_elements(base: &blitz_dom::BaseDocument, id: NodeId, out: &
     }
     let children: Vec<BlitzId> = base
         .get_node(id.node)
-        .map_or_default(|node| node.children.iter().copied().collect());
+        .map_or_default(|node| node.children_iter(base.tree()).collect());
     for child in children {
         collect_nonce_elements(
             base,
@@ -563,7 +535,7 @@ pub fn collect_html_insertion_steps(
     }
     let children: Vec<BlitzId> = base
         .get_node(id.node)
-        .map_or_default(|node| node.children.iter().copied().collect());
+        .map_or_default(|node| node.children_iter(base.tree()).collect());
     for child in children {
         collect_html_insertion_steps(
             base,
@@ -584,8 +556,8 @@ pub fn ensure_parented(
 ) -> Result<(), TreeError> {
     let parented = reference.document == parent.document
         && base
-            .get_node(parent.node)
-            .is_some_and(|candidate| candidate.children.contains(&reference.node));
+            .get_node(reference.node)
+            .is_some_and(|candidate| candidate.parent == Some(parent.node));
     if parented {
         Ok(())
     } else {
@@ -725,9 +697,8 @@ pub fn ensure_can_move(
     if parent_is_document && matches!(kind, InsertedNode::Element) {
         // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insert-validity
         let has_element = base.get_node(parent.node).is_some_and(|root| {
-            root.children
-                .iter()
-                .any(|child| *child != node.node && is_element(&doc.base, *child))
+            root.children_iter(base.tree())
+                .any(|child| child != node.node && is_element(&doc.base, child))
         });
         if has_element {
             return Err(TreeError::Hierarchy);
@@ -764,12 +735,7 @@ pub fn move_parsed(parsed: &mut crate::Parsed, parent: NodeId, node: NodeId, tar
         } else {
             old_parent.and_then(|old_parent| {
                 base.get_node(old_parent)
-                    .and_then(|candidate| {
-                        candidate
-                            .children
-                            .iter()
-                            .position(|sibling| *sibling == node.node)
-                    })
+                    .and_then(|candidate| candidate.index_of_child(base.tree(), node.node))
                     .and_then(|index| u32::try_from(index).ok())
                     .map(|index| (old_parent, index))
             })
@@ -821,16 +787,10 @@ pub fn move_parsed(parsed: &mut crate::Parsed, parent: NodeId, node: NodeId, tar
         next: reference,
     });
     if reference.is_some() && !parsed.document.side.ranges.is_empty() {
-        let index = parsed
-            .document
-            .base
+        let base = &parsed.document.base;
+        let index = base
             .get_node(parent.node)
-            .and_then(|candidate| {
-                candidate
-                    .children
-                    .iter()
-                    .position(|sibling| *sibling == node.node)
-            })
+            .and_then(|candidate| candidate.index_of_child(base.tree(), node.node))
             .and_then(|index| u32::try_from(index).ok());
         if let Some(index) = index {
             let ranges = &mut parsed.document.side.ranges;
@@ -842,15 +802,9 @@ pub fn move_parsed(parsed: &mut crate::Parsed, parent: NodeId, node: NodeId, tar
 
 fn child_index(parsed: &crate::Parsed, parent: NodeId, child: Option<NodeId>) -> Option<u32> {
     let child = child?;
-    parsed
-        .document
-        .base
-        .get_node(parent.node)
-        .and_then(|node| {
-            node.children
-                .iter()
-                .position(|sibling| *sibling == child.node)
-        })
+    let base = &parsed.document.base;
+    base.get_node(parent.node)
+        .and_then(|node| node.index_of_child(base.tree(), child.node))
         .and_then(|index| u32::try_from(index).ok())
 }
 

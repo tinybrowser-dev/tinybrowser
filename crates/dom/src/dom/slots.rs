@@ -79,7 +79,7 @@ fn slots_in_tree(base: &BaseDocument, root: BlitzNodeId) -> Vec<BlitzNodeId> {
         if node.is_html_slot() {
             slots.push(id);
         }
-        stack.extend(node.children.iter().rev().copied());
+        stack.extend(node.children_iter(base.tree()).rev());
     }
     slots
 }
@@ -117,9 +117,7 @@ pub fn flattened_slottables(base: &BaseDocument, slot: BlitzNodeId) -> Vec<Blitz
         let mut slottables = node.assigned_slottables(base.tree());
         if slottables.is_empty() {
             slottables = node
-                .children
-                .iter()
-                .copied()
+                .children_iter(base.tree())
                 .filter(|&child| is_slottable(base, child))
                 .collect();
         }

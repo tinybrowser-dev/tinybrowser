@@ -32,7 +32,7 @@ pub(crate) fn document_base_target(document: &BaseDocument) -> Option<String> {
         {
             return Some(target.to_owned());
         }
-        pending.extend(node.children.iter().rev().copied());
+        pending.extend(node.children_iter(document.tree()).rev());
     }
     None
 }

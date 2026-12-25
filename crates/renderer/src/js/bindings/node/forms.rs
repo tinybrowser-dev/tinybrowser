@@ -1419,7 +1419,7 @@ fn form_controls(
         let Some(node) = base.get_node(current) else {
             continue;
         };
-        stack.extend(node.children.iter().rev().copied());
+        stack.extend(node.children_iter(base.tree()).rev());
         let Some(element) = node.data.downcast_element() else {
             continue;
         };

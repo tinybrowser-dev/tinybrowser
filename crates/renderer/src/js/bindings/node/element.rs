@@ -81,7 +81,7 @@ fn collect_scripts(ctx: &Ctx<'_>, id: NodeId, out: &mut Vec<NodeId>) -> Result<(
             out.push(id);
         }
         base.get_node(id.node)
-            .map_or_default(|node| node.children.iter().copied().collect())
+            .map_or_default(|node| node.children_iter(base.tree()).collect())
     };
     for child in children {
         collect_scripts(
@@ -346,7 +346,7 @@ fn insertion_point(
                     .document
                     .base
                     .get_node(container.node)
-                    .and_then(|node| node.children.first().copied())
+                    .and_then(blitz_dom::Node::first_child_id)
                     .map(|node| NodeId {
                         document: container.document,
                         node,
@@ -2936,7 +2936,7 @@ pub(super) fn insert_adjacent(
                 .document
                 .base
                 .get_node(element.node)
-                .and_then(|node| node.children.first().copied())
+                .and_then(blitz_dom::Node::first_child_id)
                 .map(|node| NodeId {
                     document: element.document,
                     node,
@@ -3036,22 +3036,26 @@ pub(super) fn sibling_not_in(
     forward: bool,
     excluded: &HashSet<BlitzId>,
 ) -> Option<BlitzId> {
-    let node = base.get_node(id)?;
-    let parent = node.parent?;
-    let siblings = &base.get_node(parent)?.children;
-    let position = siblings.iter().position(|sibling| *sibling == id)?;
-    if forward {
-        siblings[position + 1..]
-            .iter()
-            .copied()
-            .find(|sibling| !excluded.contains(sibling))
-    } else {
-        siblings[..position]
-            .iter()
-            .copied()
-            .rev()
-            .find(|sibling| !excluded.contains(sibling))
+    let mut cursor = base.get_node(id).and_then(|node| {
+        if forward {
+            node.next_sibling
+        } else {
+            node.prev_sibling
+        }
+    });
+    while let Some(sib) = cursor {
+        if !excluded.contains(&sib) {
+            return Some(sib);
+        }
+        cursor = base.get_node(sib).and_then(|node| {
+            if forward {
+                node.next_sibling
+            } else {
+                node.prev_sibling
+            }
+        });
     }
+    None
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
@@ -3185,12 +3189,12 @@ pub(crate) fn is_first_summary_child(
         return false;
     }
     base.get_node(parent).is_some_and(|parent| {
-        parent.children.iter().find_map(|child| {
-            base.get_node(*child).and_then(|tree| {
+        parent.children_iter(base.tree()).find_map(|child| {
+            base.get_node(child).and_then(|tree| {
                 tree.data.downcast_element().and_then(|element| {
                     (element.name.ns == html_namespace()
                         && element.name.local.as_str() == "summary")
-                        .then_some(*child)
+                        .then_some(child)
                 })
             })
         }) == Some(node)

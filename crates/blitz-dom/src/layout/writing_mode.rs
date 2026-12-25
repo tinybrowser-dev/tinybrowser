@@ -40,9 +40,8 @@ impl BaseDocument {
         if root.has_containment() {
             return wm;
         }
-        root.children
-            .iter()
-            .map(|&child| &self.nodes[child])
+        root.children_iter(&self.nodes)
+            .map(|child| &self.nodes[child])
             .find(|child| {
                 child
                     .data

@@ -408,15 +408,14 @@ impl Document {
                     match &base.get_node(node.node)?.data {
                         NodeData::Document(_) => Some(
                             base.get_node(node.node)?
-                                .children
-                                .iter()
+                                .children_iter(base.tree())
                                 .find(|child| {
-                                    base.get_node(**child)
+                                    base.get_node(*child)
                                         .is_some_and(|node| node.data.downcast_element().is_some())
                                 })
                                 .map(|child| NodeId {
                                     document: node.document,
-                                    node: *child,
+                                    node: child,
                                 }),
                         ),
                         NodeData::Element(_) => Some(Some(node)),
@@ -1036,12 +1035,12 @@ fn collect_nodes(parsed: &Parsed, root: NodeId, out: &mut Vec<NodeId>) {
         return;
     };
     out.push(root);
-    for child in &node.children {
+    for child in node.children_iter(parsed.document.base.tree()) {
         collect_nodes(
             parsed,
             NodeId {
                 document: root.document,
-                node: *child,
+                node: child,
             },
             out,
         );
@@ -1117,15 +1116,14 @@ fn dom_node(
         .document
         .base
         .get_node(node.node)?
-        .children
-        .iter()
+        .children_iter(parsed.document.base.tree())
         .filter_map(|child| {
             dom_node(
                 world,
                 parsed,
                 NodeId {
                     document: node.document,
-                    node: *child,
+                    node: child,
                 },
                 ids,
             )
@@ -1160,7 +1158,7 @@ fn describe_node(parsed: &Parsed, node: NodeId, id: u64) -> Option<DomNode> {
         _ => (None, Vec::new()),
     };
     let child_node_count = parsed.document.base.get_node(node.node).map_or(0, |node| {
-        u32::try_from(node.children.len()).unwrap_or(u32::MAX)
+        u32::try_from(node.child_count(parsed.document.base.tree())).unwrap_or(u32::MAX)
     });
     Some(DomNode {
         node_id: id,

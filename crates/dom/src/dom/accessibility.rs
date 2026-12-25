@@ -499,9 +499,7 @@ impl AxBuilder<'_> {
             if is_html_element(base, current, "fieldset") {
                 let legend = base
                     .get_node(current)?
-                    .children
-                    .iter()
-                    .copied()
+                    .children_iter(base.tree())
                     .find(|&child| is_html_element(base, child, "legend"))?;
                 if contains_node(base, legend, node) {
                     return None;
@@ -587,13 +585,13 @@ impl AxBuilder<'_> {
                             _ => {}
                         }
                     }
-                    for child in tree.flat_children(base.tree()).iter().rev() {
-                        stack.push((*child, false));
+                    for child in tree.flat_children(base.tree()).rev() {
+                        stack.push((child, false));
                     }
                 }
                 NodeData::ShadowRoot { .. } | NodeData::Fragment { .. } => {
-                    for child in tree.flat_children(base.tree()).iter().rev() {
-                        stack.push((*child, false));
+                    for child in tree.flat_children(base.tree()).rev() {
+                        stack.push((child, false));
                     }
                 }
                 _ => {}
@@ -964,7 +962,7 @@ fn aria_tristate(base: &BaseDocument, node: BlitzId, name: &str) -> Option<Strin
 
 fn flat_children(base: &BaseDocument, node: BlitzId) -> Vec<BlitzId> {
     base.get_node(node)
-        .map_or_else(Vec::new, |tree| tree.flat_children(base.tree()).to_vec())
+        .map_or_else(Vec::new, |tree| tree.flat_children(base.tree()).into_vec())
 }
 
 // https://www.w3.org/TR/html-aam-1.0/#html-element-role-mappings
@@ -1347,9 +1345,7 @@ fn first_summary_child(base: &BaseDocument, node: BlitzId) -> bool {
         return false;
     }
     base.get_node(parent).and_then(|tree| {
-        tree.children
-            .iter()
-            .copied()
+        tree.children_iter(base.tree())
             .find(|&child| is_html_element(base, child, "summary"))
     }) == Some(node)
 }
@@ -1469,9 +1465,7 @@ fn first_child_text(
 ) -> Option<String> {
     let child = base
         .get_node(node)?
-        .children
-        .iter()
-        .copied()
+        .children_iter(base.tree())
         .find(|&child| is_html_element(base, child, local))?;
     let text = builder.content_text(child, None, false);
     (!text.is_empty()).then_some(text)
@@ -1522,7 +1516,7 @@ fn contains_node(base: &BaseDocument, root: BlitzId, node: BlitzId) -> bool {
             return true;
         }
         if let Some(tree) = base.get_node(current) {
-            stack.extend(tree.children.iter().copied());
+            stack.extend(tree.children_iter(base.tree()));
         }
     }
     false
@@ -1592,7 +1586,7 @@ fn index_element_ids(base: &BaseDocument, root: BlitzId) -> HashMap<String, Blit
             map.entry(id.to_owned()).or_insert(current);
         }
         if let Some(tree) = base.get_node(current) {
-            stack.extend(tree.flat_children(base.tree()).iter().rev().copied());
+            stack.extend(tree.flat_children(base.tree()).rev());
         }
     }
     map
@@ -1612,7 +1606,7 @@ fn index_for_labels(base: &BaseDocument, root: BlitzId) -> HashMap<String, Vec<B
             map.entry(target.to_owned()).or_default().push(current);
         }
         if let Some(tree) = base.get_node(current) {
-            stack.extend(tree.flat_children(base.tree()).iter().rev().copied());
+            stack.extend(tree.flat_children(base.tree()).rev());
         }
     }
     map
@@ -1636,7 +1630,7 @@ fn document_title(base: &BaseDocument, root: BlitzId) -> Option<String> {
                 _ => {}
             }
         }
-        stack.extend(tree.children.iter().rev());
+        stack.extend(tree.children_iter(base.tree()).rev());
     }
     None
 }
@@ -1654,7 +1648,7 @@ fn raw_text(base: &BaseDocument, root: BlitzId) -> String {
                 if current != root && is_pruned(base, current) {
                     continue;
                 }
-                stack.extend(tree.flat_children(base.tree()).iter().rev().copied());
+                stack.extend(tree.flat_children(base.tree()).rev());
             }
             _ => {}
         }

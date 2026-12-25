@@ -213,8 +213,8 @@ fn serialize_html_contents(
         return;
     };
     let parent = node.element_data().map(|element| &element.name);
-    for child in &node.children {
-        serialize_html_node(doc, *child, parent, shadow_roots, output);
+    for child in node.children_iter(base.tree()) {
+        serialize_html_node(doc, child, parent, shadow_roots, output);
     }
 }
 
@@ -290,8 +290,8 @@ fn serialize_html_node(
             serialize_html_element(doc, id, &name, &attributes, shadow_roots, output);
         }
         NodeData::AnonymousBlock(_) | NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => {
-            for child in &node.children {
-                serialize_html_node(doc, *child, parent, shadow_roots, output);
+            for child in node.children_iter(base.tree()) {
+                serialize_html_node(doc, child, parent, shadow_roots, output);
             }
         }
         NodeData::Text(data) => {
@@ -429,11 +429,11 @@ pub fn serialize_xml_element(
             crate::dom::tree::template_contents(base, id)
                 .and_then(|fragment| {
                     base.get_node(fragment)
-                        .map(|node| node.children.iter().copied().collect())
+                        .map(|node| node.children_iter(base.tree()).collect())
                 })
                 .unwrap_or_default()
         } else {
-            node.children.iter().copied().collect()
+            node.children_iter(base.tree()).collect()
         }
     });
     if children.is_empty() {
@@ -455,9 +455,12 @@ pub fn serialize_xml_node(doc: &BlitzDocument, id: BlitzId, output: &mut HtmlOut
         return;
     };
     match &node.data {
-        NodeData::Document(_) | NodeData::AnonymousBlock(_) => {
-            for child in &node.children.clone() {
-                serialize_xml_node(doc, *child, output);
+        NodeData::Document(_)
+        | NodeData::AnonymousBlock(_)
+        | NodeData::Fragment { .. }
+        | NodeData::ShadowRoot { .. } => {
+            for child in node.children_iter(base.tree()) {
+                serialize_xml_node(doc, child, output);
             }
         }
         NodeData::Element(element) => {
@@ -511,11 +514,6 @@ pub fn serialize_xml_node(doc: &BlitzDocument, id: BlitzId, output: &mut HtmlOut
             output.push_dom(contents);
             output.push_str("]]>");
         }
-        NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => {
-            for child in node.children.clone() {
-                serialize_xml_node(doc, child, output);
-            }
-        }
     }
 }
 
@@ -523,8 +521,8 @@ pub fn serialize_xml_children(doc: &BlitzDocument, parent: BlitzId) -> DomString
     let base = &doc.base;
     let mut output = HtmlOutput(Vec::new());
     if let Some(node) = base.get_node(parent) {
-        for child in &node.children.clone() {
-            serialize_xml_node(doc, *child, &mut output);
+        for child in node.children_iter(base.tree()) {
+            serialize_xml_node(doc, child, &mut output);
         }
     }
     output.finish()

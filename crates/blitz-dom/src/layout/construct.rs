@@ -89,7 +89,7 @@ impl LayoutChildren {
 
     fn maybe_push_anon_block(&mut self, doc: &mut BaseDocument) {
         fn block_is_only_whitespace(doc: &BaseDocument, node_id: NodeId) -> bool {
-            for child_id in doc.nodes[node_id].children.iter().copied() {
+            for child_id in doc.nodes.children(node_id) {
                 let child = &doc.nodes[child_id];
                 if !child.is_collapsible_whitespace_node(&doc.nodes) {
                     return false;
@@ -125,7 +125,7 @@ impl LayoutChildren {
             self.create_anonymous_block(container_node_id, doc);
         }
         doc.nodes[self.anonymous_block_id.unwrap()]
-            .children
+            .anon_children_mut()
             .push(child_id);
     }
 
@@ -200,7 +200,7 @@ fn push_children_and_pseudos(
     if let Some(before) = node.before() {
         layout_children.push(before);
     }
-    layout_children.extend(node.flat_children(tree).iter().copied().filter(|child_id| {
+    layout_children.extend(node.flat_children(tree).filter(|child_id| {
         let child_node = &tree[*child_id];
         child_node.data.kind() != NodeKind::Comment
     }));
@@ -308,7 +308,7 @@ fn push_hoisted_children_and_pseudos(
     }
     let children = doc.nodes[container_node_id]
         .flat_children(&doc.nodes)
-        .into_owned();
+        .into_vec();
     for child_id in children {
         let child = &doc.nodes[child_id];
         if child.data.kind() == NodeKind::Comment
@@ -331,7 +331,7 @@ fn push_non_whitespace_children_and_pseudos(
     if let Some(before) = node.before() {
         layout_children.push(before);
     }
-    layout_children.extend(node.flat_children(tree).iter().copied().filter(|child_id| {
+    layout_children.extend(node.flat_children(tree).filter(|child_id| {
         let child_node = &tree[*child_id];
         !child_node.is_whitespace_node() && child_node.data.kind() != NodeKind::Comment
     }));
@@ -379,7 +379,7 @@ fn classify_flow_children(
     // inline or block box in that formatting context.
     let pseudo_ids = node.before().into_iter().chain(node.after());
     let flat_children = node.flat_children(&doc.nodes);
-    let child_ids = flat_children.iter().copied().chain(pseudo_ids);
+    let child_ids = flat_children.chain(pseudo_ids);
     for child_id in child_ids {
         let child = &doc.nodes[child_id];
 
@@ -603,8 +603,6 @@ fn collect_layout_children_with_wrap(
             let container = &doc.nodes[container_node_id];
             let has_text_node_or_contents = container
                 .flat_children(&doc.nodes)
-                .iter()
-                .copied()
                 .chain(container.before())
                 .chain(container.after())
                 .map(|child_id| &doc.nodes[child_id])
@@ -838,8 +836,9 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
             if let Some(text) = pe_content_text(pe_style) {
                 let text_node_id = doc.create_text_node(&text);
                 doc.nodes[text_node_id].parent = Some(new_node_id);
-                doc.nodes[text_node_id].child_idx = doc.nodes[new_node_id].children.len();
-                doc.nodes[new_node_id].children.push(text_node_id);
+                doc.nodes[new_node_id]
+                    .anon_children_mut()
+                    .push(text_node_id);
             }
 
             doc.nodes[new_node_id].record_out_of_flow(pe_style);
@@ -868,9 +867,7 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
             // style traversal without the text having been updated.
             let new_text = pe_content_text(&pe_style);
             let existing_text_node_id = doc.nodes[pe_node_id]
-                .children
-                .first()
-                .copied()
+                .first_child_id()
                 .filter(|&child_id| doc.nodes[child_id].is_text_node());
             match (existing_text_node_id, new_text) {
                 (Some(text_node_id), Some(new_text)) => {
@@ -883,18 +880,13 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                 (None, Some(new_text)) => {
                     let text_node_id = doc.create_text_node(&new_text);
                     doc.nodes[text_node_id].parent = Some(pe_node_id);
-                    doc.nodes[text_node_id].child_idx = doc.nodes[pe_node_id].children.len();
-                    doc.nodes[pe_node_id].children.push(text_node_id);
+                    doc.nodes[pe_node_id].anon_children_mut().push(text_node_id);
                     doc.nodes.insert_damage(node_id, ALL_DAMAGE);
                 }
                 (Some(text_node_id), None) => {
-                    let index = doc.nodes[pe_node_id]
-                        .index_of_child(text_node_id)
-                        .unwrap_or(0);
                     doc.nodes[pe_node_id]
-                        .children
+                        .anon_children_mut()
                         .retain(|&child_id| child_id != text_node_id);
-                    doc.renumber_children_from(pe_node_id, index);
                     doc.remove_node_from_tree(text_node_id);
                     doc.nodes.insert_damage(node_id, ALL_DAMAGE);
                 }
@@ -944,7 +936,7 @@ fn iter_flat_children_and_pseudos_mut(
     if let Some(before_id) = doc.nodes[node_id].before() {
         cb(before_id, doc);
     }
-    let children = doc.nodes[node_id].flat_children(&doc.nodes).into_owned();
+    let children = doc.nodes[node_id].flat_children(&doc.nodes).into_vec();
     for child_id in children {
         cb(child_id, doc);
     }
@@ -1143,7 +1135,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
     });
 
     fn flush_inline_pseudos_recursive(doc: &mut BaseDocument, node_id: NodeId) {
-        let children = doc.nodes[node_id].flat_children(&doc.nodes).into_owned();
+        let children = doc.nodes[node_id].flat_children(&doc.nodes).into_vec();
         for child_id in children {
             flush_pseudo_elements(doc, child_id);
             let display = doc.nodes[child_id]

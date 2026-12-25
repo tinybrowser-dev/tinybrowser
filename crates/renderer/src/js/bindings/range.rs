@@ -444,10 +444,10 @@ fn xml_contextual_fragment<'js>(
     }
     let children = {
         let root = scratch.base.root_node().id;
-        let top = scratch
+        let top: Vec<_> = scratch
             .base
             .get_node(root)
-            .map_or_default(|node| node.children.clone());
+            .map_or_default(|node| node.children_iter(scratch.base.tree()).collect());
         if top.len() != 1 {
             return Err(throw_dom(
                 ctx,
@@ -462,7 +462,7 @@ fn xml_contextual_fragment<'js>(
         scratch
             .base
             .get_node(wrapper.node)
-            .map_or_default(|node| node.children.clone())
+            .map_or_default(|node| node.children_iter(scratch.base.tree()).collect::<Vec<_>>())
             .into_iter()
             .map(|child| NodeId {
                 document: start.document,

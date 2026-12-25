@@ -2,6 +2,7 @@
 
 #[cfg(any(target_pointer_width = "32", test))]
 use std::collections::HashMap;
+use std::iter::FusedIterator;
 use std::ops::{Index, IndexMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -226,6 +227,101 @@ impl NodeTree {
         self.map.iter_mut().map(|(key, node)| (to_id(key), node))
     }
 
+    pub fn children(&self, parent_id: NodeId) -> ChildIter<'_> {
+        self[parent_id].children_iter(self)
+    }
+
+    pub fn child_count(&self, parent_id: NodeId) -> usize {
+        self[parent_id].child_count(self)
+    }
+
+    pub fn child_at(&self, parent_id: NodeId, index: usize) -> Option<NodeId> {
+        self[parent_id].child_at(self, index)
+    }
+
+    pub fn append_child(&mut self, parent_id: NodeId, child_id: NodeId) {
+        debug_assert!(
+            !self[parent_id].is_anonymous(),
+            "anonymous blocks use anon_children_mut()"
+        );
+        let prev = self[parent_id].last_child;
+        {
+            let child = &mut self[child_id];
+            child.parent = Some(parent_id);
+            child.prev_sibling = prev;
+            child.next_sibling = None;
+        }
+        if let Some(prev_id) = prev {
+            self[prev_id].next_sibling = Some(child_id);
+        } else {
+            self[parent_id].first_child = Some(child_id);
+        }
+        self[parent_id].last_child = Some(child_id);
+    }
+
+    pub fn insert_child_before(&mut self, parent_id: NodeId, anchor_id: NodeId, child_id: NodeId) {
+        debug_assert!(
+            !self[parent_id].is_anonymous(),
+            "anonymous blocks use anon_children_mut()"
+        );
+        debug_assert_eq!(self[anchor_id].parent, Some(parent_id));
+        let prev = self[anchor_id].prev_sibling;
+        {
+            let child = &mut self[child_id];
+            child.parent = Some(parent_id);
+            child.prev_sibling = prev;
+            child.next_sibling = Some(anchor_id);
+        }
+        self[anchor_id].prev_sibling = Some(child_id);
+        if let Some(prev_id) = prev {
+            self[prev_id].next_sibling = Some(child_id);
+        } else {
+            self[parent_id].first_child = Some(child_id);
+        }
+    }
+
+    /// Unlink `child_id` from its parent's intrusive child list, returning
+    /// `(parent_id, prev_sibling, next_sibling)` if `child_id` had a parent.
+    pub fn unlink_child(
+        &mut self,
+        child_id: NodeId,
+    ) -> Option<(NodeId, Option<NodeId>, Option<NodeId>)> {
+        let (parent_id, prev, next) = {
+            let child = &mut self[child_id];
+            let parent_id = child.parent.take()?;
+            let prev = child.prev_sibling.take();
+            let next = child.next_sibling.take();
+            (parent_id, prev, next)
+        };
+        if let Some(prev_id) = prev {
+            self[prev_id].next_sibling = next;
+        } else if self[parent_id].first_child == Some(child_id) {
+            self[parent_id].first_child = next;
+        }
+        if let Some(next_id) = next {
+            self[next_id].prev_sibling = prev;
+        } else if self[parent_id].last_child == Some(child_id) {
+            self[parent_id].last_child = prev;
+        }
+        Some((parent_id, prev, next))
+    }
+
+    /// Detach all intrusive children of `parent_id`, clearing `first_child`,
+    /// `last_child`, and each child's sibling pointers while leaving each
+    /// child's `parent` pointer intact for removal processing.
+    pub fn detach_all_children(&mut self, parent_id: NodeId) -> Vec<NodeId> {
+        let mut children = Vec::new();
+        let mut current = self[parent_id].first_child.take();
+        self[parent_id].last_child = None;
+        while let Some(child_id) = current {
+            let child = &mut self[child_id];
+            child.prev_sibling = None;
+            current = child.next_sibling.take();
+            children.push(child_id);
+        }
+        children
+    }
+
     pub fn mark_ancestors_dirty(&self, id: NodeId) {
         self[id].mark_ancestors_dirty(self);
     }
@@ -383,6 +479,111 @@ impl IndexMut<NodeId> for NodeTree {
         &mut self.map[to_key(id)]
     }
 }
+
+#[derive(Clone)]
+pub enum ChildIter<'a> {
+    Intrusive {
+        tree: &'a NodeTree,
+        front: Option<NodeId>,
+        back: Option<NodeId>,
+    },
+    Slice(std::slice::Iter<'a, NodeId>),
+}
+
+impl Iterator for ChildIter<'_> {
+    type Item = NodeId;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Intrusive { tree, front, back } => {
+                let id = (*front)?;
+                if *front == *back {
+                    *front = None;
+                    *back = None;
+                } else {
+                    *front = tree[id].next_sibling;
+                    if front.is_none() {
+                        *back = None;
+                    }
+                }
+                Some(id)
+            }
+            Self::Slice(iter) => iter.next().copied(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for ChildIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Intrusive { tree, front, back } => {
+                let id = (*back)?;
+                if *front == *back {
+                    *front = None;
+                    *back = None;
+                } else {
+                    *back = tree[id].prev_sibling;
+                    if back.is_none() {
+                        *front = None;
+                    }
+                }
+                Some(id)
+            }
+            Self::Slice(iter) => iter.next_back().copied(),
+        }
+    }
+}
+
+impl FusedIterator for ChildIter<'_> {}
+
+pub enum FlatChildren<'a> {
+    Iter(ChildIter<'a>),
+    Owned(std::vec::IntoIter<NodeId>),
+}
+
+impl FlatChildren<'_> {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Iter(ChildIter::Intrusive { front, .. }) => front.is_none(),
+            Self::Iter(ChildIter::Slice(iter)) => iter.len() == 0,
+            Self::Owned(iter) => iter.len() == 0,
+        }
+    }
+
+    pub fn into_vec(self) -> Vec<NodeId> {
+        match self {
+            Self::Iter(iter) => iter.collect(),
+            Self::Owned(iter) => iter.collect(),
+        }
+    }
+}
+
+impl Iterator for FlatChildren<'_> {
+    type Item = NodeId;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Iter(iter) => iter.next(),
+            Self::Owned(iter) => iter.next(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for FlatChildren<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Iter(iter) => iter.next_back(),
+            Self::Owned(iter) => iter.next_back(),
+        }
+    }
+}
+
+impl FusedIterator for FlatChildren<'_> {}
 
 #[cfg(test)]
 mod stylo_token_tests {

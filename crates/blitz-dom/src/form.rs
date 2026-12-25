@@ -120,10 +120,8 @@ impl BaseDocument {
                 .is_some_and(|element| element.file_data().is_some())
             {
                 let label_text = self.nodes[id]
-                    .children
-                    .get(1)
-                    .and_then(|&label_id| self.nodes[label_id].children.first())
-                    .copied();
+                    .child_at(&self.nodes, 1)
+                    .and_then(|label_id| self.nodes[label_id].first_child_id());
                 self.nodes[id].element_data_mut().unwrap().special_data =
                     crate::node::SpecialElementData::None;
                 let mut mutator = self.mutate();
@@ -498,7 +496,7 @@ impl BaseDocument {
             let Some(node) = self.get_node(id) else {
                 continue;
             };
-            stack.extend(node.children.iter().copied());
+            stack.extend(node.children_iter(&self.nodes));
             if !node
                 .element_data()
                 .is_some_and(ElementData::can_be_disabled)
@@ -525,7 +523,7 @@ impl BaseDocument {
     /// Whether `node_id` is inside the first `legend` child of `fieldset`.
     fn inside_first_legend(&self, node_id: NodeId, fieldset: NodeId) -> bool {
         let legend = self.get_node(fieldset).and_then(|current| {
-            current.children.iter().copied().find(|child| {
+            current.children_iter(&self.nodes).find(|child| {
                 self.get_node(*child)
                     .is_some_and(|node| node.data.is_element_with_tag_name(&local_name!("legend")))
             })
