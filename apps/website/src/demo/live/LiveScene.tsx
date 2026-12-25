@@ -76,11 +76,11 @@ export function LiveScene(props: { scene: SceneId }) {
     setError("")
     try {
       const browser = await openBrowser(controller.signal)
-      const screens = scene.screens.map((screen, index): Screen => ({
-        canvas: canvases[index],
-        width: screen.width,
-        height: screen.height,
-      }))
+      const screens = scene.screens.map((screen, index): Screen => {
+        const canvas = canvases[index]
+        if (canvas === undefined) throw new Error(`Scene window "${screen.name}" has no canvas`)
+        return { canvas, width: screen.width, height: screen.height }
+      })
       const stage = new Stage({
         browser,
         screens,

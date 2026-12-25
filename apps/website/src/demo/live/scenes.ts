@@ -29,7 +29,8 @@ const ENTER_KEY = "\uE007"
 type Cell = readonly [column: number, row: number]
 
 const FIRST_CELL: Cell = [14, 7]
-const FORK_CELLS: ReadonlyArray<ReadonlyArray<Cell>> = [
+const FORK_SLOTS = [0, 1, 2] as const
+const FORK_CELLS: ReadonlyArray<readonly [Cell, Cell, Cell]> = [
   [
     [3, 13],
     [28, 8],
@@ -72,9 +73,10 @@ async function runSnapshots(stage: Stage): Promise<void> {
   await stage.click(0, main, cellPoint(FIRST_CELL))
   const snapshot = await stage.browser.captureSnapshot(main, { inFlightIo: "wait" })
   for (;;) {
-    const forks: Array<WorkerFork> = []
+    const forks: Array<{ slot: (typeof FORK_SLOTS)[number]; fork: WorkerFork }> = []
     try {
-      for (const screen of [1, 2, 3]) {
+      for (const slot of FORK_SLOTS) {
+        const screen = slot + 1
         await stage.beat(400)
         const fork = await stage.browser.forkFromSnapshot({
           snapshotId: snapshot.snapshotId,
@@ -82,21 +84,21 @@ async function runSnapshots(stage: Stage): Promise<void> {
           tabId: snapshot.activeTabId,
           ...stage.size(screen),
         })
-        forks.push(fork)
+        forks.push({ slot, fork })
         await stage.paint(screen, fork.tab)
         stage.note(screen, `${fork.restoreMs} ms`)
       }
       for (const cells of FORK_CELLS) {
         await stage.beat(700)
-        for (const [index, fork] of forks.entries()) {
-          await stage.click(index + 1, fork.tab, cellPoint(cells[index]))
+        for (const { slot, fork } of forks) {
+          await stage.click(slot + 1, fork.tab, cellPoint(cells[slot]))
         }
       }
       await stage.beat(2500)
     } finally {
-      await Promise.all(forks.map((fork) => fork.dispose()))
+      await Promise.all(forks.map(({ fork }) => fork.dispose()))
     }
-    for (const screen of [1, 2, 3]) stage.clear(screen)
+    for (const slot of FORK_SLOTS) stage.clear(slot + 1)
   }
 }
 
