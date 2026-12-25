@@ -1130,12 +1130,12 @@ fn in_target_realm(
     target: EventTargetKey,
     fire: impl for<'js> FnOnce(&Ctx<'js>) -> Result<bool>,
 ) -> Result<bool> {
-    let owner = match target {
-        EventTargetKey::Node(node) => bindings::owning_world(ctx, node),
+    let relevant = match target {
+        EventTargetKey::Node(node) => bindings::relevant_world(ctx, node),
         _ => None,
     };
-    match owner {
-        Some(owner) => in_relevant_realm(ctx, &owner, fire),
+    match relevant {
+        Some(relevant) => in_relevant_realm(ctx, &relevant, fire),
         None => fire(ctx),
     }
 }

@@ -2012,6 +2012,15 @@ pub(crate) fn world_for_node(ctx: &Ctx<'_>, id: NodeId) -> Result<Rc<RefCell<Wor
     owning_world(ctx, id).ok_or_else(|| Exception::throw_type(ctx, "stale node"))
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#concept-relevant-realm — adopting a node into another document does not change its realm
+pub(crate) fn relevant_world(ctx: &Ctx<'_>, id: NodeId) -> Option<Rc<RefCell<World>>> {
+    let registry = realm_registry(ctx).ok()?;
+    let registry = registry.borrow();
+    registry
+        .creation_realm(id)
+        .or_else(|| registry.owner_world(id))
+}
+
 pub(crate) fn owning_world(ctx: &Ctx<'_>, id: NodeId) -> Option<Rc<RefCell<World>>> {
     realm_registry(ctx).ok()?.borrow().owner_world(id)
 }

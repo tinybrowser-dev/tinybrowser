@@ -627,3 +627,27 @@ fn focus_events_are_created_in_the_realm_of_their_target() {
     }
     assert!(!log.contains("false"), "{log}");
 }
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#concept-relevant-realm
+#[test]
+fn an_event_at_an_adopted_element_is_created_in_the_realm_the_element_came_from() {
+    let mut page = Page::open(
+        "tinybrowser-adopted-event-realm",
+        b"<!doctype html><iframe id=source srcdoc='<form id=form></form>'></iframe><iframe id=home></iframe>\
+          <script>globalThis.loaded = new Promise(resolve => { onload = () => resolve(0); });</script>",
+    );
+    assert_eq!(
+        page.evaluate(
+            "loaded.then(() => {\
+               const from = source.contentWindow;\
+               const form = from.document.getElementById('form');\
+               home.contentDocument.body.append(form);\
+               return new Promise(resolve => {\
+                 form.onreset = event => resolve([event instanceof from.Event, event instanceof Event]);\
+                 form.reset();\
+               });\
+             })"
+        ),
+        json!([true, false])
+    );
+}

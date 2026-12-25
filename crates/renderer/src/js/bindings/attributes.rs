@@ -194,8 +194,29 @@ impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
 
     // https://dom.spec.whatwg.org/#dom-domtokenlist-supports
     fn supports(&self, ctx: Ctx<'js>, token: rquickjs::String<'js>) -> Result<bool> {
-        let token = token.to_string()?;
+        let token = token.to_string()?.to_ascii_lowercase();
         match self.attribute.as_ref() {
+            // https://html.spec.whatwg.org/multipage/links.html#linkTypes
+            "rel" => {
+                let element = self.live_element(&ctx)?;
+                let is_link = world(&ctx)?
+                    .borrow()
+                    .document(element)
+                    .is_some_and(|parsed| {
+                        parsed
+                            .document
+                            .base
+                            .get_node(element.node)
+                            .and_then(blitz_dom::Node::element_data)
+                            .is_some_and(|data| data.name.local == markup5ever::local_name!("link"))
+                    });
+                let supported: &[&str] = if is_link {
+                    &["icon", "modulepreload", "stylesheet"]
+                } else {
+                    &["noopener", "noreferrer", "opener"]
+                };
+                Ok(supported.contains(&token.as_str()))
+            }
             // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-sandbox
             "sandbox" => Ok(crate::protocol::SandboxFlags::supports(&token)),
             // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#blocking-attributes

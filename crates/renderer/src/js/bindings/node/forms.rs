@@ -5,6 +5,7 @@ use super::super::{
     world_for_node, wrap_node,
 };
 
+use crate::js::world::SameObject;
 use blitz_dom::Dirtiness;
 use rquickjs::{Ctx, Exception, Result, Value};
 
@@ -30,6 +31,11 @@ include!(concat!(env!("OUT_DIR"), "/HTMLLabelElement.rs"));
 include!(concat!(env!("OUT_DIR"), "/HTMLLegendElement.rs"));
 
 impl<'js> html_form_element_generated::HTMLFormElement<'js> for JsNode {
+    // https://html.spec.whatwg.org/multipage/forms.html#dom-form-rellist
+    fn get_rel_list(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        self.token_list(ctx, SameObject::RelList, markup5ever::local_name!("rel"))
+    }
+
     // https://html.spec.whatwg.org/multipage/forms.html#dom-form-action
     fn get_action(&self, ctx: &Ctx<'js>) -> Result<crate::dom_string::DomString> {
         Ok(self.action(ctx.clone())?.into())
@@ -435,6 +441,11 @@ impl<'js> html_field_set_element_generated::HTMLFieldSetElement<'js> for JsNode 
 }
 
 impl<'js> html_output_element_generated::HTMLOutputElement<'js> for JsNode {
+    // https://html.spec.whatwg.org/multipage/form-elements.html#dom-output-htmlfor
+    fn get_html_for(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        self.token_list(ctx, SameObject::HtmlFor, markup5ever::local_name!("for"))
+    }
+
     // https://html.spec.whatwg.org/multipage/forms.html#dom-fae-form
     fn get_form(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         self.form(ctx.clone())

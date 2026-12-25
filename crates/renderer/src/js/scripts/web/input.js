@@ -193,7 +193,9 @@ import {
     return state.clicks;
   };
   // https://html.spec.whatwg.org/multipage/input.html#common-input-element-events
-  const setValueByUser = (element, value) => {
+  const setValueByUser = (element, value, announce = () => {
+    fire(element, new __tbEventConstructor('input', { bubbles: true, composed: true }));
+  }) => {
     const before = element.value;
     host.__tbMarkUserEdited(element);
     host.__tbSetNativeValue(element, value);
@@ -202,9 +204,7 @@ import {
       host.__tbSetBadInput(element, false);
       host.__tbSetCaret(element, value.length);
     }
-    if (element.value !== before) {
-      fire(element, new __tbEventConstructor('input', { bubbles: true, composed: true }));
-    }
+    if (element.value !== before) announce();
   };
   // https://html.spec.whatwg.org/multipage/input.html#number-state-(type=number
   const numberKeyDown = (element, key) => {
@@ -212,8 +212,14 @@ import {
     const step = element.getAttribute('step');
     if (step !== null && __tbAsciiLower(step) === 'any') return;
     const value = host.__tbSteppedValue(element, 1, direction);
-    if (value === undefined) return;
-    setValueByUser(element, value);
+    if (value === undefined || value === element.value) return;
+    // https://w3c.github.io/input-events/#interface-InputEvent-Attributes — Chromium names a step insertText, Firefox insertReplacementText, and only Chromium lets a page cancel it
+    const inputType = 'insertReplacementText';
+    const before = new __tbInputEventConstructor('beforeinput', {
+      bubbles: true, cancelable: true, composed: true, inputType: inputType, data: value,
+    });
+    if (!fire(element, before)) return;
+    setValueByUser(element, value, () => fireInput(element, inputType, value));
     host.__tbCommitChange(element);
   };
   // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range)
@@ -1317,7 +1323,15 @@ import {
         const element = textControl(doc);
         if (element && element.tagName === 'TEXTAREA') insertText('\n', doc);
         else if (!element && contentEditableHost(doc)) insertText('\n', doc);
-        else implicitSubmission(doc);
+        else {
+          // https://w3c.github.io/input-events/#interface-InputEvent-Attributes — canceling it stops only the line break, which a one-line field never takes, so change and submission go on as in Firefox
+          if (element && (element.type === 'number' || MAXLENGTH_TYPES.has(element.type))) {
+            fire(element, new __tbInputEventConstructor('beforeinput', {
+              bubbles: true, cancelable: true, composed: true, inputType: 'insertLineBreak',
+            }));
+          }
+          implicitSubmission(doc);
+        }
       } else {
         insertText(text, doc);
       }
