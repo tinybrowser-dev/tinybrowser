@@ -6718,8 +6718,30 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps
     fn run_frame_load(&mut self, container: crate::dom::tree::NodeId) {
-        if self.world.borrow().frame_for_container(container).is_some() {
-            self.fire_node_load(container);
+        let Some(frame) = self.world.borrow().frame_for_container(container) else {
+            return;
+        };
+        let child = self.world.borrow().frame_world(frame);
+        let child_doc = if let Some(child) = &child {
+            let child_ref = child.borrow();
+            let mut doc = child_ref.doc_mut();
+            if doc.state.iframe_load == crate::js::world::IframeLoadState::Muted {
+                return;
+            }
+            doc.state.iframe_load = crate::js::world::IframeLoadState::InProgress;
+            doc.document
+        } else {
+            None
+        };
+        self.fire_node_load(container);
+        if let Some(child) = &child {
+            let child_ref = child.borrow();
+            let mut doc = child_ref.doc_mut();
+            if doc.document == child_doc
+                && doc.state.iframe_load == crate::js::world::IframeLoadState::InProgress
+            {
+                doc.state.iframe_load = crate::js::world::IframeLoadState::Idle;
+            }
         }
     }
 
