@@ -1345,7 +1345,9 @@ impl BaseDocument {
                     el.may_have_animations.store(false, Ordering::Relaxed);
                 }
                 NodeData::Document(doc) => {
-                    doc.stylo_element_data.clear();
+                    if let Some(mut data) = doc.stylo_element_data.get_mut() {
+                        data.damage = ALL_DAMAGE;
+                    }
                     doc.layout_data = None;
                     doc.transform = None;
                     doc.has_snapshot = false;

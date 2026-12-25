@@ -3855,13 +3855,10 @@ mod realm_tests {
             );
             parsed.document.drop_rendering_state();
             assert!(
-                !parsed
-                    .document
-                    .base
-                    .tree()
-                    .iter()
-                    .any(|(_, node)| node.primary_styles().is_some()),
-                "drop_rendering_state must clear stylo data"
+                !parsed.document.base.tree().iter().any(|(_, node)| {
+                    node.element_data().is_some() && node.primary_styles().is_some()
+                }),
+                "drop_rendering_state must clear element stylo data"
             );
             assert!(
                 !parsed
@@ -3872,6 +3869,13 @@ mod realm_tests {
                     .any(|(_, node)| node.try_layout_data().is_some()
                         || !node.anonymous_blocks.is_empty()),
                 "drop_rendering_state must clear layout data and anonymous blocks"
+            );
+            parsed.document.base.resolve_if_needed(0.0);
+            assert!(
+                parsed.document.base.tree().iter().any(|(_, node)| {
+                    node.element_data().is_some() && node.primary_styles().is_some()
+                }),
+                "resolve_if_needed must cleanly restyle after drop_rendering_state"
             );
         }
         assert_eq!(

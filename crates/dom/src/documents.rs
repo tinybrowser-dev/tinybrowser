@@ -1002,6 +1002,15 @@ impl DocumentStore {
             .is_some_and(|parsed| parsed.document.base.get_node(id.node).is_some())
     }
 
+    #[must_use]
+    pub fn total_nodes(&self) -> usize {
+        self.documents
+            .iter()
+            .flatten()
+            .map(|parsed| parsed.document.base.node_count())
+            .sum()
+    }
+
     // https://dom.spec.whatwg.org/#garbage-collection
     pub fn sweep_unreachable(
         &mut self,

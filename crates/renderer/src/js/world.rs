@@ -2730,7 +2730,8 @@ impl World {
                     acc.saturating_add(w.released_since_sweep())
                 })
         };
-        if released >= 64 {
+        let threshold = (self.runtime.documents.borrow().total_nodes() / 4).max(512);
+        if released >= threshold {
             let _ = self.reclaim_unreachable_nodes();
         }
         let pruned = self.runtime.registry.borrow_mut().prune_dead_wrappers(
