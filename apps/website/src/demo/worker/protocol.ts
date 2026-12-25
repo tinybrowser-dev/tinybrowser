@@ -1,3 +1,4 @@
+import type { EngineModules } from "../wasm-assets"
 import type {
   AxTree,
   AxTreeOptions,
@@ -124,7 +125,13 @@ export interface PromoteForkResult {
 }
 
 export type WorkerRequest =
-  | { kind: "request"; requestId: number; method: "init"; fontUrls: ReadonlyArray<string> }
+  | {
+      kind: "request"
+      requestId: number
+      method: "init"
+      modules: EngineModules
+      fonts: ReadonlyArray<Uint8Array>
+    }
   | { kind: "request"; requestId: number; method: "setUbolEnabled"; enabled: boolean }
   | { kind: "request"; requestId: number; method: "createUserContext" }
   | { kind: "request"; requestId: number; method: "disposeUserContext"; contextId: number }
@@ -440,6 +447,5 @@ export type WorkerPushEvent =
   | { kind: "hop-start"; info: HopStartInfo }
   | { kind: "hop-settled"; record: WireHopRecord }
   | { kind: "tab-event"; tabId: number; entry: FrameEvent }
-  | { kind: "browser-replaced" }
 
 export type WorkerOutboundMessage = WorkerResponseMessage | WorkerPushEvent

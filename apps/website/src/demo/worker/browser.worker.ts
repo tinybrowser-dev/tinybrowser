@@ -27,7 +27,7 @@ import { instantiate } from "@tinybrowser/wasm/instantiate"
 
 import { UBOL_PUBLIC_PATH } from "../../lib/ubol"
 import { decodeSnapshotFile, encodeSnapshotFile } from "../snapshot-file"
-import { wasmModuleUrl } from "../wasm-assets"
+import type { EngineModules } from "../wasm-assets"
 import { Automation } from "./automation"
 import type {
   WorkerInboundMessage,
@@ -161,22 +161,13 @@ const NetworkLayer = Network.layer({
   ),
 )
 
-const compiledModules = new Map<string, Promise<WebAssembly.Module>>()
+const engineModules = Promise.withResolvers<EngineModules>()
 
-function loadCompiledModule(name: string): Promise<WebAssembly.Module> {
-  const existing = compiledModules.get(name)
-  if (existing !== undefined) return existing
-  const pending = WebAssembly.compileStreaming(pageFetch(wasmModuleUrl(name))).catch(
-    (cause: unknown) => {
-      compiledModules.delete(name)
-      throw cause
-    },
-  )
-  compiledModules.set(name, pending)
-  return pending
-}
-
-const WasmModuleLayer = WasmModule.layerLoader((name) => loadCompiledModule(name))
+const WasmModuleLayer = WasmModule.layerLoader(async (name) => {
+  const module = (await engineModules.promise).get(name)
+  if (module === undefined) throw new Error(`unknown tinybrowser core module: ${name}`)
+  return module
+})
 
 const BrowserLayer = TinyBrowser.layer({ instantiate }).pipe(
   Layer.provide(WasmModuleLayer),
@@ -240,27 +231,7 @@ function loadUbolFiles(): Promise<Record<string, Uint8Array>> {
   return ubolPromise
 }
 
-function scheduleIdlePreload(): void {
-  const preload = (): void => {
-    void loadUbolFiles().catch(() => undefined)
-  }
-  const idle = globalThis as unknown as {
-    requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number
-  }
-  if (typeof idle.requestIdleCallback === "function") {
-    idle.requestIdleCallback(preload, { timeout: 5000 })
-    return
-  }
-  setTimeout(preload, 0)
-}
-
-async function loadFont(url: string): Promise<Uint8Array> {
-  const response = await fetch(url)
-  if (!response.ok) throw new Error(`font fetch failed: ${response.status}`)
-  return new Uint8Array(await response.arrayBuffer())
-}
-
-async function ensureBrowser(fontUrls: ReadonlyArray<string> = []): Promise<TinyBrowserInstance> {
+async function ensureBrowser(fonts: ReadonlyArray<Uint8Array> = []): Promise<TinyBrowserInstance> {
   if (browser !== undefined) return browser
   const instance = await initialRuntime.runPromise(
     Effect.gen(function* () {
@@ -268,8 +239,7 @@ async function ensureBrowser(fontUrls: ReadonlyArray<string> = []): Promise<Tiny
     }),
   )
   browser = instance
-  for (const font of await Promise.all(fontUrls.map(loadFont))) instance.registerFont(font)
-  scheduleIdlePreload()
+  for (const font of fonts) instance.registerFont(font)
   return instance
 }
 
@@ -390,7 +360,8 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
   try {
     switch (request.method) {
       case "init": {
-        await ensureBrowser(request.fontUrls)
+        engineModules.resolve(request.modules)
+        await ensureBrowser(request.fonts)
         respond(request, undefined)
         return
       }
@@ -939,7 +910,6 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         automation = null
         fork.markMain()
         await oldRuntime.dispose()
-        post({ kind: "browser-replaced" })
         respond(request, {
           contextId: newContextId,
           tabId: fork.tabId,
