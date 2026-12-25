@@ -2225,7 +2225,7 @@ fn a_refused_navigation_commits_an_error_page_and_fires_load() {
     );
     assert!(load_fired, "the error page fires Page.loadEventFired");
 }
-fn next_screencast_frame(client: &mut cdp::Client, session: &str) -> Value {
+pub(crate) fn next_screencast_frame(client: &mut cdp::Client, session: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match client

@@ -1213,6 +1213,25 @@ fn focusing_an_editing_host_without_the_pointer_puts_the_caret_at_its_start() {
     assert_eq!(page.evaluate("plain.textContent"), json!("wxabvc"));
 }
 
+// https://w3c.github.io/uievents/#event-type-focus
+#[test]
+fn a_focus_listener_already_sees_the_caret_in_the_editing_host() {
+    let mut page = Page::open("tinybrowser-editing-host-focus-event", EDITING_HOSTS);
+    assert_eq!(
+        page.evaluate(
+            "(() => {
+              const seen = [];
+              for (const type of ['focus', 'focusin']) {
+                plain.addEventListener(type, () => seen.push(getSelection().anchorNode === plain.firstChild));
+              }
+              plain.focus();
+              return seen;
+            })()"
+        ),
+        json!([true, true])
+    );
+}
+
 // https://w3c.github.io/selection-api/#user-interactions
 #[test]
 fn a_frame_takes_the_selection_and_capture_of_its_own_pointer_input() {
@@ -1233,4 +1252,159 @@ fn a_frame_takes_the_selection_and_capture_of_its_own_pointer_input() {
     page.mouse_at("mouseMoved", &json!([20, 300]), 1);
     page.mouse_at("mouseReleased", &json!([20, 300]), 1);
     assert_eq!(page.evaluate("frames[0].log.at(-1)"), json!("p"));
+}
+
+const CHECKPOINTS: &[u8] = b"<!doctype html><button id=button>b</button><button id=other>o</button><script>\
+    globalThis.log = [];\
+    const note = name => { log.push(name); Promise.resolve().then(() => log.push(`${name}:job`)); };\
+    for (const type of ['mousedown', 'focus', 'mouseup'])\
+      button.addEventListener(type, () => note(type));\
+    button.onclick = () => note('click-handler');\
+    button.addEventListener('click', () => {\
+      note('click-listener');\
+      other.click();\
+      button.dispatchEvent(new Event('custom'));\
+      log.push('nested-returned');\
+    });\
+    button.addEventListener('custom', () => note('custom'));\
+    other.addEventListener('click', () => note('other'));\
+    button.addEventListener('keydown', () => note('keydown'));\
+    button.addEventListener('keypress', () => note('keypress'));\
+    </script>";
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-script
+#[test]
+fn a_listener_of_user_input_runs_its_microtasks_before_the_next_one_is_called() {
+    let mut page = Page::open("tinybrowser-input-checkpoints", CHECKPOINTS);
+    page.mouse("mousePressed", "#button");
+    page.mouse("mouseReleased", "#button");
+    assert_eq!(
+        page.evaluate("log.splice(0).join(' ')"),
+        json!(
+            "mousedown mousedown:job focus focus:job mouseup mouseup:job \
+             click-handler click-handler:job \
+             click-listener other custom nested-returned click-listener:job other:job custom:job"
+        )
+    );
+    page.evaluate("button.focus()");
+    page.evaluate("log.length = 0");
+    page.input(
+        "Input.dispatchKeyEvent",
+        &json!({"type": "keyDown", "key": "a", "text": "a"}),
+    );
+    assert_eq!(
+        page.evaluate("log.splice(0).join(' ')"),
+        json!("keydown keydown:job keypress keypress:job")
+    );
+    assert_eq!(
+        page.evaluate("button.click(); log.join(' ')"),
+        json!("click-handler click-listener other custom nested-returned")
+    );
+}
+
+const CLICK_FOCUS: &[u8] = b"<!doctype html><input id=start><button id=button>b</button>\
+    <input id=box type=checkbox><div id=item tabindex=0>item</div>\
+    <label id=label for=named>label</label><input id=named>";
+
+// https://html.spec.whatwg.org/multipage/interaction.html#dom-click
+#[test]
+fn a_script_click_leaves_the_focus_where_it_is() {
+    let mut page = Page::open("tinybrowser-script-click-focus", CLICK_FOCUS);
+    page.evaluate("start.focus()");
+    for id in ["button", "box", "item", "named"] {
+        assert_eq!(
+            page.evaluate(&format!("{id}.click(); document.activeElement.id")),
+            json!("start"),
+            "#{id}"
+        );
+    }
+    assert_eq!(page.evaluate("box.checked"), json!(true));
+    assert_eq!(
+        page.evaluate("label.click(); document.activeElement.id"),
+        json!("named")
+    );
+    for (selector, focused) in [("#button", "button"), ("#label", "named")] {
+        page.evaluate("start.focus()");
+        page.click(selector);
+        assert_eq!(page.evaluate("document.activeElement.id"), json!(focused));
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+#[test]
+fn a_display_contents_element_takes_focus_and_one_under_display_none_does_not() {
+    let mut page = Page::open(
+        "tinybrowser-contents-focus",
+        b"<!doctype html><div id=shown tabindex=0 style='display: contents'>shown</div>\
+          <div style='display: none'><div id=hidden tabindex=0 style='display: contents'></div></div>",
+    );
+    assert_eq!(
+        page.evaluate("shown.focus(); hidden.focus(); document.activeElement.id"),
+        json!("shown")
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#dom-window-focus
+#[test]
+fn focusing_the_window_of_a_removed_frame_leaves_focus_where_it_is() {
+    let mut page = Page::open(
+        "tinybrowser-removed-frame-focus",
+        b"<!doctype html><input id=field>",
+    );
+    assert_eq!(
+        page.evaluate(
+            "field.focus(); const frame = document.body.appendChild(document.createElement('iframe'));\
+             const removed = frame.contentWindow; frame.remove(); removed.focus(); document.activeElement.id"
+        ),
+        json!("field")
+    );
+}
+
+// https://w3c.github.io/input-events/#interface-InputEvent-Attributes
+#[test]
+fn a_step_and_enter_in_a_field_fire_beforeinput() {
+    const FIELDS: &[u8] = b"<!doctype html><input id=number type=number value=5 max=6>\
+        <form><input id=text value=a><button>go</button></form><input id=fixed value=a readonly>\
+        <script>globalThis.log = [];\
+        for (const node of document.querySelectorAll('input, form')) {\
+          for (const type of ['beforeinput', 'input', 'change', 'submit']) {\
+            node.addEventListener(type, event => {\
+              if (event.target !== node) return;\
+              log.push([type, event.inputType, event.data].filter(part => part !== undefined).join(':'));\
+              if (type === 'submit' || type === globalThis.cancel) event.preventDefault();\
+            });\
+          }\
+        }</script>";
+    let mut page = Page::open("tinybrowser-beforeinput", FIELDS);
+    let step = |value: u32| {
+        json!(format!(
+            "beforeinput:insertReplacementText:{value} input:insertReplacementText:{value} change"
+        ))
+    };
+    assert_eq!(page.press("number", "ArrowUp"), step(6));
+    assert_eq!(page.press("number", "ArrowUp"), json!(""));
+    page.evaluate("globalThis.cancel = 'beforeinput'");
+    assert_eq!(
+        page.press("number", "ArrowDown"),
+        json!("beforeinput:insertReplacementText:5")
+    );
+    assert_eq!(
+        page.evaluate("document.getElementById('number').value"),
+        json!("6")
+    );
+    page.evaluate("globalThis.cancel = null");
+    assert_eq!(
+        page.press("number", "Enter"),
+        json!("beforeinput:insertLineBreak:")
+    );
+    assert_eq!(page.press("fixed", "Enter"), json!(""));
+    page.evaluate(
+        "const text = document.getElementById('text'); text.focus(); text.setSelectionRange(1, 1)",
+    );
+    page.input("Input.insertText", &json!({"text": "b"}));
+    page.evaluate("log = []; globalThis.cancel = 'beforeinput'");
+    assert_eq!(
+        page.press("text", "Enter"),
+        json!("beforeinput:insertLineBreak: change submit")
+    );
 }

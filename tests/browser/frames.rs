@@ -144,6 +144,24 @@ fn a_blob_document_fires_one_load() {
     );
 }
 
+// https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-delete
+#[test]
+fn deleting_through_a_window_proxy_deletes_from_its_window() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-frame-delete");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "frame.src = '/child';
+             await loaded();
+             frame.contentWindow.marker = 1;
+             const deleted = delete frame.contentWindow.marker;
+             return [deleted, 'marker' in frame.contentWindow, delete frame.contentWindow[0]];"
+        ),
+        json!([true, false, true])
+    );
+}
+
 // https://html.spec.whatwg.org/multipage/browsers.html#crossoriginset-(-o,-p,-v,-receiver-)
 #[test]
 fn a_cross_origin_window_takes_a_new_location_and_nothing_else() {
@@ -161,6 +179,7 @@ fn a_cross_origin_window_takes_a_new_location_and_nothing_else() {
                      () => {{ frame.contentWindow.other = 1; }},
                      () => frame.contentWindow.location.reload(),
                      () => frame.contentWindow.location.href,
+                     () => {{ delete frame.contentWindow.other; }},
                  ]) {{
                      try {{ attempt(); }} catch (error) {{ refused.push(error.name); }}
                  }}
@@ -170,7 +189,12 @@ fn a_cross_origin_window_takes_a_new_location_and_nothing_else() {
             )
         ),
         json!([
-            ["SecurityError", "SecurityError", "SecurityError"],
+            [
+                "SecurityError",
+                "SecurityError",
+                "SecurityError",
+                "SecurityError"
+            ],
             "/child"
         ])
     );
@@ -551,4 +575,79 @@ fn a_field_losing_focus_to_another_frame_gets_change_and_blur() {
         let log = reports(&mut page, "own:");
         assert_eq!(log, json!(["own:change", "own:blur", "own:focusout"]));
     }
+}
+
+const REALMS: &[u8] = b"<!doctype html><input id=own><iframe id=child></iframe><script>\
+    globalThis.log = [];\
+    function watch(global, name) {\
+      const field = global.document.getElementById(name);\
+      for (const [target, label] of [[global, 'window'], [field, name]])\
+        for (const type of ['focus', 'focusin', 'blur', 'focusout', 'change'])\
+          target.addEventListener(type, event => {\
+            if (event.target !== target) return;\
+            const local = type === 'change' ? global.Event : global.FocusEvent;\
+            const view = type === 'change' || event.view.document === global.document;\
+            log.push(`${label}:${type}:${event instanceof local && view}`);\
+          });\
+    }\
+    const child = document.getElementById('child');\
+    child.onload = () => {\
+      watch(window, 'own');\
+      watch(child.contentWindow, 'field');\
+      globalThis.ready = true;\
+    };\
+    child.srcdoc = '<input id=field><script>globalThis.run = () => parent.document.getElementById(\"own\").focus()</' + 'script>';\
+    </script>";
+
+// https://dom.spec.whatwg.org/#concept-event-fire
+#[test]
+fn focus_events_are_created_in_the_realm_of_their_target() {
+    let mut page = Page::open("tinybrowser-event-realms", REALMS);
+    page.evaluate(
+        "new Promise(resolve => { const wait = () => globalThis.ready ? resolve(0) : setTimeout(wait, 10); wait(); })",
+    );
+    page.evaluate(
+        "document.getElementById('child').contentDocument.getElementById('field').focus(); 0",
+    );
+    page.input("Input.insertText", &json!({"text": "typed"}));
+    page.evaluate("document.getElementById('child').contentWindow.run(); 0");
+    let log = page.evaluate("log.join(' ')");
+    let log = log.as_str().unwrap_or_default();
+    for expected in [
+        "window:focus:true",
+        "field:focus:true",
+        "field:focusin:true",
+        "field:change:true",
+        "field:blur:true",
+        "field:focusout:true",
+        "window:blur:true",
+        "own:focus:true",
+    ] {
+        assert!(log.contains(expected), "{expected} in {log}");
+    }
+    assert!(!log.contains("false"), "{log}");
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#concept-relevant-realm
+#[test]
+fn an_event_at_an_adopted_element_is_created_in_the_realm_the_element_came_from() {
+    let mut page = Page::open(
+        "tinybrowser-adopted-event-realm",
+        b"<!doctype html><iframe id=source srcdoc='<form id=form></form>'></iframe><iframe id=home></iframe>\
+          <script>globalThis.loaded = new Promise(resolve => { onload = () => resolve(0); });</script>",
+    );
+    assert_eq!(
+        page.evaluate(
+            "loaded.then(() => {\
+               const from = source.contentWindow;\
+               const form = from.document.getElementById('form');\
+               home.contentDocument.body.append(form);\
+               return new Promise(resolve => {\
+                 form.onreset = event => resolve([event instanceof from.Event, event instanceof Event]);\
+                 form.reset();\
+               });\
+             })"
+        ),
+        json!([true, false])
+    );
 }

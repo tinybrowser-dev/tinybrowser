@@ -543,13 +543,10 @@ host.__tbRelatedTargetSet = (event, value) => {
     }
   }
 };
-host.__tbInitRelatedTarget = (event, value) => {
-  for (const [data, fresh, prototype] of __tbRelatedTargetSlots) {
-    if (prototype.isPrototypeOf(event)) {
-      __tbEventEntry(event, data, fresh).relatedTarget = value;
-      return;
-    }
-  }
+// https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
+host.__tbInitFocusEvent = (event, view, relatedTarget) => {
+  __tbEventEntry(event, __tbUIEventData, __tbFreshUIEvent).view = view;
+  __tbEventEntry(event, __tbFocusEventData, __tbFreshFocusEvent).relatedTarget = relatedTarget;
 };
 // https://drafts.csswg.org/css-animations-1/#interface-animationevent
 // https://drafts.csswg.org/css-transitions-1/#interface-transitionevent

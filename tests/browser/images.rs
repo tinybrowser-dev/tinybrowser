@@ -659,6 +659,61 @@ fn an_object_determines_what_it_represents_again_when_its_data_changes() {
     );
 }
 
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element
+#[test]
+fn an_object_that_is_not_being_rendered_does_not_load_its_image() {
+    let (listener, origin) = server();
+    let page = b"<!doctype html><style>.gone { display: none }</style>\
+        <object id=own class=gone data='/pixel.png?own'></object>\
+        <div class=gone><object id=inherited data='/pixel.png?inherited'></object></div>\
+        <object id=contents style='display: contents' data='/pixel.png?contents'></object>\
+        <object id=hidden style='visibility: hidden' data='/pixel.png?hidden'></object>\
+        <script>window.__events = [];\
+        for (const object of document.querySelectorAll('object')) {\
+        object.onload = () => __events.push(object.id); }</script>";
+    let server = TestServer::serve_on(
+        listener,
+        vec![
+            ("/", ok("text/html", page)),
+            ("/pixel.png?own", ok("image/png", PIXEL)),
+            ("/pixel.png?inherited", ok("image/png", PIXEL)),
+            ("/pixel.png?contents", ok("image/png", PIXEL)),
+            ("/pixel.png?hidden", ok("image/png", PIXEL)),
+            ("/pixel.png?late", ok("image/png", PIXEL)),
+        ],
+    );
+    let (_fixture, mut client, session) =
+        open_page("tinybrowser-object-rendered", &format!("http://{origin}/"));
+    assert_eq!(
+        evaluate(&mut client, &session, "__events"),
+        json!(["hidden"])
+    );
+    for query in ["own", "inherited", "contents"] {
+        assert!(!server.requested(&format!("/pixel.png?{query}")), "{query}");
+    }
+
+    evaluate(
+        &mut client,
+        &session,
+        "const late = document.createElement('object'); late.id = 'late';\
+         late.onload = () => __events.push('late'); late.data = '/pixel.png?late';\
+         setTimeout(() => document.body.append(late))",
+    );
+    poll_until("the object added by a task", || {
+        (evaluate(&mut client, &session, "__events") == json!(["hidden", "late"])).then_some(())
+    });
+
+    evaluate(
+        &mut client,
+        &session,
+        "document.querySelector('div').className = ''",
+    );
+    poll_until("the object that started being rendered", || {
+        (evaluate(&mut client, &session, "__events") == json!(["hidden", "late", "inherited"]))
+            .then_some(())
+    });
+}
+
 // https://w3c.github.io/webappsec-csp/#directive-object-src
 #[test]
 fn an_object_is_fetched_under_object_src() {

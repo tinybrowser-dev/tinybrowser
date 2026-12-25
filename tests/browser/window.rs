@@ -1753,3 +1753,29 @@ fn xml_http_request_event_target_is_the_parent_of_both_request_interfaces() {
     );
     assert_eq!(page.evaluate(&worker), expected, "dedicated worker");
 }
+
+// https://w3c.github.io/selection-api/#dom-selection-extend
+#[test]
+fn extend_to_a_doctype_is_an_invalid_node_type_at_any_offset() {
+    let mut page = Page::open(
+        "tinybrowser-extend-doctype",
+        b"<!doctype html><p id=p>ab</p>",
+    );
+    assert_eq!(
+        page.evaluate(
+            "(() => {
+              getSelection().collapse(p.firstChild, 0);
+              return [-17, 0, 1].map(offset => {
+                try { getSelection().extend(document.doctype, offset); }
+                catch (error) { return error.name; }
+                return 'no error';
+              });
+            })()"
+        ),
+        json!([
+            "InvalidNodeTypeError",
+            "InvalidNodeTypeError",
+            "InvalidNodeTypeError"
+        ])
+    );
+}

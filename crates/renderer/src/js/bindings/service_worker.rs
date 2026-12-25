@@ -259,7 +259,10 @@ fn install_service_worker_ports(
             };
             let (frame, services) = {
                 let world = focus_world.borrow();
-                let Some(frame) = world.frame() else {
+                let Some(frame) = world
+                    .frame()
+                    .filter(|frame| world.runtime.shared.lock().tree.is_alive(*frame))
+                else {
                     return Ok(());
                 };
                 (frame, Arc::clone(&world.runtime.services))

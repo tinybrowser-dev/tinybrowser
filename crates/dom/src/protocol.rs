@@ -506,6 +506,14 @@ pub enum BrowserEvent {
         url: String,
         history: MainNavigationHistory,
     },
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-position-data
+    ScrollPositionChanged {
+        scroll: ScrollPositionData,
+    },
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scroll-restoration
+    ScrollRestorationChanged {
+        restoration: ScrollRestoration,
+    },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#session-history-entry
     FrameAdded {
         url: String,
@@ -1356,7 +1364,46 @@ pub struct JointHistorySnapshot {
 pub struct HistorySnapshot {
     pub joint: JointHistorySnapshot,
     pub state: Option<String>,
+    pub persisted: PersistedState,
 }
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#persisted-user-state-restoration
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PersistedState {
+    pub restoration: ScrollRestoration,
+    pub scroll: Option<ScrollPositionData>,
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scroll-restoration
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScrollRestoration {
+    #[default]
+    Auto,
+    Manual,
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#restorable-scrollable-regions
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScrollPositionData {
+    pub viewport: ScrollOffset,
+    pub elements: Vec<ElementScroll>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScrollOffset {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ElementScroll {
+    // https://dom.spec.whatwg.org/#concept-tree-index — the indices from the document node down to the element.
+    pub path: Vec<usize>,
+    pub local_name: String,
+    pub offset: ScrollOffset,
+}
+
+pub const MAX_SCROLL_REGIONS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScreenshotFormat {

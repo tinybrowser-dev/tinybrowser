@@ -2303,27 +2303,10 @@ pub(crate) fn apply_meta_refresh(ctx: &Ctx<'_>, id: NodeId) {
     let Ok(world) = world(ctx) else {
         return;
     };
-    let value = {
-        let world = world.borrow();
-        let Some(parsed) = world.document(id) else {
-            return;
-        };
-        let base = &parsed.document.base;
-        let Some(equiv) = crate::dom::tree::attr(base, id.node, "http-equiv") else {
-            return;
-        };
-        if !equiv.eq_ignore_ascii_case("refresh") {
-            return;
-        }
-        let Some(content) = crate::dom::tree::attr(base, id.node, "content") else {
-            return;
-        };
-        if content.is_empty() {
-            return;
-        }
-        content.to_owned()
-    };
-    world.borrow_mut().queue_declarative_refresh(value);
+    let value = world.borrow().meta_refresh(id);
+    if let Some(value) = value {
+        world.borrow_mut().queue_declarative_refresh(value);
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-content-security-policy

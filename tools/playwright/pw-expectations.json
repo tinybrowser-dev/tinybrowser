@@ -35,10 +35,6 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "page-click.spec.ts::ensure events are dispatched in the individual tasks": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
   "page-click.spec.ts::should click button inside frameset": {
     "expected": "FAIL",
     "reason": "TypeError: Cannot read properties of null (reading 'click')"
@@ -90,10 +86,6 @@
   "page-click.spec.ts::should scroll and click the button with smooth scroll behavior": {
     "expected": "FAIL",
     "reason": "Test timeout of 3000ms exceeded."
-  },
-  "page-click.spec.ts::should select the text by triple clicking": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-click.spec.ts::should wait for stable position": {
     "expected": "FAIL",

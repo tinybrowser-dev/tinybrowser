@@ -15,6 +15,8 @@ pub(crate) struct TabHistory {
     published_revision: u64,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     pending_commits: HashMap<FrameId, HistoryHandling>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the navigable a "replace" navigation is loading into now.
+    replacing: Option<FrameId>,
 }
 
 impl TabHistory {
@@ -38,9 +40,14 @@ impl TabHistory {
         self.joint.retained.insert(frame, owner);
     }
 
+    pub(crate) fn set_replacing(&mut self, frame: Option<FrameId>) {
+        self.replacing = frame;
+    }
+
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — replacing an entry drops its document state with the nested histories; a new top-level document keeps none here.
     pub(crate) fn nested_history_on_unload(&self, owner: FrameId) -> NestedHistory {
         if owner == FrameId::MAIN
+            || self.replacing == Some(owner)
             || self.pending_commits.get(&owner) == Some(&HistoryHandling::Replace)
         {
             NestedHistory::Destroyed
@@ -62,6 +69,10 @@ impl TabHistory {
 
     pub(crate) fn expect_commit(&mut self, frame: FrameId, handling: HistoryHandling) {
         self.pending_commits.insert(frame, handling);
+    }
+
+    pub(crate) fn is_commit_pending(&self, frame: FrameId) -> bool {
+        self.pending_commits.contains_key(&frame)
     }
 
     pub(crate) fn cancel_commit(&mut self, frame: FrameId) {
@@ -101,6 +112,8 @@ pub(crate) struct DocumentHistory {
     frame: Option<FrameId>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#history-object-serialized-state
     pub(crate) state: Option<String>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-restoration-mode — of the current entry.
+    pub(crate) restoration: crate::protocol::ScrollRestoration,
 }
 
 impl DocumentHistory {
@@ -113,6 +126,7 @@ impl DocumentHistory {
             shared,
             frame,
             state: None,
+            restoration: crate::protocol::ScrollRestoration::Auto,
         }
     }
 

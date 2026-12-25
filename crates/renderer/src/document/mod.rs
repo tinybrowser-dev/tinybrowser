@@ -41,6 +41,7 @@ pub(crate) use intern::remote_script_deadline;
 mod load;
 mod modules;
 pub(crate) mod parser;
+mod persisted;
 mod rendering;
 mod state;
 
@@ -326,6 +327,7 @@ pub(crate) enum DialContext {
         sandbox: crate::protocol::SandboxFlags,
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
         from_container: bool,
+        persisted: crate::protocol::PersistedState,
     },
     BlitzResource {
         id: u64,
@@ -1665,6 +1667,7 @@ impl Document {
             context: DialContext::FrameLoad {
                 embedder,
                 sandbox: navigation.sandbox,
+                persisted: navigation.persisted.clone(),
                 from_container: matches!(
                     navigation.target,
                     crate::js::world::NavigationTarget::Container(_)
@@ -1911,6 +1914,7 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
     pub(crate) fn navigate_fragment(&mut self, url: &Url, replace: bool) {
+        self.report_scroll();
         let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(url, replace);
         self.finish_fragment_navigation(&old_url, url, handling);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
@@ -1935,23 +1939,34 @@ impl Document {
             handling,
             kind: crate::protocol::HistoryUpdateKind::Fragment,
         }));
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
-        if old_url.fragment() != url.fragment() {
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
-            self.tasks.push(
-                crate::task_queue::TaskSource::DomManipulation,
-                Task::FragmentHashChange {
-                    old_url: old_url.to_string(),
-                    url: url.to_string(),
-                },
-            );
+        self.queue_hash_change(old_url, url);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
+    fn queue_hash_change(&mut self, old_url: &Url, url: &Url) {
+        if old_url.fragment() == url.fragment() {
+            return;
         }
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
+        self.tasks.push(
+            crate::task_queue::TaskSource::DomManipulation,
+            Task::FragmentHashChange {
+                old_url: old_url.to_string(),
+                url: url.to_string(),
+            },
+        );
     }
 
     // https://drafts.csswg.org/selectors-4/#the-target-pseudo
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-fragid
     fn update_url_target(&self) {
-        self.world.borrow().apply_fragment_target(&self.url);
+        let world = self.world.borrow();
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data — Chromium does not scroll to the fragment of a document whose saved position it restores.
+        if world.doc().scroll_restore.is_some() {
+            world.mark_fragment_target(&self.url);
+        } else {
+            world.apply_fragment_target(&self.url);
+        }
     }
 
     fn apply_document_url_same_origin(&mut self, url: &str) {
@@ -1993,8 +2008,9 @@ impl Document {
     pub(crate) fn traverse_history(
         &mut self,
         url: &str,
-        state: Option<&str>,
+        history: &crate::protocol::HistorySnapshot,
     ) -> Result<(), TabError> {
+        let state = history.state.as_deref();
         let url = Url::parse(url).map_err(|_| TabError::InvalidUrl {
             spec: url.to_owned(),
         })?;
@@ -2010,15 +2026,27 @@ impl Document {
             .get()
             .map(|js| js.restore_history(state))
             .transpose();
-        match restored_state {
-            Ok(Some(state)) => self.fire_js(|js| js.fire_popstate(&state)),
-            Ok(None) => {}
+        let restored_state = match restored_state {
+            Ok(state) => state,
             Err(error) => {
                 self.apply_document_url_same_origin(previous_url.as_str());
                 self.set_history_state(previous_state);
                 return Err(TabError::from(error));
             }
+        };
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-persisted-state — the traversal leaves the entry whose position was still being restored.
+        {
+            let world = self.world.borrow();
+            let mut doc = world.doc_mut();
+            doc.history.restoration = history.persisted.restoration;
+            doc.scroll_restore = None;
         }
+        self.queue_hash_change(&previous_url, &url);
+        let before = self.scroll_offset_before_popstate();
+        if let Some(state) = restored_state {
+            self.fire_js(|js| js.fire_popstate(&state));
+        }
+        self.restore_traversed_scroll(&history.persisted, before);
         Ok(())
     }
 
@@ -2705,6 +2733,10 @@ impl Document {
     }
 
     pub(crate) fn take_events(&mut self) -> Result<Vec<(u64, RendererEvent)>, EventOverflow> {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state — a scroll no rendering step has seen yet reaches the entry before the browser handles its next command.
+        if self.scroll_events_pending() {
+            self.report_scroll();
+        }
         let dropped = std::mem::take(&mut self.events_dropped);
         if dropped > 0 {
             self.events.clear();
@@ -2927,6 +2959,7 @@ impl Document {
             shared.tree.top_level(self.frame) == self.frame
         };
         self.response.stage_head(head, top_level);
+        self.restore_persisted(&head.history.persisted);
         // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
         self.decoder = Some(dial::ResponseDecoder::new(
             head.content_type
@@ -3158,6 +3191,7 @@ impl Document {
         self.world.borrow().doc_mut().finish_loading();
         // https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness — Chromium completes the document and skips the load event when loading is stopped.
         self.set_ready_state(ReadyState::Complete);
+        self.attempt_scroll_restore(crate::scroll_position::RestoreAttempt::Final);
         self.record_event(RendererEvent::Browser(BrowserEvent::LoadStopped));
     }
 
@@ -3429,6 +3463,7 @@ impl Document {
             .borrow_mut()
             .retain(|_, slot| matches!(slot, crate::js::world::EvaluationSlot::Complete(_)));
         self.end_network_activity();
+        self.restore_persisted(&crate::protocol::PersistedState::default());
         self.load_delay = LoadDelay::default();
         self.events.retain(|(_, event)| {
             !matches!(
@@ -4257,6 +4292,10 @@ impl Document {
                 ParseStep::Meta(id) => {
                     self.world.borrow_mut().apply_meta_referrer(id);
                     self.apply_meta_csp(id);
+                    let refresh = self.world.borrow().meta_refresh(id);
+                    if let Some(value) = refresh {
+                        self.start_declarative_refresh(&value);
+                    }
                     continue;
                 }
                 ParseStep::Script(id) => id,
@@ -4669,6 +4708,7 @@ impl Document {
             DialContext::FrameLoad {
                 embedder,
                 sandbox,
+                persisted,
                 from_container,
             } => {
                 // https://w3c.github.io/webappsec-csp/#should-block-response
@@ -4678,15 +4718,14 @@ impl Document {
                     && self.note_frame_redirect(embedder, gate, &outcome.final_url, &req.url)
                 {
                 } else {
-                    let url = outcome.final_url.clone();
                     self.world.borrow_mut().install_sandbox(sandbox);
                     self.commit_frame_response(
                         &outcome,
-                        &url,
                         embedder,
                         &ancestors,
                         req.required_csp.as_deref(),
                         &request_origin,
+                        persisted,
                     );
                 }
                 if from_container && matches!(req.url.scheme(), "http" | "https") {
@@ -4826,12 +4865,13 @@ impl Document {
     fn commit_frame_response(
         &mut self,
         outcome: &DialOutcome,
-        url: &Url,
         embedder: Option<FrameId>,
         ancestors: &[Url],
         required_csp: Option<&str>,
         request_origin: &url::Origin,
+        persisted: crate::protocol::PersistedState,
     ) {
+        let url = &outcome.final_url;
         let mut head = ResponseHead::http(
             outcome.status,
             url.clone(),
@@ -4839,6 +4879,7 @@ impl Document {
             &outcome.headers,
             outcome.address_space,
         );
+        head.history.persisted = persisted;
         // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
         if self.csp_bypassed() {
             head.bypass_csp();
@@ -6091,10 +6132,12 @@ impl Document {
     }
 
     fn fire_refresh(&mut self, target: &Url) {
-        let navigation = FrameNavigation::get(
+        let mut navigation = FrameNavigation::get(
             crate::js::NavigationTarget::Target(crate::protocol::TargetName::Current),
             target.to_string(),
         );
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#shared-declarative-refresh-steps — Chromium adds an entry for a delay over one second; this follows the spec.
+        navigation.replace = true;
         self.world.borrow_mut().queue_frame_navigation(navigation);
     }
 
@@ -6184,6 +6227,7 @@ impl Document {
             return false;
         }
         self.complete_ready_state();
+        self.attempt_scroll_restore(crate::scroll_position::RestoreAttempt::Final);
         self.load_fired = true;
         self.arm_refresh();
         self.record_event(RendererEvent::Browser(BrowserEvent::Load {

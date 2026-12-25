@@ -122,7 +122,7 @@ pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> 
         return false;
     }
     // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-    if !is_rendered(base, node) || !has_box(base, node) {
+    if !is_rendered(base, node) {
         return false;
     }
     // https://html.spec.whatwg.org/multipage/interaction.html#attr-tabindex
@@ -151,13 +151,6 @@ pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> 
             .is_some_and(|parent| is_first_summary_child(base, parent, node)),
         _ => false,
     }
-}
-
-// https://html.spec.whatwg.org/multipage/rendering.html#being-rendered — as in Chromium, an element with no box of its own takes no focus
-fn has_box(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
-    !base
-        .resolved_style_value(node, "display")
-        .eq_ignore_ascii_case("contents")
 }
 
 // https://drafts.csswg.org/css-display-3/#valdef-display-none
@@ -330,8 +323,18 @@ fn has_activation(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
     }
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionOnFocus {
+    StartOfEditingHost,
+    Unchanged,
+}
+
 pub(crate) fn focus_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
+    update_focus(ctx, target, SelectionOnFocus::StartOfEditingHost)
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps
+fn update_focus(ctx: &Ctx<'_>, target: NodeId, selection: SelectionOnFocus) -> Result<()> {
     let node = focusable_area_of(ctx, target)?.unwrap_or(target);
     if is_focusable(ctx, node)? {
         focus_frame_of(ctx, node)?;
@@ -378,6 +381,10 @@ pub(crate) fn focus_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
     world
         .borrow()
         .with_control_mut(node, |control| control.value_before_user_edit = None);
+    // https://w3c.github.io/uievents/#event-type-focus — as in Chromium, the selection is in place when the event runs
+    if selection == SelectionOnFocus::StartOfEditingHost {
+        select_start_of_editing_host(ctx, node)?;
+    }
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "focus", false, previous)?;
     events::fire_trusted_focus(ctx, EventTargetKey::Node(node), "focusin", true, previous)?;
     Ok(())
@@ -423,11 +430,8 @@ enum MouseFocus {
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-focus — as in Chromium, focusing an editing host that does not hold the selection puts the caret at its start
-pub(crate) fn select_start_of_editing_host(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
+fn select_start_of_editing_host(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     let world = world_for_node(ctx, node)?;
-    if world.borrow().active_element(node.document_id()) != Some(node) {
-        return Ok(());
-    }
     {
         let world = world.borrow();
         let Some(mut parsed) = world.document_mut(node) else {
@@ -711,12 +715,13 @@ fn mouse_focus<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
         )
     };
     match focus {
-        MouseFocus::Area(area) => focus_node(
+        MouseFocus::Area(area) => update_focus(
             &ctx,
             NodeId {
                 document,
                 node: area,
             },
+            SelectionOnFocus::Unchanged,
         ),
         MouseFocus::NavigableContainer(container) => {
             let container = NodeId {
@@ -853,10 +858,6 @@ pub(crate) fn element_click(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     }
     world.borrow_mut().set_click_in_progress(node, true);
     let result = (|| {
-        // https://html.spec.whatwg.org/multipage/interaction.html#dom-click
-        if is_focusable(ctx, node)? {
-            focus_node(ctx, node)?;
-        }
         // https://html.spec.whatwg.org/multipage/input.html#the-input-element:legacy-pre-activation-behavior
         let previous = legacy_pre_activation(ctx, node)?;
         let event = events::synthetic_click_event(ctx)?;
@@ -1171,6 +1172,10 @@ fn run_label_activation(ctx: &Ctx<'_>, label: NodeId, event_target: NodeId) -> R
             inside
         };
         if !inside_control {
+            // https://html.spec.whatwg.org/multipage/forms.html#the-label-element:activation-behavior — UA-defined: Chromium and Firefox focus the control before they click it
+            if is_focusable(ctx, control)? {
+                focus_node(ctx, control)?;
+            }
             element_click(ctx, control)?;
         }
     }
@@ -1631,8 +1636,9 @@ fn webdriver_set_active_element<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Resu
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute
+// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-order — as in Chromium and Firefox, a slot takes focus() but is never a stop of its own
 fn sequential_tabindex(base: &blitz_dom::BaseDocument, node: BlitzId) -> Option<i64> {
-    if !is_focusable_in(base, node) {
+    if !is_focusable_in(base, node) || node_local_name(base, node).as_deref() == Some("slot") {
         return None;
     }
     let Some(raw) = attr(base, node, "tabindex") else {
@@ -1830,10 +1836,7 @@ fn focus_next(ctx: Ctx<'_>, backward: bool) -> Result<()> {
         None => positions.iter().find(tabbable),
     };
     match next {
-        Some(next) => {
-            focus_node(&ctx, next.node)?;
-            select_start_of_editing_host(&ctx, next.node)
-        }
+        Some(next) => focus_node(&ctx, next.node),
         None => Ok(()),
     }
 }

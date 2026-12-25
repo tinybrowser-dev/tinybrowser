@@ -810,6 +810,7 @@ pub(crate) struct JsRealm {
 // https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
 thread_local! {
     static JS_TURN_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static ONLY_USER_INPUT_ON_STACK: Cell<bool> = const { Cell::new(false) };
     // https://html.spec.whatwg.org/multipage/webappapis.html#entry
     static ENTRY_WORLDS: RefCell<Vec<Weak<RefCell<World>>>> = const { RefCell::new(Vec::new()) };
 }
@@ -817,6 +818,25 @@ thread_local! {
 // https://tc39.es/ecma262/#execution-context-stack
 pub(crate) fn is_execution_context_stack_empty() -> bool {
     JS_TURN_DEPTH.with(|depth| depth.get() == 0)
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-script — the engine's input handling is not script, so the stack under a listener it calls is empty
+pub(crate) fn run_user_input<T>(dispatch: impl FnOnce() -> T) -> T {
+    let outer = ONLY_USER_INPUT_ON_STACK.replace(true);
+    let result = dispatch();
+    ONLY_USER_INPUT_ON_STACK.set(outer);
+    result
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-a-callback
+pub(crate) fn run_callback<T>(ctx: &Ctx<'_>, callback: impl FnOnce() -> T) -> T {
+    let stack_becomes_empty = ONLY_USER_INPUT_ON_STACK.replace(false);
+    let result = callback();
+    if stack_becomes_empty {
+        perform_microtask_checkpoint(ctx);
+        ONLY_USER_INPUT_ON_STACK.set(true);
+    }
+    result
 }
 
 pub(crate) fn forget_registry(registry: &Rc<RefCell<RealmRegistry>>) {
@@ -3518,6 +3538,7 @@ fn install_history_host_functions(
                     "Document URL cannot be rewritten to the history URL",
                 ));
             }
+            world.queue_scroll_report();
             let handling = {
                 let mut doc = world.doc_mut();
                 doc.document_url = next;
@@ -3545,16 +3566,61 @@ fn install_history_host_functions(
         "__tbHistoryReplace",
         Func::from(update(crate::protocol::HistoryHandling::Replace)),
     )?;
+    install_scroll_restoration_host_functions(ctx, world)?;
     let traverse_world = Rc::downgrade(world);
     bridge::object(ctx)?.set(
         "__tbHistoryTraverse",
         Func::from(move |delta: i32| {
             if let Some(traverse_world) = traverse_world.upgrade() {
+                traverse_world.borrow().queue_scroll_report();
                 traverse_world
                     .borrow()
                     .outbox
                     .borrow_mut()
                     .push_back(RealmRequest::HistoryTraverse { delta });
+            }
+        }),
+    )?;
+    Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scroll-restoration
+fn install_scroll_restoration_host_functions(
+    ctx: &Ctx<'_>,
+    world: &Rc<RefCell<World>>,
+) -> Result<(), JsError> {
+    let get_world = Rc::downgrade(world);
+    bridge::object(ctx)?.set(
+        "__tbHistoryScrollRestoration",
+        Func::from(move || {
+            let restoration = get_world
+                .upgrade()
+                .map_or_default(|world| world.borrow().doc().history.restoration);
+            match restoration {
+                crate::protocol::ScrollRestoration::Auto => "auto",
+                crate::protocol::ScrollRestoration::Manual => "manual",
+            }
+        }),
+    )?;
+    let set_world = Rc::downgrade(world);
+    bridge::object(ctx)?.set(
+        "__tbHistorySetScrollRestoration",
+        Func::from(move |value: String| {
+            // https://webidl.spec.whatwg.org/#dfn-attribute-setter — a value outside the enumeration is ignored.
+            let restoration = match value.as_str() {
+                "auto" => crate::protocol::ScrollRestoration::Auto,
+                "manual" => crate::protocol::ScrollRestoration::Manual,
+                _ => return,
+            };
+            if let Some(world) = set_world.upgrade() {
+                let world = world.borrow();
+                world.doc_mut().history.restoration = restoration;
+                world
+                    .outbox
+                    .borrow_mut()
+                    .push_back(RealmRequest::Record(Box::new(
+                        crate::protocol::BrowserEvent::ScrollRestorationChanged { restoration },
+                    )));
             }
         }),
     )?;

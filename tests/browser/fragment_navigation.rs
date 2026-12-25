@@ -89,6 +89,10 @@ const HASH_CHANGE: &[u8] = b"<!doctype html><a id=link href='#a'>x</a><script>\
     addEventListener('popstate', () => log.push(`popstate:${location.hash}`));\
     addEventListener('hashchange', event =>\
       log.push(`hashchange:${new URL(event.oldURL).hash}>${new URL(event.newURL).hash}`));\
+    globalThis.back = () => new Promise(done => {\
+      addEventListener('popstate', () => setTimeout(() => done(log.splice(0).join(' ')), 50), { once: true });\
+      history.back();\
+    });\
     </script>";
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
@@ -102,6 +106,9 @@ fn hashchange_fires_only_when_the_fragment_changes() {
     );
     page.click("#link");
     assert_eq!(page.evaluate(SETTLED_LOG), json!("popstate:#a"));
+    page.evaluate("history.pushState(null, '', '?q#a')");
+    assert_eq!(page.evaluate("back()"), json!("popstate:#a"));
+    assert_eq!(page.evaluate("back()"), json!("popstate: hashchange:#a>"));
 }
 
 const DOCUMENT: &[u8] = b"<!doctype html><title>document</title>";

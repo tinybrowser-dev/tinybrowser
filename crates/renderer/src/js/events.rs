@@ -533,6 +533,12 @@ pub(crate) fn remove_capture(
     }
 }
 
+fn run_user_input<'js>(_ctx: Ctx<'js>, dispatch: Function<'js>) -> Result<Value<'js>> {
+    crate::js::run_user_input(|| dispatch.call(()))
+}
+
+crate::js::host_fn::host_fn!(wrap_run_user_input = run_user_input(ctx, dispatch: Function<'js>) -> try Value<'js>);
+
 pub(crate) fn install_event_target_bridge(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = super::bridge::object(ctx)?;
     crate::js::host_fn::register_host_fns!(
@@ -540,6 +546,7 @@ pub(crate) fn install_event_target_bridge(ctx: &Ctx<'_>) -> Result<()> {
         ctx,
         [
             ("__tbDispatchTargetTrusted", 2, wrap_dispatch_trusted_bridge),
+            ("__tbRunUserInput", 1, wrap_run_user_input),
             ("__tbMarkManagedHandler", 2, wrap_mark_managed_handler),
         ]
     );
@@ -1098,9 +1105,39 @@ pub(crate) fn fire_trusted(
     bubbles: bool,
     cancelable: bool,
 ) -> Result<()> {
-    let event = realm_event(ctx, JsEvent::trusted(typ, bubbles, cancelable))?;
-    dispatch(ctx, target, &event, None)?;
-    Ok(())
+    fire_trusted_cancelable(ctx, target, typ, bubbles, cancelable).map(drop)
+}
+
+// https://dom.spec.whatwg.org/#concept-event-fire — the event is created in the target's relevant realm, not in the caller's
+fn in_relevant_realm(
+    ctx: &Ctx<'_>,
+    world: &Rc<RefCell<World>>,
+    fire: impl for<'js> FnOnce(&Ctx<'js>) -> Result<bool>,
+) -> Result<bool> {
+    if Rc::ptr_eq(&bindings::world(ctx)?, world) {
+        return fire(ctx);
+    }
+    let realm =
+        World::realm(world).map_err(|error| Exception::throw_internal(ctx, &error.to_string()))?;
+    match realm {
+        Some(realm) => realm.with(|relevant| fire(&relevant)),
+        None => fire(ctx),
+    }
+}
+
+fn in_target_realm(
+    ctx: &Ctx<'_>,
+    target: EventTargetKey,
+    fire: impl for<'js> FnOnce(&Ctx<'js>) -> Result<bool>,
+) -> Result<bool> {
+    let relevant = match target {
+        EventTargetKey::Node(node) => bindings::relevant_world(ctx, node),
+        _ => None,
+    };
+    match relevant {
+        Some(relevant) => in_relevant_realm(ctx, &relevant, fire),
+        None => fire(ctx),
+    }
 }
 
 // https://drafts.csswg.org/css-animations-1/#events
@@ -1213,9 +1250,11 @@ pub(crate) fn fire_trusted_composed(
     bubbles: bool,
     cancelable: bool,
 ) -> Result<()> {
-    let event = realm_event(ctx, JsEvent::trusted_composed(typ, bubbles, cancelable))?;
-    dispatch(ctx, target, &event, None)?;
-    Ok(())
+    in_target_realm(ctx, target, |ctx| {
+        let event = realm_event(ctx, JsEvent::trusted_composed(typ, bubbles, cancelable))?;
+        dispatch(ctx, target, &event, None)
+    })
+    .map(drop)
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-popstateevent-interface
@@ -1282,16 +1321,30 @@ pub(crate) fn fire_trusted_focus(
     bubbles: bool,
     related: Option<NodeId>,
 ) -> Result<()> {
+    in_target_realm(ctx, target, |ctx| {
+        let related = related
+            .map(|related| bindings::wrap_node(ctx, related))
+            .transpose()?;
+        let event = focus_event(ctx, typ, bubbles, related)?;
+        dispatch(ctx, target, &event, None)
+    })
+    .map(drop)
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
+fn focus_event<'js>(
+    ctx: &Ctx<'js>,
+    typ: &str,
+    bubbles: bool,
+    related: Option<Value<'js>>,
+) -> Result<Class<'js, JsEvent>> {
     // https://w3c.github.io/uievents/#events-focusevent
     let event = realm_event(ctx, JsEvent::trusted_composed(typ, bubbles, false))?;
     set_exposed_event_prototype(ctx, &event, "FocusEvent")?;
-    if let Some(related) = related {
-        let value = bindings::wrap_node(ctx, related)?;
-        let init: Function = crate::js::bridge::object(ctx)?.get("__tbInitRelatedTarget")?;
-        init.call::<_, ()>((Class::into_value(event.clone()), value))?;
-    }
-    dispatch(ctx, target, &event, None)?;
-    Ok(())
+    let related = related.unwrap_or_else(|| Value::new_null(ctx.clone()));
+    let init: Function = crate::js::bridge::object(ctx)?.get("__tbInitFocusEvent")?;
+    init.call::<_, ()>((Class::into_value(event.clone()), ctx.globals(), related))?;
+    Ok(event)
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
@@ -1300,10 +1353,11 @@ pub(crate) fn fire_trusted_window_focus(
     window: &Rc<RefCell<World>>,
     typ: &str,
 ) -> Result<()> {
-    let event = realm_event(ctx, JsEvent::trusted_composed(typ, false, false))?;
-    set_exposed_event_prototype(ctx, &event, "FocusEvent")?;
-    dispatch(ctx, EventTargetKey::Window, &event, Some(window))?;
-    Ok(())
+    in_relevant_realm(ctx, window, |ctx| {
+        let event = focus_event(ctx, typ, false, None)?;
+        dispatch(ctx, EventTargetKey::Window, &event, Some(window))
+    })
+    .map(drop)
 }
 
 pub(crate) fn fire_trusted_cancelable(
@@ -1313,8 +1367,10 @@ pub(crate) fn fire_trusted_cancelable(
     bubbles: bool,
     cancelable: bool,
 ) -> Result<bool> {
-    let event = realm_event(ctx, JsEvent::trusted(typ, bubbles, cancelable))?;
-    dispatch(ctx, target, &event, None)
+    in_target_realm(ctx, target, |ctx| {
+        let event = realm_event(ctx, JsEvent::trusted(typ, bubbles, cancelable))?;
+        dispatch(ctx, target, &event, None)
+    })
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#enabling-and-disabling-form-controls:-the-disabled-attribute — as in Chromium and Firefox, a disabled control also keeps the user's other mouse button events from itself and its ancestors
@@ -2127,7 +2183,7 @@ fn call_with_current_event<'js>(
 ) {
     let realm = listener_realm(callback);
     let Some(world) = bindings::try_world(&realm) else {
-        if let Err(error) = call(&realm, seen) {
+        if let Err(error) = crate::js::run_callback(&realm, || call(&realm, seen)) {
             report_exception(&realm, &error);
         }
         return;
@@ -2145,7 +2201,7 @@ fn call_with_current_event<'js>(
         world.borrow_mut().handles.current_event =
             Some(Persistent::save(&realm, seen.event.clone()));
     }
-    let outcome = call(&realm, &seen);
+    let outcome = crate::js::run_callback(&realm, || call(&realm, &seen));
     if let Err(error) = outcome {
         report_exception(&realm, &error);
     }
