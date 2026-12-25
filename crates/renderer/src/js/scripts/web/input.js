@@ -33,6 +33,7 @@ import {
       pointerStates.set(id, {
         x: 0, y: 0, buttons: 0, pressed: [], target, path, pointerType: type, pointerId,
         isPrimary, clicks: 0, lastDown: null, pressOrigins: [], selecting: null,
+        listDrag: null,
         captured: null,
       });
     }
@@ -445,7 +446,10 @@ import {
       fire(next, new __tbPointerEventConstructor('pointermove', pointerInit(state, x, y, moveExtra)));
       if (!preventMouseEvents.has(state.pointerType)) {
         const accepted = fire(next, new __tbMouseEventConstructor('mousemove', mouseInit(x, y, state.buttons, moveExtra)));
-        if (accepted && state.buttons & 1) dragSelection(state);
+        if (accepted && state.buttons & 1) {
+          dragSelection(state);
+          if (state.listDrag) dragListBox(state, next);
+        }
       }
       if (state.rangeDrag && isConnected(state.rangeDrag)) dragRange(state.rangeDrag, x, y);
     } else if (item.type === 'pointerDown') {
@@ -480,7 +484,9 @@ import {
         // https://w3c.github.io/uievents/#event-type-mousedown
         if (accepted) {
           host.__tbMouseFocus(state.path.find(isConnected) ?? document.documentElement);
-          if (button === 0 && node && isConnected(node) && !isRange(node)) {
+          if (button === 0 && listBoxOptionAt(node)) {
+            pressListBox(state, node, modifierInit(item.modifiers || 0));
+          } else if (button === 0 && node && isConnected(node) && !isRange(node)) {
             startSelection(state, node, detail, modifierInit(item.modifiers || 0).shiftKey);
           }
         }
@@ -525,7 +531,10 @@ import {
       if (!preventMouseEvents.has(state.pointerType)) {
         fire(hovers(state) ? node : hit, new __tbMouseEventConstructor('mouseup', mouseInit(state.x, state.y, state.buttons, extra)));
       }
-      if (button === 0) endRangeDrag(state);
+      if (button === 0) {
+        endRangeDrag(state);
+        endListBoxDrag(state);
+      }
       if (!state.buttons) preventMouseEvents.delete(state.pointerType);
       // https://w3c.github.io/pointerevents/#implicit-release-of-pointer-capture — Chromium releases a mouse after its mouseup
       if (!state.buttons) releaseCapture(state, extra);
@@ -554,6 +563,7 @@ import {
       state.pressOrigins.length = 0;
       state.selecting = null;
       endRangeDrag(state);
+      endListBoxDrag(state);
       clearActive();
       activate(state);
       releaseCapture(state, {});
@@ -1098,6 +1108,63 @@ import {
     saveListBoxState(select, state);
     notifySelectUpdate(select, before);
   };
+  const selectListBoxRange = (select, state, deselectOthers) => {
+    const options = Array.from(select.options);
+    const from = options.indexOf(state.anchor);
+    const to = options.indexOf(state.end);
+    options.forEach((option, index) => {
+      if (option.matches(':disabled')) return;
+      const inRange = index >= Math.min(from, to) && index <= Math.max(from, to);
+      const selected = inRange ? state.active : !deselectOthers && !!state.cache[index];
+      if (option.selected !== selected) option.selected = selected;
+    });
+  };
+  // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element — the spec leaves the gestures to the browser, so these are Chromium's
+  const listBoxOptionAt = node => {
+    const option = node && node.nodeType === 1 && isConnected(node) ? node.closest('option') : null;
+    const select = option ? option.closest('select') : null;
+    return select && isListBox(select) && !select.matches(':disabled') && !option.matches(':disabled')
+      ? { select, option } : null;
+  };
+  const pressListBox = (pointer, node, modifiers) => {
+    const pressed = listBoxOptionAt(node);
+    if (!pressed) return;
+    const { select, option } = pressed;
+    const toggle = select.multiple && (modifiers.ctrlKey || modifiers.metaKey);
+    const extend = select.multiple && modifiers.shiftKey;
+    const before = selectednessOf(select);
+    const state = listBoxState(select, -1);
+    state.active = !(toggle && option.selected);
+    state.nonContiguous = false;
+    if (!extend && !toggle) selectOnly(select, option);
+    option.selected = state.active;
+    if (!extend || !state.anchor || !Array.from(select.options).includes(state.anchor)) {
+      state.anchor = option;
+      state.cache = selectednessOf(select);
+    }
+    state.end = option;
+    selectListBoxRange(select, state, !toggle);
+    saveListBoxState(select, state);
+    pointer.listDrag = { select, before };
+  };
+  const dragListBox = (pointer, node) => {
+    const over = listBoxOptionAt(node);
+    if (!over || over.select !== pointer.listDrag.select) return;
+    const { select, option } = over;
+    const state = listBoxState(select, -1);
+    if (state.end === option) return;
+    if (!select.multiple) state.anchor = option;
+    state.end = option;
+    selectListBoxRange(select, state, !select.multiple);
+    saveListBoxState(select, state);
+  };
+  // https://html.spec.whatwg.org/multipage/form-elements.html#send-select-update-notifications
+  const endListBoxDrag = pointer => {
+    const drag = pointer.listDrag;
+    if (!drag) return;
+    pointer.listDrag = null;
+    if (isConnected(drag.select)) notifySelectUpdate(drag.select, drag.before);
+  };
   const moveListBoxSelection = (select, state, end, modifiers) => {
     const before = selectednessOf(select);
     state.nonContiguous = select.multiple && modifiers.ctrlKey;
@@ -1113,16 +1180,7 @@ import {
       state.anchor = end;
       state.cache = selectednessOf(select);
     }
-    if (selectNew) {
-      const from = options.indexOf(state.anchor);
-      const to = options.indexOf(end);
-      options.forEach((option, index) => {
-        if (option.matches(':disabled')) return;
-        const inRange = index >= Math.min(from, to) && index <= Math.max(from, to);
-        const selected = inRange ? state.active : !deselectOthers && !!state.cache[index];
-        if (option.selected !== selected) option.selected = selected;
-      });
-    }
+    if (selectNew) selectListBoxRange(select, state, deselectOthers);
     if (end.scrollIntoView) end.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
     saveListBoxState(select, state);
     notifySelectUpdate(select, before);

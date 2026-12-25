@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::fixture::{Page, Screenshot, TestServer, evaluate, ok, open_page, server};
 
@@ -773,6 +773,147 @@ fn a_list_box_is_as_tall_as_its_display_size() {
         [206, 206, 206, 255],
         "a selected row"
     );
+}
+
+const LIST_BOX_MOUSE: &[u8] = b"<!doctype html><style>select, option { font: 16px/20px sans-serif }</style>\
+    <select multiple id=many><option>a<option>b<option disabled>c<option>d<optgroup label=g><option>e</optgroup>\
+    <optgroup label=off disabled><option>f</optgroup><option>h</select>\
+    <select size=4 id=single><option>a<option>b<option>c</select>\
+    <select multiple id=off disabled><option>a</select>\
+    <select multiple id=stopped><option>a</select>\
+    <script>\
+    globalThis.log = [];\
+    for (const select of document.querySelectorAll('select')) {\
+      for (const type of ['input', 'change']) {\
+        select.addEventListener(type, () => log.push(type));\
+      }\
+    }\
+    document.getElementById('stopped').addEventListener('mousedown', event => event.preventDefault());\
+    </script>";
+
+const CONTROL: u32 = 2;
+const META: u32 = 4;
+const SHIFT: u32 = 8;
+
+fn row(page: &mut Page, id: &str, value: &str) -> Value {
+    page.evaluate(&format!(
+        "(() => {{ const o = Array.from(document.getElementById('{id}').options)\
+         .find(o => o.value === '{value}'); o.scrollIntoView({{ block: 'nearest' }}); \
+         const r = o.getBoundingClientRect(); return [r.x + 3, r.y + r.height / 2]; }})()"
+    ))
+}
+
+fn mouse(page: &mut Page, kind: &str, point: &Value, modifiers: u32) {
+    page.input(
+        "Input.dispatchMouseEvent",
+        &json!({"type": kind, "x": point[0], "y": point[1], "button": "left",
+                "clickCount": 1, "modifiers": modifiers}),
+    );
+}
+
+fn key(page: &mut Page, name: &str, modifiers: u32) {
+    for kind in ["keyDown", "keyUp"] {
+        page.input(
+            "Input.dispatchKeyEvent",
+            &json!({"type": kind, "key": name, "modifiers": modifiers}),
+        );
+    }
+}
+
+fn selection(page: &mut Page, id: &str) -> Value {
+    page.evaluate(&format!(
+        "[Array.from(document.getElementById('{id}').selectedOptions, o => o.value).join(''), \
+         log.splice(0).join(' ')]"
+    ))
+}
+
+fn click_row(page: &mut Page, id: &str, value: &str, modifiers: u32) -> Value {
+    let point = row(page, id, value);
+    mouse(page, "mousePressed", &point, modifiers);
+    mouse(page, "mouseReleased", &point, modifiers);
+    selection(page, id)
+}
+
+// https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
+#[test]
+fn the_mouse_selects_the_rows_of_a_list_box() {
+    let mut page = Page::open("tinybrowser-list-box-mouse", LIST_BOX_MOUSE);
+    let changed = |selected: &str| json!([selected, "input change"]);
+    let kept = |selected: &str| json!([selected, ""]);
+
+    assert_eq!(click_row(&mut page, "many", "b", 0), changed("b"));
+    assert_eq!(page.evaluate("document.activeElement.id"), json!("many"));
+    assert_eq!(click_row(&mut page, "many", "b", 0), kept("b"));
+    assert_eq!(
+        click_row(&mut page, "many", "h", CONTROL),
+        changed("bh"),
+        "scrolled"
+    );
+    assert_eq!(click_row(&mut page, "many", "a", META), changed("abh"));
+    assert_eq!(click_row(&mut page, "many", "a", CONTROL), changed("bh"));
+    assert_eq!(click_row(&mut page, "many", "b", 0), changed("b"));
+    assert_eq!(click_row(&mut page, "many", "e", SHIFT), changed("bde"));
+    assert_eq!(
+        click_row(&mut page, "many", "d", SHIFT),
+        changed("bd"),
+        "from the anchor"
+    );
+    assert_eq!(click_row(&mut page, "many", "c", 0), kept("bd"), "disabled");
+    assert_eq!(
+        click_row(&mut page, "many", "f", 0),
+        kept("bd"),
+        "disabled group"
+    );
+    let label = page.evaluate(
+        "(() => { const g = document.querySelector('optgroup'); g.scrollIntoView(); \
+         const r = g.getBoundingClientRect(); return [r.x + 3, r.y + 5]; })()",
+    );
+    mouse(&mut page, "mousePressed", &label, 0);
+    mouse(&mut page, "mouseReleased", &label, 0);
+    assert_eq!(selection(&mut page, "many"), kept("bd"), "a group label");
+
+    assert_eq!(click_row(&mut page, "many", "d", 0), changed("d"));
+    key(&mut page, "ArrowUp", 0);
+    assert_eq!(
+        selection(&mut page, "many"),
+        changed("b"),
+        "from the clicked row"
+    );
+    assert_eq!(click_row(&mut page, "many", "a", 0), changed("a"));
+    key(&mut page, "ArrowDown", SHIFT);
+    assert_eq!(selection(&mut page, "many"), changed("ab"));
+    assert_eq!(
+        click_row(&mut page, "many", "d", SHIFT),
+        changed("abd"),
+        "one anchor"
+    );
+
+    page.evaluate("document.getElementById('many').scrollTop = 0");
+    let start = row(&mut page, "many", "a");
+    let end = row(&mut page, "many", "d");
+    let back = row(&mut page, "many", "b");
+    mouse(&mut page, "mousePressed", &start, 0);
+    mouse(&mut page, "mouseMoved", &end, 0);
+    assert_eq!(
+        selection(&mut page, "many"),
+        kept("abd"),
+        "no event before the release"
+    );
+    mouse(&mut page, "mouseMoved", &back, 0);
+    mouse(&mut page, "mouseReleased", &back, 0);
+    assert_eq!(selection(&mut page, "many"), changed("ab"));
+
+    assert_eq!(click_row(&mut page, "single", "b", CONTROL), changed("b"));
+    assert_eq!(click_row(&mut page, "single", "b", CONTROL), kept("b"));
+    let start = row(&mut page, "single", "a");
+    let end = row(&mut page, "single", "c");
+    mouse(&mut page, "mousePressed", &start, 0);
+    mouse(&mut page, "mouseMoved", &end, 0);
+    mouse(&mut page, "mouseReleased", &end, 0);
+    assert_eq!(selection(&mut page, "single"), changed("c"));
+
+    assert_eq!(click_row(&mut page, "off", "a", 0), kept(""));
+    assert_eq!(click_row(&mut page, "stopped", "a", 0), kept(""));
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
