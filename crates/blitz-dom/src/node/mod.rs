@@ -16,13 +16,13 @@ pub(crate) use crate::text::parley::{
 };
 pub use crate::text::parley::{INLINE_BOX_CHAR, TextBrush, TextLayout, TextOffsetMap};
 pub use attributes::{Attribute, Attributes};
-pub(crate) use element::parse_classes;
 pub use element::{
     CanvasData, CustomElementRegistry, CustomElementState, Dirtiness, DocumentData, ElementData,
     ElementRareData, FormControlState, ImageData, ImageResourceData, LayoutData, ListItemLayout,
     ListItemLayoutPosition, Marker, RasterImageData, SpecialElementData, SpecialElementType,
     Status,
 };
+pub(crate) use element::{DEFAULT_LAYOUT_DATA, parse_classes};
 pub use node::*;
 pub use parley_web::Affinity;
 pub use stylo_data::{ComputedStyleRef, StyleDataRef, StyloData};

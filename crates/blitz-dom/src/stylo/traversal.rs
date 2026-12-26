@@ -65,7 +65,7 @@ impl crate::document::BaseDocument {
         }
 
         self.styles
-            .ensure_slots_for_tree(&self.nodes, self.root_node_id);
+            .ensure_slots_for_tree(&self.nodes, &self.layout, self.root_node_id);
 
         let guard = &self.guard;
         let author = guard.read();
@@ -131,7 +131,8 @@ impl crate::document::BaseDocument {
         // Clear its hoisted lists so rounding won't visit boxes from the
         // last visible layout that have lost their styles or been removed.
         for node_id in newly_hidden_nodes {
-            self.clear_subtree_hoisted_children(node_id);
+            self.layout
+                .clear_subtree_hoisted_children(&self.nodes, &self.styles, node_id);
         }
         self.pending_style_image_nodes
             .extend(nodes_needing_style_image_flush);
@@ -417,8 +418,10 @@ impl<'dom> DomTraversal<StyleNode<'dom>> for RecalcStyle<'_> {
                 &self.nodes_needing_style_image_flush,
                 &self.newly_hidden_nodes,
             );
-            if let Some(style) = data.styles.get_primary() {
-                el.record_out_of_flow(style);
+            if let Some(style) = data.styles.get_primary()
+                && let Some(styles) = el.styles()
+            {
+                styles.set_out_of_flow(el.id, crate::node::style_is_out_of_flow(style));
             }
 
             if !data.damage.is_empty() {
@@ -492,7 +495,6 @@ fn sync_pseudo_element_styles(
         let (Some(pe_node_id), Some(pe_style)) = (pe_node_id, pe_style) else {
             continue;
         };
-        let pe_node = &tree[pe_node_id];
         let Some(pe_slot) = styles.get(pe_node_id) else {
             continue;
         };
@@ -524,7 +526,10 @@ fn sync_pseudo_element_styles(
                     .push(pe_node_id);
             }
         }
-        pe_node.record_out_of_flow(&pe_style);
+        pe_slot.out_of_flow.store(
+            crate::node::style_is_out_of_flow(&pe_style),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         pe_data.styles.primary = Some(pe_style);
         pe_data.set_restyled();
     }

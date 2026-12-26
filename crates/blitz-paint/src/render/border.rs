@@ -536,7 +536,7 @@ impl ElementCx<'_, '_> {
     }
 
     pub(crate) fn draw_table_borders(&self, scene: &mut impl PaintScene) {
-        let Some(table) = &self.element.table_root else {
+        let Some(table) = self.context.dom.layout().table_root(self.node.id) else {
             return;
         };
         // Borders are only handled at the table level when BorderCollapse::Collapse

@@ -3864,16 +3864,19 @@ mod realm_tests {
                 "drop_rendering_state must clear element stylo data"
             );
             assert!(
-                !parsed
-                    .document
-                    .base
-                    .tree()
-                    .iter()
-                    .any(|(_, node)| node.try_layout_data().is_some()
-                        || !node.anonymous_blocks.is_empty()),
-                "drop_rendering_state must clear layout data and anonymous blocks"
+                parsed.document.base.layout().is_empty(),
+                "drop_rendering_state must clear LayoutTable"
+            );
+            assert!(
+                parsed.document.base.fragment_tree().is_empty(),
+                "drop_rendering_state must clear FragmentTree"
             );
             parsed.document.base.resolve_if_needed(0.0);
+            assert!(
+                !parsed.document.base.layout().is_empty()
+                    && !parsed.document.base.fragment_tree().is_empty(),
+                "resolve_if_needed must rebuild LayoutTable and FragmentTree after drop_rendering_state"
+            );
             assert!(
                 parsed.document.base.tree().iter().any(|(id, node)| {
                     node.element_data().is_some()

@@ -135,7 +135,12 @@ impl ElementCx<'_, '_> {
             || self.element.checkbox_input_checked().is_some()
             || self.text_input.is_some();
 
-        let paints_text = self.element.inline_layout_data.is_some()
+        let paints_text = self
+            .context
+            .dom
+            .layout()
+            .inline_layout_data(self.node.id)
+            .is_some()
             || self.list_item.is_some()
             || !self
                 .context

@@ -2559,7 +2559,7 @@ impl<'doc> DocumentMutator<'doc> {
                 if let Some(element) = node.element_data_mut() {
                     element.special_data = SpecialElementData::None;
                 }
-                node.clear_layout_cache();
+                self.doc.layout.clear_layout_cache(target_id);
                 self.doc.insert_damage(target_id, ALL_DAMAGE);
                 self.doc
                     .notify_image_settled(target_id, ImageOutcome::Aborted);
@@ -2653,7 +2653,7 @@ impl<'doc> DocumentMutator<'doc> {
         if let Some(element) = node.element_data_mut() {
             element.special_data = SpecialElementData::None;
         }
-        node.clear_layout_cache();
+        self.doc.layout.clear_layout_cache(target_id);
         self.doc.insert_damage(target_id, ALL_DAMAGE);
 
         // An empty attribute, a URL that cannot be resolved, and a source set
@@ -2678,7 +2678,7 @@ impl<'doc> DocumentMutator<'doc> {
             let node = &mut self.doc.nodes[target_id];
             let element = node.element_data_mut().unwrap();
             element.special_data = SpecialElementData::Image(Box::new(cached.image));
-            node.clear_layout_cache();
+            self.doc.layout.clear_layout_cache(target_id);
             self.doc.insert_damage(target_id, ALL_DAMAGE);
             if let Some(request) = self.doc.image_requests.get_mut(&target_id) {
                 request.status = ImageRequestStatus::Loaded;
@@ -2946,7 +2946,7 @@ impl<'doc> DocumentMutator<'doc> {
         if let Some(element) = node.element_data_mut() {
             element.special_data = SpecialElementData::None;
         }
-        node.clear_layout_cache();
+        self.doc.layout.clear_layout_cache(target_id);
         self.doc.insert_damage(target_id, ALL_DAMAGE);
         self.doc
             .notify_image_settled(target_id, ImageOutcome::Aborted);
@@ -3531,15 +3531,7 @@ mod test {
         };
 
         document.resolve_at_frame_time();
-        assert_eq!(
-            document
-                .get_node(mover_id)
-                .unwrap()
-                .final_layout()
-                .location
-                .x,
-            0.0
-        );
+        assert_eq!(document.layout().final_layout(mover_id).location.x, 0.0);
 
         {
             let mut mutator = document.mutate();
@@ -3547,15 +3539,7 @@ mod test {
         }
 
         document.resolve_at_frame_time();
-        assert_eq!(
-            document
-                .get_node(mover_id)
-                .unwrap()
-                .final_layout()
-                .location
-                .x,
-            120.0
-        );
+        assert_eq!(document.layout().final_layout(mover_id).location.x, 120.0);
     }
 
     /// Hit testing before the first resolve reaches elements that have no computed styles
@@ -3637,10 +3621,7 @@ mod test {
         }
 
         document.resolve_at_frame_time();
-        assert_eq!(
-            document.get_node(div_id).unwrap().final_layout().size.width,
-            200.0
-        );
+        assert_eq!(document.layout().final_layout(div_id).size.width, 200.0);
 
         let in_rule_tree = style_block(&document);
         {
@@ -3681,7 +3662,7 @@ mod test {
         while let Some((id, pseudo)) = stack.pop() {
             let node = doc.get_node(id).unwrap();
             if let Some(el) = node.element_data() {
-                let l = node.final_layout();
+                let l = doc.layout().final_layout(id);
                 let rect = [l.location.x, l.location.y, l.size.width, l.size.height];
                 let style = crate::resolved_style_property_names()
                     .iter()

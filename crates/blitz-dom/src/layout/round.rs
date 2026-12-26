@@ -103,17 +103,21 @@ pub(crate) fn round_node_layout(
     }
 }
 
-pub(crate) fn set_content_box_subpixel_offset(node: &mut Node, offset: Point<f32>) {
-    if let Some(element) = node.element_data_mut() {
-        if let Some(inline_layout) = element.inline_layout_data.as_mut() {
-            inline_layout.content_box_subpixel_offset = offset;
-        }
-        if let Some(list_item) = element.list_item_data.as_mut() {
-            list_item.content_box_subpixel_offset = offset;
-        }
-        if let Some(text_input) = element.text_input_data_mut() {
-            text_input.content_box_subpixel_offset = offset;
-        }
+pub(crate) fn set_content_box_subpixel_offset(
+    node: &mut Node,
+    layout: &mut crate::LayoutTable,
+    offset: Point<f32>,
+) {
+    if let Some(inline_layout) = layout.inline_layout_data_mut(node.id) {
+        inline_layout.content_box_subpixel_offset = offset;
+    }
+    if let Some(list_item) = layout.list_item_data_mut(node.id) {
+        list_item.content_box_subpixel_offset = offset;
+    }
+    if let Some(element) = node.element_data_mut()
+        && let Some(text_input) = element.text_input_data_mut()
+    {
+        text_input.content_box_subpixel_offset = offset;
     }
 }
 
@@ -135,8 +139,10 @@ impl LayoutPassState<'_> {
         let unrounded = self.get_unrounded_layout(node_id);
         let rounded = round_node_layout(unrounded, parent_pos, rounded_parent_device_pos, scale);
         self.set_final_layout(node_id, &rounded.layout);
+        let dom_id = crate::dom_node_id(node_id);
         set_content_box_subpixel_offset(
-            self.node_from_id_mut(node_id),
+            &mut self.doc.nodes[dom_id],
+            &mut self.doc.layout,
             rounded.content_box_subpixel_offset,
         );
 

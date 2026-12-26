@@ -23,6 +23,7 @@ pub struct StyleSlot {
     pub dirty_descendants: AtomicBool,
     pub damaged_descendants: AtomicBool,
     pub may_have_animations: AtomicBool,
+    pub out_of_flow: AtomicBool,
     pub before: Option<NodeId>,
     pub after: Option<NodeId>,
     pub background_images: ThinVec<Option<ImageResourceData>>,
@@ -46,6 +47,7 @@ impl Default for StyleSlot {
             dirty_descendants: AtomicBool::new(true),
             damaged_descendants: AtomicBool::new(true),
             may_have_animations: AtomicBool::new(false),
+            out_of_flow: AtomicBool::new(false),
             before: None,
             after: None,
             background_images: ThinVec::new(),
@@ -271,6 +273,19 @@ impl StyleTable {
         &mut self.ensure(id).content_images
     }
 
+    #[inline]
+    pub fn is_out_of_flow(&self, id: NodeId) -> bool {
+        self.get(id)
+            .is_some_and(|slot| slot.out_of_flow.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn set_out_of_flow(&self, id: NodeId, value: bool) {
+        if let Some(slot) = self.get(id) {
+            slot.out_of_flow.store(value, Ordering::Relaxed);
+        }
+    }
+
     pub fn clear_presentational_hints(&mut self, id: NodeId) {
         if let Some(slot) = self.get_mut(id) {
             slot.clear_presentational_hints();
@@ -357,7 +372,12 @@ impl StyleTable {
         }
     }
 
-    pub fn ensure_slots_for_tree(&mut self, tree: &NodeTree, root_id: NodeId) {
+    pub fn ensure_slots_for_tree(
+        &mut self,
+        tree: &NodeTree,
+        layout: &crate::LayoutTable,
+        root_id: NodeId,
+    ) {
         let mut stack = vec![root_id];
         while let Some(id) = stack.pop() {
             let Some(node) = tree.get(id) else {
@@ -386,7 +406,7 @@ impl StyleTable {
                 NodeData::ShadowRoot { .. } => {}
                 _ => continue,
             }
-            stack.extend(node.anonymous_blocks.iter().copied());
+            stack.extend(layout.anonymous_blocks(id).iter().copied());
             if !node.is_anonymous() {
                 stack.extend(node.children_iter(tree));
             }

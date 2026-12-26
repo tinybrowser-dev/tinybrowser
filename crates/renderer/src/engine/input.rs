@@ -436,7 +436,8 @@ impl Engine {
         let world = self.frames.get(&parent)?.world();
         let world = world.borrow();
         let (matrix, layout) = crate::js::with_boxes(&world, container, |base| {
-            let layout = *base.get_node(container.node)?.final_layout();
+            let _ = base.get_node(container.node)?;
+            let layout = *base.layout().final_layout(container.node);
             Some((base.node_client_matrix(container.node)?, layout))
         })
         .flatten()?;

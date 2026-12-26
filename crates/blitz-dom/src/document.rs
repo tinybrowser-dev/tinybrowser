@@ -101,6 +101,8 @@ pub struct BaseDocument {
 
     pub(crate) nodes: NodeTree,
     pub(crate) styles: StyleTable,
+    pub(crate) layout: crate::LayoutTable,
+    pub(crate) fragment_tree: crate::FragmentTree,
     pub(crate) root_node_id: NodeId,
 
     pub(crate) stylist: Stylist,
@@ -626,8 +628,8 @@ impl BaseDocument {
         if matches!(node.taffy_display(&self.styles), taffy::Display::None) {
             return false;
         }
-        let position = node.absolute_position(&self.nodes, 0.0, 0.0);
-        let size = node.final_layout().size;
+        let position = node.absolute_position(&self.nodes, &self.layout, 0.0, 0.0);
+        let size = self.layout.final_layout(node_id).size;
         let rect = self.transformed_below(
             node_id,
             None,
@@ -734,6 +736,8 @@ impl BaseDocument {
             guard,
             nodes,
             styles: StyleTable::new(),
+            layout: crate::LayoutTable::new(),
+            fragment_tree: crate::FragmentTree::empty(),
             root_node_id: NodeId::default(),
             stylist,
             animations: DocumentAnimationSet::default(),
@@ -839,6 +843,30 @@ impl BaseDocument {
         &mut self.styles
     }
 
+    pub fn layout(&self) -> &crate::LayoutTable {
+        &self.layout
+    }
+
+    pub fn layout_mut(&mut self) -> &mut crate::LayoutTable {
+        &mut self.layout
+    }
+
+    pub fn fragment_tree(&self) -> &crate::FragmentTree {
+        &self.fragment_tree
+    }
+
+    pub(crate) fn rebuild_fragment_tree(&mut self) {
+        let root_element_id = self.try_root_element().map(|root| root.id);
+        self.fragment_tree = crate::FragmentTree::build(
+            &self.nodes,
+            &self.styles,
+            &self.layout,
+            root_element_id,
+            self.viewport.scale_f64(),
+            self.viewport_scroll(),
+        );
+    }
+
     pub fn primary_styles(&self, id: NodeId) -> Option<crate::node::StyleDataRef<'_>> {
         self.styles.primary_styles(id)
     }
@@ -885,7 +913,7 @@ impl BaseDocument {
                 }
             });
         if had_image {
-            self.nodes[id].clear_layout_cache();
+            self.layout.clear_layout_cache(id);
             self.insert_damage(id, ALL_DAMAGE);
         }
     }
@@ -1156,9 +1184,8 @@ impl BaseDocument {
     /// (<https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-registry>).
     pub fn look_up_custom_element_registry(&self, node_id: NodeId) -> CustomElementRegistry {
         match self.get_node(node_id).map(|node| &node.data) {
-            Some(NodeData::Element(element) | NodeData::AnonymousBlock(element)) => {
-                element.custom_element_registry()
-            }
+            Some(NodeData::Element(element)) => element.custom_element_registry(),
+            Some(NodeData::AnonymousBlock(anon)) => anon.element.custom_element_registry(),
             Some(NodeData::ShadowRoot { init, .. }) => init.custom_element_registry,
             Some(NodeData::Document(_)) => self.custom_element_registry,
             _ => CustomElementRegistry::Null,
@@ -1404,6 +1431,7 @@ impl BaseDocument {
     pub(crate) fn remove_node_from_tree(&mut self, node_id: NodeId) -> Option<Node> {
         self.clear_interaction_state_for_removed_node(node_id);
         self.styles.remove(node_id);
+        self.layout.remove(node_id);
         self.nodes.remove(node_id)
     }
 
@@ -1493,6 +1521,7 @@ impl BaseDocument {
     ) -> Option<Node> {
         let before = self.styles.before(node_id);
         let after = self.styles.after(node_id);
+        let anon_blocks = self.layout.take_anonymous_blocks(node_id);
         let mut node = self.remove_node_from_tree(node_id);
         if let Some(node) = &mut node {
             on_drop(node_id);
@@ -1503,8 +1532,8 @@ impl BaseDocument {
                 self.drop_node_ignoring_parent_with(after, on_drop);
             }
 
-            if let NodeData::AnonymousBlock(element) = &node.data {
-                for &child in &element.anon_children {
+            if let NodeData::AnonymousBlock(anon) = &node.data {
+                for &child in &anon.children {
                     self.drop_node_ignoring_parent_with(child, on_drop);
                 }
             } else {
@@ -1518,7 +1547,7 @@ impl BaseDocument {
 
             // Anonymous blocks live only in the slab, so deallocate the ones this
             // node owns rather than leaking them.
-            for &anon_id in &node.anonymous_blocks {
+            for anon_id in anon_blocks {
                 self.deallocate_anonymous_block(anon_id);
             }
 
@@ -1544,7 +1573,7 @@ impl BaseDocument {
         }
 
         // Free any anonymous blocks that this block owns before removing it.
-        let nested = std::mem::take(&mut self.nodes[anon_id].anonymous_blocks);
+        let nested = self.layout.take_anonymous_blocks(anon_id);
         for nested_id in nested {
             self.deallocate_anonymous_block(nested_id);
         }
@@ -1560,8 +1589,8 @@ impl BaseDocument {
     pub fn drop_rendering_state(&mut self) {
         let mut anon_blocks = Vec::new();
         let mut pseudos = Vec::new();
-        for (_, node) in self.nodes.iter_mut() {
-            anon_blocks.extend(std::mem::take(&mut node.anonymous_blocks));
+        for (_, slot) in self.layout.iter_mut() {
+            anon_blocks.extend(std::mem::take(&mut slot.anonymous_blocks));
         }
         for (_, slot) in self.styles.iter_mut() {
             if let Some(before) = slot.before.take() {
@@ -1578,32 +1607,11 @@ impl BaseDocument {
             self.drop_node_ignoring_parent(pseudo_id);
         }
         self.styles.clear();
+        self.layout.clear();
+        self.fragment_tree.clear();
         self.init_root_style();
         for (_, node) in self.nodes.iter_mut() {
-            node.layout_parent.set(None);
-            node.oof_containing_block.set(None);
-            node.layout_children.borrow_mut().take();
-            node.hoisted_children.borrow_mut().clear();
-            node.paint_children.borrow_mut().take();
-            node.stacking_context = None;
-            node.sc_contribution_cache.borrow_mut().clear();
             node.flags.reset_construction_flags();
-            node.out_of_flow.store(false, Ordering::Relaxed);
-            match &mut node.data {
-                NodeData::Element(el) => {
-                    el.layout_data = None;
-                    el.inline_layout_data = None;
-                    el.list_item_data = None;
-                    el.table_root = None;
-                    el.transform = None;
-                    el.detailed_layout_info = taffy::DetailedLayoutInfo::None;
-                }
-                NodeData::Document(doc) => {
-                    doc.layout_data = None;
-                    doc.transform = None;
-                }
-                _ => {}
-            }
         }
         self.snapshots.clear();
         self.animations = DocumentAnimationSet::default();
@@ -1689,10 +1697,10 @@ impl BaseDocument {
             if let Some(after) = self.styles.after(id) {
                 stack.push(after);
             }
-            stack.extend(node.anonymous_blocks.iter().copied());
+            stack.extend(self.layout.anonymous_blocks(id).iter().copied());
             match &node.data {
-                NodeData::AnonymousBlock(el) => {
-                    stack.extend(el.anon_children.iter().copied());
+                NodeData::AnonymousBlock(anon) => {
+                    stack.extend(anon.children.iter().copied());
                 }
                 NodeData::Element(el) => {
                     stack.extend(node.children_iter(&self.nodes));
@@ -1810,8 +1818,15 @@ impl BaseDocument {
         let mut data = node.data.clone();
 
         match &mut data {
-            NodeData::Element(elem) | NodeData::AnonymousBlock(elem) => {
+            NodeData::Element(elem) => {
                 if let Some(arc) = elem.style_attribute.as_mut() {
+                    let read_guard = self.guard().read();
+                    let block = arc.read_with(&read_guard);
+                    *arc = ServoArc::new(self.guard().wrap(block.clone()));
+                }
+            }
+            NodeData::AnonymousBlock(anon) => {
+                if let Some(arc) = anon.element.style_attribute.as_mut() {
                     let read_guard = self.guard().read();
                     let block = arc.read_with(&read_guard);
                     *arc = ServoArc::new(self.guard().wrap(block.clone()));
@@ -1906,10 +1921,11 @@ impl BaseDocument {
 
     pub(crate) fn remove_and_drop_pe(&mut self, node_id: NodeId) -> Option<Node> {
         fn remove_pe_ignoring_parent(doc: &mut BaseDocument, node_id: NodeId) -> Option<Node> {
+            let anon_blocks = doc.layout.take_anonymous_blocks(node_id);
             let mut node = doc.remove_node_from_tree(node_id);
             if let Some(node) = &mut node {
-                if let NodeData::AnonymousBlock(element) = &node.data {
-                    for &child in &element.anon_children {
+                if let NodeData::AnonymousBlock(anon) = &node.data {
+                    for &child in &anon.children {
                         remove_pe_ignoring_parent(doc, child);
                     }
                 } else {
@@ -1920,7 +1936,7 @@ impl BaseDocument {
                         child = next;
                     }
                 }
-                for &anon_id in &node.anonymous_blocks {
+                for anon_id in anon_blocks {
                     doc.deallocate_anonymous_block(anon_id);
                 }
                 // A dropped template element takes its contents fragment with
@@ -3150,7 +3166,7 @@ impl BaseDocument {
                     let element = node.element_data_mut().unwrap();
                     element.special_data = SpecialElementData::Image(Box::new(image.clone()));
 
-                    node.clear_layout_cache();
+                    self.layout.clear_layout_cache(node_id);
                     self.insert_damage(node_id, ALL_DAMAGE);
                     if let Some(request) = self.image_requests.get_mut(&node_id) {
                         request.status = ImageRequestStatus::Loaded;
@@ -3208,7 +3224,7 @@ impl BaseDocument {
         if let Some(element) = node.element_data_mut() {
             element.special_data = SpecialElementData::Image(Box::new(image));
         }
-        node.clear_layout_cache();
+        self.layout.clear_layout_cache(node_id);
         self.insert_damage(node_id, ALL_DAMAGE);
         if let Some(request) = self.image_requests.get_mut(&node_id) {
             request.status = ImageRequestStatus::Loaded;
@@ -3477,16 +3493,13 @@ impl BaseDocument {
     pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
         self.root_node().first_element_child(&self.nodes)?;
         let scroll = self.viewport_scroll();
-        let mut collector = crate::node::HitCollector::first();
-        self.root_element().hit_inner(
+        self.fragment_tree.hit(
             &self.nodes,
             &self.styles,
+            &self.layout,
             x + scroll.x as f32,
             y + scroll.y as f32,
-            self.viewport().scale_f64(),
-            &mut collector,
-        );
-        collector.into_hits().pop()
+        )
     }
 
     /// The topmost element at viewport coordinates (x, y), or `None` if the point
@@ -3534,14 +3547,19 @@ impl BaseDocument {
 
         let scroll = self.viewport_scroll();
         let mut collector = crate::node::HitCollector::all();
-        self.root_element().hit_inner(
-            &self.nodes,
-            &self.styles,
-            x + scroll.x as f32,
-            y + scroll.y as f32,
-            self.viewport().scale_f64(),
-            &mut collector,
-        );
+        if let Some(root) = self.fragment_tree.root() {
+            self.fragment_tree.hit_inner(
+                &self.nodes,
+                &self.styles,
+                &self.layout,
+                root,
+                taffy::Point {
+                    x: x + scroll.x as f32,
+                    y: y + scroll.y as f32,
+                },
+                &mut collector,
+            );
+        }
         let hits = collector.into_hits();
         if hits.is_empty() {
             // The point is within the viewport but over no box: the root
@@ -4192,7 +4210,11 @@ impl BaseDocument {
     }
 
     pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
+        let prev = self.nodes.viewport_scroll();
         self.nodes.set_viewport_scroll(scroll);
+        if scroll != prev && !self.fragment_tree.is_empty() {
+            self.rebuild_fragment_tree();
+        }
     }
 
     /// Find the node targeted by a URL fragment (the `#...` part of a URL).
@@ -4225,27 +4247,29 @@ impl BaseDocument {
         let mut transformed = false;
         let mut current = Some(node_id);
         while let Some(id) = current {
-            let Some(node) = self.nodes.get(id) else {
+            if !self.nodes.contains_key(id) {
                 break;
-            };
-            pos.x += node.unrounded_layout().location.x;
-            pos.y += node.unrounded_layout().location.y;
+            }
+            let unrounded = self.layout.unrounded_layout(id);
+            pos.x += unrounded.location.x;
+            pos.y += unrounded.location.y;
             // A box's scrolling moves its contents, not the box itself.
             if id != node_id {
-                pos.x -= node.scroll_offset().x as f32;
-                pos.y -= node.scroll_offset().y as f32;
+                let scroll = self.layout.scroll_offset(id);
+                pos.x -= scroll.x as f32;
+                pos.y -= scroll.y as f32;
             }
-            transformed |= node.transform().is_some();
-            current = node.containing_block();
+            transformed |= self.layout.transform(id).is_some();
+            current = self.layout.containing_block(id);
         }
-        (pos, *self.nodes[node_id].unrounded_layout(), transformed)
+        (pos, *self.layout.unrounded_layout(node_id), transformed)
     }
 
     /// The page scroll to take off a node's position to get client coordinates. Zero for a
     /// box anchored to the viewport (see [`Node::is_viewport_anchored`]), which does not move
     /// with the page.
     pub(crate) fn client_scroll_offset(&self, node: &Node) -> crate::Point<f64> {
-        match node.is_viewport_anchored(&self.nodes, &self.styles) {
+        match node.is_viewport_anchored(&self.nodes, &self.styles, &self.layout) {
             true => crate::Point::ZERO,
             false => self.viewport_scroll(),
         }
@@ -4264,11 +4288,12 @@ impl BaseDocument {
         let node = self.get_node(node_id)?;
 
         // Nodes with their own layout box: use it directly
-        let Some(fragments) = node.inline_fragment_boxes(&self.nodes, &self.styles) else {
-            let pos = node.offset_top_left(&self.nodes, &self.styles);
+        let Some(fragments) = node.inline_fragment_boxes(&self.nodes, &self.styles, &self.layout)
+        else {
+            let pos = node.offset_top_left(&self.nodes, &self.styles, &self.layout);
             // A table with captions measures as its wrapper box, which starts at
             // the top captions and ends after the grid or the bottom captions.
-            if let Some((grid_offset, wrapper_size)) = node.table_wrapper() {
+            if let Some((grid_offset, wrapper_size)) = self.layout.table_wrapper(node_id) {
                 return Some(BoundingRect {
                     x: f64::from(pos.x - grid_offset.x),
                     y: f64::from(pos.y - grid_offset.y),
@@ -4276,13 +4301,12 @@ impl BaseDocument {
                     height: f64::from(wrapper_size.height),
                 });
             }
-            let size = node.unrounded_layout().size;
+            let size = self.layout.unrounded_layout(node_id).size;
             #[cfg(feature = "writing-mode")]
-            let size = match node
-                .containing_block()
-                .and_then(|parent| self.nodes.get(parent))
-            {
-                Some(parent) if parent.layout_data().writing_mode.is_vertical() => size.transpose(),
+            let size = match self.layout.containing_block(node_id) {
+                Some(parent) if self.layout.layout_data(parent).writing_mode.is_vertical() => {
+                    size.transpose()
+                }
                 _ => size,
             };
             return Some(BoundingRect {
@@ -4302,7 +4326,7 @@ impl BaseDocument {
             right: bounds.right.max(rect.right),
             bottom: bounds.bottom.max(rect.bottom),
         })?;
-        let pos = node.offset_top_left(&self.nodes, &self.styles);
+        let pos = node.offset_top_left(&self.nodes, &self.styles, &self.layout);
         Some(BoundingRect {
             x: f64::from(pos.x),
             y: f64::from(pos.y),
@@ -4374,8 +4398,9 @@ impl BaseDocument {
             return;
         };
 
-        let content_box_width = node.final_layout().content_box_width();
-        let content_box_height = node.final_layout().content_box_height();
+        let final_layout = self.layout.final_layout(node_id);
+        let content_box_width = final_layout.content_box_width();
+        let content_box_height = final_layout.content_box_height();
 
         if let Some(text_input) = node
             .element_data_mut()
@@ -4422,7 +4447,7 @@ impl BaseDocument {
                 }
             }
         };
-        let layout = node.final_layout();
+        let layout = self.layout.final_layout(node_id);
         let (scroll_x, scroll_y) = if input.is_multiline {
             (0.0, input.scroll_offset)
         } else {
@@ -4433,7 +4458,7 @@ impl BaseDocument {
             y: local.y
                 - layout.padding.top
                 - layout.border.top
-                - node.text_input_v_centering_offset() as f32
+                - node.text_input_v_centering_offset(&self.layout) as f32
                 + scroll_y,
         };
 
@@ -4563,7 +4588,7 @@ mod hover_state_tests {
     /// `system-fonts` feature text measures 0x0 and text hits are impossible,
     /// making these tests vacuous.
     fn text_has_size(doc: &BaseDocument, container: NodeId) -> bool {
-        doc.nodes[container].final_layout().size.height > 50.0
+        doc.layout().final_layout(container).size.height > 50.0
     }
 
     /// Regression test: hovering bare text wrapped in an anonymous block must
@@ -5316,7 +5341,7 @@ mod table_root_tests {
 
         let element = doc.nodes[canvas].element_data().unwrap();
         assert!(
-            element.table_root.is_some(),
+            doc.layout().table_root(canvas).is_some(),
             "a table box must record its table context"
         );
         assert!(
@@ -6477,7 +6502,7 @@ mod cascade_position_tests {
             doc.primary_styles(shadow_child).is_some(),
             "a shadow child appended after layout must be styled"
         );
-        let layout = doc.nodes[shadow_child].final_layout();
+        let layout = doc.layout().final_layout(shadow_child);
         assert_eq!(layout.size.width, 100.0);
         assert_eq!(layout.size.height, 100.0);
     }
@@ -6528,7 +6553,7 @@ mod cascade_position_tests {
             (vh_box, hidden)
         };
         doc.resolve_at_time_origin();
-        assert_eq!(doc.nodes[vh_box].final_layout().size.height, 300.0);
+        assert_eq!(doc.layout().final_layout(vh_box).size.height, 300.0);
 
         {
             let mut mutator = doc.mutate();
@@ -6543,7 +6568,7 @@ mod cascade_position_tests {
             ColorScheme::Light,
         ));
         doc.resolve_at_time_origin();
-        assert_eq!(doc.nodes[vh_box].final_layout().size.height, 600.0);
+        assert_eq!(doc.layout().final_layout(vh_box).size.height, 600.0);
     }
 
     #[test]
@@ -6596,9 +6621,113 @@ mod cascade_position_tests {
             "selector matching on an unstyled document must not allocate element StyleSlots"
         );
         assert!(
-            std::mem::size_of::<ElementData>() <= 176,
-            "ElementData should stay compact after extracting StyleTable and ElementRareData, got {} bytes",
+            doc.layout().is_empty(),
+            "unstyled document must allocate zero BoxSlots in LayoutTable"
+        );
+        assert!(
+            doc.fragment_tree().is_empty(),
+            "unstyled document must have an empty FragmentTree"
+        );
+        assert!(
+            std::mem::size_of::<ElementData>() <= 128,
+            "ElementData should stay compact after extracting StyleTable, ElementRareData, and LayoutTable, got {} bytes",
             std::mem::size_of::<ElementData>()
+        );
+        assert!(
+            std::mem::size_of::<Node>() <= 192,
+            "Node should stay compact after extracting all layout and paint state, got {} bytes",
+            std::mem::size_of::<Node>()
+        );
+    }
+
+    #[test]
+    fn layout_table_fragment_tree_and_fc_cache_lifecycle() {
+        let mut doc = document();
+        doc.set_viewport(blitz_traits::shell::Viewport::new(
+            800,
+            600,
+            1.0,
+            ColorScheme::Light,
+        ));
+        let root = doc.root_node().id;
+        let fc_box = {
+            let mut mutator = doc.mutate();
+            let html = mutator.create_element(
+                qual_name!("html"),
+                vec![Attribute {
+                    name: qual_name!("style"),
+                    value: "display: block;".into(),
+                }],
+            );
+            let body = mutator.create_element(
+                qual_name!("body"),
+                vec![Attribute {
+                    name: qual_name!("style"),
+                    value: "display: flex; margin: 0;".into(),
+                }],
+            );
+            let fc_box = mutator.create_element(
+                qual_name!("div"),
+                vec![Attribute {
+                    name: qual_name!("style"),
+                    value: "display: flow-root; width: 120px; height: 80px;".into(),
+                }],
+            );
+            mutator.append_children(body, &[fc_box]);
+            mutator.append_children(html, &[body]);
+            mutator.append_children(root, &[html]);
+            fc_box
+        };
+        assert!(doc.layout().is_empty());
+        assert!(doc.fragment_tree().is_empty());
+
+        doc.resolve_at_time_origin();
+        assert!(!doc.layout().is_empty());
+        assert!(!doc.fragment_tree().is_empty());
+        assert!(
+            !doc.layout().fc_cache().is_empty(),
+            "formatting-context root should populate FcSubtreeCache"
+        );
+        assert_eq!(doc.layout().final_layout(fc_box).size.width, 120.0);
+        let frag = doc
+            .fragment_tree()
+            .fragment_for_node(fc_box)
+            .expect("fc_box fragment must exist");
+        assert_eq!(frag.final_layout.size.width, 120.0);
+        assert_eq!(frag.final_layout.size.height, 80.0);
+        assert_eq!(doc.element_from_point(50.0, 40.0), Some(fc_box));
+
+        {
+            let mut mutator = doc.mutate();
+            mutator.set_style_property(fc_box, "width", "240px");
+        }
+        doc.resolve_at_time_origin();
+        assert_eq!(doc.layout().final_layout(fc_box).size.width, 240.0);
+        assert_eq!(
+            doc.fragment_tree()
+                .fragment_for_node(fc_box)
+                .unwrap()
+                .final_layout
+                .size
+                .width,
+            240.0
+        );
+
+        doc.drop_rendering_state();
+        assert!(doc.layout().is_empty());
+        assert!(doc.fragment_tree().is_empty());
+
+        doc.resolve_at_time_origin();
+        assert!(!doc.layout().is_empty());
+        assert!(!doc.fragment_tree().is_empty());
+        assert_eq!(
+            doc.fragment_tree()
+                .fragment_for_node(fc_box)
+                .unwrap()
+                .final_layout
+                .size
+                .width,
+            240.0
         );
     }
 }

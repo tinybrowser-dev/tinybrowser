@@ -86,7 +86,7 @@ impl BaseDocument {
                 return node.id;
             }
 
-            let Some(parent_id) = node.layout_parent.get() else {
+            let Some(parent_id) = self.layout.layout_parent(node_id) else {
                 // Shouldn't be reachable unless invalid node_id is passed
                 // as root node is always non-anonymous
                 panic!("Node does not exist or does not have a non-anonymous parent");

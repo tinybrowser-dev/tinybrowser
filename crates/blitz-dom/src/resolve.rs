@@ -62,6 +62,7 @@ impl BaseDocument {
             // work this resolve can never do, and a demand-driven frame loop
             // that keys a rendering opportunity off it would never idle.
             self.has_changes = false;
+            self.fragment_tree.clear();
             self.scroll_animations.clear();
             self.animations.sets.write().clear();
             self.has_active_animations = false;
@@ -135,6 +136,7 @@ impl BaseDocument {
         self.load_deferred_images();
 
         self.build_paint_tree(root_node_id);
+        self.rebuild_fragment_tree();
 
         let doc_node_id = self.root_node().id;
         self.clear_damage_and_dirty_flags(doc_node_id);
@@ -173,25 +175,31 @@ impl BaseDocument {
                 .map(|d| d.contains(style::selector_parser::RestyleDamage::RECALCULATE_OVERFLOW))
                 .unwrap_or(false)
         {
-            let node = &self.nodes[node_id];
-            let location = node.final_layout().location.map(|v| v as f64 * scale);
+            let location = self
+                .layout
+                .final_layout(node_id)
+                .location
+                .map(|v| v as f64 * scale);
 
             let mut transform = Affine::translate((location.x, location.y));
-            if let Some(t) = node.transform().as_deref() {
+            if let Some(t) = self.layout.transform(node_id) {
                 transform *= *t
             }
 
-            let overflow = *node.scrollable_overflow();
+            let overflow = *self.layout.scrollable_overflow(node_id);
             return transform.transform_rect_bbox(overflow);
         }
 
-        let transform = self.nodes[node_id].set_transform(&self.styles, scale as f32);
+        let transform =
+            self.nodes[node_id].compute_transform(&self.styles, &self.layout, scale as f32);
+        self.layout.set_transform(node_id, transform.map(Box::new));
 
-        let w = self.nodes[node_id].final_layout().size.width as f64 * scale;
-        let h = self.nodes[node_id].final_layout().size.height as f64 * scale;
+        let final_size = self.layout.final_layout(node_id).size;
+        let w = final_size.width as f64 * scale;
+        let h = final_size.height as f64 * scale;
         let mut overflow = Rect::new(0.0, 0.0, w, h);
 
-        let layout_children = std::mem::take(self.nodes[node_id].layout_children.get_mut());
+        let layout_children = self.layout.take_layout_children(node_id);
 
         if let Some(ref children) = layout_children {
             for &child_id in children {
@@ -205,8 +213,7 @@ impl BaseDocument {
                 overflow = overflow.union(child_rect_in_self);
             }
         }
-        let hoisted_children =
-            std::mem::take(&mut *self.nodes[node_id].hoisted_children.borrow_mut());
+        let hoisted_children = self.layout.take_hoisted_children(node_id);
         for &child_id in &hoisted_children {
             if !self.nodes.contains_key(child_id) {
                 continue;
@@ -214,7 +221,7 @@ impl BaseDocument {
             let child_rect_in_self = self.resolve_transforms(child_id, resolve_all);
             overflow = overflow.union(child_rect_in_self);
         }
-        *self.nodes[node_id].hoisted_children.borrow_mut() = hoisted_children;
+        self.layout.set_hoisted_children(node_id, hoisted_children);
         for pseudo in [self.styles.before(node_id), self.styles.after(node_id)] {
             let Some(pseudo) = pseudo else { continue };
             if self.nodes[pseudo].is_out_of_flow(&self.styles) {
@@ -224,11 +231,12 @@ impl BaseDocument {
             overflow = overflow.union(child_rect_in_self);
         }
 
-        *self.nodes[node_id].scrollable_overflow_mut() = overflow;
-        *self.nodes[node_id].layout_children.get_mut() = layout_children;
+        *self.layout.scrollable_overflow_mut(node_id) = overflow;
+        self.layout.set_layout_children(node_id, layout_children);
 
-        let scaled_x = self.nodes[node_id].final_layout().location.x as f64 * scale;
-        let scaled_y = self.nodes[node_id].final_layout().location.y as f64 * scale;
+        let loc = self.layout.final_layout(node_id).location;
+        let scaled_x = loc.x as f64 * scale;
+        let scaled_y = loc.y as f64 * scale;
 
         let full = if let Some(t) = transform {
             Affine::translate((scaled_x, scaled_y)) * t
@@ -260,7 +268,7 @@ impl BaseDocument {
                 // previous construction round. They live only in the slab, so
                 // reconstructing without freeing them would leak a slab entry per
                 // anonymous block per reconstruction.
-                let old_anonymous_blocks = std::mem::take(&mut doc.nodes[node_id].anonymous_blocks);
+                let old_anonymous_blocks = doc.layout.take_anonymous_blocks(node_id);
                 for anon_id in old_anonymous_blocks {
                     doc.deallocate_anonymous_block(anon_id);
                 }
@@ -268,26 +276,25 @@ impl BaseDocument {
                 let mut collected = LayoutChildren::default();
                 collect_layout_children(doc, node_id, &mut collected);
                 let layout_children = collected.children;
-                doc.nodes[node_id].anonymous_blocks = collected.anonymous_blocks;
+                doc.layout
+                    .set_anonymous_blocks(node_id, collected.anonymous_blocks);
 
                 // Recurse into newly collected layout children
                 for child_id in layout_children.iter().copied() {
                     resolve_layout_children_recursive(doc, child_id);
-                    doc.nodes[child_id].layout_parent.set(Some(node_id));
+                    doc.layout.set_layout_parent(child_id, Some(node_id));
                     doc.styles.remove_damage(
                         child_id,
                         CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX,
                     );
                 }
 
-                *doc.nodes[node_id].layout_children.borrow_mut() = Some(layout_children.clone());
-                // *doc.nodes[node_id].paint_children.borrow_mut() = Some(layout_children);
+                doc.layout
+                    .set_layout_children(node_id, Some(layout_children));
 
                 damage.remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                // damage.insert(RestyleDamage::RELAYOUT | RestyleDamage::REPAINT);
             } else {
-                //if damage.contains(CONSTRUCT_DESCENDENT) {
-                let layout_children = doc.nodes[node_id].layout_children.borrow_mut().take();
+                let layout_children = doc.layout.take_layout_children(node_id);
                 if let Some(layout_children) = layout_children {
                     for child_id in layout_children.iter().copied() {
                         // Anonymous blocks and pseudo-elements can be removed from the
@@ -296,14 +303,12 @@ impl BaseDocument {
                             continue;
                         }
                         resolve_layout_children_recursive(doc, child_id);
-                        doc.nodes[child_id].layout_parent.set(Some(node_id));
+                        doc.layout.set_layout_parent(child_id, Some(node_id));
                     }
 
-                    *doc.nodes[node_id].layout_children.borrow_mut() = Some(layout_children);
+                    doc.layout
+                        .set_layout_children(node_id, Some(layout_children));
                 }
-
-                // damage.remove(CONSTRUCT_DESCENDENT);
-                // damage.insert(RestyleDamage::RELAYOUT | RestyleDamage::REPAINT);
             }
 
             doc.styles.set_damage(node_id, damage);
@@ -321,15 +326,15 @@ impl BaseDocument {
             if !node.flags.contains(NodeFlags::IS_IN_DOCUMENT) {
                 continue;
             }
-            let Some(children) = node.layout_children.borrow().clone() else {
+            let Some(children) = self.layout.layout_children(parent_id) else {
                 continue;
             };
-            for child_id in children {
-                let Some(child) = self.nodes.get(child_id) else {
+            for &child_id in children {
+                if !self.nodes.contains_key(child_id) {
                     panic!("layout child {child_id:?} of {parent_id:?} is not in the slab");
-                };
+                }
                 debug_assert_eq!(
-                    child.layout_parent.get(),
+                    self.layout.layout_parent(child_id),
                     Some(parent_id),
                     "layout_parent of {child_id:?} does not point at its layout container {parent_id:?}"
                 );
@@ -357,6 +362,7 @@ impl BaseDocument {
                         InlineBuildInputs {
                             nodes: &self.nodes,
                             styles: &self.styles,
+                            layout: &self.layout,
                             scale: self.viewport.scale(),
                         },
                         layout_ctx_mut,
@@ -377,11 +383,9 @@ impl BaseDocument {
         for result in results {
             match result.data {
                 ConstructionTaskResultData::InlineLayout(layout) => {
-                    self.nodes[result.node_id].clear_layout_cache();
-                    self.nodes[result.node_id]
-                        .element_data_mut()
-                        .unwrap()
-                        .inline_layout_data = Some(layout);
+                    self.layout.clear_layout_cache(result.node_id);
+                    self.layout
+                        .set_inline_layout_data(result.node_id, Some(layout));
                 }
             }
         }

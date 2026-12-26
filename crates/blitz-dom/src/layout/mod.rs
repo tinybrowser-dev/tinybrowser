@@ -9,7 +9,6 @@ use crate::text::parley::document::character_widths;
 use crate::{document::BaseDocument, dom_node_id, node::Node, taffy_node_id};
 use blitz_traits::node_id::NodeId as DomNodeId;
 use markup5ever::{LocalName, local_name};
-use std::cell::Ref;
 use std::ops::{Deref, DerefMut};
 use style::Atom;
 use style::values::computed::length_percentage::CalcLengthPercentage;
@@ -29,8 +28,10 @@ use taffy::{
     compute_grid_layout, compute_leaf_layout, compute_oof_layout, prelude::*,
 };
 
+pub(crate) mod box_tree;
 pub(crate) mod construct;
 pub(crate) mod damage;
+pub(crate) mod fragment_tree;
 pub(crate) mod inline;
 pub(crate) mod list;
 pub(crate) mod multicol;
@@ -197,49 +198,14 @@ impl DerefMut for LayoutPassState<'_> {
 }
 
 impl BaseDocument {
-    /// Recursively clear hoisted child lists for this node and its subtree,
-    /// including anonymous blocks and pseudo-elements.
-    pub(crate) fn clear_subtree_hoisted_children(&self, node_id: DomNodeId) {
-        let Some(node) = self.nodes.get(node_id) else {
-            return;
-        };
-        self.clear_hoisted_children(node);
-        for &child in &node.anonymous_blocks {
-            self.clear_subtree_hoisted_children(child);
-        }
-        // Anonymous blocks borrow their children from the DOM tree.
-        if !node.is_anonymous() {
-            for child in node
-                .children_iter(&self.nodes)
-                .chain(self.styles.before(node_id))
-                .chain(self.styles.after(node_id))
-            {
-                self.clear_subtree_hoisted_children(child);
-            }
-        }
-    }
-
-    fn clear_hoisted_children(&self, containing_block: &Node) {
-        let mut hoisted = containing_block.hoisted_children.borrow_mut();
-        for &hoisted_id in hoisted.iter() {
-            // A box which has since been claimed by another containing block
-            // must keep pointing at that one.
-            if let Some(node) = self.nodes.get(hoisted_id)
-                && node.oof_containing_block.get() == Some(containing_block.id)
-            {
-                node.oof_containing_block.set(None);
-            }
-        }
-        hoisted.clear();
+    fn clear_hoisted_children(&mut self, containing_block: DomNodeId) {
+        self.layout.clear_hoisted_children(containing_block);
     }
 }
 
 impl LayoutPassState<'_> {
     fn node_from_id(&self, node_id: taffy::prelude::NodeId) -> &Node {
         &self.nodes[dom_node_id(node_id)]
-    }
-    fn node_from_id_mut(&mut self, node_id: taffy::prelude::NodeId) -> &mut Node {
-        &mut self.nodes[dom_node_id(node_id)]
     }
 
     /// Run the node's layout algorithm, then lay out the out-of-flow (absolute/fixed)
@@ -375,13 +341,13 @@ impl LayoutPassState<'_> {
     ) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'a>> {
         #[cfg(feature = "writing-mode")]
         {
-            let mut style = node.layout_style_in(&self.styles, self.layout_wm);
+            let mut style = node.layout_style_in(&self.styles, &self.layout, self.layout_wm);
             style.align_axis_is_inline = self.current_align_axis_is_inline;
             style
         }
         #[cfg(not(feature = "writing-mode"))]
         {
-            node.layout_style(&self.styles)
+            node.layout_style(&self.styles, &self.layout)
         }
     }
 
@@ -395,15 +361,17 @@ impl LayoutPassState<'_> {
         let font_ctx = self.font_ctx.clone();
         let dom_id = dom_node_id(node_id);
         let styles = &self.doc.styles;
+        let layout_table = &self.doc.layout;
         let node = &mut self.doc.nodes[dom_id];
 
         let font_styles = font_size_and_line_height(styles, node);
         let font_size = font_styles.map(|s| s.0);
         let resolved_line_height = font_styles.map(|s| s.1);
 
-        match &mut node.data {
+        match &node.data {
             NodeData::Text(_data) => taffy::LayoutOutput::HIDDEN,
-            NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
+            NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
+                let element_data = node.element_data().unwrap();
                 // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-text-entry-widget
                 // https://html.spec.whatwg.org/multipage/rendering.html#the-textarea-element-2
                 let is_textarea = element_data.name.local == local_name!("textarea");
@@ -432,7 +400,7 @@ impl LayoutPassState<'_> {
                                 font_size.unwrap_or(16.0),
                             )
                         });
-                    let scrollbar = node.layout_style(styles).scrollbar_width();
+                    let scrollbar = node.layout_style(styles, layout_table).scrollbar_width();
                     let line_height = resolved_line_height.unwrap_or(16.0);
                     let intrinsic = if is_range {
                         // Chromium's track length and thumb size. It has no track or thumb
@@ -462,7 +430,7 @@ impl LayoutPassState<'_> {
                     // min-content contribution, per logical axis.
                     // https://drafts.csswg.org/css-sizing-3/#min-content-zero
                     let min_content = {
-                        let style = node.layout_style(styles);
+                        let style = node.layout_style(styles, layout_table);
                         let inset = if style.box_sizing() == BoxSizing::BorderBox {
                             (style
                                 .padding()
@@ -512,7 +480,7 @@ impl LayoutPassState<'_> {
 
                     let mut output = compute_leaf_layout(
                         inputs,
-                        &node.layout_style(styles),
+                        &node.layout_style(styles, layout_table),
                         resolve_calc_value,
                         |_known_size, available_space| taffy::Size {
                             width: match available_space.width {
@@ -528,7 +496,7 @@ impl LayoutPassState<'_> {
                     // A single-line field has nothing to scroll to in the block axis: its line
                     // is centred, and end padding is not added after it.
                     if !is_textarea {
-                        let style = node.layout_style(styles);
+                        let style = node.layout_style(styles, layout_table);
                         let border = style
                             .border()
                             .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
@@ -550,9 +518,12 @@ impl LayoutPassState<'_> {
                         .primary_styles(dom_id)
                         .is_some_and(|style| style.writing_mode.is_vertical());
                     // https://drafts.csswg.org/css-contain-2/#containment-layout
-                    let contains_layout = node.layout_style(styles).contain().suppresses_baseline();
+                    let contains_layout = node
+                        .layout_style(styles, layout_table)
+                        .contain()
+                        .suppresses_baseline();
                     let pb = {
-                        let style = node.layout_style(styles);
+                        let style = node.layout_style(styles, layout_table);
                         style
                             .padding()
                             .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
@@ -630,7 +601,7 @@ impl LayoutPassState<'_> {
                             });
                             return compute_leaf_layout(
                                 inputs,
-                                &node.layout_style(styles),
+                                &node.layout_style(styles, layout_table),
                                 resolve_calc_value,
                                 |_known_size, _available_space| taffy::Size {
                                     width: side,
@@ -757,7 +728,7 @@ impl LayoutPassState<'_> {
                         default_object_size,
                     };
 
-                    let mut style = node.layout_style(styles);
+                    let mut style = node.layout_style(styles, layout_table);
                     style.set_percent_basis(orthogonal_percent_basis);
                     return compute_replaced_layout(
                         inputs,
@@ -773,9 +744,9 @@ impl LayoutPassState<'_> {
                     // when negative insets would otherwise add to it
                     // (https://drafts.csswg.org/css-tables-3/#abspos).
                     let mut inputs = inputs;
-                    if self.nodes[dom_node_id(node_id)].is_out_of_flow(&self.styles) {
-                        let margin = self.nodes[dom_node_id(node_id)]
-                            .layout_style(&self.styles)
+                    if self.nodes[dom_id].is_out_of_flow(&self.styles) {
+                        let margin = self.nodes[dom_id]
+                            .layout_style(&self.styles, &self.layout)
                             .margin()
                             .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
                         let max_available_space = inputs
@@ -786,13 +757,7 @@ impl LayoutPassState<'_> {
                             inputs.available_space.maybe_min(max_available_space);
                     }
 
-                    let Some(context) = self.nodes[dom_node_id(node_id)]
-                        .data
-                        .downcast_element()
-                        .unwrap()
-                        .table_root
-                        .clone()
-                    else {
+                    let Some(context) = self.layout.table_root(dom_id).cloned() else {
                         panic!("Node marked as table root but doesn't have TableContext");
                     };
 
@@ -906,34 +871,29 @@ impl LayoutPassState<'_> {
 
 impl TraversePartialTree for LayoutPassState<'_> {
     type ChildIter<'a>
-        = RefCellChildIter<'a>
+        = SliceChildIter<'a>
     where
         Self: 'a;
 
     fn child_ids(&self, node_id: NodeId) -> Self::ChildIter<'_> {
-        let layout_children = self.node_from_id(node_id).layout_children.borrow(); //.unwrap().as_ref();
-        RefCellChildIter::new(Ref::map(layout_children, |children| {
-            children.as_ref().map(|c| c.as_slice()).unwrap_or(&[])
-        }))
+        let slice = self
+            .layout
+            .layout_children(dom_node_id(node_id))
+            .unwrap_or(&[]);
+        SliceChildIter {
+            items: slice,
+            idx: 0,
+        }
     }
 
     fn child_count(&self, node_id: NodeId) -> usize {
-        self.node_from_id(node_id)
-            .layout_children
-            .borrow()
-            .as_ref()
-            .map(|c| c.len())
-            .unwrap_or(0)
+        self.layout
+            .layout_children(dom_node_id(node_id))
+            .map_or(0, <[DomNodeId]>::len)
     }
 
     fn get_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
-        taffy_node_id(
-            self.node_from_id(node_id)
-                .layout_children
-                .borrow()
-                .as_ref()
-                .unwrap()[index],
-        )
+        taffy_node_id(self.layout.layout_children(dom_node_id(node_id)).unwrap()[index])
     }
 }
 impl TraverseTree for LayoutPassState<'_> {}
@@ -952,27 +912,31 @@ impl LayoutPartialTree for LayoutPassState<'_> {
             // Container styles are read by the node's own algorithm (or, for the containing block
             // of an out-of-flow box, by that box's algorithm) and are expressed in the node's writing mode.
             let dom_id = dom_node_id(node_id);
-            let mut style =
-                self.nodes[dom_id].layout_style_in(&self.styles, self.layout_wm_of(dom_id));
+            let mut style = self.nodes[dom_id].layout_style_in(
+                &self.styles,
+                &self.layout,
+                self.layout_wm_of(dom_id),
+            );
             style.set_percent_basis(self.orthogonal_percent_basis_of(dom_id));
             style
         }
         #[cfg(not(feature = "writing-mode"))]
         {
-            self.node_from_id(node_id).layout_style(&self.styles)
+            self.node_from_id(node_id)
+                .layout_style(&self.styles, &self.layout)
         }
     }
 
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        let node = self.node_from_id_mut(node_id);
+        let dom_id = dom_node_id(node_id);
         // A table with captions lays out as its wrapper box, which the parent
         // positioned and sized; the element's own box is the grid inside it, so
         // that borders, backgrounds and hit testing cover the table and not the
         // captions (<https://drafts.csswg.org/css-tables-3/#table-wrapper-box>).
-        if node.flags.is_table_root()
-            && let Some(grid) = node
-                .element_data()
-                .and_then(|element| element.table_root.as_ref())
+        if self.nodes[dom_id].flags.is_table_root()
+            && let Some(grid) = self
+                .layout
+                .table_root(dom_id)
                 .filter(|table| !table.captions.is_empty())
                 .and_then(|table| *table.grid_layout.borrow())
         {
@@ -980,10 +944,10 @@ impl LayoutPartialTree for LayoutPassState<'_> {
             grid.order = layout.order;
             grid.location.x += layout.location.x;
             grid.location.y += layout.location.y;
-            *node.unrounded_layout_mut() = grid;
+            *self.layout.unrounded_layout_mut(dom_id) = grid;
             return;
         }
-        *node.unrounded_layout_mut() = *layout;
+        *self.layout.unrounded_layout_mut(dom_id) = *layout;
     }
 
     fn resolve_calc_value(&self, calc: CalcHandle, parent_size: f32) -> f32 {
@@ -1013,27 +977,37 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     }
 
     fn clear_hoisted_children(&mut self, node_id: NodeId) {
-        self.doc.clear_hoisted_children(self.node_from_id(node_id));
+        self.doc.clear_hoisted_children(dom_node_id(node_id));
     }
 
     fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]) {
         let containing_block = dom_node_id(node_id);
-        let node = self.node_from_id(node_id);
-        node.hoisted_children
-            .borrow_mut()
+        self.doc
+            .layout
+            .hoisted_children_mut(containing_block)
             .extend(hoisted.iter().copied().map(dom_node_id));
         for &hoisted_id in hoisted {
-            self.node_from_id(hoisted_id)
-                .oof_containing_block
-                .set(Some(containing_block));
+            self.doc
+                .layout
+                .set_oof_containing_block(dom_node_id(hoisted_id), Some(containing_block));
         }
     }
 
     fn get_detailed_layout_info(&self, node_id: NodeId) -> &DetailedLayoutInfo<Atom> {
-        self.node_from_id(node_id)
-            .element_data()
-            .map(|element| &element.detailed_layout_info)
-            .unwrap_or(&DetailedLayoutInfo::None)
+        self.doc.layout.detailed_layout_info(dom_node_id(node_id))
+    }
+}
+
+impl LayoutPassState<'_> {
+    fn is_fc_root_node(&self, dom_id: DomNodeId) -> bool {
+        let node = &self.doc.nodes[dom_id];
+        if node.flags.is_table_root() {
+            return true;
+        }
+        matches!(
+            node.taffy_display(&self.doc.styles),
+            Display::FlowRoot | Display::Flex | Display::Grid | Display::GridLanes
+        )
     }
 }
 
@@ -1044,10 +1018,14 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         node_id: NodeId,
         inputs: &taffy::LayoutInput,
     ) -> Option<taffy::LayoutOutput> {
-        self.node_from_id(node_id)
-            .try_layout_data()?
-            .cache
-            .get(inputs)
+        let dom_id = dom_node_id(node_id);
+        if inputs.run_mode == taffy::RunMode::ComputeSize
+            && self.orthogonal_percent_basis_of(dom_id).is_none()
+            && let Some(output) = self.doc.layout.fc_cache().get(dom_id, inputs)
+        {
+            return Some(output);
+        }
+        self.doc.layout.try_layout_data(dom_id)?.cache.get(inputs)
     }
 
     #[inline]
@@ -1057,14 +1035,25 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         inputs: &taffy::LayoutInput,
         layout_output: taffy::LayoutOutput,
     ) {
-        self.node_from_id_mut(node_id)
-            .cache_mut()
+        let dom_id = dom_node_id(node_id);
+        if inputs.run_mode == taffy::RunMode::ComputeSize
+            && self.orthogonal_percent_basis_of(dom_id).is_none()
+            && self.is_fc_root_node(dom_id)
+        {
+            self.doc
+                .layout
+                .fc_cache_mut()
+                .insert(dom_id, inputs, layout_output.clone());
+        }
+        self.doc
+            .layout
+            .cache_mut(dom_id)
             .store(inputs, layout_output);
     }
 
     #[inline]
     fn cache_clear(&mut self, node_id: NodeId) {
-        self.node_from_id_mut(node_id).clear_layout_cache();
+        self.doc.layout.clear_layout_cache(dom_node_id(node_id));
     }
 }
 
@@ -1139,7 +1128,7 @@ impl LayoutMulticolContainer for LayoutPassState<'_> {
     }
 
     fn get_unrounded_layout(&self, node_id: NodeId) -> Layout {
-        *self.node_from_id(node_id).unrounded_layout()
+        *self.layout.unrounded_layout(dom_node_id(node_id))
     }
 }
 
@@ -1149,17 +1138,21 @@ impl LayoutPassState<'_> {
     /// single column keeps the spanner at its full width.
     fn is_multicol_container(&self, node_id: NodeId) -> bool {
         let dom_id = dom_node_id(node_id);
-        let node = &self.nodes[dom_id];
         let is_multicol = self
             .styles
             .primary_styles(dom_id)
             .is_some_and(|styles| styles.get_column().is_multicol());
         is_multicol
-            && !node.layout_children.borrow().iter().flatten().any(|id| {
-                self.styles
-                    .primary_styles(*id)
-                    .is_some_and(|styles| styles.get_column().column_span == ColumnSpan::All)
-            })
+            && !self
+                .layout
+                .layout_children(dom_id)
+                .unwrap_or(&[])
+                .iter()
+                .any(|id| {
+                    self.styles
+                        .primary_styles(*id)
+                        .is_some_and(|styles| styles.get_column().column_span == ColumnSpan::All)
+                })
     }
 }
 
@@ -1207,10 +1200,10 @@ impl taffy::LayoutGridContainer for LayoutPassState<'_> {
         node_id: NodeId,
         detailed_grid_info: taffy::DetailedGridInfo<Atom>,
     ) {
-        let node = self.node_from_id_mut(node_id);
-        if let Some(element) = node.element_data_mut() {
-            element.detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
-        }
+        self.doc.layout.set_detailed_layout_info(
+            dom_node_id(node_id),
+            DetailedLayoutInfo::Grid(Box::new(detailed_grid_info)),
+        );
     }
 
     fn set_detailed_grid_lanes_info(
@@ -1218,58 +1211,43 @@ impl taffy::LayoutGridContainer for LayoutPassState<'_> {
         node_id: NodeId,
         detailed_grid_lanes_info: taffy::DetailedGridLanesInfo<Atom>,
     ) {
-        let node = self.node_from_id_mut(node_id);
-        if let Some(element) = node.element_data_mut() {
-            element.detailed_layout_info =
-                DetailedLayoutInfo::GridLanes(Box::new(detailed_grid_lanes_info));
-        }
+        self.doc.layout.set_detailed_layout_info(
+            dom_node_id(node_id),
+            DetailedLayoutInfo::GridLanes(Box::new(detailed_grid_lanes_info)),
+        );
     }
 }
 
 impl RoundTree for LayoutPassState<'_> {
     fn get_unrounded_layout(&self, node_id: NodeId) -> Layout {
-        *self.node_from_id(node_id).unrounded_layout()
+        *self.doc.layout.unrounded_layout(dom_node_id(node_id))
     }
 
     fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        *self.node_from_id_mut(node_id).final_layout_mut() = *layout;
-        self.clamp_node_scroll_offset(dom_node_id(node_id));
+        let dom_id = dom_node_id(node_id);
+        *self.doc.layout.final_layout_mut(dom_id) = *layout;
+        self.clamp_node_scroll_offset(dom_id);
     }
 
     fn is_out_of_flow(&self, node_id: NodeId) -> bool {
-        self.node_from_id(node_id)
-            .out_of_flow
-            .load(core::sync::atomic::Ordering::Relaxed)
+        self.doc.styles.is_out_of_flow(dom_node_id(node_id))
     }
 
     fn hoisted_child_count(&self, node_id: NodeId) -> usize {
-        self.node_from_id(node_id).hoisted_children.borrow().len()
+        self.doc.layout.hoisted_children(dom_node_id(node_id)).len()
     }
 
     fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
-        taffy_node_id(self.node_from_id(node_id).hoisted_children.borrow()[index])
+        taffy_node_id(self.doc.layout.hoisted_children(dom_node_id(node_id))[index])
     }
 }
 
-// pub struct ChildIter<'a>(std::slice::Iter<'a, usize>);
-// impl<'a> Iterator for ChildIter<'a> {
-//     type Item = NodeId;
-//     fn next(&mut self) -> Option<Self::Item> {
-//         self.0.next().copied().map(NodeId::from)
-//     }
-// }
-
-pub struct RefCellChildIter<'a> {
-    items: Ref<'a, [crate::NodeId]>,
+pub struct SliceChildIter<'a> {
+    items: &'a [crate::NodeId],
     idx: usize,
 }
-impl<'a> RefCellChildIter<'a> {
-    fn new(items: Ref<'a, [crate::NodeId]>) -> RefCellChildIter<'a> {
-        RefCellChildIter { items, idx: 0 }
-    }
-}
 
-impl Iterator for RefCellChildIter<'_> {
+impl Iterator for SliceChildIter<'_> {
     type Item = NodeId;
     fn next(&mut self) -> Option<Self::Item> {
         self.items.get(self.idx).map(|id| {

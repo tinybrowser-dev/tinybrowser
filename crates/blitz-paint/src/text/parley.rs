@@ -47,14 +47,16 @@ impl<'a> LineTransforms<'a> {
     /// The lines of `inline_root`, whose content box starts at the origin of `content_box`.
     pub(crate) fn of_inline_root(
         inline_root: &Node,
+        layout: &blitz_dom::LayoutTable,
         text_layout: &'a TextLayout,
         content_box: Affine,
         scale: f64,
     ) -> Self {
         Self {
             content_box,
-            vertical: inline_root.vertical_lines(),
-            content_box_width: inline_root.final_layout().content_box_width() as f64 * scale,
+            vertical: inline_root.vertical_lines(layout),
+            content_box_width: layout.final_layout(inline_root.id).content_box_width() as f64
+                * scale,
             block_offset: text_layout.block_offset as f64 * scale,
             scale,
             text_layout: Some(text_layout),

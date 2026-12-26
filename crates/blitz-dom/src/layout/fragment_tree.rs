@@ -1,0 +1,545 @@
+use std::ops::Range;
+
+use blitz_traits::HitResult;
+use blitz_traits::node_id::NodeId;
+use kurbo::{Affine, Rect as KurboRect};
+use slotmap::SecondaryMap;
+use style::computed_values::overflow_x::T as Overflow;
+use style::computed_values::pointer_events::T as PointerEvents;
+use style::computed_values::visibility::T as Visibility;
+use style::properties::ComputedValues;
+use style::properties::generated::longhands::position::computed_value::T as Position;
+use style::servo_arc::Arc as ServoArc;
+use stylo_taffy::CopyStyleGetters;
+#[cfg(feature = "writing-mode")]
+use stylo_taffy::WritingModeExt;
+use taffy::prelude::Layout;
+
+use crate::layout::paint_tree::hoisted_child_position;
+use crate::node::HitCollector;
+use crate::tree::{NodeKey, NodeTree, to_key};
+use crate::{LayoutTable, Point, StyleTable};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FragmentId(pub u32);
+
+#[derive(Clone, Copy, Debug)]
+pub struct FragmentHoistedChild {
+    pub fragment_id: FragmentId,
+    pub node_id: NodeId,
+    pub z_index: i32,
+    pub position: taffy::Point<f32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FragmentPaintChild {
+    pub fragment_id: FragmentId,
+    pub node_id: NodeId,
+    pub lifted_offset: Option<taffy::Point<f32>>,
+    pub is_root_fixed: bool,
+}
+
+pub struct Fragment {
+    pub id: FragmentId,
+    pub node_id: NodeId,
+    pub parent: Option<FragmentId>,
+    pub final_layout: Layout,
+    pub scrollable_overflow: KurboRect,
+    pub scroll_offset: Point<f64>,
+    pub transform: Option<Affine>,
+    pub style: Option<ServoArc<ComputedValues>>,
+    pub position: Position,
+    pub is_out_of_flow: bool,
+    pub is_inline_root: bool,
+    pub is_table_root: bool,
+    #[cfg(feature = "writing-mode")]
+    pub writing_mode: stylo_taffy::WritingMode,
+    pub paint_children: Range<u32>,
+    pub neg_z_hoisted: Range<u32>,
+    pub pos_z_hoisted: Range<u32>,
+    pub hoisted_content_bbox: Option<taffy::Rect<f32>>,
+}
+
+#[derive(Default)]
+pub struct FragmentTree {
+    root: Option<FragmentId>,
+    root_element_id: Option<NodeId>,
+    scale: f64,
+    viewport_scroll: Point<f64>,
+    fragments: Vec<Fragment>,
+    by_node: SecondaryMap<NodeKey, FragmentId>,
+    paint_children: Vec<FragmentPaintChild>,
+    hoisted_children: Vec<FragmentHoistedChild>,
+}
+
+impl FragmentTree {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn build(
+        tree: &NodeTree,
+        styles: &StyleTable,
+        layout: &LayoutTable,
+        root_element_id: Option<NodeId>,
+        scale: f64,
+        viewport_scroll: Point<f64>,
+    ) -> Self {
+        let mut out = Self {
+            root: None,
+            root_element_id,
+            scale,
+            viewport_scroll,
+            fragments: Vec::new(),
+            by_node: SecondaryMap::new(),
+            paint_children: Vec::new(),
+            hoisted_children: Vec::new(),
+        };
+        if let Some(root_id) = root_element_id
+            && tree.contains_key(root_id)
+        {
+            out.root = Some(out.build_node(tree, styles, layout, root_id, None));
+        }
+        out
+    }
+
+    fn build_node(
+        &mut self,
+        tree: &NodeTree,
+        styles: &StyleTable,
+        layout: &LayoutTable,
+        node_id: NodeId,
+        parent: Option<FragmentId>,
+    ) -> FragmentId {
+        let id = FragmentId(self.fragments.len() as u32);
+        let node = &tree[node_id];
+        let layout_data = layout.layout_data(node_id);
+        let style = styles.primary_styles(node_id).map(|s| ServoArc::clone(&s));
+        let position = style
+            .as_ref()
+            .map_or(Position::Static, |s| s.clone_position());
+        let hoisted_content_bbox = layout
+            .stacking_context(node_id)
+            .map(|sc| sc.hoisted_content_bbox(tree, styles, layout, node_id, self.scale));
+
+        self.fragments.push(Fragment {
+            id,
+            node_id,
+            parent,
+            final_layout: layout_data.final_layout,
+            scrollable_overflow: layout_data.scrollable_overflow,
+            scroll_offset: layout.scroll_offset(node_id),
+            transform: layout.transform(node_id).copied(),
+            style,
+            position,
+            is_out_of_flow: styles.is_out_of_flow(node_id),
+            is_inline_root: node.flags.is_inline_root(),
+            is_table_root: node.flags.is_table_root(),
+            #[cfg(feature = "writing-mode")]
+            writing_mode: layout_data.writing_mode,
+            paint_children: 0..0,
+            neg_z_hoisted: 0..0,
+            pos_z_hoisted: 0..0,
+            hoisted_content_bbox,
+        });
+        self.by_node.insert(to_key(node_id), id);
+
+        let mut neg_z = Vec::new();
+        let mut pos_z = Vec::new();
+        if let Some(sc) = layout.stacking_context(node_id) {
+            for hoisted in sc.neg_z_hoisted_children() {
+                if !tree.contains_key(hoisted.node_id) {
+                    continue;
+                }
+                let child_frag = self.build_node(tree, styles, layout, hoisted.node_id, Some(id));
+                let pos = hoisted.position(tree, styles, layout, node_id);
+                neg_z.push(FragmentHoistedChild {
+                    fragment_id: child_frag,
+                    node_id: hoisted.node_id,
+                    z_index: hoisted.z_index,
+                    position: pos,
+                });
+            }
+        }
+
+        let mut paint_entries = Vec::new();
+        let is_root = Some(node_id) == self.root_element_id;
+        if let Some(children) = layout.paint_children(node_id) {
+            for &child_id in children {
+                if !tree.contains_key(child_id) {
+                    continue;
+                }
+                let child_frag = self.build_node(tree, styles, layout, child_id, Some(id));
+                let child_pos = self.fragments[child_frag.0 as usize].position;
+                let is_root_fixed = is_root && child_pos == Position::Fixed;
+                let lifted_offset = if child_pos.is_absolutely_positioned() {
+                    None
+                } else {
+                    match layout.containing_block(child_id) {
+                        Some(cb) if cb == node_id => None,
+                        None => None,
+                        Some(_) => Some(hoisted_child_position(
+                            tree, styles, layout, node_id, child_id,
+                        )),
+                    }
+                };
+                paint_entries.push(FragmentPaintChild {
+                    fragment_id: child_frag,
+                    node_id: child_id,
+                    lifted_offset,
+                    is_root_fixed,
+                });
+            }
+        }
+
+        if let Some(sc) = layout.stacking_context(node_id) {
+            for hoisted in sc.pos_z_hoisted_children() {
+                if !tree.contains_key(hoisted.node_id) {
+                    continue;
+                }
+                let child_frag = self.build_node(tree, styles, layout, hoisted.node_id, Some(id));
+                let pos = hoisted.position(tree, styles, layout, node_id);
+                pos_z.push(FragmentHoistedChild {
+                    fragment_id: child_frag,
+                    node_id: hoisted.node_id,
+                    z_index: hoisted.z_index,
+                    position: pos,
+                });
+            }
+        }
+
+        let neg_start = self.hoisted_children.len() as u32;
+        self.hoisted_children.extend(neg_z);
+        let neg_end = self.hoisted_children.len() as u32;
+
+        let pos_start = self.hoisted_children.len() as u32;
+        self.hoisted_children.extend(pos_z);
+        let pos_end = self.hoisted_children.len() as u32;
+
+        let paint_start = self.paint_children.len() as u32;
+        self.paint_children.extend(paint_entries);
+        let paint_end = self.paint_children.len() as u32;
+
+        let frag = &mut self.fragments[id.0 as usize];
+        frag.neg_z_hoisted = neg_start..neg_end;
+        frag.pos_z_hoisted = pos_start..pos_end;
+        frag.paint_children = paint_start..paint_end;
+        id
+    }
+
+    pub fn clear(&mut self) {
+        self.root = None;
+        self.root_element_id = None;
+        self.fragments.clear();
+        self.by_node.clear();
+        self.paint_children.clear();
+        self.hoisted_children.clear();
+    }
+
+    #[inline]
+    pub fn root(&self) -> Option<FragmentId> {
+        self.root
+    }
+
+    #[inline]
+    pub fn root_element_id(&self) -> Option<NodeId> {
+        self.root_element_id
+    }
+
+    #[inline]
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    #[inline]
+    pub fn viewport_scroll(&self) -> Point<f64> {
+        self.viewport_scroll
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.fragments.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.fragments.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, id: FragmentId) -> &Fragment {
+        &self.fragments[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn fragment_id_for_node(&self, id: NodeId) -> Option<FragmentId> {
+        self.by_node.get(to_key(id)).copied()
+    }
+
+    #[inline]
+    pub fn fragment_for_node(&self, id: NodeId) -> Option<&Fragment> {
+        self.fragment_id_for_node(id).map(|fid| self.get(fid))
+    }
+
+    #[inline]
+    pub fn paint_children(&self, frag: &Fragment) -> &[FragmentPaintChild] {
+        &self.paint_children[frag.paint_children.start as usize..frag.paint_children.end as usize]
+    }
+
+    #[inline]
+    pub fn neg_z_hoisted(&self, frag: &Fragment) -> &[FragmentHoistedChild] {
+        &self.hoisted_children[frag.neg_z_hoisted.start as usize..frag.neg_z_hoisted.end as usize]
+    }
+
+    #[inline]
+    pub fn pos_z_hoisted(&self, frag: &Fragment) -> &[FragmentHoistedChild] {
+        &self.hoisted_children[frag.pos_z_hoisted.start as usize..frag.pos_z_hoisted.end as usize]
+    }
+
+    pub fn hit(
+        &self,
+        tree: &NodeTree,
+        styles: &StyleTable,
+        layout: &LayoutTable,
+        x: f32,
+        y: f32,
+    ) -> Option<HitResult> {
+        let root = self.root?;
+        let mut collector = HitCollector::first();
+        self.hit_inner(
+            tree,
+            styles,
+            layout,
+            root,
+            taffy::Point { x, y },
+            &mut collector,
+        );
+        collector.into_hits().pop()
+    }
+
+    pub(crate) fn hit_inner(
+        &self,
+        tree: &NodeTree,
+        styles: &StyleTable,
+        layout: &LayoutTable,
+        frag_id: FragmentId,
+        point: taffy::Point<f32>,
+        collector: &mut HitCollector,
+    ) {
+        let (x, y) = (point.x, point.y);
+        let frag = self.get(frag_id);
+        let Some(node) = tree.get(frag.node_id) else {
+            return;
+        };
+
+        if let Some(style) = frag.style.as_deref()
+            && matches!(
+                style.clone_visibility(),
+                Visibility::Hidden | Visibility::Collapse
+            )
+        {
+            return;
+        }
+
+        let pointer_events_none = frag
+            .style
+            .as_deref()
+            .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
+
+        let scale = self.scale;
+        let mut x = x - frag.final_layout.location.x;
+        let mut y = y - frag.final_layout.location.y;
+
+        if let Some(t) = frag.transform.as_ref() {
+            let p = t.inverse() * kurbo::Point::new(x as f64 * scale, y as f64 * scale);
+            if !p.is_finite() {
+                return;
+            }
+            x = (p.x / scale) as f32;
+            y = (p.y / scale) as f32;
+        }
+        x += frag.scroll_offset.x as f32;
+        y += frag.scroll_offset.y as f32;
+
+        let size = frag.final_layout.size;
+        let matches_self = !(x < frag.scroll_offset.x as f32
+            || x > size.width + frag.scroll_offset.x as f32
+            || y < frag.scroll_offset.y as f32
+            || y > size.height + frag.scroll_offset.y as f32);
+
+        let layout_box = &frag.final_layout;
+        let overflow_rect = layout_box.scrollable_overflow_rect;
+        let is_rtl = frag.style.as_deref().is_some_and(|style| {
+            style.clone_direction() == style::computed_values::direction::T::Rtl
+        });
+        let (gutter_left, gutter_top) = (is_rtl, false);
+        #[cfg(feature = "writing-mode")]
+        let (gutter_left, gutter_top) = {
+            let wm = frag.writing_mode;
+            if wm.swaps_axes() {
+                (wm.block_left_is_end(), wm.direction().is_rtl())
+            } else {
+                (gutter_left, gutter_top)
+            }
+        };
+        let client_x = layout_box.border.left
+            + if gutter_left {
+                layout_box.scrollbar_size.width
+            } else {
+                0.0
+            };
+        let client_y = layout_box.border.top
+            + if gutter_top {
+                layout_box.scrollbar_size.height
+            } else {
+                0.0
+            };
+        let matches_content = !(x < overflow_rect.left() + client_x
+            || x > overflow_rect.right() + client_x
+            || y < overflow_rect.top() + client_y
+            || y > overflow_rect.bottom() + client_y);
+
+        let matches_hoisted_content = frag.hoisted_content_bbox.is_some_and(|bbox| {
+            x >= bbox.left && x <= bbox.right && y >= bbox.top && y <= bbox.bottom
+        });
+
+        let overflow = frag.scrollable_overflow;
+        let matches_overflow = x >= (overflow.x0 / scale) as f32
+            && x <= (overflow.x1 / scale) as f32
+            && y >= (overflow.y0 / scale) as f32
+            && y <= (overflow.y1 / scale) as f32;
+
+        let is_root_element = Some(frag.node_id) == self.root_element_id;
+
+        if !is_root_element
+            && !matches_self
+            && !matches_content
+            && !matches_hoisted_content
+            && !matches_overflow
+        {
+            return;
+        }
+
+        let has_area = size.width > 0.0 && size.height > 0.0;
+        let content_box_offset = if frag.is_inline_root {
+            taffy::Point {
+                x: layout_box.padding.left + layout_box.border.left,
+                y: layout_box.padding.top + layout_box.border.top,
+            }
+        } else {
+            taffy::Point { x: 0.0, y: 0.0 }
+        };
+
+        if matches_hoisted_content {
+            for hoisted_child in self.pos_z_hoisted(frag).iter().rev() {
+                let child_x = x - hoisted_child.position.x;
+                let child_y = y - hoisted_child.position.y;
+                self.hit_inner(
+                    tree,
+                    styles,
+                    layout,
+                    hoisted_child.fragment_id,
+                    taffy::Point {
+                        x: child_x,
+                        y: child_y,
+                    },
+                    collector,
+                );
+                if collector.done() {
+                    return;
+                }
+            }
+        }
+
+        for child in self.paint_children(frag).iter().rev() {
+            let mut child_x = x;
+            let mut child_y = y;
+            if child.is_root_fixed {
+                child_x -= frag.scroll_offset.x as f32;
+                child_y -= frag.scroll_offset.y as f32;
+                child_x -= self.viewport_scroll.x as f32;
+                child_y -= self.viewport_scroll.y as f32;
+            } else if let Some(offset) = child.lifted_offset {
+                child_x -= offset.x;
+                child_y -= offset.y;
+            }
+            self.hit_inner(
+                tree,
+                styles,
+                layout,
+                child.fragment_id,
+                taffy::Point {
+                    x: child_x,
+                    y: child_y,
+                },
+                collector,
+            );
+            if collector.done() {
+                return;
+            }
+        }
+
+        if matches_hoisted_content {
+            for hoisted_child in self.neg_z_hoisted(frag).iter().rev() {
+                let child_x = x - hoisted_child.position.x;
+                let child_y = y - hoisted_child.position.y;
+                self.hit_inner(
+                    tree,
+                    styles,
+                    layout,
+                    hoisted_child.fragment_id,
+                    taffy::Point {
+                        x: child_x,
+                        y: child_y,
+                    },
+                    collector,
+                );
+                if collector.done() {
+                    return;
+                }
+            }
+        }
+
+        let clips_point = frag.style.as_deref().is_some_and(|style| {
+            let cx = x - frag.scroll_offset.x as f32;
+            let cy = y - frag.scroll_offset.y as f32;
+            (style.clone_overflow_x() != Overflow::Visible
+                && (cx < layout_box.border.left || cx > size.width - layout_box.border.right))
+                || (style.clone_overflow_y() != Overflow::Visible
+                    && (cy < layout_box.border.top || cy > size.height - layout_box.border.bottom))
+        });
+
+        if frag.is_inline_root {
+            let ix = x - content_box_offset.x;
+            let iy = y - content_box_offset.y;
+            if let Some(ild) = layout.inline_layout_data(frag.node_id)
+                && !clips_point
+                && let Some((node_id, _)) =
+                    node.inline_box_at(tree, ild, node.content_box_point_to_line(layout, ix, iy))
+                && tree.contains_key(node_id)
+                && !styles
+                    .primary_styles(node_id)
+                    .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None)
+            {
+                collector.push(HitResult {
+                    node_id,
+                    x: ix,
+                    y: iy,
+                    is_text: true,
+                });
+                if collector.done() {
+                    return;
+                }
+            }
+        }
+
+        if matches_self && has_area && !pointer_events_none {
+            collector.push(HitResult {
+                node_id: frag.node_id,
+                x: x - content_box_offset.x,
+                y: y - content_box_offset.y,
+                is_text: false,
+            });
+        }
+    }
+}
