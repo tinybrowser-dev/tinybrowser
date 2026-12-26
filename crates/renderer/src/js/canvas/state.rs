@@ -5,9 +5,9 @@ use std::f32::consts::FRAC_PI_4;
 use std::sync::Arc;
 
 use num_traits::ToPrimitive;
-use style::properties::ComputedValues;
-use style::values::computed::font::{FontStyle, FontWeight, SingleFontFamily};
-use style::values::specified::font::FontVariantCaps;
+use servo_style::properties::ComputedValues;
+use servo_style::values::computed::font::{FontStyle, FontWeight, SingleFontFamily};
+use servo_style::values::specified::font::FontVariantCaps;
 use style_traits::ToCss as _;
 
 const MAX_SHADOW_SIDE: u32 = 4096;
@@ -450,7 +450,7 @@ fn canvas_family(family: &SingleFontFamily) -> parley::FontFamilyName<'static> {
         SingleFontFamily::Generic(generic) => {
             parley::GenericFamily::parse(&generic.to_css_string())
         }
-        SingleFontFamily::FamilyName(name) if dom::css::font::is_generic_keyword(name) => {
+        SingleFontFamily::FamilyName(name) if style::css::font::is_generic_keyword(name) => {
             parley::GenericFamily::parse(&name.name)
         }
         SingleFontFamily::FamilyName(name) => {
@@ -3281,7 +3281,7 @@ impl Default for State {
             shadow_blur: 0.0,
             shadow_x: 0.0,
             shadow_y: 0.0,
-            font: CanvasFont::new(&dom::css::font::default_style()),
+            font: CanvasFont::new(&style::css::font::default_style()),
             text_align: TextAlign::Start,
             text_baseline: TextBaseline::Alphabetic,
             direction: Direction::Inherit,

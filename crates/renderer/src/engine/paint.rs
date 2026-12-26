@@ -1,23 +1,23 @@
 use std::collections::HashMap;
 
 use anyrender::Scene;
-use blitz_paint::ExternalSubDocumentProvider;
+use paint::ExternalSubDocumentProvider;
 
 use super::{Engine, FrameId};
 
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
 // https://drafts.csswg.org/css-backgrounds/#special-backgrounds — each document paints its own canvas background, so a child is painted with its viewport, not the parent's.
 pub(crate) struct SubDocumentScenes {
-    scenes: HashMap<(FrameId, blitz_dom::NodeId), Scene>,
+    scenes: HashMap<(FrameId, layout::NodeId), Scene>,
 }
 
 pub(crate) struct SubDocuments<'a> {
     frame: FrameId,
-    scenes: &'a HashMap<(FrameId, blitz_dom::NodeId), Scene>,
+    scenes: &'a HashMap<(FrameId, layout::NodeId), Scene>,
 }
 
 impl ExternalSubDocumentProvider for SubDocuments<'_> {
-    fn scene(&self, node_id: blitz_dom::NodeId) -> Option<&Scene> {
+    fn scene(&self, node_id: layout::NodeId) -> Option<&Scene> {
         self.scenes.get(&(self.frame, node_id))
     }
 }
@@ -81,7 +81,7 @@ impl Engine {
         &self,
         frame: FrameId,
         scale: f64,
-        scenes: &HashMap<(FrameId, blitz_dom::NodeId), Scene>,
+        scenes: &HashMap<(FrameId, layout::NodeId), Scene>,
     ) -> Option<Scene> {
         let document = self.frames.get(&frame)?;
         let viewport = document.viewport;
@@ -111,14 +111,16 @@ impl Engine {
         let provider = SubDocuments { frame, scenes };
         let mut scene = Scene::new();
         let visual_zoom = scale / parsed.document.base.viewport().scale_f64();
-        blitz_paint::paint_scene_with_sub_documents(
+        paint::paint_scene_with_sub_documents(
             &mut scene,
             &mut parsed.document.base,
-            visual_zoom,
-            width,
-            height,
-            0,
-            0,
+            paint::PaintViewport {
+                visual_zoom,
+                width,
+                height,
+                x_offset: 0,
+                y_offset: 0,
+            },
             Some(&provider),
         );
         Some(scene)

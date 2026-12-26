@@ -1,0 +1,437 @@
+use dom::NodeId;
+use selectors::context::QuirksMode;
+use servo_style::{
+    font_face::{FontFaceRule, FontFaceSourceFormat, FontFaceSourceFormatKeyword, Source},
+    media_queries::MediaList,
+    servo_arc::Arc as ServoArc,
+    shared_lock::{Locked, SharedRwLock, SharedRwLockReadGuard},
+    stylesheets::{
+        DocumentStyleSheet, ImportRule, Origin, Stylesheet,
+        StylesheetLoader as ServoStylesheetLoader,
+        import_rule::{ImportLayer, ImportSheet, ImportSupportsCondition},
+    },
+    values::{CssUrl, SourceLocation},
+};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    io::Cursor,
+    sync::{Arc, Mutex},
+};
+
+use dom::request::{AbortSignal, Bytes, Request};
+
+use parley::FontContext;
+use url::Url;
+
+use crate::text::FaceDescriptors;
+pub use crate::text::FontFaceOverrides;
+use crate::util::ImageType;
+
+// https://html.spec.whatwg.org/multipage/images.html#img-decoding-process
+const MAX_DECODED_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
+
+pub struct ResourceRequest {
+    pub id: usize,
+    pub request: Request,
+}
+
+pub(crate) enum PendingResourceKind {
+    Stylesheet {
+        node_id: NodeId,
+        request_url: Url,
+    },
+    NestedStylesheet {
+        request_url: Url,
+        media: ServoArc<Locked<MediaList>>,
+        import_rule: ServoArc<Locked<ImportRule>>,
+        import_depth: usize,
+    },
+    FontFace {
+        node_id: Option<NodeId>,
+        request_url: Url,
+        key: FontFaceLoadKey,
+        format: FontFaceSourceFormatKeyword,
+        overrides: FontFaceOverrides,
+    },
+    Image {
+        request_url: Url,
+        kind: ImageType,
+        key: crate::document::ImageKey,
+    },
+    ObjectImage {
+        node_id: NodeId,
+        request_url: Url,
+        generation: u64,
+    },
+}
+
+pub(crate) struct PendingImport {
+    pub(crate) url: Url,
+    pub(crate) sheet_url: Option<Url>,
+    pub(crate) media: ServoArc<Locked<MediaList>>,
+    pub(crate) import_rule: ServoArc<Locked<ImportRule>>,
+    pub(crate) import_depth: usize,
+}
+
+pub(crate) fn stamped_request(url: Url, signal: Option<&AbortSignal>) -> Request {
+    let mut req = Request::get(url);
+    if let Some(sig) = signal {
+        req = req.signal(sig.clone());
+    }
+    req
+}
+
+// https://drafts.csswg.org/css-fonts-4/#font-matching-algorithm
+#[derive(Clone)]
+pub(crate) struct FontFaceRecord {
+    pub(crate) key: FontFaceLoadKey,
+    pub(crate) node_id: Option<NodeId>,
+    // https://drafts.csswg.org/css-fonts-4/#font-family-desc
+    pub(crate) family: String,
+    pub(crate) unicode_range: Option<Vec<cssparser::UnicodeRange>>,
+    pub(crate) descriptors: style::font_face_match::FaceDescriptors,
+    // https://drafts.csswg.org/css-fonts-4/#font-face-rule-processing
+    pub(crate) started: bool,
+    // https://drafts.csswg.org/css-fonts-4/#font-face-rule-processing
+    pub(crate) failed: bool,
+}
+
+impl FontFaceRecord {
+    // https://drafts.csswg.org/css-fonts-4/#unicode-range-desc
+    pub(crate) fn covers_any(&self, codepoints: &HashSet<char>) -> bool {
+        let Some(ranges) = &self.unicode_range else {
+            return true;
+        };
+        codepoints.iter().any(|codepoint| {
+            let codepoint = *codepoint as u32;
+            ranges
+                .iter()
+                .any(|range| codepoint >= range.start && codepoint <= range.end)
+        })
+    }
+}
+
+pub(crate) fn stylesheet_request(mut request: Request) -> Request {
+    request
+        .headers
+        .insert("accept", "text/css,*/*;q=0.1".parse().unwrap());
+    request
+}
+
+#[derive(Clone, Debug)]
+pub enum Resource {
+    Image(ImageType, u32, u32, Arc<Vec<u8>>),
+    Svg(ImageType, crate::node::SvgImageData),
+    Css(DocumentStyleSheet),
+    ImportedCss(ServoArc<Locked<ImportRule>>, ServoArc<Stylesheet>),
+    Font(Bytes, FontFaceOverrides),
+    None,
+}
+
+pub struct ResourceLoadResponse {
+    pub request_id: usize,
+    pub node_id: Option<NodeId>,
+    pub request_url: String,
+    pub resolved_url: Option<String>,
+    pub image_key: Option<crate::document::ImageKey>,
+    pub object_generation: Option<u64>,
+    // https://html.spec.whatwg.org/multipage/canvas.html#the-image-argument
+    pub origin_clean: bool,
+    pub font_face: Option<crate::net::FontFaceLoadKey>,
+    pub result: Result<Resource, String>,
+}
+
+const MAX_IMPORT_DEPTH: usize = 16;
+
+pub(crate) struct StylesheetLoader {
+    import_depth: usize,
+    sheet_url: Option<Url>,
+    imports: RefCell<Vec<PendingImport>>,
+}
+
+impl StylesheetLoader {
+    pub(crate) fn new(import_depth: usize, sheet_url: Option<Url>) -> Self {
+        Self {
+            import_depth,
+            sheet_url,
+            imports: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn into_imports(self) -> Vec<PendingImport> {
+        self.imports.into_inner()
+    }
+}
+
+impl ServoStylesheetLoader for StylesheetLoader {
+    fn request_stylesheet(
+        &self,
+        url: CssUrl,
+        location: SourceLocation,
+        lock: &SharedRwLock,
+        media: ServoArc<Locked<MediaList>>,
+        supports: Option<ImportSupportsCondition>,
+        layer: ImportLayer,
+    ) -> ServoArc<Locked<ImportRule>> {
+        // https://drafts.csswg.org/css-values-4/#url-empty
+        let Some(import_url) = url.url().cloned().filter(|_| {
+            self.import_depth < MAX_IMPORT_DEPTH && supports.as_ref().is_none_or(|s| s.enabled)
+        }) else {
+            return ServoArc::new(lock.wrap(ImportRule {
+                url,
+                stylesheet: ImportSheet::new_refused(),
+                supports,
+                layer,
+                source_location: location,
+            }));
+        };
+
+        let import = ServoArc::new(lock.wrap(ImportRule {
+            url,
+            stylesheet: ImportSheet::new_pending(),
+            supports,
+            layer,
+            source_location: location,
+        }));
+
+        self.imports.borrow_mut().push(PendingImport {
+            url: import_url.as_ref().clone(),
+            sheet_url: self.sheet_url.clone(),
+            media,
+            import_rule: import.clone(),
+            import_depth: self.import_depth + 1,
+        });
+
+        import
+    }
+}
+
+pub(crate) fn parse_stylesheet_bytes(
+    bytes: &Bytes,
+    request_url: &Url,
+    media: ServoArc<Locked<MediaList>>,
+    guard: &SharedRwLock,
+    import_depth: usize,
+) -> (Stylesheet, Vec<PendingImport>) {
+    let loader = StylesheetLoader::new(import_depth, Some(request_url.clone()));
+    let sheet = Stylesheet::from_bytes(
+        bytes,
+        request_url.clone().into(),
+        None,
+        None,
+        Origin::Author,
+        media,
+        guard.clone(),
+        Some(&loader),
+        None,
+        QuirksMode::NoQuirks,
+    );
+    (sheet, loader.into_imports())
+}
+
+// https://drafts.csswg.org/css-fonts-4/#src-desc
+#[derive(Clone)]
+pub struct FontFaceLoadKey {
+    pub id: crate::font_face_events::FontFaceId,
+    pub rule: ServoArc<Locked<FontFaceRule>>,
+    pub sheet_url: Option<Url>,
+    pub source_index: usize,
+    pub cssom_sheet: u64,
+}
+
+#[expect(
+    clippy::match_same_arms,
+    reason = "explicit CSS variant arms kept parallel for readability"
+)]
+pub(crate) fn parse_font_bytes(
+    mut format: FontFaceSourceFormatKeyword,
+    overrides: FontFaceOverrides,
+    bytes: Bytes,
+) -> Result<Resource, String> {
+    if format == FontFaceSourceFormatKeyword::None && bytes.len() >= 4 {
+        format = match &bytes.as_ref()[0..4] {
+            b"wOFF" => FontFaceSourceFormatKeyword::Woff,
+            b"wOF2" => FontFaceSourceFormatKeyword::Woff2,
+            b"OTTO" => FontFaceSourceFormatKeyword::Opentype,
+            &[0x00, 0x01, 0x00, 0x00] => FontFaceSourceFormatKeyword::Truetype,
+            b"true" => FontFaceSourceFormatKeyword::Truetype,
+            _ => FontFaceSourceFormatKeyword::None,
+        }
+    }
+
+    let mut bytes = bytes;
+
+    match format {
+        FontFaceSourceFormatKeyword::Woff => match wuff::decompress_woff1(&bytes) {
+            Ok(decompressed) => bytes = Bytes::from(decompressed),
+            Err(error) => {
+                return Err(format!("woff1 decompression failed: {error}"));
+            }
+        },
+        FontFaceSourceFormatKeyword::Woff2 => match wuff::decompress_woff2(&bytes) {
+            Ok(decompressed) => bytes = Bytes::from(decompressed),
+            Err(error) => {
+                return Err(format!("woff2 decompression failed: {error}"));
+            }
+        },
+        FontFaceSourceFormatKeyword::None => {
+            // https://drafts.csswg.org/css-fonts-4/#src-desc
+            return Err("no supported font signature found".to_string());
+        }
+        _ => {}
+    }
+
+    Ok(Resource::Font(bytes, overrides))
+}
+
+// https://drafts.csswg.org/css-fonts-4/#src-desc
+pub(crate) enum FontFaceSourceEntry {
+    Url(Url, FontFaceSourceFormatKeyword),
+}
+
+// https://drafts.csswg.org/css-fonts-4/#src-desc
+#[expect(
+    clippy::match_same_arms,
+    reason = "explicit CSS variant arms kept parallel for readability"
+)]
+pub(crate) fn font_face_source(
+    rule: &ServoArc<Locked<FontFaceRule>>,
+    guard: &SharedRwLockReadGuard,
+    index: usize,
+) -> Option<FontFaceSourceEntry> {
+    let descriptor = &rule.read_with(guard).descriptors;
+    let source = descriptor.src.as_ref()?.0.get(index)?;
+    let url_source = match source {
+        Source::Local(_) => return None,
+        Source::Url(url_source) => url_source,
+    };
+    let url = url_source.url.url()?;
+
+    let format = match &url_source.format_hint {
+        Some(FontFaceSourceFormat::Keyword(keyword)) => *keyword,
+        Some(FontFaceSourceFormat::String(string)) => font_format_from_string(string),
+        None => font_format_from_extension(url),
+    };
+
+    let supported = match format {
+        FontFaceSourceFormatKeyword::None
+        | FontFaceSourceFormatKeyword::Collection
+        | FontFaceSourceFormatKeyword::Opentype
+        | FontFaceSourceFormatKeyword::Truetype => true,
+        FontFaceSourceFormatKeyword::Woff | FontFaceSourceFormatKeyword::Woff2 => true,
+        FontFaceSourceFormatKeyword::EmbeddedOpentype
+        | FontFaceSourceFormatKeyword::Svg
+        | FontFaceSourceFormatKeyword::Unknown => false,
+    };
+    if !supported {
+        return None;
+    }
+
+    Some(FontFaceSourceEntry::Url(url.as_ref().clone(), format))
+}
+
+pub(crate) fn font_face_overrides(
+    rule: &ServoArc<Locked<FontFaceRule>>,
+    guard: &SharedRwLockReadGuard,
+) -> Option<FontFaceOverrides> {
+    let descriptor = &rule.read_with(guard).descriptors;
+    let family = descriptor.font_family.as_ref()?;
+    Some(FontFaceOverrides {
+        family_name: Some(family.name.to_string()),
+        descriptors: FaceDescriptors::from_rule(descriptor),
+    })
+}
+
+fn font_format_from_string(format: &str) -> FontFaceSourceFormatKeyword {
+    const FORMATS: &[(&str, FontFaceSourceFormatKeyword)] = &[
+        ("collection", FontFaceSourceFormatKeyword::Collection),
+        (
+            "embedded-opentype",
+            FontFaceSourceFormatKeyword::EmbeddedOpentype,
+        ),
+        ("opentype", FontFaceSourceFormatKeyword::Opentype),
+        ("opentype-variations", FontFaceSourceFormatKeyword::Opentype),
+        ("otf", FontFaceSourceFormatKeyword::Opentype),
+        ("svg", FontFaceSourceFormatKeyword::Svg),
+        ("truetype", FontFaceSourceFormatKeyword::Truetype),
+        ("truetype-variations", FontFaceSourceFormatKeyword::Truetype),
+        ("ttf", FontFaceSourceFormatKeyword::Truetype),
+        ("woff", FontFaceSourceFormatKeyword::Woff),
+        ("woff-variations", FontFaceSourceFormatKeyword::Woff),
+        ("woff2", FontFaceSourceFormatKeyword::Woff2),
+        ("woff2-variations", FontFaceSourceFormatKeyword::Woff2),
+    ];
+    FORMATS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(format))
+        .map_or(FontFaceSourceFormatKeyword::Unknown, |(_, format)| *format)
+}
+
+fn font_format_from_extension(url: &Url) -> FontFaceSourceFormatKeyword {
+    const EXTENSIONS: &[(&str, FontFaceSourceFormatKeyword)] = &[
+        ("eot", FontFaceSourceFormatKeyword::EmbeddedOpentype),
+        ("otf", FontFaceSourceFormatKeyword::Opentype),
+        ("svg", FontFaceSourceFormatKeyword::Svg),
+        ("ttc", FontFaceSourceFormatKeyword::Collection),
+        ("ttf", FontFaceSourceFormatKeyword::Truetype),
+        ("woff", FontFaceSourceFormatKeyword::Woff),
+        ("woff2", FontFaceSourceFormatKeyword::Woff2),
+    ];
+    if url.cannot_be_a_base() {
+        return FontFaceSourceFormatKeyword::None;
+    }
+    let file_name = url.path().rsplit('/').next().unwrap_or_default();
+    let Some((_, extension)) = file_name.rsplit_once('.') else {
+        return FontFaceSourceFormatKeyword::None;
+    };
+    EXTENSIONS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(extension))
+        .map_or(FontFaceSourceFormatKeyword::None, |(_, format)| *format)
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "preserves layout/paint helper signature across callers"
+)]
+pub(crate) fn parse_image_bytes(
+    kind: ImageType,
+    font_ctx: &Arc<Mutex<FontContext>>,
+    bytes: Bytes,
+) -> Result<Resource, String> {
+    // https://html.spec.whatwg.org/multipage/images.html#img-decoding-process
+    let mut reader = image::ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .expect("IO errors impossible with Cursor");
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODED_IMAGE_BYTES);
+    reader.limits(limits);
+    let image_err = match reader.decode() {
+        Ok(image) => {
+            let width = image.width();
+            let height = image.height();
+            let raw_rgba8_data = image.into_rgba8().into_raw();
+            return Ok(Resource::Image(
+                kind,
+                width,
+                height,
+                Arc::new(raw_rgba8_data),
+            ));
+        }
+        Err(e) => e.to_string(),
+    };
+
+    let svg_err = {
+        use crate::util::parse_svg;
+        match parse_svg(&bytes, font_ctx, None) {
+            Ok(svg) => return Ok(Resource::Svg(kind, svg)),
+            Err(e) => e.to_string(),
+        }
+    };
+
+    Err(format!(
+        "Could not parse image ({} bytes): image-crate error: {image_err}; svg fallback error: {svg_err}",
+        bytes.len()
+    ))
+}

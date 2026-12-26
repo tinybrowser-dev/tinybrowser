@@ -237,7 +237,7 @@ fn first_focusable_descendant(ctx: &Ctx<'_>, id: NodeId) -> Result<Option<NodeId
 fn descendants_with(
     ctx: &Ctx<'_>,
     id: NodeId,
-    predicate: impl Fn(&blitz_dom::BaseDocument, BlitzId) -> bool,
+    predicate: impl Fn(&layout::BaseDocument, BlitzId) -> bool,
 ) -> Result<Vec<NodeId>> {
     let owner = world_for_node(ctx, id)?;
     let mut found = Vec::new();

@@ -44,7 +44,7 @@ impl ReflectedReference {
         }
     }
 
-    fn content<'a>(&self, base: &'a blitz_dom::BaseDocument) -> Option<&'a str> {
+    fn content<'a>(&self, base: &'a layout::BaseDocument) -> Option<&'a str> {
         match self.key.source {
             ReferenceSource::Element => attr(base, self.key.element, &self.key.attribute),
             ReferenceSource::Internals => None,
@@ -224,7 +224,7 @@ fn attr_associated_elements(
 
 // https://dom.spec.whatwg.org/#concept-id
 fn element_with_id(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     element: BlitzId,
     id: &str,
@@ -232,7 +232,7 @@ fn element_with_id(
     find_element_by_id(base, document, tree_root(base, element), id)
 }
 
-fn tree_root(base: &blitz_dom::BaseDocument, node: BlitzId) -> BlitzId {
+fn tree_root(base: &layout::BaseDocument, node: BlitzId) -> BlitzId {
     let mut root = node;
     while let Some(parent) = base.get_node(root).and_then(|node| node.parent) {
         root = parent;

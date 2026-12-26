@@ -223,7 +223,7 @@ impl MutationObservers {
     // https://dom.spec.whatwg.org/#mutation-observers
     fn register_transients(
         &mut self,
-        base: &blitz_dom::BaseDocument,
+        base: &layout::BaseDocument,
         document: u32,
         entry: &JournalEntry,
     ) {

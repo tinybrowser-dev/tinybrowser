@@ -496,7 +496,7 @@ impl JsNode {
         }
         Ok(world
             .image_request(self.handle.get().0)
-            .is_some_and(|request| request.status != blitz_dom::ImageRequestStatus::Pending))
+            .is_some_and(|request| request.status != layout::ImageRequestStatus::Pending))
     }
 
     // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-currentsrc

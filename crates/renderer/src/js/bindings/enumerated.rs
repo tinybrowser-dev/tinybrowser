@@ -131,19 +131,19 @@ impl Enumerated for FormMethod {
 
     fn keyword(self) -> &'static str {
         let engine = match self {
-            Self::Get => blitz_dom::form::FormMethod::Get,
-            Self::Post => blitz_dom::form::FormMethod::Post,
-            Self::Dialog => blitz_dom::form::FormMethod::Dialog,
+            Self::Get => layout::form::FormMethod::Get,
+            Self::Post => layout::form::FormMethod::Post,
+            Self::Dialog => layout::form::FormMethod::Dialog,
         };
         engine.as_str()
     }
 
     fn parse(value: &str) -> Option<Self> {
         use std::str::FromStr;
-        Some(match blitz_dom::form::FormMethod::from_str(value).ok()? {
-            blitz_dom::form::FormMethod::Get => Self::Get,
-            blitz_dom::form::FormMethod::Post => Self::Post,
-            blitz_dom::form::FormMethod::Dialog => Self::Dialog,
+        Some(match layout::form::FormMethod::from_str(value).ok()? {
+            layout::form::FormMethod::Get => Self::Get,
+            layout::form::FormMethod::Post => Self::Post,
+            layout::form::FormMethod::Dialog => Self::Dialog,
         })
     }
 }
@@ -176,9 +176,9 @@ impl Enumerated for FormEnctype {
 
     fn keyword(self) -> &'static str {
         let engine = match self {
-            Self::UrlEncoded => blitz_dom::form::RequestContentType::FormUrlEncoded,
-            Self::Multipart => blitz_dom::form::RequestContentType::MultipartFormData,
-            Self::TextPlain => blitz_dom::form::RequestContentType::TextPlain,
+            Self::UrlEncoded => layout::form::RequestContentType::FormUrlEncoded,
+            Self::Multipart => layout::form::RequestContentType::MultipartFormData,
+            Self::TextPlain => layout::form::RequestContentType::TextPlain,
         };
         engine.as_str()
     }
@@ -186,10 +186,10 @@ impl Enumerated for FormEnctype {
     fn parse(value: &str) -> Option<Self> {
         use std::str::FromStr;
         Some(
-            match blitz_dom::form::RequestContentType::from_str(value).ok()? {
-                blitz_dom::form::RequestContentType::FormUrlEncoded => Self::UrlEncoded,
-                blitz_dom::form::RequestContentType::MultipartFormData => Self::Multipart,
-                blitz_dom::form::RequestContentType::TextPlain => Self::TextPlain,
+            match layout::form::RequestContentType::from_str(value).ok()? {
+                layout::form::RequestContentType::FormUrlEncoded => Self::UrlEncoded,
+                layout::form::RequestContentType::MultipartFormData => Self::Multipart,
+                layout::form::RequestContentType::TextPlain => Self::TextPlain,
             },
         )
     }

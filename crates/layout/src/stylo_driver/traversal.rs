@@ -1,0 +1,555 @@
+use dom::NodeId;
+use rt::SyncMutex;
+
+use crate::StyleThreading;
+use servo_style::computed_value_flags::ComputedValueFlags;
+use servo_style::context::CascadeInputs;
+use servo_style::global_style_data::STYLE_THREAD_POOL;
+use servo_style::properties::{ComputedValues, PropertyDeclarationBlock};
+use servo_style::rule_tree::RuleCascadeFlags;
+use servo_style::selector_parser::PseudoElement;
+use servo_style::selector_parser::RestyleDamage;
+use servo_style::style_resolver::{
+    PrimaryStyle, PseudoElementResolution, ResolvedStyle, StyleResolverForElement,
+};
+use servo_style::{
+    Atom,
+    context::{
+        RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
+        StyleContext, ThreadLocalStyleContext,
+    },
+    dom::{TElement, TNode},
+    global_style_data::GLOBAL_STYLE_DATA,
+    servo_arc::Arc,
+    shared_lock::StylesheetGuards,
+    stylist::RuleInclusion,
+    thread_state::ThreadState,
+    traversal::{DomTraversal, recalc_style_at, resolve_style},
+    traversal_flags::TraversalFlags,
+};
+
+use style::{AnimationDriver, node_for_opaque};
+use style::{StyleNode, StyleView};
+
+static PARALLEL_TRAVERSAL_LOCK: SyncMutex<()> = SyncMutex::new(());
+
+impl crate::document::BaseDocument {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Stylo cascade, animation tick, and traversal pass"
+    )]
+    pub fn resolve_stylist(&mut self, now: f64) {
+        servo_style::thread_state::enter(ThreadState::LAYOUT);
+
+        self.shadow_roots.retain(|id| self.nodes.contains_key(*id));
+        let shadow_ids = self.shadow_roots.clone();
+        let mut flushed_shadows = Vec::new();
+        {
+            let author_guard = self.guard.read();
+            for shadow_id in shadow_ids {
+                if let Some(slot) = self.styles.shadow_styles_mut(shadow_id)
+                    && slot.author_styles.0.stylesheets.dirty()
+                {
+                    slot.author_styles.0.flush(&mut self.stylist, &author_guard);
+                    flushed_shadows.push(shadow_id);
+                }
+            }
+        }
+        for shadow_id in flushed_shadows {
+            self.mark_shadow_tree_dirty(shadow_id);
+        }
+
+        let layout = &self.layout;
+        self.styles
+            .ensure_slots_for_tree(&self.nodes, self.root_node_id, |id| {
+                layout.anonymous_blocks(id)
+            });
+
+        let guard = &self.guard;
+        let author = guard.read();
+        let ua_or_user = guard.read();
+        let guards = StylesheetGuards {
+            author: &author,
+            ua_or_user: &ua_or_user,
+        };
+
+        let root_el_id = self.nodes[self.root_node_id]
+            .first_element_child(&self.nodes)
+            .unwrap()
+            .id;
+        StyleView::enter(&self.nodes, Some(&self.styles), guard, |view| {
+            let root = view.node(root_el_id);
+            self.stylist
+                .flush(&guards)
+                .process_style(root, Some(&self.snapshots));
+        });
+
+        let mut animation_driver = AnimationDriver::new(now);
+        animation_driver.advance(&self.animations, &mut self.nodes, &mut self.styles);
+
+        let context = SharedStyleContext {
+            traversal_flags: TraversalFlags::empty(),
+            stylist: &self.stylist,
+            options: GLOBAL_STYLE_DATA.options.clone(),
+            guards,
+            visited_styles_enabled: false,
+            animations: self.animations.clone(),
+            current_time_for_animations: now,
+            snapshot_map: &self.snapshots,
+            registered_speculative_painters: &RegisteredPaintersImpl,
+        };
+
+        let parallel = matches!(self.style_threading, StyleThreading::Parallel);
+        let root_id = self.root_element().id;
+        let style_images = self.layout.style_images();
+        let run_traverse = |view: &StyleView<'_>| {
+            let root = view.node(root_id);
+            let token = RecalcStyle::pre_traverse(root, &context);
+            if !token.should_traverse() {
+                return (Vec::new(), Vec::new());
+            }
+            let mut traverser = RecalcStyle::new(context, style_images);
+            let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
+            let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
+            servo_style::driver::traverse_dom(&traverser, token, rayon_pool);
+            let image_flush = std::mem::take(traverser.nodes_needing_style_image_flush.get_mut());
+            let hidden = traverser.newly_hidden_nodes.into_inner();
+            (image_flush, hidden)
+        };
+        let (nodes_needing_style_image_flush, newly_hidden_nodes) = if parallel {
+            let _traversal_lock = PARALLEL_TRAVERSAL_LOCK.lock();
+            StyleView::enter_parallel(&self.nodes, &self.styles, &self.guard, run_traverse)
+        } else {
+            StyleView::enter(&self.nodes, Some(&self.styles), &self.guard, run_traverse)
+        };
+        for node_id in newly_hidden_nodes {
+            self.layout
+                .clear_subtree_hoisted_children(&self.nodes, &self.styles, node_id);
+        }
+        self.pending_style_image_nodes
+            .extend(nodes_needing_style_image_flush);
+
+        for opaque in self.snapshots.keys() {
+            let Some(id) = node_for_opaque(&self.nodes, *opaque) else {
+                continue;
+            };
+            self.styles.set_has_snapshot(id, false);
+        }
+        self.snapshots.clear();
+        drop(ua_or_user);
+        drop(author);
+
+        self.pending_animation_events
+            .extend(
+                animation_driver.finish(&self.animations, &self.nodes, &self.styles, |id| {
+                    self.tree_path(id)
+                }),
+            );
+        let sets = self.animations.sets.read();
+        self.has_active_animations = sets
+            .values()
+            .any(servo_style::animation::ElementAnimationSet::needs_animation_ticks);
+        drop(sets);
+
+        #[expect(
+            unsafe_code,
+            reason = "exclusive &mut BaseDocument after traverse_dom guarantees no concurrent rule_tree access"
+        )]
+        // SAFETY: maybe_gc runs on the rule tree root with exclusive &mut BaseDocument after traverse_dom returns.
+        unsafe {
+            self.stylist.rule_tree().root().maybe_gc();
+        };
+
+        servo_style::thread_state::exit(ThreadState::LAYOUT);
+    }
+
+    pub fn resolve_undisplayed_style(&self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
+        self.resolve_undisplayed_styles(node_id)?
+            .get_primary()
+            .cloned()
+    }
+
+    // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
+    pub fn resolve_undisplayed_pseudo_style(
+        &self,
+        node_id: NodeId,
+        pseudo: PseudoElement,
+    ) -> Option<Arc<ComputedValues>> {
+        let node = self.nodes.get(node_id)?;
+        if !node.is_element() || !node.flags.is_in_document() {
+            return None;
+        }
+        self.with_style_context(node_id, |context, view| {
+            let style_node = view.node(node_id);
+            let styles =
+                resolve_style(context, style_node, RuleInclusion::All, Some(&pseudo), None);
+            if let Some(style) = styles.pseudos.get(&pseudo).cloned() {
+                return Some(style);
+            }
+            let primary = PrimaryStyle {
+                style: ResolvedStyle(styles.get_primary()?.clone()),
+                reused_via_rule_node: false,
+            };
+            Some(
+                StyleResolverForElement::new(
+                    style_node,
+                    context,
+                    RuleInclusion::All,
+                    PseudoElementResolution::Force,
+                )
+                .cascade_style_and_visited_for_pseudo_with_default_parents(
+                    CascadeInputs {
+                        rules: None,
+                        visited_rules: None,
+                        flags: ComputedValueFlags::empty(),
+                        included_cascade_flags: RuleCascadeFlags::empty(),
+                    },
+                    &pseudo,
+                    &primary,
+                )
+                .0,
+            )
+        })
+    }
+
+    pub fn lazy_pseudo_style(
+        &self,
+        node_id: NodeId,
+        pseudo: PseudoElement,
+    ) -> Option<Arc<ComputedValues>> {
+        let node = self.nodes.get(node_id)?;
+        if !node.is_element() || !node.flags.is_in_document() {
+            return None;
+        }
+        let primary = match self.styles.primary_styles(node_id) {
+            Some(styles) => Arc::clone(&styles),
+            None => self.resolve_undisplayed_style(node_id)?,
+        };
+        self.with_style_context(node_id, |context, view| {
+            context.shared.stylist.lazily_compute_pseudo_element_style(
+                &context.shared.guards,
+                view.node(node_id),
+                &pseudo,
+                RuleInclusion::All,
+                &primary,
+                false,
+                None,
+            )
+        })
+    }
+
+    fn resolve_undisplayed_styles(
+        &self,
+        node_id: NodeId,
+    ) -> Option<servo_style::data::ElementStyles> {
+        self.resolve_styles(node_id, None)
+    }
+
+    fn resolve_styles(
+        &self,
+        node_id: NodeId,
+        pseudo: Option<&PseudoElement>,
+    ) -> Option<servo_style::data::ElementStyles> {
+        let node = self.nodes.get(node_id)?;
+        if !node.is_element() || !node.flags.is_in_document() {
+            return None;
+        }
+
+        Some(self.with_style_context(node_id, |context, view| {
+            resolve_style(
+                context,
+                view.node(node_id),
+                RuleInclusion::All,
+                pseudo,
+                None,
+            )
+        }))
+    }
+
+    // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font
+    pub fn compute_declarations(
+        &self,
+        parent: &ComputedValues,
+        declarations: PropertyDeclarationBlock,
+    ) -> Arc<ComputedValues> {
+        servo_style::thread_state::enter(ThreadState::LAYOUT);
+        let guards = StylesheetGuards {
+            author: &self.guard.read(),
+            ua_or_user: &self.guard.read(),
+        };
+        let computed = self.stylist.compute_for_declarations::<StyleNode>(
+            &guards,
+            parent,
+            Arc::new(self.guard.wrap(declarations)),
+        );
+        servo_style::thread_state::exit(ThreadState::LAYOUT);
+        computed
+    }
+
+    fn with_style_context<T>(
+        &self,
+        node_id: NodeId,
+        f: impl for<'view, 'ctx> FnOnce(
+            &mut StyleContext<'ctx, StyleNode<'view>>,
+            &'view StyleView<'view>,
+        ) -> T,
+    ) -> T {
+        servo_style::thread_state::enter(ThreadState::LAYOUT);
+
+        let guard = &self.guard;
+        let fallback_hints = style::driver::presentational_hints::compute_for_missing_ancestors(
+            node_id,
+            &self.nodes,
+            &self.styles,
+            guard,
+        );
+        let fallback = (!fallback_hints.is_empty()).then_some(&fallback_hints);
+        let guards = StylesheetGuards {
+            author: &guard.read(),
+            ua_or_user: &guard.read(),
+        };
+        let shared = SharedStyleContext {
+            traversal_flags: TraversalFlags::empty(),
+            stylist: &self.stylist,
+            options: GLOBAL_STYLE_DATA.options.clone(),
+            guards,
+            visited_styles_enabled: false,
+            animations: self.animations.clone(),
+            current_time_for_animations: self.animation_time(),
+            snapshot_map: &self.snapshots,
+            registered_speculative_painters: &RegisteredPaintersImpl,
+        };
+        let result =
+            StyleView::enter_with_hints(&self.nodes, Some(&self.styles), fallback, guard, |view| {
+                let mut thread_local = ThreadLocalStyleContext::new();
+                let mut context = StyleContext {
+                    shared: &shared,
+                    thread_local: &mut thread_local,
+                };
+                f(&mut context, view)
+            });
+
+        servo_style::thread_state::exit(ThreadState::LAYOUT);
+
+        result
+    }
+}
+
+pub struct RegisteredPaintersImpl;
+impl RegisteredSpeculativePainters for RegisteredPaintersImpl {
+    fn get(&self, _name: &Atom) -> Option<&dyn RegisteredSpeculativePainter> {
+        None
+    }
+}
+
+pub struct RecalcStyle<'a> {
+    context: SharedStyleContext<'a>,
+    style_images: &'a crate::layout::box_tree::StyleImageTable,
+    nodes_needing_style_image_flush: SyncMutex<Vec<NodeId>>,
+    newly_hidden_nodes: SyncMutex<Vec<NodeId>>,
+}
+
+impl<'a> RecalcStyle<'a> {
+    #[must_use]
+    pub fn new(
+        context: SharedStyleContext<'a>,
+        style_images: &'a crate::layout::box_tree::StyleImageTable,
+    ) -> Self {
+        RecalcStyle {
+            context,
+            style_images,
+            nodes_needing_style_image_flush: SyncMutex::new(Vec::new()),
+            newly_hidden_nodes: SyncMutex::new(Vec::new()),
+        }
+    }
+}
+
+impl<'dom> DomTraversal<StyleNode<'dom>> for RecalcStyle<'_> {
+    fn process_preorder<F: FnMut(StyleNode<'dom>)>(
+        &self,
+        context: &mut StyleContext<StyleNode<'dom>>,
+        node: StyleNode<'dom>,
+        note_child: F,
+    ) {
+        if let Some(el) = node.as_element() {
+            #[expect(
+                unsafe_code,
+                reason = "Stylo TElement::ensure_data requires unsafe inside style traversal"
+            )]
+            // SAFETY: Stylo style traversal visits each element exclusively on one worker thread.
+            let mut data = unsafe { el.ensure_data() };
+            let was_displayed =
+                data.styles.get_primary().is_some() && !data.styles.is_display_none();
+            recalc_style_at(self, context, el, &mut data, note_child);
+
+            if was_displayed && data.styles.is_display_none() {
+                self.newly_hidden_nodes.lock().push(el.id);
+            }
+            sync_pseudo_element_styles(
+                el,
+                &data,
+                self.style_images,
+                &self.nodes_needing_style_image_flush,
+                &self.newly_hidden_nodes,
+            );
+            if let Some(style) = data.styles.get_primary()
+                && let Some(styles) = el.styles()
+            {
+                styles.set_out_of_flow(el.id, crate::node::style_is_out_of_flow(style));
+            }
+
+            if !data.damage.is_empty() {
+                if let Some(styles) = el.styles() {
+                    styles.mark_damaged(el.tree(), el.id);
+                }
+
+                if data
+                    .styles
+                    .get_primary()
+                    .is_some_and(|style| needs_style_image_flush(self.style_images, el.id, style))
+                {
+                    self.nodes_needing_style_image_flush.lock().push(el.id);
+                }
+            }
+
+            if let Some(styles) = el.styles() {
+                styles.unset_dirty_descendants(el.id);
+            }
+        }
+    }
+
+    #[inline]
+    fn needs_postorder_traversal() -> bool {
+        false
+    }
+
+    fn process_postorder(
+        &self,
+        _style_context: &mut StyleContext<StyleNode<'dom>>,
+        _node: StyleNode<'dom>,
+    ) {
+        panic!("this should never be called")
+    }
+
+    #[inline]
+    fn shared_context(&self) -> &SharedStyleContext<'_> {
+        &self.context
+    }
+}
+
+#[expect(clippy::manual_let_else, reason = "explicit match control flow")]
+fn sync_pseudo_element_styles(
+    el: StyleNode<'_>,
+    data: &servo_style::data::ElementData,
+    style_images: &crate::layout::box_tree::StyleImageTable,
+    nodes_needing_style_image_flush: &SyncMutex<Vec<NodeId>>,
+    newly_hidden_nodes: &SyncMutex<Vec<NodeId>>,
+) {
+    let Some(styles) = el.styles() else {
+        return;
+    };
+    let before_node_id = styles.before(el.id);
+    let after_node_id = styles.after(el.id);
+    if before_node_id.is_none() && after_node_id.is_none() {
+        return;
+    }
+
+    let pseudos = data.styles.pseudos.as_array();
+    let before_style = pseudos[1].clone();
+    let after_style = pseudos[0].clone();
+
+    let tree = el.tree();
+    for (pe_node_id, pe_style) in [(before_node_id, before_style), (after_node_id, after_style)] {
+        let (Some(pe_node_id), Some(pe_style)) = (pe_node_id, pe_style) else {
+            continue;
+        };
+        let Some(pe_slot) = styles.get(pe_node_id) else {
+            continue;
+        };
+        let mut pe_data = match pe_slot.stylo_element_data.borrow_mut() {
+            Some(data) => data,
+            None => continue,
+        };
+        let Some(old_style) = pe_data.styles.primary.clone() else {
+            continue;
+        };
+        if std::ptr::eq(&raw const *old_style, &raw const *pe_style) {
+            continue;
+        }
+
+        let diff = RestyleDamage::compute_style_difference::<StyleNode>(&old_style, &pe_style);
+        if !old_style.get_box().get_display().is_none()
+            && pe_style.get_box().get_display().is_none()
+        {
+            newly_hidden_nodes.lock().push(pe_node_id);
+        }
+        if !diff.damage.is_empty() {
+            pe_data.damage.insert(diff.damage);
+            styles.mark_damaged(tree, pe_node_id);
+
+            if needs_style_image_flush(style_images, pe_node_id, &pe_style) {
+                nodes_needing_style_image_flush.lock().push(pe_node_id);
+            }
+        }
+        pe_slot.out_of_flow.store(
+            crate::node::style_is_out_of_flow(&pe_style),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        pe_data.styles.primary = Some(pe_style);
+        pe_data.set_restyled();
+    }
+}
+
+fn needs_style_image_flush(
+    style_images: &crate::layout::box_tree::StyleImageTable,
+    node_id: NodeId,
+    style: &ComputedValues,
+) -> bool {
+    use crate::node::ImageResourceData;
+    use servo_style::url::ComputedUrl;
+    use servo_style::values::computed::image::Image;
+
+    #[expect(
+        clippy::match_same_arms,
+        reason = "explicit CSS variant arms kept parallel for readability"
+    )]
+    fn out_of_sync(style_images: &[Image], stored: &[Option<ImageResourceData>]) -> bool {
+        if style_images.len() != stored.len() {
+            return style_images
+                .iter()
+                .any(|image| matches!(image, Image::Url(_)))
+                || stored.iter().any(Option::is_some);
+        }
+        std::iter::zip(style_images, stored).any(|(style_image, stored)| {
+            match (style_image, stored) {
+                (Image::Url(ComputedUrl::Valid(url)), Some(data)) => **url != *data.url,
+                (Image::Url(ComputedUrl::Valid(_)), None) => true,
+                (_, Some(_)) => true,
+                (_, None) => false,
+            }
+        })
+    }
+
+    out_of_sync(
+        &style.get_background().background_image.0,
+        style_images.background_images(node_id),
+    ) || out_of_sync(
+        &style.get_svg().mask_image.0,
+        style_images.mask_images(node_id),
+    ) || content_out_of_sync(style, style_images.content_images(node_id))
+}
+
+fn content_out_of_sync(
+    style: &ComputedValues,
+    stored: &[Option<crate::node::ImageResourceData>],
+) -> bool {
+    let urls = crate::layout::damage::content_urls(style);
+    if urls.len() != stored.len() {
+        return urls.iter().any(Option::is_some) || stored.iter().any(Option::is_some);
+    }
+    std::iter::zip(urls, stored).any(|(url, stored)| match (url, stored) {
+        (Some(url), Some(data)) => *url != *data.url,
+        (Some(_), None) => true,
+        (None, stored) => stored.is_some(),
+    })
+}

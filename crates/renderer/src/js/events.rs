@@ -1145,7 +1145,7 @@ fn in_target_realm(
 pub(crate) fn fire_animation_event(
     ctx: &Ctx<'_>,
     target: EventTargetKey,
-    event: &blitz_dom::animation_events::PendingAnimationEvent,
+    event: &layout::animation_events::PendingAnimationEvent,
 ) -> Result<()> {
     let interface = if event.kind.is_transition() {
         "TransitionEvent"
@@ -1795,7 +1795,7 @@ fn node_root_is_shadow(world: &Rc<RefCell<World>>, mut id: NodeId) -> bool {
         .document
         .base
         .get_node(id.node)
-        .is_some_and(|node| matches!(node.data, blitz_dom::NodeData::ShadowRoot { .. }))
+        .is_some_and(|node| matches!(node.data, layout::NodeData::ShadowRoot { .. }))
 }
 
 // https://dom.spec.whatwg.org/#concept-event-target
@@ -1897,9 +1897,9 @@ fn ancestor_path_item<'js>(
 // https://dom.spec.whatwg.org/#concept-event-path-append
 fn node_is_closed_shadow_root(world: &Rc<RefCell<World>>, id: NodeId) -> bool {
     world.borrow().document(id).is_some_and(|parsed| {
-        parsed.document.base.get_node(id.node).is_some_and(|node| {
-            matches!(&node.data, blitz_dom::NodeData::ShadowRoot { init, .. } if init.closed)
-        })
+        parsed.document.base.get_node(id.node).is_some_and(
+            |node| matches!(&node.data, layout::NodeData::ShadowRoot { init, .. } if init.closed),
+        )
     })
 }
 
@@ -2367,7 +2367,7 @@ fn default_passive(ctx: &Ctx<'_>, typ: &str, target: EventTargetKey) -> Result<b
             let Some(html) = base.get_node(root).and_then(|root_node| {
                 root_node.children_iter(base.tree()).find(|child| {
                     base.get_node(*child)
-                        .is_some_and(|node| matches!(node.data, blitz_dom::NodeData::Element(_)))
+                        .is_some_and(|node| matches!(node.data, layout::NodeData::Element(_)))
                 })
             }) else {
                 return Ok(false);

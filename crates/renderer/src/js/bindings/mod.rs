@@ -1,3 +1,4 @@
+use layout::MediaQueryEvalExt;
 use rquickjs::function::Constructor;
 
 mod bindings_strings {
@@ -115,7 +116,7 @@ use std::collections::HashMap;
 
 use std::rc::{Rc, Weak};
 
-use blitz_dom::NodeData;
+use layout::NodeData;
 use markup5ever::{LocalName, Namespace, Prefix, QualName};
 
 use crate::dom::TreeError;
@@ -179,9 +180,9 @@ pub(crate) fn forget_registry(registry: &Rc<RefCell<RealmRegistry>>) {
 }
 
 pub(super) fn cached_selector_list(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     selectors: &str,
-) -> std::result::Result<blitz_dom::SelectorList, style_traits::ParseError> {
+) -> std::result::Result<layout::SelectorList, style_traits::ParseError> {
     const SELECTOR_CACHE_LIMIT: usize = 64;
     let key = (base.id(), selectors.to_owned());
     if let Some(list) = SELECTOR_CACHE.with(|cache| cache.borrow_mut().get(&key)) {
@@ -202,12 +203,12 @@ pub(super) fn cached_selector_list(
 }
 
 struct SelectorCache {
-    entries: HashMap<(usize, String), blitz_dom::SelectorList>,
+    entries: HashMap<(usize, String), layout::SelectorList>,
     order: std::collections::VecDeque<(usize, String)>,
 }
 
 impl SelectorCache {
-    fn get(&mut self, key: &(usize, String)) -> Option<blitz_dom::SelectorList> {
+    fn get(&mut self, key: &(usize, String)) -> Option<layout::SelectorList> {
         self.entries.get(key).cloned()
     }
 }
@@ -1059,8 +1060,8 @@ fn resolved_style<'js>(
     }
 }
 
-fn computed_pseudo_element(code: i32) -> Option<style::selector_parser::PseudoElement> {
-    use style::selector_parser::PseudoElement;
+fn computed_pseudo_element(code: i32) -> Option<servo_style::selector_parser::PseudoElement> {
+    use servo_style::selector_parser::PseudoElement;
     match code {
         1 => Some(PseudoElement::Before),
         2 => Some(PseudoElement::After),
@@ -1074,9 +1075,9 @@ fn computed_pseudo_element(code: i32) -> Option<style::selector_parser::PseudoEl
 
 // https://drafts.csswg.org/selectors-4/#typedef-pseudo-element-selector
 fn parse_pseudo_element(text: String) -> i32 {
-    use blitz_dom::ComputedPseudoElement;
-    use style::selector_parser::PseudoElement;
-    match blitz_dom::parse_computed_pseudo_element(&text) {
+    use layout::ComputedPseudoElement;
+    use servo_style::selector_parser::PseudoElement;
+    match layout::parse_computed_pseudo_element(&text) {
         ComputedPseudoElement::Cascaded(PseudoElement::Before) => 1,
         ComputedPseudoElement::Cascaded(PseudoElement::After) => 2,
         ComputedPseudoElement::Cascaded(PseudoElement::Selection) => 3,
@@ -1162,7 +1163,7 @@ fn has_computed_style<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
     base.resolve_if_needed(world.runtime.animation_seconds());
     base.styles()
         .stylo_data(container.node)
-        .and_then(blitz_dom::node::StyloData::get)
+        .and_then(layout::node::StyloData::get)
         .and_then(|data| {
             data.styles
                 .get_primary()
@@ -1234,7 +1235,7 @@ fn match_media(ctx: Ctx<'_>, query: String) -> bool {
     let Some(mut parsed) = world.main_document_mut() else {
         return false;
     };
-    blitz_dom::parse_media_query(&query).matches(&mut parsed.document.base)
+    layout::parse_media_query(&query).matches(&mut parsed.document.base)
 }
 
 // https://w3c.github.io/pointerevents/#dom-navigator-maxtouchpoints
@@ -2149,7 +2150,7 @@ pub(super) fn set_pi_attributes(
 }
 
 fn write_character_data(
-    base: &mut blitz_dom::BaseDocument,
+    base: &mut layout::BaseDocument,
     id: NodeId,
     data: crate::dom_string::DomString,
 ) -> bool {
@@ -2507,7 +2508,7 @@ pub(super) fn live_collection<'js>(
 }
 
 pub(super) fn find_element_by_id(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     scope: crate::dom::tree::BlitzId,
     id: &str,
@@ -2543,7 +2544,7 @@ pub(super) fn find_element_by_id(
 }
 
 // https://dom.spec.whatwg.org/#concept-shadow-including-tree-order
-fn in_shadow_tree(base: &blitz_dom::BaseDocument, node: crate::dom::tree::BlitzId) -> bool {
+fn in_shadow_tree(base: &layout::BaseDocument, node: crate::dom::tree::BlitzId) -> bool {
     let mut current = Some(node);
     while let Some(id) = current {
         let Some(tree) = base.get_node(id) else {
@@ -2625,9 +2626,9 @@ mod realm_tests {
         let id = world.replace_document(
             crate::parse_html(
                 html,
-                blitz_dom::DocumentConfig {
+                layout::DocumentConfig {
                     font_ctx: Some(crate::Fonts::system().into_font_context()),
-                    ..blitz_dom::DocumentConfig::default()
+                    ..layout::DocumentConfig::default()
                 },
             ),
             crate::js::world::WindowObject::New,
@@ -3229,7 +3230,7 @@ mod realm_tests {
         world.borrow_mut().replace_document(
             crate::parse_html(
                 "<!doctype html><p>new</p>",
-                blitz_dom::DocumentConfig::default(),
+                layout::DocumentConfig::default(),
             ),
             crate::js::world::WindowObject::New,
         );

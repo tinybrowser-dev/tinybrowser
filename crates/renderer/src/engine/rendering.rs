@@ -1,4 +1,4 @@
-use blitz_dom::BoxArea;
+use layout::BoxArea;
 use std::time::{Duration, Instant};
 
 use crate::protocol::FrameId;
@@ -754,6 +754,149 @@ mod tests {
         assert_eq!(
             frame, intersection,
             "a clock that advances on every read makes a per-substep performance.now() impossible to miss: the animation frame callback and the intersection observation must both measure the update's one frame time"
+        );
+    }
+
+    #[test]
+    fn inert_document_selector_queries_allocate_no_element_style_slots() {
+        let mut doc = layout::BaseDocument::new(layout::DocumentConfig::default());
+        let root = doc.root_node().id;
+        let (div, span) = {
+            let mut mutator = doc.mutate();
+            let html = mutator.create_element(dom::qual_name!("html"), vec![]);
+            let body = mutator.create_element(dom::qual_name!("body"), vec![]);
+            let div = mutator.create_element(
+                dom::qual_name!("div"),
+                vec![dom::Attribute {
+                    name: dom::qual_name!("class"),
+                    value: "box".into(),
+                }],
+            );
+            let span = mutator.create_element(
+                dom::qual_name!("span"),
+                vec![dom::Attribute {
+                    name: dom::qual_name!("id"),
+                    value: "leaf".into(),
+                }],
+            );
+            mutator.append_children(div, &[span]);
+            mutator.append_children(body, &[div]);
+            mutator.append_children(html, &[body]);
+            mutator.append_children(root, &[html]);
+            (div, span)
+        };
+        assert_eq!(doc.styles().len(), 1);
+        assert_eq!(
+            doc.query_selector(".box > #leaf").expect("valid selector"),
+            Some(span)
+        );
+        assert_eq!(
+            doc.query_selector_all("div, span")
+                .expect("valid selector")
+                .as_slice(),
+            &[div, span]
+        );
+        assert!(doc.matches_selector(span, "#leaf").expect("valid selector"));
+        assert_eq!(doc.styles().len(), 1);
+        assert!(doc.layout().is_empty());
+        assert!(doc.fragment_tree().is_empty());
+        assert!(
+            std::mem::size_of::<dom::ElementData>() <= 128,
+            "ElementData size regressed to {} bytes",
+            std::mem::size_of::<dom::ElementData>()
+        );
+        assert!(
+            std::mem::size_of::<dom::Node>() <= 192,
+            "Node size regressed to {} bytes",
+            std::mem::size_of::<dom::Node>()
+        );
+    }
+
+    #[test]
+    fn layout_table_fragment_tree_and_fc_cache_lifecycle() {
+        let mut doc = layout::BaseDocument::new(layout::DocumentConfig::default());
+        doc.set_viewport(dom::shell::Viewport::new(
+            800,
+            600,
+            1.0,
+            dom::shell::ColorScheme::Light,
+        ));
+        let root = doc.root_node().id;
+        let fc_box = {
+            let mut mutator = doc.mutate();
+            let html = mutator.create_element(
+                dom::qual_name!("html"),
+                vec![dom::Attribute {
+                    name: dom::qual_name!("style"),
+                    value: "display: block;".into(),
+                }],
+            );
+            let body = mutator.create_element(
+                dom::qual_name!("body"),
+                vec![dom::Attribute {
+                    name: dom::qual_name!("style"),
+                    value: "display: flex; margin: 0;".into(),
+                }],
+            );
+            let fc_box = mutator.create_element(
+                dom::qual_name!("div"),
+                vec![dom::Attribute {
+                    name: dom::qual_name!("style"),
+                    value: "display: flow-root; width: 120px; height: 80px;".into(),
+                }],
+            );
+            mutator.append_children(body, &[fc_box]);
+            mutator.append_children(html, &[body]);
+            mutator.append_children(root, &[html]);
+            fc_box
+        };
+        assert!(doc.layout().is_empty());
+        assert!(doc.fragment_tree().is_empty());
+
+        doc.resolve_at_time_origin();
+        assert!(!doc.layout().is_empty());
+        assert!(!doc.fragment_tree().is_empty());
+        assert!(!doc.layout().fc_cache().is_empty());
+        assert_eq!(doc.layout().final_layout(fc_box).size.width, 120.0);
+        let frag = doc
+            .fragment_tree()
+            .fragment_for_node(fc_box)
+            .expect("fc_box fragment");
+        assert_eq!(frag.final_layout.size.width, 120.0);
+        assert_eq!(frag.final_layout.size.height, 80.0);
+        assert_eq!(doc.element_from_point(50.0, 40.0), Some(fc_box));
+
+        {
+            let mut mutator = doc.mutate();
+            mutator.set_style_property(fc_box, "width", "240px");
+        }
+        doc.resolve_at_time_origin();
+        assert_eq!(doc.layout().final_layout(fc_box).size.width, 240.0);
+        assert_eq!(
+            doc.fragment_tree()
+                .fragment_for_node(fc_box)
+                .expect("fc_box fragment")
+                .final_layout
+                .size
+                .width,
+            240.0
+        );
+
+        doc.drop_rendering_state();
+        assert!(doc.layout().is_empty());
+        assert!(doc.fragment_tree().is_empty());
+
+        doc.resolve_at_time_origin();
+        assert!(!doc.layout().is_empty());
+        assert!(!doc.fragment_tree().is_empty());
+        assert_eq!(
+            doc.fragment_tree()
+                .fragment_for_node(fc_box)
+                .expect("fc_box fragment")
+                .final_layout
+                .size
+                .width,
+            240.0
         );
     }
 }

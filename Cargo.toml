@@ -7,10 +7,6 @@ cargo-features = [
 [workspace]
 exclude = ["third_party/rquickjs", "third_party/weedle4", "third_party/fontconfig-parser", "third_party/html5ever"]
 members = [
-    "crates/blitz-dom",
-    "crates/blitz-html",
-    "crates/blitz-paint",
-    "crates/blitz-traits",
     "crates/browser",
     "crates/cdp",
     "crates/bidi-protocol",
@@ -21,15 +17,16 @@ members = [
     "crates/dom",
     "crates/enumerated",
     "crates/extensions",
+    "crates/layout",
     "crates/logging",
     "crates/net",
-    "crates/parley-web",
+    "crates/paint",
     "crates/renderer",
     "crates/rt",
     "crates/secure-context",
     "crates/server",
     "crates/service-workers",
-    "crates/stylo-taffy",
+    "crates/style",
     "crates/test-support",
     "crates/web-origin",
     "crates/webstorage",
@@ -51,10 +48,6 @@ authors = ["Erick Christian <erickchristian48@gmail.com>"]
 
 [workspace.dependencies]
 bidi-protocol = { path = "crates/bidi-protocol" }
-blitz-dom = { path = "crates/blitz-dom", default-features = false }
-blitz-html = { path = "crates/blitz-html", default-features = false }
-blitz-paint = { path = "crates/blitz-paint", default-features = false }
-blitz-traits = { path = "crates/blitz-traits", default-features = false }
 browser = { path = "crates/browser" }
 cdp = { path = "crates/cdp" }
 cdp-protocol = { path = "crates/cdp-protocol" }
@@ -64,18 +57,19 @@ dnr = { path = "crates/dnr" }
 dom = { path = "crates/dom" }
 enumerated = { path = "crates/enumerated" }
 extensions = { path = "crates/extensions" }
+layout = { path = "crates/layout", default-features = false }
 logging = { path = "crates/logging" }
 # The fetch core. `native` adds the hyper/native-tls socket transport; only a
 # host with sockets enables it, so the core alone builds for wasm.
 net = { path = "crates/net", default-features = false }
-parley_web = { path = "crates/parley-web", default-features = false }
+paint = { path = "crates/paint" }
 renderer = { path = "crates/renderer" }
 rt = { path = "crates/rt" }
 wpt-report = { path = "tools/wpt-report" }
 secure-context = { path = "crates/secure-context" }
 server = { path = "crates/server" }
 service-workers = { path = "crates/service-workers" }
-stylo_taffy = { path = "crates/stylo-taffy", default-features = false }
+style = { path = "crates/style" }
 test-support = { path = "crates/test-support" }
 webdriver = { path = "crates/webdriver" }
 web-origin = { path = "crates/web-origin" }

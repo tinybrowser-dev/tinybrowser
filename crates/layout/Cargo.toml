@@ -1,0 +1,67 @@
+[package]
+name = "layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+system-fonts = ["parley/system"]
+complex-scripts = ["parley/complex-scripts"]
+
+[dependencies]
+app_units = "0.7.5"
+atomic_refcell = "0.1.13"
+bitflags = "2.8"
+color = "0.3"
+cssparser = "0.38.0"
+dom = { workspace = true }
+encoding_rs = "0.8"
+euclid = "0.22"
+html-escape = "0.2.13"
+html5ever = { workspace = true }
+icu_casemap = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+icu_locale_core = { version = "2.4.0", default-features = false }
+icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+image = { version = "0.25.6", default-features = false }
+kurbo = "0.13.1"
+linebender_resource_handle = "0.1"
+markup5ever = { workspace = true }
+parlance = { version = "0.1.2", default-features = false, features = ["std"] }
+parley = { version = "0.14", default-features = false, features = ["std", "libm"] }
+percent-encoding = "2.3"
+png = "0.18"
+rt = { workspace = true }
+selectors = "0.44.0"
+servo_style = { package = "stylo", version = "0.26.0" }
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
+slotmap = "1.0.7"
+smallvec = "1"
+style = { workspace = true }
+style_atoms = { package = "stylo_atoms", version = "0.26.0" }
+style_dom = { package = "stylo_dom", version = "0.26.0" }
+style_traits = { package = "stylo_traits", version = "0.26.0" }
+svgtypes = "0.16.2"
+taffy = { version = "0.17", default-features = false, features = [
+    "std",
+    "flexbox",
+    "flexbox_balance",
+    "grid",
+    "grid_lanes",
+    "block_layout",
+    "float_layout",
+    "content_size",
+    "calc",
+    "detailed_layout_info",
+] }
+thin-vec = "0.2"
+url = "2.5"
+usvg = { version = "0.51.0", default-features = false, features = ["text", "svgz"] }
+writeable = { version = "0.6", default-features = false }
+wuff = { workspace = true }
+xml5ever = { workspace = true }

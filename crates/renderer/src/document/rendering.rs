@@ -55,10 +55,10 @@ impl Document {
     }
 
     // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
-    fn viewport_scroll_changed(&self, doc_id: u32, current: blitz_dom::Point<f64>) -> bool {
+    fn viewport_scroll_changed(&self, doc_id: u32, current: layout::Point<f64>) -> bool {
         let previous = match self.viewport_changes.last_scroll {
             Some((id, point)) if id == doc_id => point,
-            _ => blitz_dom::Point::ZERO,
+            _ => layout::Point::ZERO,
         };
         current != previous
     }
@@ -122,15 +122,15 @@ impl Document {
                     let current = parsed.document.base.viewport_scroll();
                     if self.viewport_scroll_changed(doc_id, current) {
                         let has_viewport_scroll = events.iter().any(|event| {
-                            event.target == blitz_dom::ScrollEventTarget::Viewport
-                                && event.kind == blitz_dom::ScrollEventKind::Scroll
+                            event.target == layout::ScrollEventTarget::Viewport
+                                && event.kind == layout::ScrollEventKind::Scroll
                         });
                         if !has_viewport_scroll {
                             events.insert(
                                 0,
-                                blitz_dom::PendingScrollEvent {
-                                    target: blitz_dom::ScrollEventTarget::Viewport,
-                                    kind: blitz_dom::ScrollEventKind::Scroll,
+                                layout::PendingScrollEvent {
+                                    target: layout::ScrollEventTarget::Viewport,
+                                    kind: layout::ScrollEventKind::Scroll,
                                 },
                             );
                         }
@@ -173,7 +173,7 @@ impl Document {
         {
             return true;
         }
-        let is_stylesheet_link = |id: blitz_dom::NodeId| {
+        let is_stylesheet_link = |id: layout::NodeId| {
             base.get_node(id)
                 .and_then(|node| node.data.downcast_element())
                 .is_some_and(|element| {
@@ -184,7 +184,7 @@ impl Document {
                         })
                 })
         };
-        let rendered = |id: blitz_dom::NodeId| {
+        let rendered = |id: layout::NodeId| {
             // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element — a parser-created style sheet link is implicitly potentially render-blocking.
             has_render_blocking_token(base, id)
                 || (is_stylesheet_link(id)

@@ -15,7 +15,7 @@ use crate::dom::insertion::place_journaled;
 use crate::dom::tree::{BlitzId, NodeId, attr, html_namespace, is_element};
 use crate::js::world::Handle;
 use crate::names::qualified_name_eq;
-use blitz_dom::NodeData;
+use layout::NodeData;
 use markup5ever::{LocalName, QualName};
 use std::collections::HashSet;
 
@@ -349,7 +349,7 @@ fn script_is_in_document(doc: &crate::documents::BlitzDocument, mut id: BlitzId)
 }
 
 fn each_descendant(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     scope: BlitzId,
     mut visit: impl FnMut(BlitzId) -> bool,
 ) {
@@ -367,7 +367,7 @@ fn each_descendant(
 }
 
 fn collect_descendants(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     scope: BlitzId,
     mut keep: impl FnMut(BlitzId) -> bool,
@@ -383,7 +383,7 @@ fn collect_descendants(
 }
 
 fn any_descendant(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     scope: BlitzId,
     mut visit: impl FnMut(BlitzId) -> bool,
 ) -> bool {
@@ -399,19 +399,19 @@ fn any_descendant(
     found
 }
 
-fn element_name(base: &blitz_dom::BaseDocument, id: BlitzId) -> Option<&QualName> {
+fn element_name(base: &layout::BaseDocument, id: BlitzId) -> Option<&QualName> {
     base.get_node(id)
         .and_then(|node| node.data.downcast_element())
         .map(|element| &element.name)
 }
 
-fn is_option_element(base: &blitz_dom::BaseDocument, id: BlitzId) -> bool {
+fn is_option_element(base: &layout::BaseDocument, id: BlitzId) -> bool {
     element_name(base, id)
         .is_some_and(|name| name.ns == html_namespace() && name.local.as_str() == "option")
 }
 
 fn collect_by_tag(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     scope: BlitzId,
     name: &str,
@@ -433,7 +433,7 @@ fn collect_by_tag(
 }
 
 fn collect_by_name(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     scope: BlitzId,
     name: &str,
@@ -444,7 +444,7 @@ fn collect_by_name(
     })
 }
 
-fn is_html_element(base: &blitz_dom::BaseDocument, id: BlitzId) -> bool {
+fn is_html_element(base: &layout::BaseDocument, id: BlitzId) -> bool {
     base.get_node(id)
         .and_then(|node| node.data.downcast_element())
         .is_some_and(|element| element.name.ns == html_namespace())
@@ -453,7 +453,7 @@ fn is_html_element(base: &blitz_dom::BaseDocument, id: BlitzId) -> bool {
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
 fn collect_window_named(
     world: &crate::js::world::World,
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     scope: BlitzId,
     name: &str,
@@ -469,7 +469,7 @@ fn collect_window_named(
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
 fn is_window_named_object(
     world: &crate::js::world::World,
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     id: BlitzId,
     name: &str,
@@ -599,7 +599,7 @@ fn window_named_exists(
 }
 
 // https://dom.spec.whatwg.org/#concept-id
-fn window_id_exists(base: &blitz_dom::BaseDocument, name: &str) -> bool {
+fn window_id_exists(base: &layout::BaseDocument, name: &str) -> bool {
     let Some(node) = base.get_element_by_id(name) else {
         return false;
     };
@@ -619,7 +619,7 @@ fn window_id_exists(base: &blitz_dom::BaseDocument, name: &str) -> bool {
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
 fn window_named_non_id_names(
     world: &crate::js::world::World,
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
 ) -> HashSet<String> {
     let mut names = HashSet::new();
@@ -690,7 +690,7 @@ fn window_frame_signature(world: &crate::js::world::World) -> Vec<WindowFrameSta
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
 pub(crate) fn collect_document_named(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     scope: BlitzId,
     name: &str,
@@ -702,7 +702,7 @@ pub(crate) fn collect_document_named(
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
-fn is_named_element(base: &blitz_dom::BaseDocument, id: BlitzId, name: &str) -> bool {
+fn is_named_element(base: &layout::BaseDocument, id: BlitzId, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
@@ -725,10 +725,7 @@ fn is_named_element(base: &blitz_dom::BaseDocument, id: BlitzId, name: &str) -> 
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
-pub(crate) fn document_supported_names(
-    base: &blitz_dom::BaseDocument,
-    scope: BlitzId,
-) -> Vec<String> {
+pub(crate) fn document_supported_names(base: &layout::BaseDocument, scope: BlitzId) -> Vec<String> {
     let mut names = Vec::new();
     let mut seen = HashSet::new();
     each_descendant(base, scope, |id| {
@@ -750,7 +747,7 @@ pub(crate) fn document_supported_names(
 }
 
 pub(crate) fn document_has_named_property(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     scope: BlitzId,
     name: &str,
 ) -> bool {
@@ -758,7 +755,7 @@ pub(crate) fn document_has_named_property(
 }
 
 fn collect_by_tag_ns(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     scope: BlitzId,
     namespace: &str,
@@ -773,7 +770,7 @@ fn collect_by_tag_ns(
 }
 
 fn collect_by_class(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     scope: BlitzId,
     names: &str,
@@ -804,7 +801,7 @@ fn collect_by_class(
     })
 }
 
-fn class_attribute(base: &blitz_dom::BaseDocument, id: BlitzId) -> Option<&str> {
+fn class_attribute(base: &layout::BaseDocument, id: BlitzId) -> Option<&str> {
     base.get_node(id)?
         .data
         .downcast_element()?
@@ -816,13 +813,13 @@ fn class_attribute(base: &blitz_dom::BaseDocument, id: BlitzId) -> Option<&str> 
         .map(|attribute| attribute.value.as_lossy_str())
 }
 
-fn html_named(base: &blitz_dom::BaseDocument, id: BlitzId, local: &str) -> bool {
+fn html_named(base: &layout::BaseDocument, id: BlitzId, local: &str) -> bool {
     element_name(base, id)
         .is_some_and(|name| name.ns == html_namespace() && name.local.as_str() == local)
 }
 
 fn html_child_elements(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     parent: BlitzId,
     locals: &[&str],
@@ -834,25 +831,21 @@ fn html_child_elements(
 }
 
 // https://html.spec.whatwg.org/multipage/tables.html#dom-table-tbodies
-fn table_bodies(base: &blitz_dom::BaseDocument, document: u32, table: BlitzId) -> Vec<NodeId> {
+fn table_bodies(base: &layout::BaseDocument, document: u32, table: BlitzId) -> Vec<NodeId> {
     html_child_elements(base, document, table, &["tbody"])
 }
 
-fn table_section_rows(
-    base: &blitz_dom::BaseDocument,
-    document: u32,
-    section: BlitzId,
-) -> Vec<NodeId> {
+fn table_section_rows(base: &layout::BaseDocument, document: u32, section: BlitzId) -> Vec<NodeId> {
     html_child_elements(base, document, section, &["tr"])
 }
 
 // https://html.spec.whatwg.org/multipage/tables.html#dom-tr-cells
-fn table_row_cells(base: &blitz_dom::BaseDocument, document: u32, row: BlitzId) -> Vec<NodeId> {
+fn table_row_cells(base: &layout::BaseDocument, document: u32, row: BlitzId) -> Vec<NodeId> {
     html_child_elements(base, document, row, &["td", "th"])
 }
 
 // https://html.spec.whatwg.org/multipage/tables.html#dom-table-rows
-fn table_rows(base: &blitz_dom::BaseDocument, document: u32, table: BlitzId) -> Vec<NodeId> {
+fn table_rows(base: &layout::BaseDocument, document: u32, table: BlitzId) -> Vec<NodeId> {
     let mut head = Vec::new();
     let mut body = Vec::new();
     let mut foot = Vec::new();

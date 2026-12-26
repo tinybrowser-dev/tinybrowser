@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use blitz_dom::NodeData;
+use layout::NodeData;
 use rquickjs::class::{Trace, Tracer};
 use rquickjs::{Persistent, Value};
 use rustc_hash::FxHashMap;
@@ -231,12 +231,12 @@ struct HostingTrees<'a> {
 }
 
 impl HostingTrees<'_> {
-    fn base(&self, id: NodeId) -> Option<&blitz_dom::BaseDocument> {
+    fn base(&self, id: NodeId) -> Option<&layout::BaseDocument> {
         let parsed = self.documents.get(id.document)?;
         Some(&parsed.document.base)
     }
 
-    fn node(&self, id: NodeId) -> Option<&blitz_dom::Node> {
+    fn node(&self, id: NodeId) -> Option<&layout::Node> {
         self.base(id)?.get_node(id.node)
     }
 
@@ -297,7 +297,7 @@ impl HostingTrees<'_> {
     fn has_browsing_context(&self, root: NodeId) -> bool {
         matches!(
             self.node(root),
-            Some(blitz_dom::Node {
+            Some(layout::Node {
                 data: NodeData::Document(_),
                 ..
             })
@@ -367,7 +367,7 @@ impl HostingTrees<'_> {
     }
 }
 
-fn same_document(id: NodeId, node: blitz_traits::node_id::NodeId) -> NodeId {
+fn same_document(id: NodeId, node: dom::NodeId) -> NodeId {
     NodeId {
         document: id.document,
         node,

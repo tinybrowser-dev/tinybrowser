@@ -9,7 +9,7 @@ use super::{
 };
 use enumerated::Enumerated;
 
-use blitz_dom::Dirtiness;
+use layout::Dirtiness;
 use markup5ever::{LocalName, Namespace, QualName};
 use rquickjs::{Ctx, Exception, Function, Result, Value, prelude::This};
 
@@ -41,7 +41,7 @@ pub(crate) fn fixup_focus_after_removal(ctx: &Ctx<'_>, removed: NodeId) -> Resul
 
 // https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-ancestor
 fn is_shadow_including_inclusive_ancestor(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     ancestor: BlitzId,
     node: BlitzId,
 ) -> bool {
@@ -57,7 +57,7 @@ fn is_shadow_including_inclusive_ancestor(
 }
 
 // https://dom.spec.whatwg.org/#concept-tree-root
-fn tree_root(base: &blitz_dom::BaseDocument, node: BlitzId) -> BlitzId {
+fn tree_root(base: &layout::BaseDocument, node: BlitzId) -> BlitzId {
     let mut root = node;
     while let Some(parent) = base.get_node(root).and_then(|node| node.parent) {
         root = parent;
@@ -66,7 +66,7 @@ fn tree_root(base: &blitz_dom::BaseDocument, node: BlitzId) -> BlitzId {
 }
 
 // https://dom.spec.whatwg.org/#retarget
-fn retarget(base: &blitz_dom::BaseDocument, node: BlitzId, against: BlitzId) -> BlitzId {
+fn retarget(base: &layout::BaseDocument, node: BlitzId, against: BlitzId) -> BlitzId {
     let mut current = node;
     loop {
         let root = tree_root(base, current);
@@ -81,7 +81,7 @@ fn retarget(base: &blitz_dom::BaseDocument, node: BlitzId, against: BlitzId) -> 
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-documentorshadowroot-activeelement
 pub(crate) fn retargeted_focus(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     focused: BlitzId,
     tree: BlitzId,
 ) -> Option<BlitzId> {
@@ -90,7 +90,7 @@ pub(crate) fn retargeted_focus(
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled — a disabled fieldset, optgroup or option is no form control
-pub(crate) fn is_disabled_form_control(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
+pub(crate) fn is_disabled_form_control(base: &layout::BaseDocument, node: BlitzId) -> bool {
     base.actually_disabled(node)
         && !matches!(
             node_local_name(base, node).as_deref(),
@@ -108,7 +108,7 @@ pub(crate) fn is_focusable(ctx: &Ctx<'_>, node: NodeId) -> Result<bool> {
     Ok(is_focusable_in(&parsed.document.base, node.node))
 }
 
-pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
+pub(crate) fn is_focusable_in(base: &layout::BaseDocument, node: BlitzId) -> bool {
     let Some(tree) = base.get_node(node) else {
         return false;
     };
@@ -154,7 +154,7 @@ pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> 
 }
 
 // https://drafts.csswg.org/css-display-3/#valdef-display-none
-fn is_rendered(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
+fn is_rendered(base: &layout::BaseDocument, node: BlitzId) -> bool {
     let mut cursor = Some(node);
     while let Some(current) = cursor {
         let display = base.resolved_style_value(current, "display");
@@ -166,11 +166,11 @@ fn is_rendered(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
     true
 }
 
-fn is_hidden_input(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
+fn is_hidden_input(base: &layout::BaseDocument, node: BlitzId) -> bool {
     attr(base, node, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"))
 }
 
-fn node_local_name(base: &blitz_dom::BaseDocument, node: BlitzId) -> Option<String> {
+fn node_local_name(base: &layout::BaseDocument, node: BlitzId) -> Option<String> {
     base.get_node(node)
         .and_then(|tree| tree.data.downcast_element())
         .and_then(|element| {
@@ -226,7 +226,7 @@ fn write_attr(parsed: &mut crate::Parsed, node: NodeId, local: &str, value: Opti
 
 // https://html.spec.whatwg.org/multipage/input.html#radio-button-group
 fn radio_group_checked(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     node: BlitzId,
 ) -> Option<NodeId> {
@@ -240,20 +240,20 @@ fn radio_group_checked(
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#concept-input-checked
-fn checkedness(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
+fn checkedness(base: &layout::BaseDocument, node: BlitzId) -> bool {
     base.get_node(node)
         .and_then(|target| target.data.downcast_element())
-        .is_some_and(blitz_dom::ElementData::checkedness)
+        .is_some_and(layout::ElementData::checkedness)
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-indeterminate
-fn indeterminate(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
+fn indeterminate(base: &layout::BaseDocument, node: BlitzId) -> bool {
     base.get_node(node)
         .and_then(|target| target.data.downcast_element())
         .is_some_and(|element| {
             element
                 .form_state()
-                .is_some_and(blitz_dom::FormControlState::indeterminate)
+                .is_some_and(layout::FormControlState::indeterminate)
         })
 }
 
@@ -285,7 +285,7 @@ pub(crate) fn activation_target(
     Ok(None)
 }
 
-fn has_activation(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
+fn has_activation(base: &layout::BaseDocument, node: BlitzId) -> bool {
     let Some(tree) = base.get_node(node) else {
         return false;
     };
@@ -443,7 +443,7 @@ fn select_start_of_editing_host(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
         };
         let base = &parsed.document.base;
         if attr(base, node.node, "contenteditable").is_none()
-            || !crate::dom::accessibility::is_editing_host(base, node.node)
+            || !crate::accessibility::is_editing_host(base, node.node)
         {
             return Ok(());
         }
@@ -483,17 +483,17 @@ fn select_start_of_editing_host(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#editing-host — the first position that shows a caret: the leading text, else inside the leading element that can hold one
-fn first_caret_container(base: &blitz_dom::BaseDocument, host: BlitzId) -> BlitzId {
+fn first_caret_container(base: &layout::BaseDocument, host: BlitzId) -> BlitzId {
     let mut container = host;
     loop {
         let first = base.get_node(container).and_then(|node| {
             node.children_iter(base.tree()).find(|child| {
                 base.get_node(*child)
                     .is_some_and(|child| match &child.data {
-                        blitz_dom::NodeData::Text(text) => {
+                        layout::NodeData::Text(text) => {
                             !text.content.as_lossy_str().trim_ascii().is_empty()
                         }
-                        blitz_dom::NodeData::Element(_) => true,
+                        layout::NodeData::Element(_) => true,
                         _ => false,
                     })
             })
@@ -519,7 +519,7 @@ fn first_caret_container(base: &blitz_dom::BaseDocument, host: BlitzId) -> Blitz
 // https://w3c.github.io/uievents/#event-type-mousedown
 // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
 fn mouse_focus_of(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     target: BlitzId,
     focused: Option<BlitzId>,
 ) -> MouseFocus {
@@ -545,18 +545,18 @@ fn mouse_focus_of(
     MouseFocus::Viewport
 }
 
-fn delegating_shadow_root(base: &blitz_dom::BaseDocument, node: BlitzId) -> Option<BlitzId> {
+fn delegating_shadow_root(base: &layout::BaseDocument, node: BlitzId) -> Option<BlitzId> {
     let shadow = base.get_node(node)?.element_data()?.shadow_root()?;
     matches!(
         &base.get_node(shadow)?.data,
-        blitz_dom::NodeData::ShadowRoot { init, .. } if init.delegates_focus
+        layout::NodeData::ShadowRoot { init, .. } if init.delegates_focus
     )
     .then_some(shadow)
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#get-the-focusable-area
 pub(crate) fn focusable_area(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     target: BlitzId,
     focused: Option<BlitzId>,
 ) -> Option<BlitzId> {
@@ -587,7 +587,7 @@ pub(crate) fn focusable_area_of(ctx: &Ctx<'_>, target: NodeId) -> Result<Option<
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#focus-delegate
-fn focus_delegate(base: &blitz_dom::BaseDocument, target: BlitzId) -> Option<BlitzId> {
+fn focus_delegate(base: &layout::BaseDocument, target: BlitzId) -> Option<BlitzId> {
     let root = delegating_shadow_root(base, target)?;
     let mut descendants = Vec::new();
     let mut stack = vec![root];
@@ -1114,7 +1114,7 @@ pub(super) fn cannot_navigate(world: &World, node: NodeId) -> bool {
 
 // https://html.spec.whatwg.org/multipage/links.html#hyperlink-referrer-policy
 fn hyperlink_referrer_policy(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     node: BlitzId,
 ) -> Option<net::ReferrerPolicy> {
     if attr(base, node, "rel")
@@ -1219,7 +1219,7 @@ fn toggle_details(ctx: &Ctx<'_>, summary: NodeId) -> Result<()> {
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#interactive-content
-fn is_interactive_content(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
+fn is_interactive_content(base: &layout::BaseDocument, node: BlitzId) -> bool {
     let Some(target) = base.get_node(node) else {
         return false;
     };
@@ -1297,7 +1297,7 @@ fn activation_behavior(world: &World, node: NodeId) -> Option<(Activation, Optio
         // https://html.spec.whatwg.org/multipage/links.html#links-created-by-a-and-area-elements — editable links are unspecified; Chromium's IsLiveLink does not follow them.
         "a" | "area"
             if attr(base, node.node, "href").is_some()
-                && !crate::dom::accessibility::is_editing_host(base, node.node) =>
+                && !crate::accessibility::is_editing_host(base, node.node) =>
         {
             Activation::Link
         }
@@ -1641,7 +1641,7 @@ fn webdriver_set_active_element<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Resu
 
 // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute
 // https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-order — as in Chromium and Firefox, a slot takes focus() but is never a stop of its own
-fn sequential_tabindex(base: &blitz_dom::BaseDocument, node: BlitzId) -> Option<i64> {
+fn sequential_tabindex(base: &layout::BaseDocument, node: BlitzId) -> Option<i64> {
     if !is_focusable_in(base, node) || node_local_name(base, node).as_deref() == Some("slot") {
         return None;
     }
@@ -1660,7 +1660,7 @@ struct Position {
 
 struct NavigationOrder<'a> {
     world: &'a World,
-    base: &'a blitz_dom::BaseDocument,
+    base: &'a layout::BaseDocument,
     document: u32,
     tree_positions: HashMap<BlitzId, usize>,
     representative_of: &'a mut HashMap<NodeId, NodeId>,
@@ -1682,7 +1682,7 @@ fn sequential_order(
             stack.extend(node.children_iter(base.tree()).rev());
             stack.extend(
                 node.element_data()
-                    .and_then(blitz_dom::ElementData::shadow_root),
+                    .and_then(layout::ElementData::shadow_root),
             );
         }
     }
@@ -1878,7 +1878,7 @@ fn set_hover<'js>(ctx: Ctx<'js>, document: Value<'js>, x: f64, y: f64) -> Result
 fn with_document_of<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
-    update: impl FnOnce(&mut blitz_dom::BaseDocument, BlitzId),
+    update: impl FnOnce(&mut layout::BaseDocument, BlitzId),
 ) -> Result<()> {
     let Some(node) = host_node_id(ctx, value) else {
         return Ok(());

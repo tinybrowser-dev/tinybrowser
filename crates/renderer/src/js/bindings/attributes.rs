@@ -12,7 +12,7 @@ use std::collections::HashSet;
 
 use std::rc::Rc;
 
-use blitz_dom::Dirtiness;
+use layout::Dirtiness;
 use markup5ever::{LocalName, QualName};
 
 use crate::documents::{JournalEntry, ReferenceKey, ReferenceSource};
@@ -208,7 +208,7 @@ impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
                             .document
                             .base
                             .get_node(element.node)
-                            .and_then(blitz_dom::Node::element_data)
+                            .and_then(layout::Node::element_data)
                             .is_some_and(|data| data.name.local == markup5ever::local_name!("link"))
                     });
                 let supported: &[&str] = if is_link {
@@ -1663,7 +1663,7 @@ fn apply_input_value_attribute_change(ctx: &Ctx<'_>, element: NodeId, local: &st
             .is_some_and(|input| {
                 input
                     .form_state()
-                    .is_some_and(blitz_dom::FormControlState::dirty_value)
+                    .is_some_and(layout::FormControlState::dirty_value)
             });
         crate::dom::input::sync_sanitized_value(&mut parsed.document, element.node);
         local == "value" && !dirty
@@ -1799,7 +1799,7 @@ fn apply_radio_group_after_type_change(
         let checked = base
             .get_node(element.node)
             .and_then(|node| node.data.downcast_element())
-            .is_some_and(blitz_dom::ElementData::checkedness);
+            .is_some_and(layout::ElementData::checkedness);
         if !checked {
             return;
         }
@@ -1843,7 +1843,7 @@ fn input_type_store(
                 .is_some_and(|element| {
                     element
                         .form_state()
-                        .is_some_and(blitz_dom::FormControlState::dirty_value)
+                        .is_some_and(layout::FormControlState::dirty_value)
                 }),
         )
     };
@@ -2225,7 +2225,7 @@ pub(crate) fn remove_attribute_sync(
 }
 
 fn element_attribute(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     id: crate::dom::tree::BlitzId,
     namespace: &str,
     local: &str,
@@ -2253,7 +2253,7 @@ fn element_attribute(
 }
 
 pub(super) fn attribute_ns_value(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     id: crate::dom::tree::BlitzId,
     namespace: &str,
     local: &str,

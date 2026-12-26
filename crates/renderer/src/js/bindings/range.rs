@@ -243,14 +243,14 @@ fn contextual_fragment_context(
         None
     } else {
         match base.get_node(start.node).map(|node| &node.data) {
-            Some(blitz_dom::NodeData::Element(element)) => Some((start, element.name.clone())),
+            Some(layout::NodeData::Element(element)) => Some((start, element.name.clone())),
             Some(
-                blitz_dom::NodeData::Text(_)
-                | blitz_dom::NodeData::CDataSection { .. }
-                | blitz_dom::NodeData::Comment { .. },
+                layout::NodeData::Text(_)
+                | layout::NodeData::CDataSection { .. }
+                | layout::NodeData::Comment { .. },
             ) => parent_of_raw(base, start).and_then(|parent| {
                 match base.get_node(parent.node).map(|node| &node.data) {
-                    Some(blitz_dom::NodeData::Element(element)) => {
+                    Some(layout::NodeData::Element(element)) => {
                         Some((parent, element.name.clone()))
                     }
                     _ => None,
@@ -440,15 +440,15 @@ fn xml_contextual_fragment<'js>(
         (scope.0, scope.1, base_url, font_ctx)
     };
     let source = xml_fragment_source(default.as_deref(), &prefixes, markup);
-    let mut base = blitz_dom::BaseDocument::new(blitz_dom::DocumentConfig {
+    let mut base = layout::BaseDocument::new(layout::DocumentConfig {
         base_url: Some(base_url),
         font_ctx: Some(font_ctx),
         ua_stylesheets: Vec::new(),
-        ..blitz_dom::DocumentConfig::default()
+        ..layout::DocumentConfig::default()
     });
     {
         let mut mutator = base.mutate();
-        blitz_html::DocumentHtmlParser::parse_xml_into_mutator(&mut mutator, &source);
+        layout::html::DocumentHtmlParser::parse_xml_into_mutator(&mut mutator, &source);
     }
     let mut scratch = crate::documents::BlitzDocument::from_base(base);
     if !scratch.base.take_parse_errors().is_empty() {
@@ -694,7 +694,7 @@ fn static_point(ctx: &Ctx<'_>, node: NodeReference, offset: u32) -> Result<Point
 fn read_document<R>(
     ctx: &Ctx<'_>,
     document: u32,
-    read: impl FnOnce(&blitz_dom::BaseDocument) -> Result<R>,
+    read: impl FnOnce(&layout::BaseDocument) -> Result<R>,
 ) -> Result<R> {
     let world_rc = world(ctx)?;
     let world = world_rc.borrow();
@@ -713,7 +713,7 @@ fn same_tree(ctx: &Ctx<'_>, a: NodeId, b: NodeId) -> Result<bool> {
 }
 
 // https://dom.spec.whatwg.org/#concept-range-set-the-start
-fn set_start_point(state: &mut RangeState, base: &blitz_dom::BaseDocument, point: BoundaryPoint) {
+fn set_start_point(state: &mut RangeState, base: &layout::BaseDocument, point: BoundaryPoint) {
     // https://dom.spec.whatwg.org/#concept-range-bp-set
     let left_attribute = state.attr.take().is_some();
     if left_attribute
@@ -726,7 +726,7 @@ fn set_start_point(state: &mut RangeState, base: &blitz_dom::BaseDocument, point
 }
 
 // https://dom.spec.whatwg.org/#concept-range-set-the-end
-fn set_end_point(state: &mut RangeState, base: &blitz_dom::BaseDocument, point: BoundaryPoint) {
+fn set_end_point(state: &mut RangeState, base: &layout::BaseDocument, point: BoundaryPoint) {
     let left_attribute = state.attr.take().is_some();
     if left_attribute
         || !ranges::same_root(base, state.end.node, point.node)
@@ -766,7 +766,7 @@ fn apply_end(ctx: &Ctx<'_>, state: &mut RangeState, arg: PointArg) -> Result<()>
 
 fn child_index_of(
     ctx: &Ctx<'_>,
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     parent: NodeId,
     child: NodeId,
 ) -> Result<u32> {
@@ -787,10 +787,7 @@ fn insert_node_target(
         let start_kind = base.get_node(state.start.node.node).map(|node| &node.data);
         if matches!(
             start_kind,
-            Some(
-                blitz_dom::NodeData::ProcessingInstruction { .. }
-                    | blitz_dom::NodeData::Comment { .. }
-            )
+            Some(layout::NodeData::ProcessingInstruction { .. } | layout::NodeData::Comment { .. })
         ) {
             return Err(throw_dom(
                 ctx,
@@ -831,7 +828,7 @@ fn bound(offset: u32, length: usize) -> usize {
 }
 
 // https://dom.spec.whatwg.org/#dom-range-deletecontents
-fn collapse_point(base: &blitz_dom::BaseDocument, state: &RangeState) -> (NodeId, u32) {
+fn collapse_point(base: &layout::BaseDocument, state: &RangeState) -> (NodeId, u32) {
     if ranges::is_inclusive_ancestor(base, state.start.node, state.end.node) {
         return (state.start.node, state.start.offset);
     }
@@ -860,7 +857,7 @@ fn collapse_point(base: &blitz_dom::BaseDocument, state: &RangeState) -> (NodeId
 }
 
 fn collect_contained(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     state: &RangeState,
     ancestor: NodeId,
@@ -1194,7 +1191,7 @@ fn clone_into(ctx: &Ctx<'_>, fragment: NodeId, state: &RangeState) -> Result<()>
     produce_contents(ctx, fragment, state, ContentsTransfer::Cloned)
 }
 
-fn parent_of_raw(base: &blitz_dom::BaseDocument, id: NodeId) -> Option<NodeId> {
+fn parent_of_raw(base: &layout::BaseDocument, id: NodeId) -> Option<NodeId> {
     base.get_node(id.node)
         .and_then(|node| node.parent)
         .map(|parent| NodeId {
@@ -1203,7 +1200,7 @@ fn parent_of_raw(base: &blitz_dom::BaseDocument, id: NodeId) -> Option<NodeId> {
         })
 }
 
-fn parent_of(ctx: &Ctx<'_>, base: &blitz_dom::BaseDocument, id: NodeId) -> Result<NodeId> {
+fn parent_of(ctx: &Ctx<'_>, base: &layout::BaseDocument, id: NodeId) -> Result<NodeId> {
     parent_of_raw(base, id)
         .ok_or_else(|| throw_dom(ctx, "InvalidNodeTypeError", "the node has no parent"))
 }
@@ -1231,9 +1228,9 @@ fn check_surround_parent(ctx: &Ctx<'_>, new_parent: NodeId) -> Result<()> {
     if matches!(
         kind,
         Some(
-            blitz_dom::NodeData::Document(_)
-                | blitz_dom::NodeData::Doctype { .. }
-                | blitz_dom::NodeData::Fragment { .. }
+            layout::NodeData::Document(_)
+                | layout::NodeData::Doctype { .. }
+                | layout::NodeData::Fragment { .. }
         )
     ) {
         return Err(throw_dom(

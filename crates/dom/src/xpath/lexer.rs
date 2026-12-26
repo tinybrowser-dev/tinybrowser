@@ -3,7 +3,7 @@
 use super::XPathError;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Token {
+pub enum Token {
     LParen,
     RParen,
     LBracket,
@@ -247,7 +247,7 @@ impl<'a> Scanner<'a> {
     }
 }
 
-pub(crate) fn tokenize(src: &str) -> Result<Vec<Token>, XPathError> {
+pub fn tokenize(src: &str) -> Result<Vec<Token>, XPathError> {
     let mut scanner = Scanner { src, pos: 0 };
     let mut tokens = Vec::new();
     loop {

@@ -1,3 +1,4 @@
+use layout::LayoutNodeExt;
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#persisted-user-state-restoration
 
 use crate::Parsed;
@@ -59,7 +60,7 @@ pub(crate) fn capture(parsed: &Parsed) -> ScrollPositionData {
     }
 }
 
-fn find(parsed: &Parsed, element: &ElementScroll) -> Option<blitz_dom::NodeId> {
+fn find(parsed: &Parsed, element: &ElementScroll) -> Option<layout::NodeId> {
     let base = &parsed.document.base;
     let id = element
         .path
@@ -131,7 +132,7 @@ pub(crate) fn restore(
         parsed
             .document
             .base
-            .scroll_to(id, offset.x, offset.y, blitz_dom::ScrollBehavior::Instant);
+            .scroll_to(id, offset.x, offset.y, layout::ScrollBehavior::Instant);
     }
     true
 }

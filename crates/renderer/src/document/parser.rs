@@ -516,7 +516,7 @@ fn awaits_script(world: &Rc<RefCell<World>>, document: u32) -> bool {
 fn take_pending_parser_script(
     world: &Rc<RefCell<World>>,
     document: u32,
-) -> Option<(blitz_traits::node_id::NodeId, bool)> {
+) -> Option<(dom::NodeId, bool)> {
     let world_ref = world.borrow();
     let mut doc = world_ref.doc_mut();
     match doc.state.pending_parser_script {
@@ -588,7 +588,7 @@ fn prepare_inline_classic_script(
 fn prepare(
     world: &Rc<RefCell<World>>,
     document: u32,
-    node: blitz_traits::node_id::NodeId,
+    node: dom::NodeId,
     already_started_by_parser: bool,
 ) -> bool {
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#the-document-object — inert documents never run scripts.
@@ -770,7 +770,7 @@ struct InsertedNode {
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#parser-inserted
-fn parser_blocking(base: &blitz_dom::BaseDocument, node: blitz_traits::node_id::NodeId) -> bool {
+fn parser_blocking(base: &layout::BaseDocument, node: dom::NodeId) -> bool {
     // https://html.spec.whatwg.org/multipage/semantics.html#contributes-a-script-blocking-style-sheet
     if !crate::dom::tree::is_connected(base, node) {
         return false;
@@ -789,7 +789,7 @@ fn parser_blocking(base: &blitz_dom::BaseDocument, node: blitz_traits::node_id::
 fn collect_inserted(
     world: &Rc<RefCell<World>>,
     document: u32,
-    nodes: Vec<blitz_traits::node_id::NodeId>,
+    nodes: Vec<dom::NodeId>,
 ) -> Vec<InsertedNode> {
     let world_ref = world.borrow();
     let Some(parsed) = world_ref.document(NodeId::from_raw((document, 0))) else {
@@ -833,11 +833,7 @@ fn collect_inserted(
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
-fn process_inserted(
-    world: &Rc<RefCell<World>>,
-    document: u32,
-    nodes: Vec<blitz_traits::node_id::NodeId>,
-) {
+fn process_inserted(world: &Rc<RefCell<World>>, document: u32, nodes: Vec<dom::NodeId>) {
     if nodes.is_empty() {
         return;
     }
@@ -877,7 +873,7 @@ fn process_inserted(
         });
     }
     // https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
-    let inputs: Vec<blitz_traits::node_id::NodeId> = inserted
+    let inputs: Vec<dom::NodeId> = inserted
         .iter()
         .filter(|node| matches!(node.kind, InsertedKind::Input))
         .map(|node| node.id.node)

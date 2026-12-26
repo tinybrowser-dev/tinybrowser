@@ -2832,10 +2832,10 @@ fn source_image<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<ImageLookup> {
     };
     let loading = request
         .as_ref()
-        .is_some_and(|request| request.status == blitz_dom::ImageRequestStatus::Pending);
+        .is_some_and(|request| request.status == layout::ImageRequestStatus::Pending);
     let broken = request
         .as_ref()
-        .is_some_and(|request| request.status == blitz_dom::ImageRequestStatus::Failed);
+        .is_some_and(|request| request.status == layout::ImageRequestStatus::Failed);
     let zero_size = size.is_some_and(|(width, height)| width == 0 || height == 0);
     // https://html.spec.whatwg.org/multipage/canvas.html#check-the-usability-of-the-image-argument
     // https://html.spec.whatwg.org/multipage/images.html#img-not-fully-decodable
@@ -2895,7 +2895,7 @@ fn source_element(
     let zero_size = zero_size
         || matches!(
             layout.image_data(id.node),
-            Some(blitz_dom::node::ImageData::Svg(svg))
+            Some(layout::node::ImageData::Svg(svg))
                 if svg.intrinsic_width() == Some(0.0) || svg.intrinsic_height() == Some(0.0)
         );
 
@@ -2943,7 +2943,7 @@ fn source_element(
         "img" => {}
         _ => return Some(ImageLookup::Unsupported),
     }
-    if let Some(blitz_dom::node::ImageData::Svg(svg)) = layout.image_data(id.node) {
+    if let Some(layout::node::ImageData::Svg(svg)) = layout.image_data(id.node) {
         if zero_size {
             return Some(ImageLookup::NotReady);
         }
@@ -2975,7 +2975,7 @@ fn source_element(
 }
 
 struct VectorSource {
-    svg: blitz_dom::node::SvgImageData,
+    svg: layout::node::SvgImageData,
     natural_width: u32,
     natural_height: u32,
     origin_clean: bool,
@@ -3045,7 +3045,7 @@ pub(crate) struct SvgRasterCache {
 }
 
 struct SvgRasterEntry {
-    svg: blitz_dom::node::SvgImageData,
+    svg: layout::node::SvgImageData,
     width: u32,
     height: u32,
     pixels: Arc<[u8]>,
@@ -3054,7 +3054,7 @@ struct SvgRasterEntry {
 impl SvgRasterCache {
     fn get(
         &mut self,
-        svg: &blitz_dom::node::SvgImageData,
+        svg: &layout::node::SvgImageData,
         width: u32,
         height: u32,
     ) -> Option<Arc<[u8]>> {
@@ -3072,7 +3072,7 @@ impl SvgRasterCache {
 
     fn insert(
         &mut self,
-        svg: &blitz_dom::node::SvgImageData,
+        svg: &layout::node::SvgImageData,
         width: u32,
         height: u32,
         pixels: Arc<[u8]>,
@@ -3101,7 +3101,7 @@ impl SvgRasterCache {
 
 fn svg_raster(
     ctx: &Ctx<'_>,
-    svg: &blitz_dom::node::SvgImageData,
+    svg: &layout::node::SvgImageData,
     width: u32,
     height: u32,
 ) -> Option<Arc<[u8]>> {
@@ -3120,11 +3120,7 @@ fn svg_raster(
     Some(pixels)
 }
 
-fn render_svg_pixels(
-    svg: &blitz_dom::node::SvgImageData,
-    width: u32,
-    height: u32,
-) -> Option<Vec<u8>> {
+fn render_svg_pixels(svg: &layout::node::SvgImageData, width: u32, height: u32) -> Option<Vec<u8>> {
     let bytes = crate::js::world::canvas_bytes(width, height)?;
     let mut painter = anyrender_tiny_skia::TinySkiaScenePainter::new(width, height);
     #[expect(
@@ -4245,7 +4241,7 @@ fn computed_font(
     ctx: &Ctx<'_>,
     source: Option<NodeId>,
     value: &str,
-) -> Result<Option<style::servo_arc::Arc<style::properties::ComputedValues>>> {
+) -> Result<Option<servo_style::servo_arc::Arc<servo_style::properties::ComputedValues>>> {
     let world = world(ctx)?;
     let world = world.borrow();
     let seconds = world.runtime.animation_seconds();
@@ -4254,20 +4250,16 @@ fn computed_font(
         None => world.main_document_mut(),
     };
     let Some(mut parsed) = parsed else {
-        let base = blitz_dom::BaseDocument::new(blitz_dom::DocumentConfig {
+        let base = layout::BaseDocument::new(layout::DocumentConfig {
             font_ctx: Some(world.runtime.font_ctx.clone()),
             ua_stylesheets: Vec::new(),
-            ..blitz_dom::DocumentConfig::default()
+            ..layout::DocumentConfig::default()
         });
-        return Ok(dom::css::font::computed_font(&base, None, value));
+        return Ok(layout::computed_font(&base, None, value));
     };
     let base = &mut parsed.document.base;
     base.resolve_if_needed(seconds);
-    Ok(dom::css::font::computed_font(
-        base,
-        source.map(|id| id.node),
-        value,
-    ))
+    Ok(layout::computed_font(base, source.map(|id| id.node), value))
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-lang
@@ -4356,7 +4348,7 @@ fn parse_canvas_color(
     ctx: &Ctx<'_>,
     object: &Object<'_>,
     source: &str,
-    current: &style::color::AbsoluteColor,
+    current: &servo_style::color::AbsoluteColor,
 ) -> Result<Option<crate::css::color::ParsedColor>> {
     let Some(parsed) = with_canvas_document(ctx, object, |_, parsed| {
         let device = parsed.document.base.stylist_device();
@@ -4366,7 +4358,7 @@ fn parse_canvas_color(
         return Ok(crate::css::color::parse_exact(
             source,
             None,
-            &style::color::AbsoluteColor::BLACK,
+            &servo_style::color::AbsoluteColor::BLACK,
         ));
     };
     Ok(parsed)
@@ -4400,7 +4392,7 @@ fn with_canvas_document<T>(
 }
 
 // https://drafts.csswg.org/css-color-4/#currentcolor-color
-fn current_color(ctx: &Ctx<'_>, object: &Object<'_>) -> Result<style::color::AbsoluteColor> {
+fn current_color(ctx: &Ctx<'_>, object: &Object<'_>) -> Result<servo_style::color::AbsoluteColor> {
     let animation_seconds = crate::js::bindings::world(ctx)?
         .borrow()
         .runtime
@@ -4414,13 +4406,13 @@ fn current_color(ctx: &Ctx<'_>, object: &Object<'_>) -> Result<style::color::Abs
             styles
                 .get_inherited_text()
                 .color
-                .to_color_space(style::color::ColorSpace::Srgb),
+                .to_color_space(servo_style::color::ColorSpace::Srgb),
         )
     })?
     else {
-        return Ok(style::color::AbsoluteColor::BLACK);
+        return Ok(servo_style::color::AbsoluteColor::BLACK);
     };
-    Ok(current.unwrap_or(style::color::AbsoluteColor::BLACK))
+    Ok(current.unwrap_or(servo_style::color::AbsoluteColor::BLACK))
 }
 
 crate::js::host_fn::host_fn!(wrap_offscreen_canvas_new = offscreen_canvas_new(ctx, width: f64, height: f64) -> try f64);

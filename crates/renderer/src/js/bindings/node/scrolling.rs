@@ -1,10 +1,11 @@
+use layout::LayoutNodeExt;
 // https://drafts.csswg.org/cssom-view/#scrolling
 
-use blitz_dom::NodeData;
+use layout::NodeData;
+use layout::stylo_taffy::CopyStyleGetters;
 use markup5ever::interface::QuirksMode;
 use rquickjs::{Ctx, Result, Value};
-use style::values::computed::Overflow;
-use stylo_taffy::CopyStyleGetters;
+use servo_style::values::computed::Overflow;
 
 use crate::Parsed;
 use crate::dom::tree::{NodeId, html_namespace};
@@ -17,11 +18,7 @@ fn scrollable_overflow(overflow: Overflow) -> bool {
     !matches!(overflow, Overflow::Visible | Overflow::Clip)
 }
 
-fn overflow(
-    base: &blitz_dom::BaseDocument,
-    id: blitz_dom::NodeId,
-    vertical: bool,
-) -> Option<Overflow> {
+fn overflow(base: &layout::BaseDocument, id: layout::NodeId, vertical: bool) -> Option<Overflow> {
     let styles = base.primary_styles(id)?;
     Some(if vertical {
         styles.clone_overflow_y()
@@ -200,7 +197,7 @@ fn scroll_to(
     element: NodeId,
     x: f64,
     y: f64,
-    behavior: blitz_dom::ScrollBehavior,
+    behavior: layout::ScrollBehavior,
     animation_seconds: f64,
 ) {
     // https://drafts.csswg.org/cssom-view/#normalize-non-finite-values
@@ -268,7 +265,7 @@ pub(crate) fn element_scroll(
     id: NodeId,
     x: f64,
     y: f64,
-    behavior: blitz_dom::ScrollBehavior,
+    behavior: layout::ScrollBehavior,
 ) {
     let Some(world) = active_world(ctx, id) else {
         return;
@@ -288,7 +285,7 @@ pub(crate) fn element_scroll(
 }
 
 // https://webidl.spec.whatwg.org/#es-enumeration
-fn scroll_behavior<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<blitz_dom::ScrollBehavior> {
+fn scroll_behavior<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<layout::ScrollBehavior> {
     Ok(super::element::element_generated::ScrollBehavior::from_value(ctx, value)?.into())
 }
 

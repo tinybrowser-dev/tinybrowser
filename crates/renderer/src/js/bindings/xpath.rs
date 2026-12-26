@@ -2,13 +2,13 @@
 
 use std::cell::Cell;
 
-use blitz_dom::NodeData;
+use layout::NodeData;
 use rquickjs::class::{Trace, Tracer};
 use rquickjs::prelude::This;
 use rquickjs::{Class, Coerced, Ctx, Exception, FromJs, Result, Value};
 
 use crate::dom::tree::NodeId;
-use dom::xpath::{
+use layout::xpath::{
     CompiledExpr, NsResolver, NullResolver, XPathError, XPathNode, XPathValue, to_boolean,
     to_number, to_string,
 };
@@ -522,7 +522,7 @@ fn evaluate_compiled<'js>(
 fn build_result(
     ctx: &Ctx<'_>,
     wrappers: &std::rc::Rc<crate::js::node_wrappers::NodeWrappers>,
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     doc_id: u32,
     snapshot_generation: u64,
     requested_type: u16,

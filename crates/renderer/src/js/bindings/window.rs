@@ -739,7 +739,7 @@ pub(crate) fn fire_selectionchange(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
             .document
             .base
             .get_node(id.node)
-            .is_some_and(blitz_dom::Node::is_element)
+            .is_some_and(layout::Node::is_element)
     };
     events::fire_trusted(
         ctx,
@@ -772,13 +772,13 @@ pub(crate) fn fire_file_picker_cancel(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
 }
 
 // https://drafts.csswg.org/cssom-view/#scrolling-events
-pub(crate) fn fire_scroll_event(ctx: &Ctx<'_>, event: blitz_dom::PendingScrollEvent) -> Result<()> {
+pub(crate) fn fire_scroll_event(ctx: &Ctx<'_>, event: layout::PendingScrollEvent) -> Result<()> {
     let typ = match event.kind {
-        blitz_dom::ScrollEventKind::Scroll => "scroll",
-        blitz_dom::ScrollEventKind::ScrollEnd => "scrollend",
+        layout::ScrollEventKind::Scroll => "scroll",
+        layout::ScrollEventKind::ScrollEnd => "scrollend",
     };
     match event.target {
-        blitz_dom::ScrollEventTarget::Viewport => {
+        layout::ScrollEventTarget::Viewport => {
             let document = main_document(ctx)?;
             events::fire_trusted(ctx, EventTargetKey::Node(document), typ, true, false)?;
             // https://drafts.csswg.org/cssom-view/#scrolling-events
@@ -791,7 +791,7 @@ pub(crate) fn fire_scroll_event(ctx: &Ctx<'_>, event: blitz_dom::PendingScrollEv
             func.call::<_, ()>((typ,))?;
             Ok(())
         }
-        blitz_dom::ScrollEventTarget::Element(node) => {
+        layout::ScrollEventTarget::Element(node) => {
             let document = world(ctx)?.borrow().main_document_id();
             let Some(document) = document else {
                 return Ok(());
@@ -810,7 +810,7 @@ pub(crate) fn fire_scroll_event(ctx: &Ctx<'_>, event: blitz_dom::PendingScrollEv
 // https://drafts.csswg.org/css-animations-1/#events
 pub(crate) fn fire_animation_event(
     ctx: &Ctx<'_>,
-    event: &blitz_dom::animation_events::PendingAnimationEvent,
+    event: &layout::animation_events::PendingAnimationEvent,
 ) -> Result<()> {
     let document = world(ctx)?.borrow().main_document_id();
     let Some(document) = document else {

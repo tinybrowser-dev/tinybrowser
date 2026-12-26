@@ -107,7 +107,7 @@ fn set_internals_semantic<'js>(
             .document
             .base
             .get_node_mut(node.node)
-            .and_then(blitz_dom::Node::element_data_mut)
+            .and_then(layout::Node::element_data_mut)
         else {
             return;
         };

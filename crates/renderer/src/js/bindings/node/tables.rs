@@ -455,11 +455,7 @@ fn nullable_section<'js>(
     }
 }
 
-fn read<T>(
-    ctx: &Ctx<'_>,
-    id: NodeId,
-    read: impl FnOnce(&blitz_dom::BaseDocument) -> T,
-) -> Result<T> {
+fn read<T>(ctx: &Ctx<'_>, id: NodeId, read: impl FnOnce(&layout::BaseDocument) -> T) -> Result<T> {
     let owner = world_for_node(ctx, id)?;
     let owner = owner.borrow();
     let parsed = owner

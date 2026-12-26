@@ -206,84 +206,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "blitz-dom"
-version = "0.0.28"
-dependencies = [
- "app_units",
- "atomic_refcell",
- "bitflags",
- "blitz-traits",
- "color",
- "cssparser",
- "euclid",
- "html-escape",
- "icu_properties",
- "image",
- "kurbo",
- "linebender_resource_handle",
- "markup5ever",
- "parlance",
- "parley",
- "parley_web",
- "percent-encoding",
- "png",
- "selectors",
- "skrifa",
- "slotmap",
- "smallvec",
- "stylo",
- "stylo_dom",
- "stylo_static_prefs",
- "stylo_taffy",
- "stylo_traits",
- "svgtypes",
- "taffy",
- "thin-vec",
- "url",
- "usvg",
- "wuff",
- "xml5ever",
-]
-
-[[package]]
-name = "blitz-html"
-version = "0.0.28"
-dependencies = [
- "blitz-dom",
- "html5ever",
- "xml5ever",
-]
-
-[[package]]
-name = "blitz-paint"
-version = "0.0.28"
-dependencies = [
- "anyrender",
- "anyrender_svg",
- "anyrender_tiny_skia",
- "blitz-dom",
- "bytemuck",
- "color",
- "kurbo",
- "parley",
- "peniko",
- "skrifa",
- "smallvec",
- "stylo",
- "taffy",
-]
-
-[[package]]
-name = "blitz-traits"
-version = "0.0.28"
-dependencies = [
- "bytes",
- "http",
- "serde",
- "url",
-]
-
-[[package]]
 name = "block-buffer"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -892,24 +814,19 @@ dependencies = [
 name = "dom"
 version = "0.0.28"
 dependencies = [
- "blitz-dom",
- "blitz-html",
- "blitz-traits",
+ "bitflags",
+ "bytes",
  "encoding_rs",
- "extensions",
- "html5ever",
+ "http",
  "icu_segmenter",
- "jiff",
  "markup5ever",
- "net",
- "parley",
- "rt",
  "serde",
- "service-workers",
- "stylo",
- "stylo_traits",
+ "slotmap",
+ "stylo_atoms",
+ "stylo_dom",
+ "thin-vec",
  "url",
- "webstorage",
+ "xml5ever",
 ]
 
 [[package]]
@@ -2146,6 +2063,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "layout"
+version = "0.0.28"
+dependencies = [
+ "app_units",
+ "atomic_refcell",
+ "bitflags",
+ "color",
+ "cssparser",
+ "dom",
+ "encoding_rs",
+ "euclid",
+ "html-escape",
+ "html5ever",
+ "icu_casemap",
+ "icu_locale_core",
+ "icu_properties",
+ "icu_segmenter",
+ "image",
+ "kurbo",
+ "linebender_resource_handle",
+ "markup5ever",
+ "parlance",
+ "parley",
+ "percent-encoding",
+ "png",
+ "rt",
+ "selectors",
+ "skrifa",
+ "slotmap",
+ "smallvec",
+ "style",
+ "stylo",
+ "stylo_atoms",
+ "stylo_dom",
+ "stylo_traits",
+ "svgtypes",
+ "taffy",
+ "thin-vec",
+ "url",
+ "usvg",
+ "writeable",
+ "wuff",
+ "xml5ever",
+]
+
+[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2809,6 +2772,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "paint"
+version = "0.0.28"
+dependencies = [
+ "anyrender",
+ "anyrender_svg",
+ "anyrender_tiny_skia",
+ "bytemuck",
+ "color",
+ "kurbo",
+ "layout",
+ "parley",
+ "peniko",
+ "skrifa",
+ "smallvec",
+ "stylo",
+ "taffy",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2887,18 +2869,6 @@ dependencies = [
  "parlance",
  "parley_data",
  "parley_emoji",
-]
-
-[[package]]
-name = "parley_web"
-version = "0.0.28"
-dependencies = [
- "icu_casemap",
- "icu_locale_core",
- "icu_properties",
- "icu_segmenter",
- "parley",
- "writeable",
 ]
 
 [[package]]
@@ -3311,10 +3281,6 @@ dependencies = [
  "anyrender_svg",
  "anyrender_tiny_skia",
  "base64",
- "blitz-dom",
- "blitz-html",
- "blitz-paint",
- "blitz-traits",
  "brotli",
  "brotli-decompressor",
  "cbc",
@@ -3345,12 +3311,15 @@ dependencies = [
  "icu_provider_blob",
  "icu_segmenter",
  "image",
+ "jiff",
  "kurbo",
+ "layout",
  "logging",
  "markup5ever",
  "net",
  "num-traits",
  "p256",
+ "paint",
  "parley",
  "pbkdf2",
  "peniko",
@@ -3366,8 +3335,8 @@ dependencies = [
  "sha1",
  "sha2",
  "skrifa",
+ "style",
  "stylo",
- "stylo_taffy",
  "stylo_traits",
  "svgtypes",
  "test-support",
@@ -3949,6 +3918,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "style"
+version = "0.0.28"
+dependencies = [
+ "app_units",
+ "cssparser",
+ "dom",
+ "euclid",
+ "markup5ever",
+ "parlance",
+ "selectors",
+ "slotmap",
+ "stylo",
+ "stylo_dom",
+ "stylo_static_prefs",
+ "stylo_traits",
+ "svgtypes",
+ "url",
+]
+
+[[package]]
 name = "stylo"
 version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4068,16 +4057,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c949e988526a38fff0850aebd05c1c047a31a4d1c110ca823d992f7d548f21e0"
 dependencies = [
  "toml",
-]
-
-[[package]]
-name = "stylo_taffy"
-version = "0.0.28"
-dependencies = [
- "bitflags",
- "stylo",
- "stylo_atoms",
- "taffy",
 ]
 
 [[package]]

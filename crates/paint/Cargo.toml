@@ -1,0 +1,39 @@
+[package]
+name = "paint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyrender = "0.16.0"
+anyrender_svg = { version = "0.17.0", default-features = false, features = [
+    "image_format_png",
+    "image_format_gif",
+    "image_format_jpeg",
+    "image_format_webp",
+] }
+anyrender_tiny_skia = "0.2.0"
+bytemuck = "1"
+color = "0.3"
+kurbo = "0.13.1"
+layout = { workspace = true }
+parley = { version = "0.14", default-features = false, features = ["bytemuck"] }
+peniko = "0.6.0"
+servo_style = { package = "stylo", version = "0.26.0" }
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
+smallvec = "1"
+taffy = { version = "0.17", default-features = false, features = [
+    "std",
+    "flexbox",
+    "flexbox_balance",
+    "grid",
+    "grid_lanes",
+    "block_layout",
+    "content_size",
+    "calc",
+    "detailed_layout_info",
+] }

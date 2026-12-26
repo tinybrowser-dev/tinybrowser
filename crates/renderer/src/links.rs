@@ -1,4 +1,4 @@
-use blitz_dom::BaseDocument;
+use layout::BaseDocument;
 use url::Url;
 
 use crate::dom::tree::{attr, is_html_element};
@@ -40,8 +40,8 @@ pub(crate) fn document_base_target(document: &BaseDocument) -> Option<String> {
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm
 pub(crate) fn form_target(
     document: &BaseDocument,
-    form: blitz_dom::NodeId,
-    submitter: Option<blitz_dom::NodeId>,
+    form: layout::NodeId,
+    submitter: Option<layout::NodeId>,
 ) -> String {
     let form_target = attr(document, form, "target");
     let submitter_target = submitter.and_then(|submitter| {

@@ -292,7 +292,7 @@ fn parse_string_document<'js>(
     let mut parsed = if content_type == "text/html" {
         let mut parsed = crate::parse_html(
             &source,
-            blitz_dom::DocumentConfig {
+            layout::DocumentConfig {
                 base_url: Some(base),
                 font_ctx: Some(font_ctx),
                 ua_stylesheets: Vec::new(),
@@ -300,7 +300,7 @@ fn parse_string_document<'js>(
                     == DeclarativeShadowRoots::Allow,
                 // https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
                 scripting_enabled: false,
-                ..blitz_dom::DocumentConfig::default()
+                ..layout::DocumentConfig::default()
             },
         );
         parsed.content_type = content_type;
