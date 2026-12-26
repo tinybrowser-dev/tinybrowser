@@ -219,7 +219,7 @@ impl LayoutPassState<'_> {
                 x: pos.x + margin.left + container_pb.left,
                 y: pos.y + margin.top + container_pb.top,
             };
-            let layout = self.nodes[node_id].unrounded_layout_mut();
+            let layout = self.layout.unrounded_layout_mut(node_id);
             layout.size = output.size;
             layout.location = location;
             layout.margin = margin;
@@ -245,7 +245,7 @@ impl LayoutPassState<'_> {
             run_mode,
             ..
         } = inputs;
-        let style = self.nodes[node_id].layout_style(&self.styles);
+        let style = self.nodes[node_id].layout_style(&self.styles, &self.layout);
 
         // Pull these out earlier to avoid borrowing issues
         let is_scroll_container =
@@ -430,15 +430,10 @@ impl LayoutPassState<'_> {
         } = inputs;
 
         // Take inline layout to satisfy borrow checker
-        let mut inline_layout = self.nodes[node_id]
-            .data
-            .downcast_element_mut()
-            .unwrap()
-            .take_inline_layout()
-            .unwrap();
+        let mut inline_layout = self.layout.take_inline_layout_data(node_id).unwrap();
         let scale = inline_layout.layout.scale();
 
-        let style = self.nodes[node_id].layout_style(&self.styles);
+        let style = self.nodes[node_id].layout_style(&self.styles, &self.layout);
 
         // Note: both horizontal and vertical percentage padding/borders are resolved against the container's inline size (i.e. width).
         // This is not a bug, but is how CSS is specified (see: https://developer.mozilla.org/en-US/docs/Web/CSS/padding#values)
@@ -528,11 +523,8 @@ impl LayoutPassState<'_> {
             && inline_layout.boxes.is_empty()
         {
             // Put layout back
-            self.nodes[node_id]
-                .data
-                .downcast_element_mut()
-                .unwrap()
-                .inline_layout_data = Some(inline_layout);
+            self.layout
+                .set_inline_layout_data(node_id, Some(inline_layout));
             return LayoutOutput::from_outer_size(
                 Size::ZERO.maybe_max(container_pb.sum_axes().map(Some)),
             );
@@ -869,11 +861,8 @@ impl LayoutPassState<'_> {
                     ibox.baseline = saved.baseline;
                 });
             }
-            self.nodes[node_id]
-                .data
-                .downcast_element_mut()
-                .unwrap()
-                .inline_layout_data = Some(inline_layout);
+            self.layout
+                .set_inline_layout_data(node_id, Some(inline_layout));
 
             let measured_size = inputs.known_dimensions.unwrap_or(taffy::Size {
                 width,
@@ -1211,13 +1200,16 @@ impl LayoutPassState<'_> {
         }
         .maybe_max(container_pb.sum_axes().map(Some));
 
-        let container_direction = self.nodes[node_id].layout_style(&self.styles).direction();
+        let container_direction = self.nodes[node_id]
+            .layout_style(&self.styles, &self.layout)
+            .direction();
 
         // `align-content` aligns the line boxes (as a single unit) within the content box in
         // the block axis. Floats are positioned relative to the formatting context and are not
         // moved. The offset is stored on the text layout for painting and hit-testing.
-        let align_content =
-            BlockContainerStyle::align_content(&self.nodes[node_id].layout_style(&self.styles));
+        let align_content = BlockContainerStyle::align_content(
+            &self.nodes[node_id].layout_style(&self.styles, &self.layout),
+        );
         let free_space =
             final_size.height - content_box_inset.vertical_axis_sum() - measured_size.height;
         let block_offset = if align_content.keyword() != taffy::AlignContentKeyword::Normal {
@@ -1289,9 +1281,7 @@ impl LayoutPassState<'_> {
                         let mut output =
                             self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
                         let size = output.size;
-                        let node = &mut self.nodes[NodeId::from_u64(ibox.id)];
-
-                        let layout = node.unrounded_layout_mut();
+                        let layout = self.layout.unrounded_layout_mut(NodeId::from_u64(ibox.id));
                         layout.size = size;
                         layout.scrollable_overflow_rect = output.scrollable_overflow_rect;
                         layout.location.x = (ibox.x / scale)
@@ -1342,7 +1332,7 @@ impl LayoutPassState<'_> {
                         .margin()
                         .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
                     drop(style);
-                    let layout = self.nodes[inline_box.node_id].unrounded_layout_mut();
+                    let layout = self.layout.unrounded_layout_mut(inline_box.node_id);
                     layout.padding = padding;
                     layout.border = border;
                     layout.margin = margin;
@@ -1469,11 +1459,8 @@ impl LayoutPassState<'_> {
         if let Some(saved) = saved_layout {
             inline_layout.layout = saved;
         }
-        self.nodes[node_id]
-            .data
-            .downcast_element_mut()
-            .unwrap()
-            .inline_layout_data = Some(inline_layout);
+        self.layout
+            .set_inline_layout_data(node_id, Some(inline_layout));
 
         let oof_position_inset = taffy::Rect {
             left: border.left,

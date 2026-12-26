@@ -108,10 +108,10 @@ impl BaseDocument {
         let mut matrix: Option<Affine> = None;
         let mut current = Some(node_id);
         while let Some(id) = current.filter(|&id| Some(id) != stop) {
-            let Some(node) = self.nodes.get(id) else {
+            if !self.nodes.contains_key(id) {
                 break;
-            };
-            if let Some(transform) = node.transform().as_deref() {
+            }
+            if let Some(transform) = self.layout.transform(id) {
                 // Stored in device pixels
                 let [a, b, c, d, e, f] = transform.as_coeffs();
                 let transform = Affine::new([a, b, c, d, e / scale, f / scale]);
@@ -120,7 +120,7 @@ impl BaseDocument {
                 let about_box = Affine::translate(origin) * transform * Affine::translate(-origin);
                 matrix = Some(about_box * matrix.unwrap_or_default());
             }
-            current = node.containing_block();
+            current = self.layout.containing_block(id);
         }
         matrix
     }
@@ -145,20 +145,22 @@ impl BaseDocument {
 
         // A text node has no box model: every area of it is the box of its text
         if let Some(text) = node.text_data() {
-            let inline_root = node.text_inline_root(&self.nodes)?;
-            let fragments = node.text_fragment_boxes(&self.nodes, 0..text.content.len());
+            let inline_root = node.text_inline_root(&self.nodes, &self.layout)?;
+            let fragments =
+                node.text_fragment_boxes(&self.nodes, &self.layout, 0..text.content.len());
             return Some((inline_root, fragments.into_iter().map(local_rect).collect()));
         }
 
         // Only non-atomic inline elements lack their own layout box: they are
         // flattened into the containing inline root's text layout as style spans.
-        if let Some(fragments) = node.inline_fragment_boxes(&self.nodes, &self.styles) {
-            let inline_root = node.inline_root_ancestor(&self.nodes)?;
+        if let Some(fragments) = node.inline_fragment_boxes(&self.nodes, &self.styles, &self.layout)
+        {
+            let inline_root = node.inline_root_ancestor(&self.nodes, &self.layout)?;
             let fragments: Vec<_> = fragments.map(local_rect).collect();
             let count = fragments.len();
             let [border, padding, margin] = match area {
                 BoxArea::Border => [NO_EDGES; 3],
-                _ => inline_box_edges(&self.styles, node, inline_root),
+                _ => inline_box_edges(&self.styles, &self.layout, node, inline_root),
             };
             let rects = fragments.into_iter().enumerate().map(|(index, rect)| {
                 // https://drafts.csswg.org/css-break-3/#break-decoration — the sides where the box is split have no margin, border or padding
@@ -186,7 +188,7 @@ impl BaseDocument {
         // A table with captions is its wrapper box, which holds the caption
         // boxes above and below the grid
         // (<https://drafts.csswg.org/css-tables-3/#table-wrapper-box>).
-        let rect = match node.table_wrapper() {
+        let rect = match self.layout.table_wrapper(node_id) {
             Some((grid_offset, size)) => Rect::from_origin_size(
                 (-f64::from(grid_offset.x), -f64::from(grid_offset.y)),
                 (size.width.into(), size.height.into()),
@@ -219,7 +221,7 @@ impl BaseDocument {
         let mut mapping = self.client_mapping(node, transformed);
         if node.id != node_id {
             // Fragments are in the inline root's scrolled content
-            let scroll = node.scroll_offset();
+            let scroll = self.layout.scroll_offset(node.id);
             mapping.origin -= Vec2::new(scroll.x, scroll.y);
         }
         rects.into_iter().map(|rect| mapping.quad(rect)).collect()
@@ -265,7 +267,7 @@ impl BaseDocument {
         if node.id == node_id {
             return Some(mapping.matrix());
         }
-        let scroll = node.scroll_offset();
+        let scroll = self.layout.scroll_offset(node.id);
         let first = rects.first()?;
         Some(mapping.matrix() * Affine::translate((first.x0 - scroll.x, first.y0 - scroll.y)))
     }
@@ -287,12 +289,13 @@ impl BaseDocument {
         let Some(node) = self.get_node(node_id) else {
             return Vec::new();
         };
-        let Some(inline_root) = node.text_inline_root(&self.nodes) else {
+        let Some(inline_root) = node.text_inline_root(&self.nodes, &self.layout) else {
             return Vec::new();
         };
         self.inline_boxes_to_client(
             inline_root,
-            node.text_fragment_boxes(&self.nodes, source).into_iter(),
+            node.text_fragment_boxes(&self.nodes, &self.layout, source)
+                .into_iter(),
         )
         .collect()
     }
@@ -304,7 +307,7 @@ impl BaseDocument {
         boxes: impl Iterator<Item = taffy::Rect<f32>> + 'a,
     ) -> impl Iterator<Item = BoundingRect> + 'a {
         let mut mapping = self.client_mapping(inline_root, true);
-        let scroll = inline_root.scroll_offset();
+        let scroll = self.layout.scroll_offset(inline_root.id);
         mapping.origin -= Vec2::new(scroll.x, scroll.y);
         boxes.map(move |rect| mapping.quad(local_rect(rect)).bounding_rect())
     }
@@ -333,6 +336,7 @@ const NO_EDGES: taffy::Rect<f64> = taffy::Rect {
 /// to hold them. Percentages are of the width of its inline root.
 fn inline_box_edges(
     styles: &crate::StyleTable,
+    layout: &crate::LayoutTable,
     node: &Node,
     inline_root: &Node,
 ) -> [taffy::Rect<f64>; 3] {
@@ -340,7 +344,7 @@ fn inline_box_edges(
         return [NO_EDGES; 3];
     };
     let style = stylo_taffy::to_taffy_style(&styles);
-    let width = Some(inline_root.final_layout().content_box_width());
+    let width = Some(layout.final_layout(inline_root.id).content_box_width());
     [
         style.border.resolve_or_zero(width, resolve_calc_value),
         style.padding.resolve_or_zero(width, resolve_calc_value),

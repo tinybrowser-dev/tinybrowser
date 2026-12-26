@@ -382,8 +382,12 @@ struct Placement {
 }
 
 pub(crate) fn containing_root(base: &BaseDocument, node: BlitzId) -> Option<BlitzId> {
-    let parent = base.get_node(node)?.layout_parent.get()?;
-    Some(base.get_node(parent)?.inline_root_ancestor(base.tree())?.id)
+    let parent = base.layout().layout_parent(node)?;
+    Some(
+        base.get_node(parent)?
+            .inline_root_ancestor(base.tree(), base.layout())?
+            .id,
+    )
 }
 
 struct Scope<'a> {
@@ -408,10 +412,7 @@ impl<'a> Scope<'a> {
     }
 
     fn text_layout(&self, root: BlitzId) -> Option<&'a TextLayout> {
-        self.node(root)?
-            .element_data()?
-            .inline_layout_data
-            .as_deref()
+        self.base.layout().inline_layout_data(root)
     }
 
     fn layout_range(&self, root: BlitzId, node: BlitzId) -> Option<Range<usize>> {
@@ -731,7 +732,7 @@ impl<'a> Scope<'a> {
             if let Some(style) = self.base.primary_styles(node.id) {
                 return style.clone_direction() == Direction::Rtl;
             }
-            current = node.layout_parent.get().or(node.parent);
+            current = self.base.layout().layout_parent(node.id).or(node.parent);
         }
         false
     }
@@ -1000,8 +1001,8 @@ impl<'a> Scope<'a> {
 
     fn origin(&self, root: BlitzId) -> Option<(f32, f32)> {
         let node = self.node(root)?;
-        let layout = node.final_layout();
-        let position = node.absolute_position(self.base.tree(), 0.0, 0.0);
+        let layout = self.base.layout().final_layout(root);
+        let position = node.absolute_position(self.base.tree(), self.base.layout(), 0.0, 0.0);
         Some((
             position.x + layout.border.left + layout.padding.left,
             position.y
@@ -1025,8 +1026,8 @@ impl<'a> Scope<'a> {
     fn placement(&self, caret: &Caret) -> Option<Placement> {
         let Some(root) = caret.leaf.root else {
             let node = self.node(caret.leaf.node)?;
-            let position = node.absolute_position(self.base.tree(), 0.0, 0.0);
-            let size = node.final_layout().size;
+            let position = node.absolute_position(self.base.tree(), self.base.layout(), 0.0, 0.0);
+            let size = self.base.layout().final_layout(caret.leaf.node).size;
             return Some(Placement {
                 x: if caret.is_past_object() {
                     position.x + size.width
@@ -1126,14 +1127,12 @@ impl<'a> Scope<'a> {
     }
 
     fn is_laid_out_within(&self, id: BlitzId, root: BlitzId) -> bool {
-        let mut current = self.node(id).and_then(|node| node.layout_parent.get());
+        let mut current = self.base.layout().layout_parent(id);
         while let Some(ancestor) = current {
             if ancestor == root {
                 return true;
             }
-            current = self
-                .node(ancestor)
-                .and_then(|node| node.layout_parent.get());
+            current = self.base.layout().layout_parent(ancestor);
         }
         false
     }
@@ -1160,8 +1159,9 @@ impl<'a> Scope<'a> {
             }
             let Some(root) = leaf.root else {
                 let node = self.node(leaf.node)?;
-                let position = node.absolute_position(self.base.tree(), 0.0, 0.0);
-                let size = node.final_layout().size;
+                let position =
+                    node.absolute_position(self.base.tree(), self.base.layout(), 0.0, 0.0);
+                let size = self.base.layout().final_layout(leaf.node).size;
                 let distance = (
                     gap(y, position.y, position.y + size.height),
                     gap(x, position.x, position.x + size.width),
@@ -1192,8 +1192,10 @@ impl<'a> Scope<'a> {
         let leaf = &nearest.leaf;
         let Some(root) = leaf.root else {
             let node = self.node(leaf.node)?;
-            let middle = node.absolute_position(self.base.tree(), 0.0, 0.0).x
-                + node.final_layout().size.width / 2.0;
+            let middle = node
+                .absolute_position(self.base.tree(), self.base.layout(), 0.0, 0.0)
+                .x
+                + self.base.layout().final_layout(leaf.node).size.width / 2.0;
             return Some(if x > middle {
                 Caret::after(leaf.clone())
             } else {

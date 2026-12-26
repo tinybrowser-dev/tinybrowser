@@ -107,7 +107,7 @@ impl BaseDocument {
         // traversal gated on it still reaches this container.
         let reorder = damage_from_children.contains(REORDER_CHILDREN)
             && matches!(
-                self.nodes[node_id].display_constructed_as().inside(),
+                self.layout.display_constructed_as(node_id).inside(),
                 DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
             );
         damage_from_children.remove(REORDER_CHILDREN);
@@ -130,8 +130,7 @@ impl BaseDocument {
         // boxes. A caption whose layout changed must therefore rebuild the
         // table box (<https://drafts.csswg.org/css-tables-3/#table-wrapper-box>).
         if !damage.is_empty()
-            && self.nodes[node_id].display_constructed_as().outside()
-                == DisplayOutside::TableCaption
+            && self.layout.display_constructed_as(node_id).outside() == DisplayOutside::TableCaption
         {
             damage_for_parent.insert(CONSTRUCT_BOX);
         }
@@ -155,13 +154,11 @@ impl BaseDocument {
             damage_for_parent |= anonymous_damage;
         }
 
-        let node = &mut self.nodes[node_id];
-
         // If the node or any of it's children have been mutated or their layout styles
         // have changed, then we should clear it's layout cache.
         let mut invalidate_anonymous_ancestors = false;
         if damage.intersects(ONLY_RELAYOUT | CONSTRUCT_BOX) {
-            node.invalidate_layout_cache();
+            self.layout.invalidate_layout_cache(node_id);
             invalidate_anonymous_ancestors = true;
             damage.remove(ONLY_RELAYOUT);
         }
@@ -173,23 +170,17 @@ impl BaseDocument {
         // are not visited by the DOM walk, so invalidate them here by walking
         // `layout_parent`. Stop at the first non-anonymous node: elements are
         // DOM ancestors and clear themselves when RELAYOUT reaches them.
-        //
-        // The chain is always usable: anonymous blocks are only freed by the
-        // reconstruct branch of `resolve_layout_children` (which immediately
-        // re-collects and resets `layout_parent` for every child it visits,
-        // recursing through the fresh anonymous blocks which are born with
-        // `ALL_DAMAGE`) and by node removal (the subtree leaves the document).
-        // So when this pass runs, a node's `layout_parent` chain is either
-        // current or owned by a container which reconstructs this frame. A
-        // stale key for a freed block yields `None` (slab keys are versioned).
         if invalidate_anonymous_ancestors {
-            let mut current = self.nodes[node_id].layout_parent.get();
-            while let Some(ancestor) = current.and_then(|id| self.nodes.get_mut(id)) {
+            let mut current = self.layout.layout_parent(node_id);
+            while let Some(ancestor_id) = current {
+                let Some(ancestor) = self.nodes.get(ancestor_id) else {
+                    break;
+                };
                 if !ancestor.is_anonymous() {
                     break;
                 }
-                ancestor.invalidate_layout_cache();
-                current = ancestor.layout_parent.get();
+                self.layout.invalidate_layout_cache(ancestor_id);
+                current = self.layout.layout_parent(ancestor_id);
             }
         }
 
@@ -217,7 +208,7 @@ impl BaseDocument {
     /// Refresh owned anonymous boxes without revisiting their DOM children.
     fn refresh_anonymous_block_styles(&mut self, node_id: NodeId) -> RestyleDamage {
         // Skip owners with no anonymous boxes to refresh.
-        if self.nodes[node_id].anonymous_blocks.is_empty() {
+        if self.layout.anonymous_blocks(node_id).is_empty() {
             return RestyleDamage::empty();
         }
 
@@ -236,7 +227,7 @@ impl BaseDocument {
         };
 
         // Take the ownership list so we can mutate nodes without copying it.
-        let anonymous_blocks = std::mem::take(&mut self.nodes[node_id].anonymous_blocks);
+        let anonymous_blocks = self.layout.take_anonymous_blocks(node_id);
         let mut damage_for_parent = RestyleDamage::empty();
         for &anonymous_id in &anonymous_blocks {
             let (mut damage, changed) = {
@@ -277,9 +268,8 @@ impl BaseDocument {
             damage_for_parent |= damage;
 
             // Invalidate cached layout and consume only the relayout bit.
-            let node = &mut self.nodes[anonymous_id];
             if damage.intersects(ONLY_RELAYOUT | CONSTRUCT_BOX) {
-                node.invalidate_layout_cache();
+                self.layout.invalidate_layout_cache(anonymous_id);
                 damage.remove(ONLY_RELAYOUT);
             }
 
@@ -291,7 +281,7 @@ impl BaseDocument {
         }
 
         // Restore the ownership list and return the combined damage.
-        self.nodes[node_id].anonymous_blocks = anonymous_blocks;
+        self.layout.set_anonymous_blocks(node_id, anonymous_blocks);
         damage_for_parent
     }
 
@@ -332,7 +322,7 @@ impl BaseDocument {
         {
             return;
         }
-        let anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
+        let anonymous_blocks = self.layout.take_anonymous_blocks(node_id);
         let first_child = node.first_child;
         let (before, after) = (self.styles.before(node_id), self.styles.after(node_id));
         let shadow_root = node
@@ -360,8 +350,7 @@ impl BaseDocument {
             self.clear_damage_and_dirty_flags(after_id);
         }
 
-        let node = &mut self.nodes[node_id];
-        node.anonymous_blocks = anonymous_blocks;
+        self.layout.set_anonymous_blocks(node_id, anonymous_blocks);
         self.styles.clear_damage(node_id);
         self.styles.unset_damaged_descendants(node_id);
         self.styles.unset_dirty_descendants(node_id);
@@ -542,7 +531,7 @@ impl BaseDocument {
                 continue;
             };
 
-            if element.inline_layout_data.is_some() {
+            if self.layout.inline_layout_data(id).is_some() {
                 if node.is_anonymous() {
                     anon_nodes.push(id);
                 } else {
@@ -564,7 +553,7 @@ impl BaseDocument {
         }
 
         for node_id in anon_nodes {
-            if let Some(parent_id) = *(self.nodes[node_id].layout_parent.get_mut()) {
+            if let Some(parent_id) = self.layout.layout_parent(node_id) {
                 self.insert_damage(parent_id, ALL_DAMAGE);
             }
         }

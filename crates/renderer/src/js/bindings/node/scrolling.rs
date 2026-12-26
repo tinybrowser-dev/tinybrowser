@@ -116,9 +116,9 @@ pub(super) fn viewport_scroll_area(parsed: &Parsed, vertical: bool, viewport: f6
         .and_then(|root| base.get_node(root.node))
         .map_or(0.0, |node| {
             f64::from(if vertical {
-                node.scroll_height(base.styles())
+                node.scroll_height(base.styles(), base.layout())
             } else {
-                node.scroll_width(base.styles())
+                node.scroll_width(base.styles(), base.layout())
             })
         });
     content.max(viewport)
@@ -190,7 +190,7 @@ fn scroll_position_scaled(parsed: &Parsed, element: NodeId, vertical: bool) -> f
     {
         return 0.0;
     }
-    let offset = node.scroll_offset();
+    let offset = base.layout().scroll_offset(element.node);
     if vertical { offset.y } else { offset.x }
 }
 

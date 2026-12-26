@@ -1,19 +1,16 @@
 use super::{CustomElementRegistry, SpecialElementData};
-use crate::layout::paint_tree::{HoistedPaintChild, StackingContext};
 use bitflags::bitflags;
 use blitz_traits::HitResult;
 use blitz_traits::node_id::NodeId;
-use kurbo::{Affine, Rect as KurboRect};
+use kurbo::Affine;
 use markup5ever::{LocalName, local_name};
 use parley::{BreakReason, Cluster, ClusterSide};
 use selectors::matching::ElementSelectorFlags;
-use std::cell::{Cell, RefCell};
 use std::fmt::Write;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use style::computed_values::flex_direction::T as FlexDirection;
 use style::computed_values::isolation::T as Isolation;
-use style::computed_values::overflow_x::T as Overflow;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
@@ -25,14 +22,12 @@ use style::values::computed::Rotate;
 use style::values::generics::transform::{Scale, Translate};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style_dom::ElementState;
-use style_traits::values::ToCss;
 use stylo_taffy::CopyStyleGetters;
 use stylo_taffy::WritingModeExt;
-use taffy::{Cache, prelude::Layout};
 use thin_vec::ThinVec;
 
 use super::stylo_data::ComputedStyleRef;
-use super::{Attribute, DocumentData, ElementData, LayoutData};
+use super::{Attribute, DocumentData, ElementData};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayOuter {
@@ -92,53 +87,13 @@ pub struct Node {
     pub last_child: Option<NodeId>,
     pub prev_sibling: Option<NodeId>,
     pub next_sibling: Option<NodeId>,
-    /// Our parent in the layout hierachy: a separate list that includes anonymous collections of inline elements
-    pub layout_parent: Cell<Option<NodeId>>,
-    /// A separate child list that includes anonymous collections of inline elements
-    pub layout_children: RefCell<Option<ThinVec<NodeId>>>,
-    /// Out-of-flow (absolutely/fixed positioned) boxes for which this node is the
-    /// containing block. Recorded by Taffy's out-of-flow positioning pass. The
-    /// `Layout.location` of these boxes is relative to this node's border box.
-    pub hoisted_children: RefCell<ThinVec<NodeId>>,
-    /// For an out-of-flow box that was hoisted by Taffy's out-of-flow positioning
-    /// pass, the node whose `hoisted_children` list contains it (its containing
-    /// block). The box's `Layout.location` is relative to this node rather than
-    /// to its `layout_parent`. `None` for in-flow boxes.
-    pub oof_containing_block: Cell<Option<NodeId>>,
-    /// Anonymous block boxes created for this node during layout construction.
-    ///
-    /// Anonymous blocks live only in the slab (they are not part of the DOM
-    /// `children` list), so we track the ones we own here to be able to
-    /// deallocate them when this node is reconstructed.
-    pub anonymous_blocks: ThinVec<NodeId>,
-    /// The same as layout_children, but sorted by z-index
-    pub paint_children: RefCell<Option<ThinVec<NodeId>>>,
-    pub stacking_context: Option<Box<StackingContext>>,
-    /// The hoisted entries this node's subtree pushed into the enclosing
-    /// stacking context on its last (non-skipped) paint-tree build. Replayed
-    /// when the subtree is skipped as clean. Empty for stacking-context roots.
-    pub sc_contribution_cache: RefCell<ThinVec<HoistedPaintChild>>,
 
     // Flags
     pub flags: NodeFlags,
-    /// Whether the node's box is out of flow (absolutely positioned and not `display: none`).
-    /// Written by the style traversal from the node's new primary style, so that layout
-    /// passes can test it without reading styles.
-    pub out_of_flow: AtomicBool,
 
     /// Node type (Element, TextNode, etc) specific data.
-    ///
-    /// For element nodes this holds the [`ElementData`], which stores most of
-    /// the per-node style/layout state. For the document node it holds the
-    /// [`DocumentData`]. Access the moved fields through the forwarding methods
-    /// on [`Node`] (e.g. [`Node::primary_styles`], [`Node::final_layout`]).
     pub data: NodeData,
 }
-
-// SAFETY: Stylo's parallel traversal borrows `&NodeTree` across worker threads
-// and only touches atomic flags and `StyloData` (per-element exclusive), never
-// the layout `Cell`/`RefCell` fields.
-unsafe impl Sync for Node {}
 
 /// The side of the content box that lines running down the page stack from
 /// (<https://drafts.csswg.org/css-writing-modes-4/#block-flow>).
@@ -172,7 +127,8 @@ macro_rules! universal_accessors {
                 #[inline]
                 pub fn $field(&self) -> &$ty {
                     match &self.data {
-                        NodeData::Element(data) | NodeData::AnonymousBlock(data) => &data.$field,
+                        NodeData::Element(data) => &data.$field,
+                        NodeData::AnonymousBlock(data) => &data.element.$field,
                         NodeData::Document(data) => &data.$field,
                         _ => panic!(concat!("`", stringify!($field), "` is not available on this node kind")),
                     }
@@ -182,7 +138,8 @@ macro_rules! universal_accessors {
                 #[inline]
                 pub fn $field_mut(&mut self) -> &mut $ty {
                     match &mut self.data {
-                        NodeData::Element(data) | NodeData::AnonymousBlock(data) => &mut data.$field,
+                        NodeData::Element(data) => &mut data.$field,
+                        NodeData::AnonymousBlock(data) => &mut data.element.$field,
                         NodeData::Document(data) => &mut data.$field,
                         _ => panic!(concat!("`", stringify!($field), "` is not available on this node kind")),
                     }
@@ -193,135 +150,7 @@ macro_rules! universal_accessors {
 }
 
 universal_accessors! {
-    transform / transform_mut: Option<Box<Affine>>,
-    display_constructed_as / display_constructed_as_mut: StyloDisplay,
     element_state / element_state_mut: ElementState,
-}
-
-impl Node {
-    /// This node's layout output state, or a shared default if layout has
-    /// never written to this node.
-    ///
-    /// Panics for node kinds which do not participate in layout (text and
-    /// comment nodes).
-    #[inline]
-    pub fn layout_data(&self) -> &LayoutData {
-        match &self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.layout_data(),
-            NodeData::Document(data) => data.layout_data(),
-            _ => panic!("`layout_data` is not available on this node kind"),
-        }
-    }
-
-    /// Mutable access to this node's layout output state, allocating it if it
-    /// does not yet exist.
-    ///
-    /// Panics for node kinds which do not participate in layout (text and
-    /// comment nodes).
-    #[inline]
-    pub fn layout_data_mut(&mut self) -> &mut LayoutData {
-        match &mut self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.layout_data_mut(),
-            NodeData::Document(data) => data.layout_data_mut(),
-            _ => panic!("`layout_data` is not available on this node kind"),
-        }
-    }
-
-    /// This node's layout output state, if it has been allocated. Returns
-    /// `None` for node kinds which do not participate in layout.
-    #[inline]
-    pub fn try_layout_data(&self) -> Option<&LayoutData> {
-        match &self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.layout_data.as_deref(),
-            NodeData::Document(data) => data.layout_data.as_deref(),
-            _ => None,
-        }
-    }
-
-    /// Mutable access to this node's layout output state, if it has been
-    /// allocated. Never allocates. Returns `None` for node kinds which do not
-    /// participate in layout.
-    #[inline]
-    pub fn try_layout_data_mut(&mut self) -> Option<&mut LayoutData> {
-        match &mut self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => {
-                data.layout_data.as_deref_mut()
-            }
-            NodeData::Document(data) => data.layout_data.as_deref_mut(),
-            _ => None,
-        }
-    }
-
-    /// Clear this node's taffy layout cache without allocating `LayoutData`
-    /// for nodes that have never been laid out.
-    #[inline]
-    pub fn clear_layout_cache(&mut self) {
-        if let Some(layout_data) = self.try_layout_data_mut() {
-            layout_data.cache.clear();
-        }
-    }
-
-    /// Clear this node's taffy layout cache and any cached inline
-    /// `content_widths`, forcing a full relayout of it on the next pass.
-    pub fn invalidate_layout_cache(&mut self) {
-        self.clear_layout_cache();
-        if let Some(inline_layout) = self
-            .data
-            .downcast_element_mut()
-            .and_then(|el| el.inline_layout_data.as_mut())
-        {
-            inline_layout.content_widths = None;
-        }
-    }
-
-    #[inline]
-    pub fn cache(&self) -> &Cache {
-        &self.layout_data().cache
-    }
-
-    #[inline]
-    pub fn cache_mut(&mut self) -> &mut Cache {
-        &mut self.layout_data_mut().cache
-    }
-
-    #[inline]
-    pub fn unrounded_layout(&self) -> &Layout {
-        &self.layout_data().unrounded_layout
-    }
-
-    #[inline]
-    pub fn unrounded_layout_mut(&mut self) -> &mut Layout {
-        &mut self.layout_data_mut().unrounded_layout
-    }
-
-    #[inline]
-    pub fn final_layout(&self) -> &Layout {
-        &self.layout_data().final_layout
-    }
-
-    #[inline]
-    pub fn final_layout_mut(&mut self) -> &mut Layout {
-        &mut self.layout_data_mut().final_layout
-    }
-
-    #[inline]
-    pub fn scroll_offset(&self) -> &crate::Point<f64> {
-        &self.layout_data().scroll_offset
-    }
-
-    pub fn scroll_offset_mut(&mut self) -> &mut crate::Point<f64> {
-        &mut self.layout_data_mut().scroll_offset
-    }
-
-    #[inline]
-    pub fn scrollable_overflow(&self) -> &KurboRect {
-        &self.layout_data().scrollable_overflow
-    }
-
-    #[inline]
-    pub fn scrollable_overflow_mut(&mut self) -> &mut KurboRect {
-        &mut self.layout_data_mut().scrollable_overflow
-    }
 }
 
 impl Node {
@@ -335,26 +164,21 @@ impl Node {
             last_child: None,
             prev_sibling: None,
             next_sibling: None,
-            layout_parent: Cell::new(None),
-            oof_containing_block: Cell::new(None),
-            layout_children: RefCell::new(None),
-            hoisted_children: RefCell::new(ThinVec::new()),
-            anonymous_blocks: ThinVec::new(),
-            paint_children: RefCell::new(None),
-            stacking_context: None,
-            sc_contribution_cache: RefCell::new(ThinVec::new()),
-
             flags: NodeFlags::empty(),
-            out_of_flow: AtomicBool::new(false),
             data,
         }
     }
 
-    pub fn set_transform(&mut self, styles: &crate::StyleTable, scale: f32) -> Option<Affine> {
-        let transform = styles.primary_styles(self.id).and_then(|s| {
+    pub fn compute_transform(
+        &self,
+        styles: &crate::StyleTable,
+        layout: &crate::LayoutTable,
+        scale: f32,
+    ) -> Option<Affine> {
+        styles.primary_styles(self.id).and_then(|s| {
             let box_styles = s.get_box();
             let reference_box = crate::stylo_to_kurbo::css_transform_reference_box(
-                self.final_layout(),
+                layout.final_layout(self.id),
                 box_styles.transform_box,
             );
             // Resolve the transform in CSS pixels, then convert it to device-pixel space
@@ -364,15 +188,7 @@ impl Node {
                 let [m11, m12, m21, m22, m41, m42] = t.as_coeffs();
                 Affine::new([m11, m12, m21, m22, m41 * scale, m42 * scale])
             })
-        });
-
-        let slot = self.transform_mut();
-        match (slot.as_deref_mut(), transform) {
-            (Some(existing), Some(new)) => *existing = new,
-            (None, Some(new)) => *slot = Some(Box::new(new)),
-            (_, None) => *slot = None,
-        }
-        transform
+        })
     }
 
     /// The `display` the node is laid out with. Buttons follow button layout
@@ -439,7 +255,7 @@ impl Node {
     #[inline]
     pub fn has_children(&self) -> bool {
         match &self.data {
-            NodeData::AnonymousBlock(el) => !el.anon_children.is_empty(),
+            NodeData::AnonymousBlock(anon) => !anon.children.is_empty(),
             _ => self.first_child.is_some(),
         }
     }
@@ -447,7 +263,7 @@ impl Node {
     #[inline]
     pub fn first_child_id(&self) -> Option<NodeId> {
         match &self.data {
-            NodeData::AnonymousBlock(el) => el.anon_children.first().copied(),
+            NodeData::AnonymousBlock(anon) => anon.children.first().copied(),
             _ => self.first_child,
         }
     }
@@ -455,7 +271,7 @@ impl Node {
     #[inline]
     pub fn last_child_id(&self) -> Option<NodeId> {
         match &self.data {
-            NodeData::AnonymousBlock(el) => el.anon_children.last().copied(),
+            NodeData::AnonymousBlock(anon) => anon.children.last().copied(),
             _ => self.last_child,
         }
     }
@@ -463,7 +279,7 @@ impl Node {
     #[inline]
     pub fn children_iter<'a>(&'a self, tree: &'a crate::NodeTree) -> crate::ChildIter<'a> {
         match &self.data {
-            NodeData::AnonymousBlock(el) => crate::ChildIter::Slice(el.anon_children.iter()),
+            NodeData::AnonymousBlock(anon) => crate::ChildIter::Slice(anon.children.iter()),
             _ => crate::ChildIter::Intrusive {
                 tree,
                 front: self.first_child,
@@ -475,7 +291,7 @@ impl Node {
     #[inline]
     pub fn child_count(&self, tree: &crate::NodeTree) -> usize {
         match &self.data {
-            NodeData::AnonymousBlock(el) => el.anon_children.len(),
+            NodeData::AnonymousBlock(anon) => anon.children.len(),
             _ => self.children_iter(tree).count(),
         }
     }
@@ -483,7 +299,7 @@ impl Node {
     #[inline]
     pub fn child_at(&self, tree: &crate::NodeTree, index: usize) -> Option<NodeId> {
         match &self.data {
-            NodeData::AnonymousBlock(el) => el.anon_children.get(index).copied(),
+            NodeData::AnonymousBlock(anon) => anon.children.get(index).copied(),
             _ => self.children_iter(tree).nth(index),
         }
     }
@@ -491,7 +307,7 @@ impl Node {
     #[inline]
     pub(crate) fn anon_children_mut(&mut self) -> &mut ThinVec<NodeId> {
         match &mut self.data {
-            NodeData::AnonymousBlock(el) => &mut el.anon_children,
+            NodeData::AnonymousBlock(anon) => &mut anon.children,
             _ => panic!("anon_children_mut() called on non-anonymous node"),
         }
     }
@@ -719,11 +535,15 @@ impl Node {
             .is_some_and(|data| data.element_state.contains(ElementState::ACTIVE))
     }
 
-    pub fn text_input_v_centering_offset(&self) -> f64 {
+    pub fn text_input_v_centering_offset(&self, layout: &crate::LayoutTable) -> f64 {
         self.element_data()
             .and_then(|el| el.text_input_data())
             .map_or(0.0, |input| {
-                f64::from(input.vertical_centering_offset(self.final_layout().content_box_height()))
+                f64::from(
+                    input.vertical_centering_offset(
+                        layout.final_layout(self.id).content_box_height(),
+                    ),
+                )
             })
     }
 }
@@ -766,6 +586,21 @@ impl Clone for ShadowStyles {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct AnonymousBlockData {
+    pub element: ElementData,
+    pub children: ThinVec<NodeId>,
+}
+
+impl AnonymousBlockData {
+    pub fn new(element: ElementData) -> Self {
+        Self {
+            element,
+            children: ThinVec::new(),
+        }
+    }
+}
+
 /// The different kinds of nodes in the DOM.
 #[derive(Debug, Clone)]
 pub enum NodeData {
@@ -776,7 +611,7 @@ pub enum NodeData {
     Element(Box<ElementData>),
 
     /// An anonymous block box
-    AnonymousBlock(Box<ElementData>),
+    AnonymousBlock(Box<AnonymousBlockData>),
 
     /// A text node.
     Text(TextNodeData),
@@ -871,7 +706,7 @@ impl NodeData {
     pub fn downcast_element(&self) -> Option<&ElementData> {
         match self {
             Self::Element(data) => Some(data),
-            Self::AnonymousBlock(data) => Some(data),
+            Self::AnonymousBlock(data) => Some(&data.element),
             _ => None,
         }
     }
@@ -879,7 +714,7 @@ impl NodeData {
     pub fn downcast_element_mut(&mut self) -> Option<&mut ElementData> {
         match self {
             Self::Element(data) => Some(data),
-            Self::AnonymousBlock(data) => Some(data),
+            Self::AnonymousBlock(data) => Some(&mut data.element),
             _ => None,
         }
     }
@@ -989,11 +824,11 @@ impl HitCollector {
         self.hits
     }
 
-    fn done(&self) -> bool {
+    pub(crate) fn done(&self) -> bool {
         self.first_only && !self.hits.is_empty()
     }
 
-    fn push(&mut self, hit: HitResult) {
+    pub(crate) fn push(&mut self, hit: HitResult) {
         self.hits.push(hit);
     }
 }
@@ -1092,12 +927,17 @@ impl Node {
     /// Whether the viewport positions this box rather than the page: a fixed box whose
     /// containing block is the root element, or a box inside one. Such a box does not move
     /// when the page scrolls.
-    pub fn is_viewport_anchored(&self, tree: &crate::NodeTree, styles: &crate::StyleTable) -> bool {
-        let Some(containing_block) = self.containing_block().map(|id| &tree[id]) else {
+    pub fn is_viewport_anchored(
+        &self,
+        tree: &crate::NodeTree,
+        styles: &crate::StyleTable,
+        layout: &crate::LayoutTable,
+    ) -> bool {
+        let Some(containing_block) = layout.containing_block(self.id).map(|id| &tree[id]) else {
             return false;
         };
         (self.position(styles) == Position::Fixed && containing_block.is_root_element(tree))
-            || containing_block.is_viewport_anchored(tree, styles)
+            || containing_block.is_viewport_anchored(tree, styles, layout)
     }
 
     pub fn is_anonymous(&self) -> bool {
@@ -1111,7 +951,7 @@ impl Node {
     pub fn element_data(&self) -> Option<&ElementData> {
         match self.data {
             NodeData::Element(ref data) => Some(data),
-            NodeData::AnonymousBlock(ref data) => Some(data),
+            NodeData::AnonymousBlock(ref data) => Some(&data.element),
             _ => None,
         }
     }
@@ -1119,7 +959,7 @@ impl Node {
     pub fn element_data_mut(&mut self) -> Option<&mut ElementData> {
         match self.data {
             NodeData::Element(ref mut data) => Some(data),
-            NodeData::AnonymousBlock(ref mut data) => Some(data),
+            NodeData::AnonymousBlock(ref mut data) => Some(&mut data.element),
             _ => None,
         }
     }
@@ -1163,7 +1003,6 @@ impl Node {
                 let name = &data.name;
                 let class = self.attr(local_name!("class")).unwrap_or("");
                 let id = self.attr(local_name!("id")).unwrap_or("");
-                let display = self.display_constructed_as().to_css_string();
                 write!(s, "<{}", name.local).unwrap();
                 if !id.is_empty() {
                     write!(s, " #{id}").unwrap();
@@ -1175,7 +1014,7 @@ impl Node {
                         write!(s, " .{class}").unwrap()
                     }
                 }
-                write!(s, "> ({display})")
+                write!(s, ">")
             }
         }
         .unwrap();
@@ -1212,6 +1051,7 @@ impl Node {
     pub fn layout_style<'a>(
         &self,
         styles: &'a crate::StyleTable,
+        layout: &crate::LayoutTable,
     ) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'a>> {
         let styles = styles
             .computed_styles(self.id)
@@ -1228,7 +1068,7 @@ impl Node {
             if el.is_button_input() {
                 flags |= stylo_taffy::StyleFlags::IS_BUTTON_INPUT;
             }
-            if let Some(inline_layout) = el.inline_layout_data.as_deref() {
+            if let Some(inline_layout) = layout.inline_layout_data(self.id) {
                 flags |= inline_layout.span_cb_flags;
             }
         }
@@ -1251,9 +1091,10 @@ impl Node {
     pub fn layout_style_in<'a>(
         &self,
         styles: &'a crate::StyleTable,
+        layout: &crate::LayoutTable,
         layout_wm: stylo_taffy::WritingMode,
     ) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'a>> {
-        let mut style = self.layout_style(styles);
+        let mut style = self.layout_style(styles, layout);
         style.layout_wm = layout_wm;
         style
     }
@@ -1326,13 +1167,6 @@ impl Node {
         styles
             .primary_styles(self.id)
             .is_some_and(|s| style_is_out_of_flow(&s))
-    }
-
-    /// Record in [`Node::out_of_flow`] whether `style` (the node's new primary style)
-    /// makes its box out of flow.
-    pub(crate) fn record_out_of_flow(&self, style: &ComputedValues) {
-        self.out_of_flow
-            .store(style_is_out_of_flow(style), Ordering::Relaxed);
     }
 
     pub fn text_content(&self, tree: &crate::NodeTree) -> String {
@@ -1483,283 +1317,10 @@ impl Node {
             .any(|image| !matches!(image, GenericImage::None))
     }
 
-    /// Walks the box painted at this node's position, collecting the boxes under
-    /// an (x, y) point relative to this node's top-left corner into `collector`.
-    /// The walk follows paint order, so the topmost box is collected first, and
-    /// it stops early only when the collector asks for one hit.
-    ///
-    /// Hit testing may run between a DOM mutation and the next `resolve`, so the
-    /// paint lists and inline layouts it walks can still name nodes the mutation
-    /// dropped; those are skipped.
-    pub fn hit(
-        &self,
-        tree: &crate::NodeTree,
-        styles: &crate::StyleTable,
-        x: f32,
-        y: f32,
-        scale: f64,
-    ) -> Option<HitResult> {
-        let mut collector = HitCollector::first();
-        self.hit_inner(tree, styles, x, y, scale, &mut collector);
-        collector.into_hits().pop()
-    }
-
-    /// [`hit`](Self::hit), walking the whole paint order and also resolving the
-    /// innermost overlay scrollbar thumb under the point (so thumb hit-testing
-    /// shares the exact coordinate handling — transforms included — of every
-    /// other hit test).
-    pub(crate) fn hit_inner(
-        &self,
-        tree: &crate::NodeTree,
-        styles: &crate::StyleTable,
-        x: f32,
-        y: f32,
-        scale: f64,
-        collector: &mut HitCollector,
-    ) {
-        use style::computed_values::pointer_events::T as PointerEvents;
-        use style::computed_values::visibility::T as Visibility;
-
-        // Don't hit on visbility:hidden elements
-        if let Some(style) = styles.primary_styles(self.id)
-            && matches!(
-                style.clone_visibility(),
-                Visibility::Hidden | Visibility::Collapse
-            )
-        {
-            return;
-        }
-
-        // pointer-events:none makes this element transparent to hits, but its
-        // descendants are still tested (one may restore pointer-events:auto).
-        let pointer_events_none = styles
-            .primary_styles(self.id)
-            .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
-
-        let mut x = x - self.final_layout().location.x;
-        let mut y = y - self.final_layout().location.y;
-
-        if let Some(t) = self.transform().as_deref() {
-            let p = t.inverse() * kurbo::Point::new(x as f64 * scale, y as f64 * scale);
-            // A non-invertible transform hides the entire subtree from hit testing.
-            if !p.is_finite() {
-                return;
-            }
-            x = (p.x / scale) as f32;
-            y = (p.y / scale) as f32;
-        }
-        // The transform moves the box, and its scrolling moves the content within it.
-        x += self.scroll_offset().x as f32;
-        y += self.scroll_offset().y as f32;
-
-        let size = self.final_layout().size;
-        let matches_self = !(x < self.scroll_offset().x as f32
-            || x > size.width + self.scroll_offset().x as f32
-            || y < self.scroll_offset().y as f32
-            || y > size.height + self.scroll_offset().y as f32);
-
-        let layout = self.final_layout();
-        let overflow_rect = layout.scrollable_overflow_rect;
-        // Not `layout_style()`: hit testing also reaches elements that have no computed styles
-        // yet (a pointer event before the first resolve). Those count as left-to-right.
-        let is_rtl = styles.primary_styles(self.id).is_some_and(|style| {
-            style.clone_direction() == style::computed_values::direction::T::Rtl
-        });
-        let (gutter_left, gutter_top) = (is_rtl, false);
-        #[cfg(feature = "writing-mode")]
-        let (gutter_left, gutter_top) = {
-            let wm = self.layout_data().writing_mode;
-            if wm.swaps_axes() {
-                (wm.block_left_is_end(), wm.direction().is_rtl())
-            } else {
-                (gutter_left, gutter_top)
-            }
-        };
-        let client_x = layout.border.left
-            + if gutter_left {
-                layout.scrollbar_size.width
-            } else {
-                0.0
-            };
-        let client_y = layout.border.top
-            + if gutter_top {
-                layout.scrollbar_size.height
-            } else {
-                0.0
-            };
-        let matches_content = !(x < overflow_rect.left() + client_x
-            || x > overflow_rect.right() + client_x
-            || y < overflow_rect.top() + client_y
-            || y > overflow_rect.bottom() + client_y);
-
-        let matches_hoisted_content = match &self.stacking_context {
-            Some(sc) => {
-                // Both the point (after the scroll adjustment above) and the
-                // bbox are in this node's unscrolled content coordinates.
-                let bbox = sc.hoisted_content_bbox(tree, styles, self.id, scale);
-                x >= bbox.left && x <= bbox.right && y >= bbox.top && y <= bbox.bottom
-            }
-            None => false,
-        };
-
-        // `scrollable_overflow` is stored in device (scaled) pixels, whereas the
-        // coordinates here are in CSS pixels, so unscale it before comparing.
-        let overflow = *self.scrollable_overflow();
-
-        let matches_overflow = x >= (overflow.x0 / scale) as f32
-            && x <= (overflow.x1 / scale) as f32
-            && y >= (overflow.y0 / scale) as f32
-            && y <= (overflow.y1 / scale) as f32;
-
-        let is_root_element = self.is_root_element(tree);
-
-        if !is_root_element
-            && !matches_self
-            && !matches_content
-            && !matches_hoisted_content
-            && !matches_overflow
-        {
-            return;
-        }
-
-        // Descendants overwrite, so the innermost scroll container's thumb
-        // wins. Thumb coords are border-box relative (unscrolled).
-        // A box with no area cannot receive a hit itself: a zero-height
-        // block's top edge still matches the inclusive bottom-edge test, so
-        // `elementFromPoint` would otherwise name a box that paints nothing
-        // (and, at the viewport origin, `head`).
-        let has_area = size.width > 0.0 && size.height > 0.0;
-
-        // Text clusters and callers of the returned coordinates work in the
-        // inline root's content box, but embedded boxes store border-box
-        // relative locations like every other child; apply the offset only
-        // where content-box coordinates are wanted, or atomic inlines in a
-        // padded inline root are hit one padding down and right of where
-        // they are painted.
-        let content_box_offset = if self.flags.is_inline_root() {
-            taffy::Point {
-                x: self.final_layout().padding.left + self.final_layout().border.left,
-                y: self.final_layout().padding.top + self.final_layout().border.top,
-            }
-        } else {
-            taffy::Point { x: 0.0, y: 0.0 }
-        };
-
-        // Positive z_index hoisted children
-        if matches_hoisted_content && let Some(hoisted) = &self.stacking_context {
-            for hoisted_child in hoisted.pos_z_hoisted_children().rev() {
-                let Some(child) = tree.get(hoisted_child.node_id) else {
-                    continue;
-                };
-                let pos = hoisted_child.position(tree, styles, self.id);
-                let x = x - pos.x;
-                let y = y - pos.y;
-                child.hit_inner(tree, styles, x, y, scale, collector);
-                if collector.done() {
-                    return;
-                }
-            }
-        }
-
-        // Children in paint order, topmost first
-        for child_id in self.paint_children.borrow().iter().flatten().rev() {
-            let Some(child) = tree.get(*child_id) else {
-                continue;
-            };
-            let child_position = child.position(styles);
-            let mut child_x = x;
-            let mut child_y = y;
-            if child_position.is_absolutely_positioned() {
-                // Fixed-position children of the root element are positioned
-                // against the viewport and do not scroll with it. (A fixed box
-                // whose containing block is a transformed ancestor scrolls with
-                // that ancestor like any other out-of-flow box.)
-                if child_position == Position::Fixed && self.is_root_element(tree) {
-                    child_x -= self.scroll_offset().x as f32;
-                    child_y -= self.scroll_offset().y as f32;
-                    let viewport_scroll = tree.viewport_scroll();
-                    child_x -= viewport_scroll.x as f32;
-                    child_y -= viewport_scroll.y as f32;
-                }
-            } else if let Some(offset) = child.lifted_paint_offset(tree, styles, self.id) {
-                child_x -= offset.x;
-                child_y -= offset.y;
-            }
-            child.hit_inner(tree, styles, child_x, child_y, scale, collector);
-            if collector.done() {
-                return;
-            }
-        }
-
-        // Negative z_index hoisted children
-        if matches_hoisted_content && let Some(hoisted) = &self.stacking_context {
-            for hoisted_child in hoisted.neg_z_hoisted_children().rev() {
-                let Some(child) = tree.get(hoisted_child.node_id) else {
-                    continue;
-                };
-                let pos = hoisted_child.position(tree, styles, self.id);
-                let x = x - pos.x;
-                let y = y - pos.y;
-                child.hit_inner(tree, styles, x, y, scale, collector);
-                if collector.done() {
-                    return;
-                }
-            }
-        }
-
-        // Line boxes are clipped to the padding box on axes where overflow is not visible.
-        let clips_point = styles.primary_styles(self.id).is_some_and(|style| {
-            let x = x - self.scroll_offset().x as f32;
-            let y = y - self.scroll_offset().y as f32;
-            (style.clone_overflow_x() != Overflow::Visible
-                && (x < layout.border.left || x > size.width - layout.border.right))
-                || (style.clone_overflow_y() != Overflow::Visible
-                    && (y < layout.border.top || y > size.height - layout.border.bottom))
-        });
-
-        // Inline children
-        if self.flags.is_inline_root() {
-            let x = x - content_box_offset.x;
-            let y = y - content_box_offset.y;
-            let element_data = &self.element_data().unwrap();
-            if let Some(ild) = element_data.inline_layout_data.as_ref() {
-                // https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint
-                if !clips_point
-                    && let Some((node_id, _)) =
-                        self.inline_box_at(tree, ild, self.content_box_point_to_line(x, y))
-                    && tree.contains_key(node_id)
-                    && !styles
-                        .primary_styles(node_id)
-                        .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None)
-                {
-                    collector.push(HitResult {
-                        node_id,
-                        x,
-                        y,
-                        is_text: true,
-                    });
-                    if collector.done() {
-                        return;
-                    }
-                }
-            }
-        }
-
-        // Self (this node)
-        if matches_self && has_area && !pointer_events_none {
-            collector.push(HitResult {
-                node_id: self.id,
-                x: x - content_box_offset.x,
-                y: y - content_box_offset.y,
-                is_text: false,
-            });
-        }
-    }
-
     /// The inline box whose text is at `point`, in the axes of the lines of this inline root,
     /// and how far relative positioning moved it there. A relatively positioned box is painted
     /// over the text it is moved onto.
-    fn inline_box_at(
+    pub(crate) fn inline_box_at(
         &self,
         tree: &crate::NodeTree,
         text_layout: &super::TextLayout,
@@ -1789,13 +1350,17 @@ impl Node {
     /// Find the inline root ancestor of this node (or self if this is an inline root).
     /// Returns None if no inline root ancestor exists. A node whose box is gone keeps the
     /// key of the anonymous block that held it, which resolves to nothing once freed.
-    pub fn inline_root_ancestor<'a>(&'a self, tree: &'a crate::NodeTree) -> Option<&'a Node> {
+    pub fn inline_root_ancestor<'a>(
+        &'a self,
+        tree: &'a crate::NodeTree,
+        layout: &crate::LayoutTable,
+    ) -> Option<&'a Node> {
         let mut node = self;
         loop {
             if node.flags.is_inline_root() {
                 return Some(node);
             }
-            let id = node.layout_parent.get()?;
+            let id = layout.layout_parent(node.id)?;
             node = tree.get(id)?;
         }
     }
@@ -1803,16 +1368,21 @@ impl Node {
     /// Get the text byte offset at a given point, using coordinates already transformed
     /// to be relative to this inline root's content box.
     /// Returns Some(byte_offset) if the point hits text, None otherwise.
-    pub fn text_offset_at_point(&self, tree: &crate::NodeTree, x: f32, y: f32) -> Option<usize> {
+    pub fn text_offset_at_point(
+        &self,
+        tree: &crate::NodeTree,
+        layout_table: &crate::LayoutTable,
+        x: f32,
+        y: f32,
+    ) -> Option<usize> {
         if !self.flags.is_inline_root() {
             return None;
         }
 
-        let element_data = self.element_data()?;
-        let inline_layout = element_data.inline_layout_data.as_ref()?;
+        let inline_layout = layout_table.inline_layout_data(self.id)?;
         let layout = &inline_layout.layout;
         let scale = layout.scale();
-        let point = self.content_box_point_to_line(x, y);
+        let point = self.content_box_point_to_line(layout_table, x, y);
         let moved = self
             .inline_box_at(tree, inline_layout, point)
             .map_or(taffy::Point::ZERO, |(_, offset)| offset);
@@ -1863,28 +1433,23 @@ impl Node {
         })
     }
 
-    /// The node whose box this node's `Layout.location` is relative to: the
-    /// `oof_containing_block` for a hoisted out-of-flow box, otherwise the
-    /// `layout_parent`.
-    pub fn containing_block(&self) -> Option<NodeId> {
-        self.oof_containing_block
-            .get()
-            .or_else(|| self.layout_parent.get())
-    }
-
     /// Computes the Document-relative coordinates of the `Node`
     pub fn absolute_position(
         &self,
         tree: &crate::NodeTree,
+        layout: &crate::LayoutTable,
         x: f32,
         y: f32,
     ) -> crate::util::Point<f32> {
-        let x = x + self.final_layout().location.x - self.scroll_offset().x as f32;
-        let y = y + self.final_layout().location.y - self.scroll_offset().y as f32;
+        let loc = layout.final_layout(self.id).location;
+        let scroll = layout.scroll_offset(self.id);
+        let x = x + loc.x - scroll.x as f32;
+        let y = y + loc.y - scroll.y as f32;
 
         // Recurse up the positioning hierarchy
-        self.containing_block()
-            .map(|i| tree[i].absolute_position(tree, x, y))
+        layout
+            .containing_block(self.id)
+            .map(|i| tree[i].absolute_position(tree, layout, x, y))
             .unwrap_or(crate::util::Point { x, y })
     }
 
@@ -2001,6 +1566,7 @@ impl Node {
         &'a self,
         tree: &'a crate::NodeTree,
         styles: &crate::StyleTable,
+        layout_table: &'a crate::LayoutTable,
     ) -> Option<impl Iterator<Item = taffy::Rect<f32>> + 'a> {
         use parley::PositionedLayoutItem;
 
@@ -2008,8 +1574,8 @@ impl Node {
             return None;
         }
 
-        let inline_root = self.inline_root_ancestor(tree)?;
-        let inline_layout = inline_root.element_data()?.inline_layout_data.as_ref()?;
+        let inline_root = self.inline_root_ancestor(tree, layout_table)?;
+        let inline_layout = layout_table.inline_layout_data(inline_root.id)?;
         let layout = &inline_layout.layout;
 
         // Walk up the flat tree from `id` to check whether it is (or is inside) the
@@ -2033,7 +1599,8 @@ impl Node {
             }
         };
 
-        let to_border_box = self.line_rect_to_border_box(tree, inline_root, inline_layout);
+        let to_border_box =
+            self.line_rect_to_border_box(tree, layout_table, inline_root, inline_layout);
 
         fn union(acc: &mut Option<taffy::Rect<f32>>, left: f32, top: f32, right: f32, bottom: f32) {
             *acc = Some(match *acc {
@@ -2117,10 +1684,11 @@ impl Node {
     fn line_rect_to_border_box<'a>(
         &'a self,
         tree: &'a crate::NodeTree,
+        layout_table: &'a crate::LayoutTable,
         inline_root: &'a Node,
         inline_layout: &'a super::TextLayout,
     ) -> impl Fn(taffy::Rect<f32>) -> taffy::Rect<f32> + Copy + 'a {
-        let root_layout = self.physical_unrounded_layout(tree, inline_root);
+        let root_layout = self.physical_unrounded_layout(layout_table, inline_root);
         let content_box_inset = root_layout.padding + root_layout.border;
         let content_box_width = root_layout.content_box_width();
         let scale = inline_layout.layout.scale();
@@ -2128,6 +1696,7 @@ impl Node {
         let relative = inline_layout.relative_offset(tree, self);
         move |line_relative: taffy::Rect<f32>| {
             let rect = inline_root.line_rect_to_content_box(
+                layout_table,
                 taffy::Rect {
                     left: relative.x + line_relative.left / scale,
                     top: relative.y + block_offset + line_relative.top / scale,
@@ -2146,8 +1715,12 @@ impl Node {
     }
 
     /// The inline root whose layout holds the text of this text node.
-    pub fn text_inline_root<'a>(&self, tree: &'a crate::NodeTree) -> Option<&'a Node> {
-        tree[self.layout_parent.get()?].inline_root_ancestor(tree)
+    pub fn text_inline_root<'a>(
+        &self,
+        tree: &'a crate::NodeTree,
+        layout: &crate::LayoutTable,
+    ) -> Option<&'a Node> {
+        tree[layout.layout_parent(self.id)?].inline_root_ancestor(tree, layout)
     }
 
     /// The boxes of the part of this text node between the byte offsets `source` of its text,
@@ -2158,15 +1731,13 @@ impl Node {
     pub fn text_fragment_boxes(
         &self,
         tree: &crate::NodeTree,
+        layout_table: &crate::LayoutTable,
         source: Range<usize>,
     ) -> Vec<taffy::Rect<f32>> {
-        let Some(inline_root) = self.text_inline_root(tree) else {
+        let Some(inline_root) = self.text_inline_root(tree, layout_table) else {
             return Vec::new();
         };
-        let Some(inline_layout) = inline_root
-            .element_data()
-            .and_then(|element| element.inline_layout_data.as_deref())
-        else {
+        let Some(inline_layout) = layout_table.inline_layout_data(inline_root.id) else {
             return Vec::new();
         };
         let map = &inline_layout.offset_map;
@@ -2182,7 +1753,8 @@ impl Node {
         if whole.start == whole.end || (!collapsed && start >= end) {
             return Vec::new();
         }
-        let to_border_box = self.line_rect_to_border_box(tree, inline_root, inline_layout);
+        let to_border_box =
+            self.line_rect_to_border_box(tree, layout_table, inline_root, inline_layout);
         let mut boxes = Vec::new();
         for line in inline_layout.layout.lines() {
             let baseline = line.metrics().baseline;
@@ -2258,10 +1830,10 @@ impl Node {
     /// Whether the lines of this inline root run down the page, and if so
     /// whether they stack from its right edge
     /// (<https://drafts.csswg.org/css-writing-modes-4/#block-flow>).
-    pub fn vertical_lines(&self) -> Option<VerticalLines> {
+    pub fn vertical_lines(&self, layout: &crate::LayoutTable) -> Option<VerticalLines> {
         #[cfg(feature = "writing-mode")]
         {
-            let wm = self.layout_data().writing_mode;
+            let wm = layout.layout_data(self.id).writing_mode;
             wm.swaps_axes().then(|| {
                 if wm.block_left_is_end() {
                     VerticalLines::FromRight
@@ -2271,17 +1843,21 @@ impl Node {
             })
         }
         #[cfg(not(feature = "writing-mode"))]
-        None
+        {
+            let _ = layout;
+            None
+        }
     }
 
     /// Maps a rect in the axes of this inline root's lines (x along a line, y
     /// across the lines) to its content box, `content_box_width` wide.
     fn line_rect_to_content_box(
         &self,
+        layout: &crate::LayoutTable,
         rect: taffy::Rect<f32>,
         content_box_width: f32,
     ) -> taffy::Rect<f32> {
-        let (left, right) = match self.vertical_lines() {
+        let (left, right) = match self.vertical_lines(layout) {
             None => return rect,
             Some(VerticalLines::FromLeft) => (rect.top, rect.bottom),
             Some(VerticalLines::FromRight) => (
@@ -2298,13 +1874,18 @@ impl Node {
     }
 
     /// Maps a point in this inline root's content box to the axes of its lines.
-    fn content_box_point_to_line(&self, x: f32, y: f32) -> taffy::Point<f32> {
-        match self.vertical_lines() {
+    pub(crate) fn content_box_point_to_line(
+        &self,
+        layout: &crate::LayoutTable,
+        x: f32,
+        y: f32,
+    ) -> taffy::Point<f32> {
+        match self.vertical_lines(layout) {
             None => taffy::Point { x, y },
             Some(VerticalLines::FromLeft) => taffy::Point { x: y, y: x },
             Some(VerticalLines::FromRight) => taffy::Point {
                 x: y,
-                y: self.final_layout().content_box_width() - x,
+                y: layout.final_layout(self.id).content_box_width() - x,
             },
         }
     }
@@ -2315,20 +1896,17 @@ impl Node {
     /// the node, so a vertical placer's coordinates are transposed and mirrored
     /// (see `physicalise_and_round_layout`). Those nodes use the rounded
     /// physical layout, which is already in physical coordinates.
-    fn physical_unrounded_layout(&self, tree: &crate::NodeTree, node: &Node) -> taffy::Layout {
+    fn physical_unrounded_layout(&self, layout: &crate::LayoutTable, node: &Node) -> taffy::Layout {
         #[cfg(feature = "writing-mode")]
-        let vertical_placer = node
-            .containing_block()
-            .is_some_and(|parent| tree[parent].layout_data().writing_mode.is_vertical());
+        let vertical_placer = layout
+            .containing_block(node.id)
+            .is_some_and(|parent| layout.layout_data(parent).writing_mode.is_vertical());
         #[cfg(not(feature = "writing-mode"))]
-        let vertical_placer = {
-            let _ = tree;
-            false
-        };
+        let vertical_placer = false;
         if vertical_placer {
-            *node.final_layout()
+            *layout.final_layout(node.id)
         } else {
-            *node.unrounded_layout()
+            *layout.unrounded_layout(node.id)
         }
     }
 
@@ -2338,6 +1916,7 @@ impl Node {
         &self,
         tree: &crate::NodeTree,
         styles: &crate::StyleTable,
+        layout_table: &crate::LayoutTable,
     ) -> crate::util::Point<f32> {
         let mut x = 0.0;
         let mut y = 0.0;
@@ -2347,18 +1926,20 @@ impl Node {
         // Non-atomic inlines have no layout box of their own: start from the first
         // fragment box (relative to the inline root's border box) and continue the
         // walk from the inline root.
-        if let Some(mut fragments) = self.inline_fragment_boxes(tree, styles) {
+        if let Some(mut fragments) = self.inline_fragment_boxes(tree, styles, layout_table) {
             if let Some(first) = fragments.next() {
                 x += first.left;
                 y += first.top;
             }
-            let Some(inline_root) = self.inline_root_ancestor(tree) else {
+            let Some(inline_root) = self.inline_root_ancestor(tree, layout_table) else {
                 return crate::util::Point { x, y };
             };
             if inline_root.is_offset_parent(styles, static_element, false)
                 && !inline_root.is_static_body(styles)
             {
-                let border = self.physical_unrounded_layout(tree, inline_root).border;
+                let border = self
+                    .physical_unrounded_layout(layout_table, inline_root)
+                    .border;
                 return crate::util::Point {
                     x: x - border.left,
                     y: y - border.top,
@@ -2371,24 +1952,24 @@ impl Node {
         // fractional position must survive until then (a `zoom: 0.5` box at
         // y = 5.5 reports 11, not 12).
         loop {
-            let layout = self.physical_unrounded_layout(tree, current);
+            let layout = self.physical_unrounded_layout(layout_table, current);
             x += layout.location.x;
             y += layout.location.y;
 
-            let Some(parent_id) = current.containing_block() else {
+            let Some(parent_id) = layout_table.containing_block(current.id) else {
                 break;
             };
             let parent = &tree[parent_id];
             if parent.is_offset_parent(styles, static_element, false)
                 && !parent.is_static_body(styles)
             {
-                let border = self.physical_unrounded_layout(tree, parent).border;
+                let border = self.physical_unrounded_layout(layout_table, parent).border;
                 let (mut border_x, mut border_y) = (border.left, border.top);
                 // A table with captions is the wrapper box, whose content starts
                 // at the first caption; the element's own layout is the grid
                 // inside it. Measure from the wrapper's padding edge, which has
                 // no border of its own.
-                if let Some((grid_offset, _)) = parent.table_wrapper() {
+                if let Some((grid_offset, _)) = layout_table.table_wrapper(parent.id) {
                     x += grid_offset.x;
                     y += grid_offset.y;
                     border_x = 0.0;
@@ -2405,43 +1986,55 @@ impl Node {
 
     /// CSSOM View's `clientWidth`: the width of the padding box (border box minus
     /// borders and scrollbar)
-    pub fn client_width(&self) -> f32 {
-        let layout = self.final_layout();
+    pub fn client_width(&self, layout_table: &crate::LayoutTable) -> f32 {
+        let layout = layout_table.final_layout(self.id);
         layout.size.width - layout.border.left - layout.border.right - layout.scrollbar_size.width
     }
 
     /// CSSOM View's `clientHeight`: the height of the padding box (border box minus
     /// borders and scrollbar)
-    pub fn client_height(&self) -> f32 {
-        let layout = self.final_layout();
+    pub fn client_height(&self, layout_table: &crate::LayoutTable) -> f32 {
+        let layout = layout_table.final_layout(self.id);
         layout.size.height - layout.border.top - layout.border.bottom - layout.scrollbar_size.height
     }
 
     /// CSSOM View's `scrollWidth`: the width of the node's content, including
     /// content not visible due to overflow
-    pub fn scroll_width(&self, styles: &crate::StyleTable) -> f32 {
-        self.cssom_scroll_size(styles).width
+    pub fn scroll_width(
+        &self,
+        styles: &crate::StyleTable,
+        layout_table: &crate::LayoutTable,
+    ) -> f32 {
+        self.cssom_scroll_size(styles, layout_table).width
     }
 
     /// CSSOM View's `scrollHeight`: the height of the node's content, including
     /// content not visible due to overflow
-    pub fn scroll_height(&self, styles: &crate::StyleTable) -> f32 {
-        self.cssom_scroll_size(styles).height
+    pub fn scroll_height(
+        &self,
+        styles: &crate::StyleTable,
+        layout_table: &crate::LayoutTable,
+    ) -> f32 {
+        self.cssom_scroll_size(styles, layout_table).height
     }
 
-    fn cssom_scroll_size(&self, styles: &crate::StyleTable) -> taffy::Size<f32> {
-        let layout = self.final_layout();
+    fn cssom_scroll_size(
+        &self,
+        styles: &crate::StyleTable,
+        layout_table: &crate::LayoutTable,
+    ) -> taffy::Size<f32> {
+        let layout = layout_table.final_layout(self.id);
         if !styles.has_primary_styles(self.id) {
             return taffy::Size {
-                width: self.client_width() + layout.scroll_width(),
-                height: self.client_height() + layout.scroll_height(),
+                width: self.client_width(layout_table) + layout.scroll_width(),
+                height: self.client_height(layout_table) + layout.scroll_height(),
             };
         }
-        let overflow = taffy::CoreStyle::overflow(&self.layout_style(styles));
+        let overflow = taffy::CoreStyle::overflow(&self.layout_style(styles, layout_table));
         if overflow.x.is_scroll_container() || overflow.y.is_scroll_container() {
             return taffy::Size {
-                width: self.client_width() + layout.scroll_width(),
-                height: self.client_height() + layout.scroll_height(),
+                width: self.client_width(layout_table) + layout.scroll_width(),
+                height: self.client_height(layout_table) + layout.scroll_height(),
             };
         }
 
@@ -2485,21 +2078,24 @@ impl Node {
         let overflow = layout.scrollable_overflow_rect;
         taffy::Size {
             width: if reverse_x {
-                self.client_width() - overflow.left()
+                self.client_width(layout_table) - overflow.left()
             } else {
-                self.client_width().max(overflow.right())
+                self.client_width(layout_table).max(overflow.right())
             },
             height: if reverse_y {
-                self.client_height() - overflow.top()
+                self.client_height(layout_table) - overflow.top()
             } else {
-                self.client_height().max(overflow.bottom())
+                self.client_height(layout_table).max(overflow.bottom())
             },
         }
     }
 
     /// Signed CSSOM scroll offsets, with zero at the initial scroll position.
-    pub(crate) fn scroll_range(&self) -> (crate::Point<f64>, crate::Point<f64>) {
-        let layout = self.final_layout();
+    pub(crate) fn scroll_range(
+        &self,
+        layout_table: &crate::LayoutTable,
+    ) -> (crate::Point<f64>, crate::Point<f64>) {
+        let layout = layout_table.final_layout(self.id);
         let reversed = layout.scrollable_overflow_rect.is_reversed();
         let width = layout.scroll_width() as f64;
         let height = layout.scroll_height() as f64;
@@ -2513,23 +2109,6 @@ impl Node {
                 y: if reversed.y { 0.0 } else { height },
             },
         )
-    }
-
-    /// The grid box's offset inside the table wrapper box and the wrapper's
-    /// size, when this node is a table with captions.
-    ///
-    /// A table element's box is the wrapper box, which holds the caption boxes
-    /// and the grid. Blitz stores the grid's box as the element's own layout, so
-    /// CSSOM View's client and offset metrics read the wrapper from here
-    /// (<https://drafts.csswg.org/css-tables-3/#table-wrapper-box>).
-    pub fn table_wrapper(&self) -> Option<(taffy::Point<f32>, taffy::Size<f32>)> {
-        let table = self.element_data()?.table_root.as_ref()?;
-        if table.captions.is_empty() {
-            return None;
-        }
-        let grid = *table.grid_layout.borrow();
-        let size = *table.wrapper_size.borrow();
-        Some((grid?.location, size?))
     }
 
     /// Whether the node is a scroll container: its `overflow` is not `visible` or `clip` on
@@ -2631,7 +2210,6 @@ impl std::fmt::Debug for Node {
             .field("last_child", &self.last_child)
             .field("prev_sibling", &self.prev_sibling)
             .field("next_sibling", &self.next_sibling)
-            .field("layout_children", &self.layout_children.borrow())
             .field("node", &self.data)
             .finish()
     }

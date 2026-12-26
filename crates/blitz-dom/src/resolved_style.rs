@@ -414,25 +414,23 @@ impl BaseDocument {
                     DisplayInside::Grid | DisplayInside::GridLanes
                 ) =>
             {
-                let track_list =
-                    node.element_data()
-                        .and_then(|data| match &data.detailed_layout_info {
-                            taffy::DetailedLayoutInfo::Grid(info) => {
-                                Some(if property_name == "grid-template-columns" {
-                                    info.grid_template_columns(zoom)
-                                } else {
-                                    info.grid_template_rows(zoom)
-                                })
-                            }
-                            taffy::DetailedLayoutInfo::GridLanes(info) => {
-                                Some(if property_name == "grid-template-columns" {
-                                    info.grid_template_columns(zoom)
-                                } else {
-                                    info.grid_template_rows(zoom)
-                                })
-                            }
-                            taffy::DetailedLayoutInfo::None => None,
-                        });
+                let track_list = match self.layout.detailed_layout_info(node_id) {
+                    taffy::DetailedLayoutInfo::Grid(info) => {
+                        Some(if property_name == "grid-template-columns" {
+                            info.grid_template_columns(zoom)
+                        } else {
+                            info.grid_template_rows(zoom)
+                        })
+                    }
+                    taffy::DetailedLayoutInfo::GridLanes(info) => {
+                        Some(if property_name == "grid-template-columns" {
+                            info.grid_template_columns(zoom)
+                        } else {
+                            info.grid_template_rows(zoom)
+                        })
+                    }
+                    taffy::DetailedLayoutInfo::None => None,
+                };
                 if let Some(track_list) = track_list {
                     return track_list;
                 }
@@ -456,19 +454,17 @@ impl BaseDocument {
                 if (rows_are_none || columns_are_none)
                     && matches!(pos_styles.grid_template_areas, GridTemplateAreas::None)
                 {
-                    let used =
-                        node.element_data()
-                            .and_then(|data| match &data.detailed_layout_info {
-                                taffy::DetailedLayoutInfo::Grid(info) => Some((
-                                    info.grid_template_rows(zoom),
-                                    info.grid_template_columns(zoom),
-                                )),
-                                taffy::DetailedLayoutInfo::GridLanes(info) => Some((
-                                    info.grid_template_rows(zoom),
-                                    info.grid_template_columns(zoom),
-                                )),
-                                taffy::DetailedLayoutInfo::None => None,
-                            });
+                    let used = match self.layout.detailed_layout_info(node_id) {
+                        taffy::DetailedLayoutInfo::Grid(info) => Some((
+                            info.grid_template_rows(zoom),
+                            info.grid_template_columns(zoom),
+                        )),
+                        taffy::DetailedLayoutInfo::GridLanes(info) => Some((
+                            info.grid_template_rows(zoom),
+                            info.grid_template_columns(zoom),
+                        )),
+                        taffy::DetailedLayoutInfo::None => None,
+                    };
                     if let Some((used_rows, used_columns)) = used {
                         let rows = if rows_are_none {
                             used_rows
@@ -513,7 +509,7 @@ impl BaseDocument {
             "margin-top" | "margin-right" | "margin-bottom" | "margin-left" if has_layout_box => {
                 // Used value: the margin resolved by layout (percentages and
                 // `auto` margins resolved to lengths)
-                let layout = node.final_layout();
+                let layout = self.layout.final_layout(node_id);
                 let margin = match property_name {
                     "margin-top" => layout.margin.top,
                     "margin-right" => layout.margin.right,
@@ -568,10 +564,11 @@ impl BaseDocument {
             }
             "top" | "right" | "bottom" | "left" if has_layout_box => {
                 let position = styles.clone_position();
-                let parent_layout = node
-                    .containing_block()
-                    .and_then(|id| self.get_node(id))
-                    .map(|parent| *parent.final_layout());
+                let parent_layout = self
+                    .layout
+                    .containing_block(node_id)
+                    .filter(|&id| self.nodes.contains_key(id))
+                    .map(|id| *self.layout.final_layout(id));
 
                 match position {
                     // Used value: the relative offset. An `auto` side resolves
@@ -658,7 +655,7 @@ impl BaseDocument {
                                 return format_used_px(value);
                             }
 
-                            let layout = node.final_layout();
+                            let layout = self.layout.final_layout(node_id);
                             let margin_box_top =
                                 layout.location.y - layout.margin.top - pl.border.top;
                             let margin_box_left =
@@ -735,7 +732,7 @@ impl BaseDocument {
                     // Used value: the transform list resolved to a matrix, with
                     // percentages resolved against the transform reference box
                     let reference_box = crate::stylo_to_kurbo::css_transform_reference_box(
-                        node.final_layout(),
+                        self.layout.final_layout(node_id),
                         box_styles.transform_box,
                     );
                     if let Ok((matrix, is_3d)) =
@@ -923,7 +920,7 @@ impl BaseDocument {
             }
             let Some(node) = self.get_node(id) else { break };
             if crate::scrolling::establishes_scrolling_box(&self.nodes, &self.styles, node) {
-                let layout = node.final_layout();
+                let layout = self.layout.final_layout(id);
                 return (
                     (layout.size.width
                         - layout.border.left

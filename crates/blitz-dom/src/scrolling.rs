@@ -17,6 +17,7 @@ use crate::{BaseDocument, Node};
 
 fn node_scroll_range(
     styles: &crate::StyleTable,
+    layout: &crate::LayoutTable,
     node: &Node,
     include_hidden: bool,
 ) -> (Point<f64>, Point<f64>) {
@@ -34,7 +35,7 @@ fn node_scroll_range(
             )
         })
         .unwrap_or((false, false));
-    let (min, max) = node.scroll_range();
+    let (min, max) = node.scroll_range(layout);
     (
         Point {
             x: if can_x_scroll { min.x } else { 0.0 },
@@ -149,15 +150,20 @@ pub(crate) fn establishes_scrolling_box(
 /// Blitz hoists a `position: fixed` box to its fixed-position containing block,
 /// which is the root element when no ancestor establishes one, so a fixed box
 /// whose containing block is the root is viewport-fixed.
-fn fixed_to_viewport(styles: &crate::StyleTable, node: &crate::Node, root: Option<NodeId>) -> bool {
+fn fixed_to_viewport(
+    styles: &crate::StyleTable,
+    layout: &crate::LayoutTable,
+    node: &crate::Node,
+    root: Option<NodeId>,
+) -> bool {
     let Some(root) = root else {
         return false;
     };
     styles
         .primary_styles(node.id)
         .is_some_and(|styles| styles.clone_position() == Position::Fixed)
-        && node
-            .containing_block()
+        && layout
+            .containing_block(node.id)
             .is_none_or(|containing_block| containing_block == root)
 }
 
@@ -344,31 +350,29 @@ fn ease_in_out_cubic(t: f64) -> f64 {
 impl BaseDocument {
     pub(crate) fn clamp_node_scroll_offset(&mut self, node_id: NodeId) {
         let node = &self.nodes[node_id];
+        let current = self.layout.scroll_offset(node_id);
         if !node.is_element()
-            || *node.scroll_offset() == Point::ZERO
+            || current == Point::ZERO
             || self
                 .try_root_element()
                 .is_some_and(|root| root.id == node_id)
         {
             return;
         }
-        let (min, max) = node_scroll_range(&self.styles, node, true);
-        let current = *node.scroll_offset();
+        let (min, max) = node_scroll_range(&self.styles, &self.layout, node, true);
         let clamped = Point {
             x: current.x.clamp(min.x, max.x),
             y: current.y.clamp(min.y, max.y),
         };
         if clamped != current {
-            *self.nodes[node_id].scroll_offset_mut() = clamped;
+            self.layout.set_scroll_offset(node_id, clamped);
             self.nodes.bump_geometry_generation();
         }
     }
 
     pub(crate) fn reset_node_scroll_state(&mut self, node_id: NodeId) {
-        if let Some(layout) = self.nodes[node_id].try_layout_data_mut()
-            && layout.scroll_offset != Point::ZERO
-        {
-            layout.scroll_offset = Point::ZERO;
+        if self.layout.scroll_offset(node_id) != Point::ZERO {
+            self.layout.set_scroll_offset(node_id, Point::ZERO);
             self.nodes.bump_geometry_generation();
         }
         self.scroll_animations
@@ -502,8 +506,9 @@ impl BaseDocument {
 
         // Single-line inputs scroll their text horizontally, multi-line inputs vertically.
         node.element_data()?.text_input_data()?;
-        let content_box_width = node.final_layout().content_box_width();
-        let content_box_height = node.final_layout().content_box_height();
+        let final_layout = self.layout.final_layout(node_id);
+        let content_box_width = final_layout.content_box_width();
+        let content_box_height = final_layout.content_box_height();
         let input = node
             .element_data_mut()
             .and_then(|el| el.text_input_data_mut())
@@ -654,17 +659,17 @@ impl BaseDocument {
                 true
             }
             ScrollTarget::Node(node_id) => {
-                let Some(node) = self.nodes.get_mut(node_id) else {
-                    return false;
-                };
-
-                let initial = *node.scroll_offset();
-                *node.scroll_offset_mut() = offset;
-                if offset == initial {
+                if self.nodes.get(node_id).is_none() {
                     return false;
                 }
 
+                let initial = self.layout.scroll_offset(node_id);
+                if offset == initial {
+                    return false;
+                }
+                self.layout.set_scroll_offset(node_id, offset);
                 self.nodes.bump_geometry_generation();
+                self.rebuild_fragment_tree();
 
                 self.note_scrolled(ScrollEventTarget::Element(node_id));
                 self.request_redraw();
@@ -799,13 +804,19 @@ impl BaseDocument {
                 // (<https://drafts.csswg.org/css-overflow-3/#scrollable>).
                 let (content_width, content_height) = match self.try_root_element() {
                     Some(root) => {
-                        let layout = root.final_layout();
-                        let mut width = layout.size.width.max(root.scroll_width(&self.styles));
-                        let mut height = layout.size.height.max(root.scroll_height(&self.styles));
-                        for &child_id in root.hoisted_children.borrow().iter() {
-                            let Some(child) = self.nodes.get(child_id) else {
+                        let layout = self.layout.final_layout(root.id);
+                        let mut width = layout
+                            .size
+                            .width
+                            .max(root.scroll_width(&self.styles, &self.layout));
+                        let mut height = layout
+                            .size
+                            .height
+                            .max(root.scroll_height(&self.styles, &self.layout));
+                        for &child_id in self.layout.hoisted_children(root.id) {
+                            if self.nodes.get(child_id).is_none() {
                                 continue;
-                            };
+                            }
                             if self
                                 .styles
                                 .primary_styles(child_id)
@@ -813,7 +824,7 @@ impl BaseDocument {
                             {
                                 continue;
                             }
-                            let child_layout = child.final_layout();
+                            let child_layout = self.layout.final_layout(child_id);
                             width = width.max(child_layout.location.x + child_layout.size.width);
                             height = height.max(child_layout.location.y + child_layout.size.height);
                         }
@@ -835,8 +846,9 @@ impl BaseDocument {
                     return (Point::ZERO, Point::ZERO, Point::ZERO);
                 };
 
-                let (min, max) = node_scroll_range(&self.styles, node, include_hidden);
-                (*node.scroll_offset(), min, max)
+                let (min, max) =
+                    node_scroll_range(&self.styles, &self.layout, node, include_hidden);
+                (self.layout.scroll_offset(node_id), min, max)
             }
         }
     }
@@ -1013,13 +1025,9 @@ impl BaseDocument {
         let mut chain_fixed_to_viewport = self
             .nodes
             .get(node_id)
-            .is_some_and(|node| fixed_to_viewport(&self.styles, node, root));
+            .is_some_and(|node| fixed_to_viewport(&self.styles, &self.layout, node, root));
         let mut current = node_id;
-        while let Some(id) = self
-            .nodes
-            .get(current)
-            .and_then(crate::Node::containing_block)
-        {
+        while let Some(id) = self.layout.containing_block(current) {
             let Some(node) = self.nodes.get(id) else {
                 break;
             };
@@ -1028,7 +1036,7 @@ impl BaseDocument {
             {
                 containers.push(id);
             }
-            if fixed_to_viewport(&self.styles, node, root) {
+            if fixed_to_viewport(&self.styles, &self.layout, node, root) {
                 chain_fixed_to_viewport = true;
                 break;
             }
@@ -1100,12 +1108,14 @@ impl BaseDocument {
         let Some(target) = self.nodes.get(target_id) else {
             return;
         };
+        let target_scroll = self.layout.scroll_offset(target_id);
         let target_position = target.absolute_position(
             &self.nodes,
-            target.scroll_offset().x as f32,
-            target.scroll_offset().y as f32,
+            &self.layout,
+            target_scroll.x as f32,
+            target_scroll.y as f32,
         );
-        let target_size = target.final_layout().size;
+        let target_size = self.layout.final_layout(target_id).size;
         // https://drafts.csswg.org/cssom-view/#determine-the-scroll-into-view-position
         let target_rect = self.transformed_below(
             target_id,
@@ -1118,11 +1128,11 @@ impl BaseDocument {
         let Some(container) = self.nodes.get(container_id) else {
             return;
         };
-        let container_position = container.absolute_position(&self.nodes, 0.0, 0.0);
-        let border = container.final_layout().border;
-        let scroll = *container.scroll_offset();
-        let client_width = container.client_width() as f64;
-        let client_height = container.client_height() as f64;
+        let container_position = container.absolute_position(&self.nodes, &self.layout, 0.0, 0.0);
+        let border = self.layout.final_layout(container_id).border;
+        let scroll = self.layout.scroll_offset(container_id);
+        let client_width = container.client_width(&self.layout) as f64;
+        let client_height = container.client_height(&self.layout) as f64;
         #[cfg(feature = "writing-mode")]
         let writing_mode = container.writing_mode(&self.styles);
         #[cfg(not(feature = "writing-mode"))]
@@ -1159,12 +1169,14 @@ impl BaseDocument {
         let Some(target) = self.nodes.get(target_id) else {
             return;
         };
+        let target_scroll = self.layout.scroll_offset(target_id);
         let target_position = target.absolute_position(
             &self.nodes,
-            target.scroll_offset().x as f32,
-            target.scroll_offset().y as f32,
+            &self.layout,
+            target_scroll.x as f32,
+            target_scroll.y as f32,
         );
-        let target_size = target.final_layout().size;
+        let target_size = self.layout.final_layout(target_id).size;
         // https://drafts.csswg.org/cssom-view/#determine-the-scroll-into-view-position
         let target_rect = self.transformed_below(
             target_id,

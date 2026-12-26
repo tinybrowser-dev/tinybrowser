@@ -34,7 +34,7 @@ pub(crate) fn capture(parsed: &Parsed) -> ScrollPositionData {
             && &*element.name.local != "iframe"
             && elements.len() < MAX_SCROLL_REGIONS
         {
-            let offset = node.scroll_offset();
+            let offset = base.layout().scroll_offset(id);
             if offset.x != 0.0 || offset.y != 0.0 {
                 elements.push(ElementScroll {
                     path: path.clone(),
@@ -76,10 +76,16 @@ fn viewport_reaches(parsed: &Parsed, target: ScrollOffset) -> bool {
     let Some(root) = base.try_root_element() else {
         return false;
     };
-    let size = root.final_layout().size;
+    let size = base.layout().final_layout(root.id).size;
     let (width, height) = base.viewport().logical_size();
-    let max_x = f64::from(size.width.max(root.scroll_width(base.styles()))) - f64::from(width);
-    let max_y = f64::from(size.height.max(root.scroll_height(base.styles()))) - f64::from(height);
+    let max_x = f64::from(
+        size.width
+            .max(root.scroll_width(base.styles(), base.layout())),
+    ) - f64::from(width);
+    let max_y = f64::from(
+        size.height
+            .max(root.scroll_height(base.styles(), base.layout())),
+    ) - f64::from(height);
     target.x <= max_x.max(0.0) + TOLERANCE && target.y <= max_y.max(0.0) + TOLERANCE
 }
 
@@ -88,11 +94,13 @@ fn element_reaches(parsed: &Parsed, element: &ElementScroll) -> bool {
     let Some(node) = find(parsed, element).and_then(|id| base.get_node(id)) else {
         return false;
     };
-    let size = node.final_layout().size;
+    let size = base.layout().final_layout(node.id).size;
     element.offset.x
-        <= f64::from(node.scroll_width(base.styles()) - size.width).max(0.0) + TOLERANCE
+        <= f64::from(node.scroll_width(base.styles(), base.layout()) - size.width).max(0.0)
+            + TOLERANCE
         && element.offset.y
-            <= f64::from(node.scroll_height(base.styles()) - size.height).max(0.0) + TOLERANCE
+            <= f64::from(node.scroll_height(base.styles(), base.layout()) - size.height).max(0.0)
+                + TOLERANCE
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data

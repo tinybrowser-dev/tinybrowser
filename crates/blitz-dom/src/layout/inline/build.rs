@@ -28,6 +28,7 @@ type Builder<'a> = InlineBuilder<'a, TextBrush>;
 pub(crate) struct InlineBuildInputs<'a> {
     pub(crate) nodes: &'a crate::NodeTree,
     pub(crate) styles: &'a crate::StyleTable,
+    pub(crate) layout: &'a crate::LayoutTable,
     pub(crate) scale: f32,
 }
 
@@ -42,6 +43,7 @@ pub(crate) fn build_inline_layout_into(
     let InlineBuildInputs {
         nodes,
         styles,
+        layout,
         scale,
     } = inputs;
     // Get the inline context's root node's text styles
@@ -127,9 +129,7 @@ pub(crate) fn build_inline_layout_into(
         marker,
         position: ListItemLayoutPosition::Inside,
         ..
-    }) = root_node
-        .element_data()
-        .and_then(|el| el.list_item_data.as_deref())
+    }) = layout.list_item_data(inline_context_root_node_id)
     {
         let marker_id = inline_context_root_node_id.as_u64();
         match marker {
@@ -214,7 +214,8 @@ pub(crate) fn build_inline_layout_into(
             .unwrap_or(CaseTransform::NONE);
 
         match &node.data {
-            NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
+            NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
+                let element_data = node.element_data().unwrap();
                 // if the input type is hidden, hide it
                 if *element_data.name.local == *"input"
                     && let Some("hidden") = element_data.attr(local_name!("type"))

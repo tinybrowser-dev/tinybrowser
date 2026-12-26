@@ -149,10 +149,9 @@ pub(crate) fn create_anonymous_block_node(
         ns: ns!(html),
         local: local_name!("div"),
     };
-    let node_id = doc.create_node(NodeData::AnonymousBlock(Box::new(ElementData::new(
-        NAME,
-        Vec::new(),
-    ))));
+    let node_id = doc.create_node(NodeData::AnonymousBlock(Box::new(
+        crate::node::AnonymousBlockData::new(ElementData::new(NAME, Vec::new())),
+    )));
 
     let parent_style = doc
         .styles
@@ -187,9 +186,8 @@ pub(crate) fn create_anonymous_block_node(
         doc.nodes[node_id].flags.insert(NodeFlags::IS_IN_DOCUMENT);
     }
     doc.nodes[node_id].parent = Some(container_node_id);
-    doc.nodes[node_id]
-        .layout_parent
-        .set(Some(container_node_id));
+    doc.layout
+        .set_layout_parent(node_id, Some(container_node_id));
 
     node_id
 }
@@ -244,8 +242,8 @@ fn text_item_needs_wrap(child: &Node, _display_outside: DisplayOutside, open: bo
 }
 
 fn clear_stale_layout_box(doc: &mut BaseDocument, node_id: NodeId) {
-    doc.nodes[node_id].layout_children.borrow_mut().take();
-    let old_anon = std::mem::take(&mut doc.nodes[node_id].anonymous_blocks);
+    doc.layout.take_layout_children(node_id);
+    let old_anon = doc.layout.take_anonymous_blocks(node_id);
     for anon_id in old_anon {
         doc.deallocate_anonymous_block(anon_id);
     }
@@ -255,16 +253,15 @@ fn clear_stale_layout_box(doc: &mut BaseDocument, node_id: NodeId) {
 /// so that geometry queries do not follow links into boxes which are gone.
 fn discard_layout_box(doc: &mut BaseDocument, node_id: NodeId) {
     clear_stale_layout_box(doc, node_id);
-    let node = &mut doc.nodes[node_id];
-    node.layout_parent.set(None);
-    node.oof_containing_block.set(None);
-    node.flags.reset_construction_flags();
-    if let Some(layout) = node.try_layout_data_mut() {
-        *layout = LayoutData::new();
-    }
-    if let Some(element) = node.element_data_mut() {
-        element.take_inline_layout();
-        element.table_root = None;
+    doc.nodes[node_id].flags.reset_construction_flags();
+    doc.layout.set_layout_parent(node_id, None);
+    doc.layout.set_oof_containing_block(node_id, None);
+    if let Some(slot) = doc.layout.get_mut(node_id) {
+        if let Some(layout) = slot.layout_data.as_deref_mut() {
+            *layout = LayoutData::new();
+        }
+        slot.inline_layout_data = None;
+        slot.table_root = None;
     }
 }
 
@@ -484,7 +481,8 @@ fn collect_layout_children_with_wrap(
         } else if matches!(display.inside(), DisplayInside::Contents) {
             doc.reset_node_scroll_state(container_node_id);
         }
-        *doc.nodes[container_node_id].display_constructed_as_mut() = display;
+        doc.layout
+            .set_display_constructed_as(container_node_id, display);
     }
 
     // Reset construction flags
@@ -492,13 +490,8 @@ fn collect_layout_children_with_wrap(
     doc.nodes[container_node_id]
         .flags
         .reset_construction_flags();
-    if let Some(element_data) = doc.nodes[container_node_id].element_data_mut() {
-        element_data.take_inline_layout();
-        // The table context is rebuilt with the box, like the flags above; a
-        // box that is no longer `display: table` must not keep the old one,
-        // because paint reads it without checking the flag.
-        element_data.table_root = None;
-    }
+    doc.layout.set_inline_layout_data(container_node_id, None);
+    doc.layout.set_table_root(container_node_id, None);
 
     flush_pseudo_elements(doc, container_node_id);
 
@@ -665,11 +658,7 @@ fn collect_layout_children_with_wrap(
             // A table box can be a replaced element too (`display: table` on a
             // canvas or image), so this cannot live in `special_data`: it would
             // destroy the replaced content.
-            doc.nodes[container_node_id]
-                .data
-                .downcast_element_mut()
-                .unwrap()
-                .table_root = Some(context);
+            doc.layout.set_table_root(container_node_id, Some(context));
             if let Some(before) = doc.styles.before(container_node_id) {
                 out.push(before, doc);
             }
@@ -738,9 +727,7 @@ fn collect_layout_children_with_wrap(
                 // as an inline child; the task used to be applied with
                 // `element_data_mut().unwrap()` and aborted the process.
                 if doc.nodes[container_node_id].element_data().is_some() {
-                    let existing_layout = doc.nodes[container_node_id]
-                        .element_data_mut()
-                        .and_then(|el| el.inline_layout_data.take());
+                    let existing_layout = doc.layout.take_inline_layout_data(container_node_id);
                     let layout = existing_layout.unwrap_or_else(|| Box::new(TextLayout::new()));
 
                     // Queue node for inline layout construction. Deferring construction of inline layouts to a
@@ -842,10 +829,10 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
         // Create pseudo element if it should exist but doesn't
         if let (None, Some(pe_style)) = (pe_node_id, &pe_style) {
             let new_node_id = doc.create_node(NodeData::AnonymousBlock(Box::new(
-                ElementData::new(DUMMY_NAME, Vec::new()),
+                crate::node::AnonymousBlockData::new(ElementData::new(DUMMY_NAME, Vec::new())),
             )));
             doc.nodes[new_node_id].parent = Some(node_id);
-            doc.nodes[new_node_id].layout_parent.set(Some(node_id));
+            doc.layout.set_layout_parent(new_node_id, Some(node_id));
             if doc.nodes[node_id].flags.contains(NodeFlags::IS_IN_DOCUMENT) {
                 doc.nodes[new_node_id]
                     .flags
@@ -860,15 +847,16 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                     .push(text_node_id);
             }
 
-            doc.nodes[new_node_id].record_out_of_flow(pe_style);
             let mut element_data = StyloElementData::default();
             element_data.styles.primary = Some(pe_style.clone());
             element_data.set_restyled();
             element_data.damage = ALL_DAMAGE;
-            *doc.styles
-                .ensure(new_node_id)
-                .stylo_element_data
-                .ensure_init_mut() = element_data;
+            let slot = doc.styles.ensure(new_node_id);
+            slot.out_of_flow.store(
+                crate::node::style_is_out_of_flow(pe_style),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            *slot.stylo_element_data.ensure_init_mut() = element_data;
 
             doc.styles.set_pe_by_index(node_id, idx, Some(new_node_id));
             doc.insert_damage(node_id, ALL_DAMAGE);
@@ -913,7 +901,8 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                 (None, None) => {}
             }
 
-            doc.nodes[pe_node_id].record_out_of_flow(&pe_style);
+            doc.styles
+                .set_out_of_flow(pe_node_id, crate::node::style_is_out_of_flow(&pe_style));
             let mut node_styles = doc
                 .styles
                 .stylo_data_mut(pe_node_id)
@@ -1182,10 +1171,9 @@ pub(crate) fn find_inline_layout_embedded_boxes(
         node_id: NodeId,
         layout_children: &mut ThinVec<NodeId>,
     ) {
-        let node = &mut doc.nodes[node_id];
-
         // Set layout_parent for node.
-        node.layout_parent.set(Some(parent_id));
+        doc.layout.set_layout_parent(node_id, Some(parent_id));
+        let node = &doc.nodes[node_id];
 
         enum Action {
             Push,
@@ -1195,7 +1183,8 @@ pub(crate) fn find_inline_layout_embedded_boxes(
         }
 
         let action = match &node.data {
-            NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
+            NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
+                let element_data = node.element_data().unwrap();
                 // if the input type is hidden, hide it
                 if *element_data.name.local == *"input"
                     && let Some("hidden") = element_data.attr(local_name!("type"))

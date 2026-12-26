@@ -279,7 +279,7 @@ impl ElementCx<'_, '_> {
     /// `border-spacing` between them, nor where a row has no cell), so they are
     /// painted cell by cell.
     pub(super) fn draw_table_row_backgrounds(&self, scene: &mut impl PaintScene) {
-        let Some(table) = &self.element.table_root else {
+        let Some(table) = self.context.dom.layout().table_root(self.node.id) else {
             return;
         };
 
@@ -322,7 +322,8 @@ impl ElementCx<'_, '_> {
         }
 
         let cell_rect = |cell_id: NodeId| -> Option<Rect> {
-            let layout = self.context.dom.get_node(cell_id)?.final_layout();
+            let _ = self.context.dom.get_node(cell_id)?;
+            let layout = self.context.dom.layout().final_layout(cell_id);
             Some(Rect::new(
                 layout.location.x as f64,
                 layout.location.y as f64,
@@ -443,7 +444,7 @@ impl ElementCx<'_, '_> {
     fn is_transformed(&self) -> bool {
         let mut current = Some(self.node.id);
         while let Some(node) = current.and_then(|id| self.context.dom.get_node(id)) {
-            if node.transform().is_some() {
+            if self.context.dom.layout().transform(node.id).is_some() {
                 return true;
             }
             current = node.parent;

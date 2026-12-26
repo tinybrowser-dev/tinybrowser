@@ -17,7 +17,7 @@ use thin_vec::ThinVec;
 
 use crate::layout::damage::ALL_DAMAGE;
 use crate::tree::NodeTree;
-use crate::{BaseDocument, Node, StyleTable};
+use crate::{BaseDocument, LayoutTable, Node, StyleTable};
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::selector_parser::RestyleDamage;
 use style::values::computed::Float;
@@ -35,22 +35,24 @@ use taffy::{Point, Rect};
 pub fn hoisted_child_position(
     tree: &NodeTree,
     styles: &StyleTable,
+    layout: &LayoutTable,
     sc_root_id: NodeId,
     child_id: NodeId,
 ) -> Point<f32> {
     let child = &tree[child_id];
     let mut position = Point::ZERO;
-    let mut current = child.containing_block();
+    let mut current = layout.containing_block(child_id);
 
     // A fixed-position box whose containing block is the root element is
     // positioned against the viewport and does not scroll with it: cancel the
     // scroll the walk below (or the stacking-context root itself) applies.
     // A fixed box contained by a transformed ancestor scrolls with it.
     if child.position(styles) == Position::Fixed
-        && let Some(cb) = current.and_then(|id| tree.get(id))
+        && let Some(cb_id) = current
+        && let Some(cb) = tree.get(cb_id)
         && cb.is_root_element(tree)
     {
-        let scroll_offset = *cb.scroll_offset();
+        let scroll_offset = layout.scroll_offset(cb_id);
         let viewport_scroll = tree.viewport_scroll();
         position.x += scroll_offset.x as f32 + viewport_scroll.x as f32;
         position.y += scroll_offset.y as f32 + viewport_scroll.y as f32;
@@ -60,14 +62,14 @@ pub fn hoisted_child_position(
         if id == sc_root_id {
             break;
         }
-        let Some(node) = tree.get(id) else {
+        if !tree.contains_key(id) {
             break;
-        };
-        let location = node.final_layout().location;
-        let scroll_offset = *node.scroll_offset();
+        }
+        let location = layout.final_layout(id).location;
+        let scroll_offset = layout.scroll_offset(id);
         position.x += location.x - scroll_offset.x as f32;
         position.y += location.y - scroll_offset.y as f32;
-        current = node.containing_block();
+        current = layout.containing_block(id);
     }
     position
 }
@@ -94,13 +96,19 @@ impl HoistedPaintChild {
     /// The child's offset from the border box of its stacking-context root
     /// (`sc_root_id`), excluding the child's own `final_layout().location`.
     /// Computed at most once per geometry generation.
-    pub fn position(&self, tree: &NodeTree, styles: &StyleTable, sc_root_id: NodeId) -> Point<f32> {
+    pub fn position(
+        &self,
+        tree: &NodeTree,
+        styles: &StyleTable,
+        layout: &LayoutTable,
+        sc_root_id: NodeId,
+    ) -> Point<f32> {
         let generation = tree.geometry_generation();
         let (stamp, cached) = self.position.get();
         if stamp == generation {
             return cached;
         }
-        let position = hoisted_child_position(tree, styles, sc_root_id, self.node_id);
+        let position = hoisted_child_position(tree, styles, layout, sc_root_id, self.node_id);
         self.position.set((generation, position));
         position
     }
@@ -142,6 +150,7 @@ impl StackingContext {
         &self,
         tree: &NodeTree,
         styles: &StyleTable,
+        layout: &LayoutTable,
         sc_root_id: NodeId,
         scale: f64,
     ) -> Rect<f32> {
@@ -152,11 +161,13 @@ impl StackingContext {
         }
 
         let child_rect = |child: &HoistedPaintChild| -> Option<Rect<f32>> {
-            let node = tree.get(child.node_id)?;
-            let position = child.position(tree, styles, sc_root_id);
-            let location = node.final_layout().location;
-            let mut overflow = *node.scrollable_overflow();
-            if let Some(transform) = node.transform().as_deref() {
+            if !tree.contains_key(child.node_id) {
+                return None;
+            }
+            let position = child.position(tree, styles, layout, sc_root_id);
+            let location = layout.final_layout(child.node_id).location;
+            let mut overflow = *layout.scrollable_overflow(child.node_id);
+            if let Some(transform) = layout.transform(child.node_id) {
                 overflow = transform.transform_rect_bbox(overflow);
             }
             let left = position.x + location.x;
@@ -244,7 +255,8 @@ impl BaseDocument {
             // parent (z-indexed flex/grid items), which does not damage the
             // node itself, so the role the caller resolved must match the one
             // this node was last built with.
-            let role_unchanged = node.stacking_context.is_some() == stacking_context.is_none();
+            let role_unchanged =
+                self.layout.stacking_context(node_id).is_some() == stacking_context.is_none();
             let clean = role_unchanged
                 && !self
                     .styles
@@ -254,7 +266,8 @@ impl BaseDocument {
                 && !node.is_anonymous();
             if clean {
                 if let Some(stacking_context) = stacking_context {
-                    stacking_context.extend(node.sc_contribution_cache.borrow().iter().cloned());
+                    stacking_context
+                        .extend(self.layout.sc_contribution_cache(node_id).iter().cloned());
                 }
                 return;
             }
@@ -269,20 +282,20 @@ impl BaseDocument {
         // context for a root, otherwise its contribution cache (from which
         // they are copied into the enclosing stacking context below).
         let mut entries = {
-            let node = &mut self.nodes[node_id];
+            let slot = self.layout.ensure(node_id);
             let mut entries = match stacking_context {
-                None => node
+                None => slot
                     .stacking_context
                     .take()
                     .map(|sc| sc.children)
                     .unwrap_or_default(),
-                Some(_) => std::mem::take(&mut *node.sc_contribution_cache.borrow_mut()),
+                Some(_) => std::mem::take(&mut slot.sc_contribution_cache),
             };
             entries.clear();
             entries
         };
 
-        let children = self.nodes[node_id].layout_children.borrow_mut().take();
+        let children = self.layout.take_layout_children(node_id);
         if let Some(children) = children {
             let is_flex_or_grid = matches!(
                 display.inside(),
@@ -295,9 +308,8 @@ impl BaseDocument {
             // block is not its layout parent is owned by the containing block;
             // its layout parent neither visits nor lists it.
             let owned_here = |doc: &Self, child_id: NodeId| -> bool {
-                doc.nodes[child_id]
-                    .oof_containing_block
-                    .get()
+                doc.layout
+                    .oof_containing_block(child_id)
                     .is_none_or(|cb| cb == node_id)
             };
             // Boxes hoisted to this node from further down the tree, keyed by
@@ -309,18 +321,16 @@ impl BaseDocument {
             // `positions` maps a box to its index among its layout siblings. It is
             // filled one parent at a time, so that looking up many siblings stays linear.
             let mut positions: HashMap<NodeId, usize> = HashMap::new();
-            if !self.nodes[node_id].hoisted_children.borrow().is_empty() {
+            if !self.layout.hoisted_children(node_id).is_empty() {
                 positions.extend(children.iter().enumerate().map(|(index, &id)| (id, index)));
             }
-            let mut hoisted_past_parent: Vec<(usize, NodeId)> = self.nodes[node_id]
-                .hoisted_children
-                .borrow()
+            let mut hoisted_past_parent: Vec<(usize, NodeId)> = self
+                .layout
+                .hoisted_children(node_id)
                 .iter()
                 .copied()
                 .filter(|&id| {
-                    self.nodes
-                        .get(id)
-                        .is_some_and(|n| n.layout_parent.get() != Some(node_id))
+                    self.nodes.contains_key(id) && self.layout.layout_parent(id) != Some(node_id)
                 })
                 .map(|id| {
                     let anchor = self
@@ -415,10 +425,10 @@ impl BaseDocument {
 
             self.scratch.keyed_children[keyed_base..].sort_by_key(|&(paint_order, _)| paint_order);
 
-            let mut paint_children = self.nodes[node_id]
-                .paint_children
-                .borrow_mut()
-                .take()
+            let mut paint_children = self
+                .layout
+                .get_mut(node_id)
+                .and_then(|slot| slot.paint_children.take())
                 .unwrap_or_default();
             paint_children.clear();
             paint_children.extend(
@@ -428,19 +438,19 @@ impl BaseDocument {
                     .map(|(_, id)| id),
             );
 
-            let node = &self.nodes[node_id];
-            *node.paint_children.borrow_mut() = Some(paint_children);
-            *node.layout_children.borrow_mut() = Some(children);
+            let slot = self.layout.ensure(node_id);
+            slot.paint_children = Some(paint_children);
+            slot.layout_children = Some(children);
         }
 
-        let node = &mut self.nodes[node_id];
+        let slot = self.layout.ensure(node_id);
         if let Some(stacking_context) = stacking_context {
-            node.stacking_context = None;
+            slot.stacking_context = None;
             stacking_context.extend(entries.iter().cloned());
-            *node.sc_contribution_cache.borrow_mut() = entries;
+            slot.sc_contribution_cache = entries;
         } else {
-            node.sc_contribution_cache.borrow_mut().clear();
-            node.stacking_context = Some(Box::new(StackingContext::from_children(entries)));
+            slot.sc_contribution_cache.clear();
+            slot.stacking_context = Some(Box::new(StackingContext::from_children(entries)));
         }
     }
 
@@ -449,7 +459,10 @@ impl BaseDocument {
     fn layout_child_containing(&self, node_id: NodeId, id: NodeId) -> Option<NodeId> {
         let mut current = id;
         loop {
-            let parent = self.nodes.get(current)?.layout_parent.get()?;
+            if !self.nodes.contains_key(current) {
+                return None;
+            }
+            let parent = self.layout.layout_parent(current)?;
             if parent == node_id {
                 return Some(current);
             }
@@ -468,11 +481,11 @@ impl BaseDocument {
         let mut path = Vec::new();
         let mut current = id;
         while current != ancestor_id {
-            let Some(parent) = self.nodes[current].layout_parent.get() else {
+            let Some(parent) = self.layout.layout_parent(current) else {
                 break;
             };
             if !positions.contains_key(&current)
-                && let Some(siblings) = self.nodes[parent].layout_children.borrow().as_ref()
+                && let Some(siblings) = self.layout.layout_children(parent)
             {
                 positions.extend(siblings.iter().enumerate().map(|(index, &id)| (id, index)));
             }
@@ -555,12 +568,15 @@ impl Node {
         &self,
         tree: &NodeTree,
         styles: &StyleTable,
+        layout: &LayoutTable,
         painter_id: NodeId,
     ) -> Option<Point<f32>> {
-        match self.containing_block() {
+        match layout.containing_block(self.id) {
             Some(id) if id == painter_id => None,
             None => None,
-            Some(_) => Some(hoisted_child_position(tree, styles, painter_id, self.id)),
+            Some(_) => Some(hoisted_child_position(
+                tree, styles, layout, painter_id, self.id,
+            )),
         }
     }
 }

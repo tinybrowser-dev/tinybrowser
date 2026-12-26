@@ -1,6 +1,6 @@
 use blitz_traits::node_id::NodeId;
 use cssparser::Parser;
-use kurbo::{Affine, Rect as KurboRect};
+use kurbo::Rect as KurboRect;
 use linebender_resource_handle::Blob;
 use markup5ever::{LocalName, QualName, local_name, ns};
 use selectors::matching::QuirksMode;
@@ -12,7 +12,6 @@ use style::Atom;
 use style::properties::{Importance, PropertyDeclaration, PropertyId, SourcePropertyDeclaration};
 use style::stylesheets::{DocumentStyleSheet, UrlExtraData};
 use style::values::AtomIdent;
-use style::values::computed::Display as StyloDisplay;
 use style::{
     properties::{PropertyDeclarationBlock, parse_style_attribute},
     servo_arc::Arc as ServoArc,
@@ -27,8 +26,7 @@ use url::Url;
 #[cfg(feature = "svg")]
 use super::svg::SvgImageData;
 use super::{Attribute, Attributes};
-use crate::layout::table::TableContext;
-use crate::node::{TextBrush, TextInputData, TextLayout};
+use crate::node::{TextBrush, TextInputData};
 use crate::shadow_host::is_valid_custom_element_name;
 use crate::{ExpandedName, nsname};
 
@@ -99,40 +97,11 @@ pub struct ElementData {
     ///   - The text editor for input/textarea elements
     pub special_data: SpecialElementData,
 
-    /// Parley text layout (elements with inline inner display mode only)
-    pub inline_layout_data: Option<Box<TextLayout>>,
-
-    /// Data associated with display: list-item. Note that this display mode
-    /// does not exclude inline_layout_data
-    pub list_item_data: Option<Box<ListItemLayout>>,
-
     /// Lazily allocated cold DOM fields (`form_state`, `shadow_root`,
     /// `template_contents`, `custom_element`, `custom_element_registry`).
     pub rare: Option<Box<ElementRareData>>,
 
     pub element_state: ElementState,
-
-    /// Detailed layout information from the most recent layout (currently
-    /// grid track sizing information for grid containers only). Used by
-    /// devtools grid inspection and out-of-flow grid-area positioning.
-    pub detailed_layout_info: taffy::DetailedLayoutInfo<Atom>,
-
-    // Taffy layout data:
-    pub display_constructed_as: StyloDisplay,
-    /// Layout output state (`None` until layout first writes to this node).
-    pub layout_data: Option<Box<LayoutData>>,
-    pub transform: Option<Box<Affine>>,
-
-    /// Pre-computed table layout data for an element that is a table box
-    /// (`display: table`). Table structure is not replaced content, so it
-    /// cannot share [`Self::special_data`] with it: a `<canvas>` styled
-    /// `display: table` keeps its canvas data.
-    pub table_root: Option<Arc<TableContext>>,
-
-    /// Borrowed DOM children or generated pseudo-element text nodes for
-    /// [`crate::NodeData::AnonymousBlock`] boxes. Empty on regular DOM elements,
-    /// which use intrusive sibling links on [`crate::Node`].
-    pub(crate) anon_children: ThinVec<NodeId>,
 }
 
 /// `DEFINED` for a new element, unless it waits for a custom element definition
@@ -303,7 +272,6 @@ pub struct LayoutData {
     pub cache: Cache,
     pub unrounded_layout: Layout,
     pub final_layout: Layout,
-    pub scroll_offset: crate::Point<f64>,
     pub scrollable_overflow: KurboRect,
     /// The writing mode this node's layout algorithm ran in (the root takes it from `<body>`),
     /// recorded by the layout pass for CSSOM geometry lookups.
@@ -317,7 +285,6 @@ impl LayoutData {
             cache: Cache::new(),
             unrounded_layout: Layout::new(),
             final_layout: Layout::new(),
-            scroll_offset: crate::Point::ZERO,
             scrollable_overflow: KurboRect::ZERO,
             #[cfg(feature = "writing-mode")]
             writing_mode: stylo_taffy::WritingMode::empty(),
@@ -335,38 +302,6 @@ impl Default for LayoutData {
 /// [`LayoutData`] has never been allocated.
 pub(crate) static DEFAULT_LAYOUT_DATA: LayoutData = LayoutData::new();
 
-impl ElementData {
-    /// This element's layout output state, or a shared default if layout has
-    /// never written to this element.
-    #[inline]
-    pub fn layout_data(&self) -> &LayoutData {
-        self.layout_data.as_deref().unwrap_or(&DEFAULT_LAYOUT_DATA)
-    }
-
-    /// Mutable access to this element's layout output state, allocating it if
-    /// it does not yet exist.
-    #[inline]
-    pub fn layout_data_mut(&mut self) -> &mut LayoutData {
-        self.layout_data.get_or_insert_default()
-    }
-}
-
-impl DocumentData {
-    /// The document node's layout output state, or a shared default if layout
-    /// has never written to it.
-    #[inline]
-    pub fn layout_data(&self) -> &LayoutData {
-        self.layout_data.as_deref().unwrap_or(&DEFAULT_LAYOUT_DATA)
-    }
-
-    /// Mutable access to the document node's layout output state, allocating
-    /// it if it does not yet exist.
-    #[inline]
-    pub fn layout_data_mut(&mut self) -> &mut LayoutData {
-        self.layout_data.get_or_insert_default()
-    }
-}
-
 /// Presentational margin hints supplied by the container `<frame>`/`<iframe>`
 /// element's `marginwidth` and `marginheight` attributes
 /// (<https://html.spec.whatwg.org/multipage/rendering.html#the-page>).
@@ -379,31 +314,20 @@ pub(crate) struct FrameMarginHints {
 }
 
 /// Data specific to the [`Document`](super::super::Document) root node.
-///
-/// The document node participates in layout and styling like an element, so it
-/// carries the same style/layout fields that were previously stored directly on
-/// [`Node`](super::Node).
 pub struct DocumentData {
     pub element_state: ElementState,
-    pub display_constructed_as: StyloDisplay,
     /// Whether this is an HTML document. XML documents (including XHTML) match
     /// attribute names case-sensitively, so the selector matcher needs to know
     /// which parser built the tree
     /// (<https://drafts.csswg.org/selectors-4/#attribute-case>).
     pub is_html_document: bool,
     pub(crate) frame_margins: FrameMarginHints,
-    /// Layout output state (`None` until layout first writes to this node).
-    pub layout_data: Option<Box<LayoutData>>,
-    pub transform: Option<Box<Affine>>,
 }
 
 impl std::fmt::Debug for DocumentData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DocumentData")
             .field("element_state", &self.element_state)
-            .field("display_constructed_as", &self.display_constructed_as)
-            .field("layout_data", &self.layout_data)
-            .field("transform", &self.transform)
             .finish_non_exhaustive()
     }
 }
@@ -412,11 +336,8 @@ impl DocumentData {
     pub fn new() -> Self {
         Self {
             element_state: ElementState::empty(),
-            display_constructed_as: StyloDisplay::Block,
             is_html_document: true,
             frame_margins: FrameMarginHints::default(),
-            layout_data: None,
-            transform: None,
         }
     }
 }
@@ -444,11 +365,8 @@ impl std::fmt::Debug for ElementData {
             .field("is_focussable", &self.is_focussable)
             .field("style_attribute", &self.style_attribute)
             .field("special_data", &self.special_data)
-            .field("inline_layout_data", &self.inline_layout_data)
-            .field("list_item_data", &self.list_item_data)
             .field("template_contents", &self.template_contents())
             .field("element_state", &self.element_state)
-            .field("display_constructed_as", &self.display_constructed_as)
             .finish_non_exhaustive()
     }
 }
@@ -488,22 +406,12 @@ impl Clone for ElementData {
             in_html_document: self.in_html_document,
             style_attribute: self.style_attribute.clone(),
             special_data: self.special_data.clone(),
-            inline_layout_data: self.inline_layout_data.clone(),
-            list_item_data: self.list_item_data.clone(),
             rare,
             element_state: (self.element_state - ElementState::DEFINED)
                 | initially_defined(
                     &self.name,
                     !self.element_state.contains(ElementState::DEFINED),
                 ),
-            detailed_layout_info: taffy::DetailedLayoutInfo::None,
-            display_constructed_as: StyloDisplay::Block,
-            layout_data: None,
-            transform: None,
-            // Table structure is a layout product, not element content: a
-            // clone is laid out again.
-            table_root: None,
-            anon_children: ThinVec::new(),
         }
     }
 }
@@ -594,17 +502,9 @@ impl ElementData {
             is_focussable: false,
             in_html_document: true,
             style_attribute: Default::default(),
-            inline_layout_data: None,
-            list_item_data: None,
             special_data: SpecialElementData::None,
             rare: None,
             element_state: defined,
-            detailed_layout_info: taffy::DetailedLayoutInfo::None,
-            display_constructed_as: StyloDisplay::Block,
-            layout_data: None,
-            transform: None,
-            table_root: None,
-            anon_children: ThinVec::new(),
         };
         // The control slots start from the attributes: a created element's
         // current value, checkedness, and selectedness are the attribute's
@@ -1457,10 +1357,6 @@ impl ElementData {
         }
 
         false
-    }
-
-    pub fn take_inline_layout(&mut self) -> Option<Box<TextLayout>> {
-        std::mem::take(&mut self.inline_layout_data)
     }
 
     pub(crate) fn is_button(&self) -> bool {

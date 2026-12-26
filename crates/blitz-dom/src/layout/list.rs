@@ -28,16 +28,12 @@ pub(super) fn collect_list_item_children(
     }
     for child in children.into_iter() {
         if let Some(layout) = node_list_item_child(doc, child, *index) {
-            let node = &mut doc.nodes[child];
-            node.element_data_mut().unwrap().list_item_data = Some(Box::new(layout));
+            doc.layout.set_list_item_data(child, Some(Box::new(layout)));
             *index += 1;
             collect_list_item_children(doc, index, reversed, child);
         } else {
             // Unset marker in case it was previously set
-            let node = &mut doc.nodes[child];
-            if let Some(element_data) = node.element_data_mut() {
-                element_data.list_item_data = None;
-            }
+            doc.layout.set_list_item_data(child, None);
         }
     }
 }

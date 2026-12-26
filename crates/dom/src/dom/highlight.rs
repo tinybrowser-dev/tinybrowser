@@ -204,12 +204,7 @@ impl Collector<'_> {
         let Some(root) = containing_root(self.base, id) else {
             return;
         };
-        let Some(layout) = self
-            .base
-            .get_node(root)
-            .and_then(|node| node.element_data())
-            .and_then(|element| element.inline_layout_data.as_deref())
-        else {
+        let Some(layout) = self.base.layout().inline_layout_data(root) else {
             return;
         };
         let (Some(start), Some(end)) = (

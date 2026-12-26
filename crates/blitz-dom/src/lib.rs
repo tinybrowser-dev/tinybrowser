@@ -45,6 +45,10 @@ pub mod net;
 pub mod util;
 
 pub use crate::layout::LayoutPassState;
+pub use crate::layout::box_tree::{BoxSlot, FcConstraintKey, FcSubtreeCache, LayoutTable};
+pub use crate::layout::fragment_tree::{
+    Fragment, FragmentHoistedChild, FragmentId, FragmentPaintChild, FragmentTree,
+};
 pub use crate::layout::paint_tree::{HoistedPaintChild, StackingContext, hoisted_child_position};
 pub use crate::layout::replaced::IntrinsicSizes;
 pub use parley_web::{full_size_kana, full_width};

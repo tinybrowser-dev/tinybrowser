@@ -1150,8 +1150,8 @@ impl Engine {
         let world = document.world();
         let world = world.borrow();
         let parsed = world.document(container)?;
-        let node = parsed.document.base.get_node(container.node)?;
-        let layout = node.final_layout();
+        let _ = parsed.document.base.get_node(container.node)?;
+        let layout = parsed.document.base.layout().final_layout(container.node);
         // https://drafts.csswg.org/css-viewport/#effective-zoom — the child viewport takes the content box's unscaled CSS length, so the layout size is divided by the effective zoom.
         let width = (layout.size.width
             - layout.border.left

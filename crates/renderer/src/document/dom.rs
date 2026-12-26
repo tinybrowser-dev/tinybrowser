@@ -975,9 +975,9 @@ fn is_node_rendered(
     !not_rendered(base, node)
         && match &tree.data {
             NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
+                let size = base.layout().final_layout(node).size;
                 tree.has_boxes(base.tree(), base.styles())
-                    && (tree.final_layout().size.width != 0.0
-                        || tree.final_layout().size.height != 0.0)
+                    && (size.width != 0.0 || size.height != 0.0)
             }
             NodeData::Text(text) => {
                 tree.has_boxes(base.tree(), base.styles())

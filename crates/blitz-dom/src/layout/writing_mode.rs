@@ -23,7 +23,6 @@
 use super::{BlockContext, LayoutPassState, resolve_calc_value};
 use crate::document::BaseDocument;
 use crate::dom_node_id;
-use crate::node::Node;
 use stylo_taffy::WritingMode;
 use stylo_taffy::WritingModeExt;
 use taffy::{
@@ -101,7 +100,11 @@ impl LayoutPassState<'_> {
         let mirror_x = node_block_reversed && !parent_wm.is_vertical();
         let mirror_y = (node_block_reversed && parent_wm.is_vertical()) ^ parent_block_reversed;
         if mirror_x || mirror_y {
-            let style = self.nodes[dom_node_id(node_id)].layout_style_in(&self.styles, parent_wm);
+            let style = self.nodes[dom_node_id(node_id)].layout_style_in(
+                &self.styles,
+                &self.layout,
+                parent_wm,
+            );
             let border = style
                 .border()
                 .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
@@ -141,17 +144,18 @@ impl LayoutPassState<'_> {
         // A block container stretches its in-flow children's inline size and passes it as a known
         // dimension. For an orthogonal child that is its block size, which is content-sized.
         // (An out-of-flow box's known dimensions come from its insets and are kept.)
-        let node = &self.nodes[dom_node_id(node_id)];
+        let dom_id = dom_node_id(node_id);
+        let node = &self.nodes[dom_id];
         let placed_by_block_container = !self.is_out_of_flow(node_id)
-            && node
-                .layout_parent
-                .get()
+            && self
+                .layout
+                .layout_parent(dom_id)
                 .map(|parent| {
                     self.nodes[parent].taffy_display(&self.styles) == taffy::Display::Block
                 })
                 .unwrap_or(true);
         if placed_by_block_container
-            && taffy::CoreStyle::size(&node.layout_style(&self.styles))
+            && taffy::CoreStyle::size(&node.layout_style(&self.styles, &self.layout))
                 .height
                 .is_auto()
         {
@@ -170,7 +174,7 @@ impl LayoutPassState<'_> {
             && !is_intrinsic_inline_measurement
         {
             let inline_size_is_auto = taffy::CoreStyle::size(
-                &self.nodes[dom_node_id(node_id)].layout_style(&self.styles),
+                &self.nodes[dom_id].layout_style(&self.styles, &self.layout),
             )
             .width
             .is_auto();
@@ -244,8 +248,11 @@ impl LayoutPassState<'_> {
         rounded_parent_device_pos: Point<f32>,
         scale: f32,
     ) {
-        let node = &self.doc.nodes[dom_node_id(node_id)];
-        let overflow = node.layout_style(&self.doc.styles).overflow();
+        let dom_id = dom_node_id(node_id);
+        let node = &self.doc.nodes[dom_id];
+        let overflow = node
+            .layout_style(&self.doc.styles, &self.doc.layout)
+            .overflow();
         let is_scroll_container =
             overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
         let unrounded = physical_layout(
@@ -266,10 +273,13 @@ impl LayoutPassState<'_> {
         // this node on a later layout, and only `final_layout` is read downstream.
         self.set_final_layout(node_id, &rounded.layout);
 
-        let wm = self.layout_wm_of(dom_node_id(node_id));
-        let node = self.node_from_id_mut(node_id);
-        node.layout_data_mut().writing_mode = wm;
-        super::round::set_content_box_subpixel_offset(node, rounded.content_box_subpixel_offset);
+        let wm = self.layout_wm_of(dom_id);
+        self.doc.layout.layout_data_mut(dom_id).writing_mode = wm;
+        super::round::set_content_box_subpixel_offset(
+            &mut self.doc.nodes[dom_id],
+            &mut self.doc.layout,
+            rounded.content_box_subpixel_offset,
+        );
         for index in 0..self.child_count(node_id) {
             let child = self.get_child_id(node_id, index);
             if !self.is_out_of_flow(child) {
@@ -434,30 +444,32 @@ impl BaseDocument {
         let mut transformed = false;
         let mut current = Some(node_id);
         while let Some(id) = current {
-            let Some(node) = self.nodes.get(id) else {
+            if !self.nodes.contains_key(id) {
                 break;
-            };
-            pos.x += node.unrounded_layout().location.x;
-            pos.y += node.unrounded_layout().location.y;
+            }
+            let unrounded = self.layout.unrounded_layout(id);
+            pos.x += unrounded.location.x;
+            pos.y += unrounded.location.y;
             // A box's scrolling moves its contents, not the box itself.
             if id != node_id {
-                pos.x -= node.scroll_offset().x as f32;
-                pos.y -= node.scroll_offset().y as f32;
+                let scroll = self.layout.scroll_offset(id);
+                pos.x -= scroll.x as f32;
+                pos.y -= scroll.y as f32;
             }
-            has_vertical |= node.layout_data().writing_mode.is_vertical();
-            transformed |= node.transform().is_some();
-            current = node.containing_block();
+            has_vertical |= self.layout.layout_data(id).writing_mode.is_vertical();
+            transformed |= self.layout.transform(id).is_some();
+            current = self.layout.containing_block(id);
         }
         if !has_vertical {
-            return (pos, *self.nodes[node_id].unrounded_layout(), transformed);
+            return (pos, *self.layout.unrounded_layout(node_id), transformed);
         }
 
         let root_id = self.try_root_element().map(|root| root.id);
         let node = &self.nodes[node_id];
-        let (mut pos, placer_wm, placer_size) = self.placer_geometry(node, node_id, root_id);
-        let overflow = node.layout_style(&self.styles).overflow();
+        let (mut pos, placer_wm, placer_size) = self.placer_geometry(node_id, root_id);
+        let overflow = node.layout_style(&self.styles, &self.layout).overflow();
         let layout = physical_layout(
-            *node.unrounded_layout(),
+            *self.layout.unrounded_layout(node_id),
             placer_wm,
             placer_size,
             overflow.x.is_scroll_container() || overflow.y.is_scroll_container(),
@@ -470,12 +482,12 @@ impl BaseDocument {
     /// Document-relative position, writing mode and physical size of the box that places `node`.
     fn placer_geometry(
         &self,
-        node: &Node,
         node_id: crate::NodeId,
         root_id: Option<crate::NodeId>,
     ) -> (crate::util::Point<f32>, WritingMode, Size<f32>) {
-        let Some(placer) = node
-            .containing_block()
+        let Some(placer) = self
+            .layout
+            .containing_block(node_id)
             .filter(|_| Some(node_id) != root_id)
             .and_then(|placer_id| self.nodes.get(placer_id).map(|placer| (placer_id, placer)))
         else {
@@ -485,16 +497,16 @@ impl BaseDocument {
                 height: viewport.height.to_f32_px(),
             };
             let wm = root_id.map_or(WritingMode::empty(), |root| {
-                self.nodes[root].layout_data().writing_mode
+                self.layout.layout_data(root).writing_mode
             });
             return (crate::util::Point { x: 0.0, y: 0.0 }, wm, viewport);
         };
 
         let (placer_id, placer) = placer;
-        let (mut pos, grand_wm, grand_size) = self.placer_geometry(placer, placer_id, root_id);
-        let logical = placer.unrounded_layout();
+        let (mut pos, grand_wm, grand_size) = self.placer_geometry(placer_id, root_id);
+        let logical = self.layout.unrounded_layout(placer_id);
         let (location, size) = if grand_wm.is_vertical() {
-            let overflow = placer.layout_style(&self.styles).overflow();
+            let overflow = placer.layout_style(&self.styles, &self.layout).overflow();
             let physical = physical_layout(
                 *logical,
                 grand_wm,
@@ -505,9 +517,10 @@ impl BaseDocument {
         } else {
             (logical.location, logical.size)
         };
-        pos.x += location.x - placer.scroll_offset().x as f32;
-        pos.y += location.y - placer.scroll_offset().y as f32;
-        (pos, placer.layout_data().writing_mode, size)
+        let scroll = self.layout.scroll_offset(placer_id);
+        pos.x += location.x - scroll.x as f32;
+        pos.y += location.y - scroll.y as f32;
+        (pos, self.layout.layout_data(placer_id).writing_mode, size)
     }
 }
 

@@ -532,12 +532,12 @@ pub(crate) fn build_table_context(
     // a path to damage the table's layout.
     for row in &rows {
         if let Some(node_id) = row.node_id {
-            doc.nodes[node_id]
-                .layout_parent
-                .set(Some(table_root_node_id));
+            doc.layout
+                .set_layout_parent(node_id, Some(table_root_node_id));
         }
         if let Some(group) = row.group {
-            doc.nodes[group].layout_parent.set(Some(table_root_node_id));
+            doc.layout
+                .set_layout_parent(group, Some(table_root_node_id));
         }
     }
 
@@ -1242,7 +1242,7 @@ pub(crate) fn layout_table_with_captions(
         .borrow()
         .map_or(taffy::Point::ZERO, |layout| layout.location);
     for caption in &context.captions {
-        let layout = doc.nodes[caption.node_id].unrounded_layout_mut();
+        let layout = doc.layout.unrounded_layout_mut(caption.node_id);
         layout.location.x -= grid_offset.x;
         layout.location.y -= grid_offset.y;
     }
@@ -1348,7 +1348,7 @@ fn set_row_box(
     top: f32,
     bottom: f32,
 ) {
-    let layout = doc.nodes[node_id].unrounded_layout_mut();
+    let layout = doc.layout.unrounded_layout_mut(node_id);
     layout.location = taffy::Point { x: left, y: top };
     layout.size = taffy::Size {
         width: right - left,

@@ -56,7 +56,7 @@ pub enum ImageType {
 }
 
 /// A point
-#[derive(Clone, Debug, Copy, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Copy, Eq, PartialEq)]
 pub struct Point<T> {
     /// The x coordinate
     pub x: T,
