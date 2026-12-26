@@ -121,18 +121,22 @@ impl ElementCx<'_, '_> {
                 > 0.0
         });
 
-        let paints_replaced = matches!(self.element.image_data(), Some(ImageData::Raster(_)))
-            || {
-                #[cfg(feature = "svg")]
-                {
-                    matches!(self.element.image_data(), Some(ImageData::Svg(_)))
-                }
-                #[cfg(not(feature = "svg"))]
-                {
-                    false
-                }
+        let paints_replaced = matches!(
+            self.context.dom.layout().image_data(self.node.id),
+            Some(ImageData::Raster(_))
+        ) || {
+            #[cfg(feature = "svg")]
+            {
+                matches!(
+                    self.context.dom.layout().image_data(self.node.id),
+                    Some(ImageData::Svg(_))
+                )
             }
-            || self.element.checkbox_input_checked().is_some()
+            #[cfg(not(feature = "svg"))]
+            {
+                false
+            }
+        } || self.element.checkbox_input_checked().is_some()
             || self.text_input.is_some();
 
         let paints_text = self

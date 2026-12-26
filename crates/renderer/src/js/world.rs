@@ -4513,8 +4513,8 @@ impl World {
 
     pub(crate) fn image_size(&self, id: NodeId) -> Option<(u32, u32)> {
         let parsed = self.document(id)?;
-        let node = parsed.document.base.get_node(id.node)?;
-        match node.element_data()?.image_data()? {
+        let _ = parsed.document.base.get_node(id.node)?;
+        match parsed.document.base.layout().image_data(id.node)? {
             blitz_dom::node::ImageData::Raster(raster) => Some((raster.width, raster.height)),
             blitz_dom::node::ImageData::Svg(svg) => Some(crate::render::svg_natural_size(svg)),
             blitz_dom::node::ImageData::None => None,

@@ -502,17 +502,12 @@ impl BaseDocument {
         delta: Point<f64>,
         request: ScrollRequest,
     ) -> Option<bool> {
-        let node = self.nodes.get_mut(node_id)?;
-
         // Single-line inputs scroll their text horizontally, multi-line inputs vertically.
-        node.element_data()?.text_input_data()?;
+        self.layout.text_input_data(node_id)?;
         let final_layout = self.layout.final_layout(node_id);
         let content_box_width = final_layout.content_box_width();
         let content_box_height = final_layout.content_box_height();
-        let input = node
-            .element_data_mut()
-            .and_then(|el| el.text_input_data_mut())
-            .unwrap();
+        let input = self.layout.text_input_data_mut(node_id).unwrap();
 
         // `TextInputData::scroll_by` takes (and returns the unconsumed part of) a delta in
         // the opposite direction to a scroll offset.

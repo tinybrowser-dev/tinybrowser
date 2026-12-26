@@ -69,9 +69,8 @@ impl BlitzDocument {
         };
         let Some(editor) = self
             .base
-            .get_node(id)
-            .and_then(|node| node.element_data())
-            .and_then(|element| element.text_input_data())
+            .layout()
+            .text_input_data(id)
             .map(|input| &input.editor)
         else {
             return;

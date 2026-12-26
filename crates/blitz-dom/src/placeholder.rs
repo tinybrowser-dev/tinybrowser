@@ -26,7 +26,7 @@ impl BaseDocument {
     /// `:placeholder-shown` matches.
     pub fn placeholder_text(&self, node_id: NodeId, width: f32) -> Option<PlaceholderText> {
         let element = self.get_node(node_id)?.element_data()?;
-        let input = element.text_input_data()?;
+        let input = self.layout.text_input_data(node_id)?;
         if !element
             .element_state
             .contains(ElementState::PLACEHOLDER_SHOWN)

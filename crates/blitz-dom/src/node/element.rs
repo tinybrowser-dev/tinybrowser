@@ -1,23 +1,13 @@
 use blitz_traits::node_id::NodeId;
-use cssparser::Parser;
 use kurbo::Rect as KurboRect;
 use linebender_resource_handle::Blob;
 use markup5ever::{LocalName, QualName, local_name, ns};
-use selectors::matching::QuirksMode;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use crate::stylo::author_parser_context;
 use style::Atom;
-use style::properties::{Importance, PropertyDeclaration, PropertyId, SourcePropertyDeclaration};
-use style::stylesheets::{DocumentStyleSheet, UrlExtraData};
+use style::servo_arc::Arc as ServoArc;
 use style::values::AtomIdent;
-use style::{
-    properties::{PropertyDeclarationBlock, parse_style_attribute},
-    servo_arc::Arc as ServoArc,
-    shared_lock::{Locked, SharedRwLock},
-    stylesheets::CssRuleType,
-};
 use style_dom::ElementState;
 use taffy::{Cache, prelude::Layout};
 use thin_vec::ThinVec;
@@ -26,7 +16,7 @@ use url::Url;
 #[cfg(feature = "svg")]
 use super::svg::SvgImageData;
 use super::{Attribute, Attributes};
-use crate::node::{TextBrush, TextInputData};
+use crate::node::TextBrush;
 use crate::shadow_host::is_valid_custom_element_name;
 use crate::{ExpandedName, nsname};
 
@@ -87,14 +77,7 @@ pub struct ElementData {
     /// (<https://drafts.csswg.org/selectors-4/#attribute-case>).
     pub in_html_document: bool,
 
-    /// The element's parsed style attribute (used by stylo)
-    pub style_attribute: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
-
-    /// Heterogeneous data that depends on the element's type.
-    /// For example:
-    ///   - The image data for \<img\> elements.
-    ///   - The parley Layout for inline roots.
-    ///   - The text editor for input/textarea elements
+    /// Heterogeneous pure-DOM data that depends on the element's type.
     pub special_data: SpecialElementData,
 
     /// Lazily allocated cold DOM fields (`form_state`, `shadow_root`,
@@ -302,17 +285,6 @@ impl Default for LayoutData {
 /// [`LayoutData`] has never been allocated.
 pub(crate) static DEFAULT_LAYOUT_DATA: LayoutData = LayoutData::new();
 
-/// Presentational margin hints supplied by the container `<frame>`/`<iframe>`
-/// element's `marginwidth` and `marginheight` attributes
-/// (<https://html.spec.whatwg.org/multipage/rendering.html#the-page>).
-#[derive(Default)]
-pub(crate) struct FrameMarginHints {
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub horizontal: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
-    pub vertical: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
-}
-
 /// Data specific to the [`Document`](super::super::Document) root node.
 pub struct DocumentData {
     pub element_state: ElementState,
@@ -321,7 +293,6 @@ pub struct DocumentData {
     /// which parser built the tree
     /// (<https://drafts.csswg.org/selectors-4/#attribute-case>).
     pub is_html_document: bool,
-    pub(crate) frame_margins: FrameMarginHints,
 }
 
 impl std::fmt::Debug for DocumentData {
@@ -337,7 +308,6 @@ impl DocumentData {
         Self {
             element_state: ElementState::empty(),
             is_html_document: true,
-            frame_margins: FrameMarginHints::default(),
         }
     }
 }
@@ -363,7 +333,6 @@ impl std::fmt::Debug for ElementData {
             .field("id", &self.id)
             .field("attrs", &self.attrs)
             .field("is_focussable", &self.is_focussable)
-            .field("style_attribute", &self.style_attribute)
             .field("special_data", &self.special_data)
             .field("template_contents", &self.template_contents())
             .field("element_state", &self.element_state)
@@ -404,7 +373,6 @@ impl Clone for ElementData {
             attrs: self.attrs.clone(),
             is_focussable: self.is_focussable,
             in_html_document: self.in_html_document,
-            style_attribute: self.style_attribute.clone(),
             special_data: self.special_data.clone(),
             rare,
             element_state: (self.element_state - ElementState::DEFINED)
@@ -430,17 +398,13 @@ pub enum SpecialElementType {
     None,
 }
 
-/// Heterogeneous data that depends on the element's type.
+/// Heterogeneous pure-DOM data that depends on the element's type.
 #[derive(Default)]
 pub enum SpecialElementData {
-    /// A stylesheet
-    Stylesheet(DocumentStyleSheet),
-    /// An \<img\> element's image data
-    Image(Box<ImageData>),
+    /// An `<object>` currently representing a decoded image rather than fallback children.
+    ObjectImage,
     /// A \<canvas\> element's custom paint source
     Canvas(CanvasData),
-    /// Parley text editor (text inputs)
-    TextInput(TextInputData),
     /// A checkbox or radio input's widget. Its checked state is the control
     /// slot, not a copy
     CheckboxInput,
@@ -458,10 +422,8 @@ pub enum SpecialElementData {
 impl Clone for SpecialElementData {
     fn clone(&self) -> Self {
         match self {
-            Self::Stylesheet(data) => Self::Stylesheet(data.clone()),
-            Self::Image(data) => Self::Image(data.clone()),
+            Self::ObjectImage => Self::None,
             Self::Canvas(data) => Self::Canvas(data.clone()),
-            Self::TextInput(data) => Self::TextInput(data.clone()),
             Self::CheckboxInput => Self::CheckboxInput,
             Self::Slot(_) => Self::None,
             #[cfg(feature = "file-input")]
@@ -501,7 +463,6 @@ impl ElementData {
             attrs: Attributes::new(attrs),
             is_focussable: false,
             in_html_document: true,
-            style_attribute: Default::default(),
             special_data: SpecialElementData::None,
             rare: None,
             element_state: defined,
@@ -846,22 +807,14 @@ impl ElementData {
         if placeholder.is_empty() {
             return false;
         }
-        // The editor is the live value once layout has built one. A dirty
-        // value replaces the attribute or descendant text before that
-        // (<https://html.spec.whatwg.org/multipage/input.html#concept-fe-dirty>,
-        // <https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element>).
-        let empty = if let Some(input) = self.text_input_data() {
-            input.editor.raw_text().is_empty()
-        } else {
-            let state = self.form_state();
-            match self.name.local.as_ref() {
-                "textarea" if state.is_some_and(FormControlState::dirty_value) => {
-                    state.is_none_or(|s| s.value().is_empty())
-                }
-                "textarea" => fallback_value_empty,
-                "input" => state.is_none_or(|s| s.value().is_empty()),
-                _ => return false,
+        let state = self.form_state();
+        let empty = match self.name.local.as_ref() {
+            "textarea" if state.is_some_and(FormControlState::dirty_value) => {
+                state.is_none_or(|s| s.value().is_empty())
             }
+            "textarea" => fallback_value_empty,
+            "input" => state.is_none_or(|s| s.value().is_empty()),
+            _ => return false,
         };
         match self.name.local.as_ref() {
             "textarea" => empty,
@@ -1058,62 +1011,13 @@ impl ElementData {
     /// children, which makes it a replaced element
     /// (<https://html.spec.whatwg.org/multipage/rendering.html#embedded-content-rendering-rules>).
     pub fn represents_object_image(&self) -> bool {
-        self.name.expanded() == nsname!(html:"object") && self.image_data().is_some()
-    }
-
-    pub fn image_data(&self) -> Option<&ImageData> {
-        match &self.special_data {
-            SpecialElementData::Image(data) => Some(&**data),
-            _ => None,
-        }
-    }
-
-    pub fn image_data_mut(&mut self) -> Option<&mut ImageData> {
-        match self.special_data {
-            SpecialElementData::Image(ref mut data) => Some(&mut **data),
-            _ => None,
-        }
-    }
-
-    pub fn raster_image_data(&self) -> Option<&RasterImageData> {
-        match self.image_data()? {
-            ImageData::Raster(data) => Some(data),
-            _ => None,
-        }
-    }
-
-    pub fn raster_image_data_mut(&mut self) -> Option<&mut RasterImageData> {
-        match self.image_data_mut()? {
-            ImageData::Raster(data) => Some(data),
-            _ => None,
-        }
+        self.name.expanded() == nsname!(html:"object")
+            && matches!(self.special_data, SpecialElementData::ObjectImage)
     }
 
     pub fn canvas_data(&self) -> Option<&CanvasData> {
         match &self.special_data {
             SpecialElementData::Canvas(data) => Some(data),
-            _ => None,
-        }
-    }
-
-    #[cfg(feature = "svg")]
-    pub fn svg_data(&self) -> Option<&usvg::Tree> {
-        match self.image_data()? {
-            ImageData::Svg(data) => Some(&data.tree),
-            _ => None,
-        }
-    }
-
-    pub fn text_input_data(&self) -> Option<&TextInputData> {
-        match &self.special_data {
-            SpecialElementData::TextInput(data) => Some(data),
-            _ => None,
-        }
-    }
-
-    pub fn text_input_data_mut(&mut self) -> Option<&mut TextInputData> {
-        match &mut self.special_data {
-            SpecialElementData::TextInput(data) => Some(data),
             _ => None,
         }
     }
@@ -1220,145 +1124,6 @@ impl ElementData {
             };
     }
 
-    pub fn flush_style_attribute(
-        &mut self,
-        guard: &SharedRwLock,
-        url_extra_data: &UrlExtraData,
-        quirks_mode: QuirksMode,
-    ) {
-        let style = self
-            .attrs
-            .iter()
-            .find(|attr| attr.name.expanded() == nsname!("style"));
-        self.style_attribute = style.map(|attr| {
-            ServoArc::new(guard.wrap(parse_style_attribute(
-                attr.value.as_lossy_str(),
-                url_extra_data,
-                None,
-                quirks_mode,
-                CssRuleType::Style,
-            )))
-        });
-    }
-
-    pub fn set_style_property(
-        &mut self,
-        name: &str,
-        value: &str,
-        guard: &SharedRwLock,
-        url_extra_data: UrlExtraData,
-        quirks_mode: QuirksMode,
-    ) -> bool {
-        self.set_style_property_with_importance(
-            name,
-            value,
-            false,
-            guard,
-            url_extra_data,
-            quirks_mode,
-        )
-    }
-
-    /// [`Self::set_style_property`] with an explicit priority, for the CSSOM
-    /// `setProperty(name, value, "important")` path
-    /// (<https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-setproperty>).
-    pub fn set_style_property_with_importance(
-        &mut self,
-        name: &str,
-        value: &str,
-        important: bool,
-        guard: &SharedRwLock,
-        url_extra_data: UrlExtraData,
-        quirks_mode: QuirksMode,
-    ) -> bool {
-        let mut context = author_parser_context(&url_extra_data, CssRuleType::Style, quirks_mode);
-
-        let Ok(property_id) = PropertyId::parse(name, &context) else {
-            return false;
-        };
-        let mut source_property_declaration = SourcePropertyDeclaration::default();
-        let mut parser = Parser::new(value);
-        let Ok(_) = PropertyDeclaration::parse_into(
-            &mut source_property_declaration,
-            property_id.clone(),
-            &mut context,
-            &mut parser,
-        ) else {
-            return false;
-        };
-
-        let importance = if important {
-            Importance::Important
-        } else {
-            Importance::Normal
-        };
-        // CSSOM's "set a CSS declaration value" replaces the existing
-        // declaration together with its priority, so a later non-important
-        // value clears an `!important` one. Parsing a block keeps the
-        // important declaration instead, which is what
-        // `PropertyDeclarationBlock::push` assumes
-        // (<https://drafts.csswg.org/cssom/#set-a-css-declaration>).
-        let block = self.mutable_style_attribute(guard);
-        let mut write_guard = guard.write();
-        let block = block.write_with(&mut write_guard);
-        while let Some(index) = block.first_declaration_to_remove(&property_id) {
-            block.remove_property(&property_id, index);
-        }
-        block.extend(source_property_declaration.drain(), importance);
-
-        true
-    }
-
-    // Copy-on-write: once Stylo has put this block in the rule tree it may be
-    // shared with other elements' styles (mirrors Gecko's
-    // nsDOMCSSDeclaration::EnsureBlockMutable).
-    fn mutable_style_attribute(
-        &mut self,
-        guard: &SharedRwLock,
-    ) -> &ServoArc<Locked<PropertyDeclarationBlock>> {
-        let cloned = match &self.style_attribute {
-            None => Some(PropertyDeclarationBlock::new()),
-            Some(arc) => {
-                let read = guard.read();
-                let block = arc.read_with(&read);
-                block
-                    .immutable
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .then(|| block.clone())
-            }
-        };
-        if let Some(block) = cloned {
-            self.style_attribute = Some(ServoArc::new(guard.wrap(block)));
-        }
-        self.style_attribute.as_ref().unwrap()
-    }
-
-    pub fn remove_style_property(
-        &mut self,
-        name: &str,
-        guard: &SharedRwLock,
-        url_extra_data: UrlExtraData,
-        quirks_mode: QuirksMode,
-    ) -> bool {
-        let context = author_parser_context(&url_extra_data, CssRuleType::Style, quirks_mode);
-        let Ok(property_id) = PropertyId::parse(name, &context) else {
-            return false;
-        };
-
-        if self.style_attribute.is_none() {
-            return false;
-        }
-        let style = self.mutable_style_attribute(guard);
-        let mut guard = guard.write();
-        let style = style.write_with(&mut guard);
-        if let Some(index) = style.first_declaration_to_remove(&property_id) {
-            style.remove_property(&property_id, index);
-            return true;
-        }
-
-        false
-    }
-
     pub(crate) fn is_button(&self) -> bool {
         self.name.local == local_name!("button") || self.is_button_input()
     }
@@ -1457,15 +1222,8 @@ pub struct CanvasData {
 impl std::fmt::Debug for SpecialElementData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SpecialElementData::Stylesheet(_) => f.write_str("NodeSpecificData::Stylesheet"),
-            SpecialElementData::Image(data) => match **data {
-                ImageData::Raster(_) => f.write_str("NodeSpecificData::Image(Raster)"),
-                #[cfg(feature = "svg")]
-                ImageData::Svg(_) => f.write_str("NodeSpecificData::Image(Svg)"),
-                ImageData::None => f.write_str("NodeSpecificData::Image(None)"),
-            },
+            SpecialElementData::ObjectImage => f.write_str("NodeSpecificData::ObjectImage"),
             SpecialElementData::Canvas(_) => f.write_str("NodeSpecificData::Canvas"),
-            SpecialElementData::TextInput(_) => f.write_str("NodeSpecificData::TextInput"),
             SpecialElementData::CheckboxInput => f.write_str("NodeSpecificData::CheckboxInput"),
             SpecialElementData::Slot(_) => f.write_str("NodeSpecificData::Slot"),
             #[cfg(feature = "file-input")]
@@ -1536,7 +1294,8 @@ pub use file_data::FileData;
 
 #[cfg(test)]
 mod tests {
-    use super::{Attribute, Dirtiness, ElementData, FormControlState, TextInputData};
+    use super::{Attribute, Dirtiness, ElementData, FormControlState};
+    use crate::node::TextInputData;
     use crate::qual_name;
     use parley::{FontContext, LayoutContext};
 

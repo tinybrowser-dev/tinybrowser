@@ -81,18 +81,14 @@ impl BaseDocument {
             let Some(element) = node.element_data() else {
                 continue;
             };
-            if let Some(input) = element.text_input_data() {
+            if let Some(input) = self.layout.text_input_data(id) {
                 let value = if element.name.local == local_name!("textarea") {
                     node.text_content(&self.nodes)
                 } else {
                     element.attr(local_name!("value")).unwrap_or("").to_string()
                 };
                 if input.editor.raw_text() != value {
-                    let input = self.nodes[id]
-                        .element_data_mut()
-                        .unwrap()
-                        .text_input_data_mut()
-                        .unwrap();
+                    let input = self.layout.text_input_data_mut(id).unwrap();
                     input.set_text(
                         &mut self.font_ctx.lock().unwrap(),
                         &mut self.layout_ctx,
@@ -331,7 +327,7 @@ impl BaseDocument {
                     name: name.to_owned(),
                     value: FormEntryValue::Text("UTF-8".to_owned()),
                 });
-            } else if let Some(text) = element.text_input_data() {
+            } else if let Some(text) = self.layout.text_input_data(node.id) {
                 entry_list.push(FormEntry {
                     name: name.to_owned(),
                     value: FormEntryValue::Text(text.editor.text().to_string()),

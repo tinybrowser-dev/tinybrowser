@@ -332,9 +332,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 && display.inside() != DisplayInside::TableCell;
             !display.is_inline_flow() && !is_internal_table_box_other_than_cell
         };
-        let element = node.element_data();
-        let clips_both_axes = element.and_then(|e| e.raster_image_data()).is_some()
-            || element.and_then(|e| e.text_input_data()).is_some()
+        let layout = self.dom.as_ref().layout();
+        let clips_both_axes = layout.raster_image_data(node.id).is_some()
+            || layout.text_input_data(node.id).is_some()
             || contain_paint;
         if clips_both_axes {
             return BlitzPoint { x: true, y: true };
@@ -469,9 +469,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         let clipped_axes = self.clipped_axes(node, styles);
         let should_clip = clipped_axes.x || clipped_axes.y;
-        let is_text_input = node
-            .element_data()
-            .and_then(|el| el.text_input_data())
+        let is_text_input = self
+            .dom
+            .as_ref()
+            .layout()
+            .text_input_data(node_id)
             .is_some();
 
         // Apply padding/border offset to inline root
@@ -751,6 +753,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let frame = create_css_rect(&style, &layout, scale);
         let element = node.element_data().unwrap();
 
+        let layout_table = self.dom.as_ref().layout();
         ElementCx {
             context: self,
             frame,
@@ -761,12 +764,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             element,
             transform,
             #[cfg(feature = "svg")]
-            svg: match element.image_data() {
+            svg: match layout_table.image_data(node.id) {
                 Some(blitz_dom::node::ImageData::Svg(svg)) => Some(svg),
                 _ => None,
             },
-            text_input: element.text_input_data(),
-            list_item: self.dom.as_ref().layout().list_item_data(node.id),
+            text_input: layout_table.text_input_data(node.id),
+            list_item: layout_table.list_item_data(node.id),
             canvas_background_paint_area: None,
         }
     }
@@ -1353,7 +1356,13 @@ impl ElementCx<'_, '_> {
     }
 
     fn draw_image(&self, scene: &mut impl PaintScene) {
-        if let Some(image) = self.element.raster_image_data() {
+        if let Some(image) = self
+            .context
+            .dom
+            .as_ref()
+            .layout()
+            .raster_image_data(self.node.id)
+        {
             let content_box = self.frame.content_box();
             if content_box.width() <= 0.0 || content_box.height() <= 0.0 {
                 return;

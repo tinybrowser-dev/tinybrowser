@@ -4101,19 +4101,15 @@ fn sync_canvas_images(world: &crate::js::World, parsed: &mut crate::Parsed) {
         .borrow()
         .document_canvas_snapshots(parsed.id);
     for (blitz_id, width, height, pixels) in snapshots {
-        if let Some(element) = parsed
-            .document
-            .base
-            .get_node_mut(blitz_id)
-            .and_then(blitz_dom::Node::element_data_mut)
-        {
-            element.special_data = blitz_dom::node::SpecialElementData::Image(Box::new(
+        if parsed.document.base.get_node(blitz_id).is_some() {
+            parsed.document.base.layout_mut().set_image_data(
+                blitz_id,
                 blitz_dom::node::ImageData::Raster(blitz_dom::node::RasterImageData::new(
                     width,
                     height,
                     Arc::new(pixels),
                 )),
-            ));
+            );
         }
     }
 }

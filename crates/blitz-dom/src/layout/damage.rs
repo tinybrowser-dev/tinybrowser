@@ -522,14 +522,14 @@ impl BaseDocument {
         let mut anon_nodes = Vec::new();
 
         let mut damaged = Vec::new();
-        for (id, node) in self.nodes.iter_mut() {
+        for (id, node) in self.nodes.iter() {
             if !(node.flags.contains(NodeFlags::IS_IN_DOCUMENT)) {
                 continue;
             }
 
-            let Some(element) = node.data.downcast_element_mut() else {
+            if node.data.downcast_element().is_none() {
                 continue;
-            };
+            }
 
             if self.layout.inline_layout_data(id).is_some() {
                 if node.is_anonymous() {
@@ -537,7 +537,7 @@ impl BaseDocument {
                 } else {
                     damaged.push((id, ALL_DAMAGE));
                 }
-            } else if let Some(input) = element.text_input_data_mut() {
+            } else if let Some(input) = self.layout.text_input_data_mut(id) {
                 input.set_scale(scale);
                 // A textarea's text is laid out again once layout knows its width.
                 if !input.is_multiline {
