@@ -339,8 +339,7 @@ pub fn computed_font(
     let parent = source
         .filter(|&node| crate::dom::tree::is_connected(base, node))
         .and_then(|node| {
-            base.get_node(node)?
-                .primary_styles()
+            base.primary_styles(node)
                 .map(|styles| styles.clone())
                 .or_else(|| base.resolve_undisplayed_style(node))
         });

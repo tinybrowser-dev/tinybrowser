@@ -890,21 +890,17 @@ fn is_pruned(base: &BaseDocument, node: BlitzId) -> bool {
 }
 
 fn is_display_none(base: &BaseDocument, node: BlitzId) -> bool {
-    base.get_node(node).is_some_and(|tree| {
-        tree.primary_styles()
-            .is_some_and(|styles| styles.clone_display().is_none())
-    })
+    base.primary_styles(node)
+        .is_some_and(|styles| styles.clone_display().is_none())
 }
 
 fn is_visible(base: &BaseDocument, node: BlitzId) -> bool {
-    base.get_node(node)
-        .and_then(|tree| tree.primary_styles())
-        .is_none_or(|styles| {
-            matches!(
-                styles.get_inherited_box().visibility,
-                StyloVisibility::Visible
-            )
-        })
+    base.primary_styles(node).is_none_or(|styles| {
+        matches!(
+            styles.get_inherited_box().visibility,
+            StyloVisibility::Visible
+        )
+    })
 }
 
 fn has_visible_descendant(base: &BaseDocument, node: BlitzId) -> bool {
@@ -934,8 +930,7 @@ fn semantic_attr<'a>(base: &'a BaseDocument, node: BlitzId, name: &str) -> Optio
         base.get_node(node)?
             .data
             .downcast_element()?
-            .custom_element
-            .as_ref()?
+            .custom_element()?
             .semantics
             .iter()
             .find(|(semantic, _)| semantic == name)
@@ -1360,7 +1355,10 @@ fn checked_state(base: &BaseDocument, node: BlitzId, html: bool, local: &str) ->
             let element = base
                 .get_node(node)
                 .and_then(|tree| tree.data.downcast_element())?;
-            if element.form_state.indeterminate() {
+            if element
+                .form_state()
+                .is_some_and(blitz_dom::FormControlState::indeterminate)
+            {
                 return Some("mixed".to_owned());
             }
             return Some(

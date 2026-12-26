@@ -7,7 +7,9 @@ use crate::document::{ImageKey, PendingImage};
 use crate::node::NodeFlags;
 use crate::stylo::StyleNode;
 use crate::tree::NodeTree;
-use crate::{BaseDocument, node::ImageResourceData, node::Status, util::ImageLayerKind};
+use crate::{
+    BaseDocument, StyleTable, node::ImageResourceData, node::Status, util::ImageLayerKind,
+};
 use style::matching::StyleChange;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
@@ -59,8 +61,9 @@ impl BaseDocument {
     /// without revisiting their DOM children. Damage inside an anonymous box
     /// also invalidates its cache by walking `layout_parent` upward.
     pub(crate) fn propagate_damage_flags(&mut self, node_id: NodeId) -> RestyleDamage {
-        let own_damage = if let Some(data) = self.nodes[node_id]
-            .try_stylo_element_data_mut()
+        let own_damage = if let Some(data) = self
+            .styles
+            .stylo_data_mut(node_id)
             .and_then(|s| s.get_mut())
         {
             data.damage
@@ -75,7 +78,10 @@ impl BaseDocument {
         // ancestors may reach it only through an unflagged anonymous wrapper.
         {
             let node = &self.nodes[node_id];
-            if damage.is_empty() && !node.has_damaged_descendants() && !node.is_anonymous() {
+            if damage.is_empty()
+                && !self.styles.has_damaged_descendants(node_id)
+                && !node.is_anonymous()
+            {
                 return RestyleDamage::empty();
             }
         }
@@ -86,10 +92,10 @@ impl BaseDocument {
         for child in children {
             damage_from_children |= self.propagate_damage_flags(child);
         }
-        if let Some(before_id) = self.nodes[node_id].before() {
+        if let Some(before_id) = self.styles.before(node_id) {
             damage_from_children |= self.propagate_damage_flags(before_id);
         }
-        if let Some(after_id) = self.nodes[node_id].after() {
+        if let Some(after_id) = self.styles.after(node_id) {
             damage_from_children |= self.propagate_damage_flags(after_id);
         }
 
@@ -161,7 +167,7 @@ impl BaseDocument {
         }
 
         // Store damage for current node
-        node.set_damage(damage);
+        self.styles.set_damage(node_id, damage);
 
         // Anonymous boxes between this node and its nearest element ancestor
         // are not visited by the DOM walk, so invalidate them here by walking
@@ -217,7 +223,7 @@ impl BaseDocument {
 
         // Cascade once from the owner, sharing the result across its anonymous boxes.
         let style = {
-            let Some(parent_style) = self.nodes[node_id].primary_styles() else {
+            let Some(parent_style) = self.styles.primary_styles(node_id) else {
                 return RestyleDamage::empty();
             };
             let read_guard = self.guard.read();
@@ -235,10 +241,13 @@ impl BaseDocument {
         for &anonymous_id in &anonymous_blocks {
             let (mut damage, changed) = {
                 // Skip boxes whose node, style data, or previous style is unavailable.
-                let Some(node) = self.nodes.get_mut(anonymous_id) else {
+                if !self.nodes.contains_key(anonymous_id) {
                     continue;
-                };
-                let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut())
+                }
+                let Some(mut data) = self
+                    .styles
+                    .stylo_data_mut(anonymous_id)
+                    .and_then(|s| s.get_mut())
                 else {
                     continue;
                 };
@@ -275,9 +284,9 @@ impl BaseDocument {
             }
 
             // Store remaining damage and mark the ancestor path when needed.
-            node.set_damage(damage);
+            self.styles.set_damage(anonymous_id, damage);
             if !damage.is_empty() {
-                self.nodes.mark_damaged(anonymous_id);
+                self.mark_damaged(anonymous_id);
             }
         }
 
@@ -294,7 +303,7 @@ impl BaseDocument {
     pub(crate) fn mark_all_damaged(&mut self) {
         let ids: Vec<NodeId> = self.nodes.iter().map(|(id, _)| id).collect();
         for id in ids {
-            self.nodes.insert_damage(id, ALL_DAMAGE);
+            self.insert_damage(id, ALL_DAMAGE);
         }
     }
 
@@ -315,14 +324,20 @@ impl BaseDocument {
         };
         let is_anonymous = node.is_anonymous();
         let is_shadow_root = matches!(node.data, crate::node::NodeData::ShadowRoot { .. });
-        let has_damage = node.damage().is_some_and(|d| !d.is_empty());
-        if !has_damage && !node.has_damaged_descendants() && !is_anonymous && !is_shadow_root {
+        let has_damage = self.styles.damage(node_id).is_some_and(|d| !d.is_empty());
+        if !has_damage
+            && !self.styles.has_damaged_descendants(node_id)
+            && !is_anonymous
+            && !is_shadow_root
+        {
             return;
         }
         let anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
         let first_child = node.first_child;
-        let (before, after) = (node.before(), node.after());
-        let shadow_root = node.element_data().and_then(|element| element.shadow_root);
+        let (before, after) = (self.styles.before(node_id), self.styles.after(node_id));
+        let shadow_root = node
+            .element_data()
+            .and_then(|element| element.shadow_root());
 
         for anon_id in anonymous_blocks.iter() {
             self.clear_damage_and_dirty_flags(*anon_id);
@@ -347,9 +362,9 @@ impl BaseDocument {
 
         let node = &mut self.nodes[node_id];
         node.anonymous_blocks = anonymous_blocks;
-        node.clear_damage_mut();
-        node.unset_damaged_descendants();
-        node.unset_dirty_descendants();
+        self.styles.clear_damage(node_id);
+        self.styles.unset_damaged_descendants(node_id);
+        self.styles.unset_dirty_descendants(node_id);
     }
 }
 
@@ -495,12 +510,16 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
 /// default `order` (0).
 pub(crate) fn sort_layout_children_by_order(
     nodes: &NodeTree,
+    styles: &StyleTable,
     layout_children: &mut ThinVec<NodeId>,
 ) {
-    if layout_children.iter().all(|id| nodes[*id].order() == 0) {
+    if layout_children
+        .iter()
+        .all(|id| nodes[*id].order(styles) == 0)
+    {
         return;
     }
-    layout_children.sort_by_cached_key(|id| nodes[*id].order());
+    layout_children.sort_by_cached_key(|id| nodes[*id].order(styles));
 }
 
 impl BaseDocument {
@@ -541,12 +560,12 @@ impl BaseDocument {
         }
 
         for (id, damage) in damaged {
-            self.nodes.insert_damage(id, damage);
+            self.insert_damage(id, damage);
         }
 
         for node_id in anon_nodes {
             if let Some(parent_id) = *(self.nodes[node_id].layout_parent.get_mut()) {
-                self.nodes.insert_damage(parent_id, ALL_DAMAGE);
+                self.insert_damage(parent_id, ALL_DAMAGE);
             }
         }
     }
@@ -573,16 +592,8 @@ impl BaseDocument {
     /// images `content` names) from style to dedicated storage on the node,
     /// fetching any images which are not yet loaded.
     fn flush_image_layers_from_style(&mut self, node_id: NodeId, kind: ImageLayerKind) {
-        let node = self.nodes.get_mut(node_id).unwrap();
-        // Clone the primary style `Arc` into an owned value so the immutable
-        // borrow of `node` (held by the stylo element data guard) is released
-        // before we take a mutable borrow of `node.data` below.
         let style = {
-            let stylo_element_data = node.try_stylo_element_data().and_then(|s| s.get());
-            let primary_styles = stylo_element_data
-                .as_ref()
-                .and_then(|data| data.styles.get_primary());
-            let Some(style) = primary_styles else {
+            let Some(style) = self.styles.primary_styles(node_id) else {
                 return;
             };
             style.clone()
@@ -593,9 +604,9 @@ impl BaseDocument {
         if style.clone_display().inside() == DisplayInside::None {
             return;
         }
-        let Some(elem) = node.data.downcast_element_mut() else {
+        if self.nodes[node_id].data.downcast_element().is_none() {
             return;
-        };
+        }
 
         // Each kind's style-side URLs, in layer order. A layer that names a
         // gradient or `none` keeps its slot with no URL, so stored indices
@@ -606,9 +617,9 @@ impl BaseDocument {
             ImageLayerKind::Content => content_urls(&style),
         };
         let elem_images = match kind {
-            ImageLayerKind::Background => &mut elem.background_images,
-            ImageLayerKind::Mask => &mut elem.mask_images,
-            ImageLayerKind::Content => &mut elem.content_images,
+            ImageLayerKind::Background => self.styles.background_images_mut(node_id),
+            ImageLayerKind::Mask => self.styles.mask_images_mut(node_id),
+            ImageLayerKind::Content => self.styles.content_images_mut(node_id),
         };
 
         let len = urls.len();

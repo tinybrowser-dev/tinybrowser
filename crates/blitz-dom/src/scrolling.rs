@@ -15,14 +15,18 @@ use stylo_taffy::CopyStyleGetters;
 use crate::util::Point;
 use crate::{BaseDocument, Node};
 
-fn node_scroll_range(node: &Node, include_hidden: bool) -> (Point<f64>, Point<f64>) {
+fn node_scroll_range(
+    styles: &crate::StyleTable,
+    node: &Node,
+    include_hidden: bool,
+) -> (Point<f64>, Point<f64>) {
     let scrollable = |overflow| match overflow {
         Overflow::Scroll | Overflow::Auto => true,
         Overflow::Hidden => include_hidden,
         _ => false,
     };
-    let (can_x_scroll, can_y_scroll) = node
-        .primary_styles()
+    let (can_x_scroll, can_y_scroll) = styles
+        .primary_styles(node.id)
         .map(|styles| {
             (
                 scrollable(styles.clone_overflow_x()),
@@ -124,11 +128,15 @@ fn scrollable_overflow(overflow: Overflow) -> bool {
 
 /// Whether a node establishes a scrolling box of its own. The root element's
 /// overflow belongs to the viewport, so the caller handles it separately.
-pub(crate) fn establishes_scrolling_box(tree: &crate::NodeTree, node: &crate::Node) -> bool {
-    if !node.has_boxes(tree) || node.is_non_atomic_inline() {
+pub(crate) fn establishes_scrolling_box(
+    tree: &crate::NodeTree,
+    styles: &crate::StyleTable,
+    node: &crate::Node,
+) -> bool {
+    if !node.has_boxes(tree, styles) || node.is_non_atomic_inline(styles) {
         return false;
     }
-    let Some(styles) = node.primary_styles() else {
+    let Some(styles) = styles.primary_styles(node.id) else {
         return false;
     };
     scrollable_overflow(styles.clone_overflow_x()) || scrollable_overflow(styles.clone_overflow_y())
@@ -141,11 +149,12 @@ pub(crate) fn establishes_scrolling_box(tree: &crate::NodeTree, node: &crate::No
 /// Blitz hoists a `position: fixed` box to its fixed-position containing block,
 /// which is the root element when no ancestor establishes one, so a fixed box
 /// whose containing block is the root is viewport-fixed.
-fn fixed_to_viewport(node: &crate::Node, root: Option<NodeId>) -> bool {
+fn fixed_to_viewport(styles: &crate::StyleTable, node: &crate::Node, root: Option<NodeId>) -> bool {
     let Some(root) = root else {
         return false;
     };
-    node.primary_styles()
+    styles
+        .primary_styles(node.id)
         .is_some_and(|styles| styles.clone_position() == Position::Fixed)
         && node
             .containing_block()
@@ -343,7 +352,7 @@ impl BaseDocument {
         {
             return;
         }
-        let (min, max) = node_scroll_range(node, true);
+        let (min, max) = node_scroll_range(&self.styles, node, true);
         let current = *node.scroll_offset();
         let clamped = Point {
             x: current.x.clamp(min.x, max.x),
@@ -514,7 +523,7 @@ impl BaseDocument {
         let has_changed = remainder != delta;
 
         // Text inputs scroll their own content, so they need no scroll container check.
-        let contains = self.nodes[node_id].contains_overscroll();
+        let contains = self.nodes[node_id].contains_overscroll(&self.styles);
         if contains.x {
             remainder.x = 0.0;
         }
@@ -544,8 +553,10 @@ impl BaseDocument {
         };
         self.nodes
             .get(node_id)
-            .filter(|node| node.is_scroll_container())
-            .map_or(Point { x: false, y: false }, Node::contains_overscroll)
+            .filter(|node| node.is_scroll_container(&self.styles))
+            .map_or(Point { x: false, y: false }, |node| {
+                node.contains_overscroll(&self.styles)
+            })
     }
 
     /// The scroller which unconsumed scroll is transferred to: the node's parent, or the
@@ -789,14 +800,15 @@ impl BaseDocument {
                 let (content_width, content_height) = match self.try_root_element() {
                     Some(root) => {
                         let layout = root.final_layout();
-                        let mut width = layout.size.width.max(root.scroll_width());
-                        let mut height = layout.size.height.max(root.scroll_height());
+                        let mut width = layout.size.width.max(root.scroll_width(&self.styles));
+                        let mut height = layout.size.height.max(root.scroll_height(&self.styles));
                         for &child_id in root.hoisted_children.borrow().iter() {
                             let Some(child) = self.nodes.get(child_id) else {
                                 continue;
                             };
-                            if child
-                                .primary_styles()
+                            if self
+                                .styles
+                                .primary_styles(child_id)
                                 .is_some_and(|styles| styles.get_box().position == Position::Fixed)
                             {
                                 continue;
@@ -823,7 +835,7 @@ impl BaseDocument {
                     return (Point::ZERO, Point::ZERO, Point::ZERO);
                 };
 
-                let (min, max) = node_scroll_range(node, include_hidden);
+                let (min, max) = node_scroll_range(&self.styles, node, include_hidden);
                 (*node.scroll_offset(), min, max)
             }
         }
@@ -859,7 +871,7 @@ impl BaseDocument {
                     ScrollTarget::Viewport => self.try_root_element(),
                 };
                 styled_node.is_some_and(|node| {
-                    node.primary_styles().is_some_and(|style| {
+                    self.styles.primary_styles(node.id).is_some_and(|style| {
                         style.clone_scroll_behavior()
                             == style::computed_values::scroll_behavior::T::Smooth
                     })
@@ -959,7 +971,7 @@ impl BaseDocument {
         {
             return false;
         }
-        root.primary_styles().is_some_and(|styles| {
+        self.styles.primary_styles(root.id).is_some_and(|styles| {
             styles.clone_overflow_x() == Overflow::Visible
                 && styles.clone_overflow_y() == Overflow::Visible
         })
@@ -986,7 +998,7 @@ impl BaseDocument {
         let Some(target) = self.nodes.get(node_id) else {
             return;
         };
-        if !target.has_boxes(&self.nodes) {
+        if !target.has_boxes(&self.nodes, &self.styles) {
             return;
         }
         let root = self.try_root_element().map(|root| root.id);
@@ -1001,7 +1013,7 @@ impl BaseDocument {
         let mut chain_fixed_to_viewport = self
             .nodes
             .get(node_id)
-            .is_some_and(|node| fixed_to_viewport(node, root));
+            .is_some_and(|node| fixed_to_viewport(&self.styles, node, root));
         let mut current = node_id;
         while let Some(id) = self
             .nodes
@@ -1011,12 +1023,12 @@ impl BaseDocument {
             let Some(node) = self.nodes.get(id) else {
                 break;
             };
-            if establishes_scrolling_box(&self.nodes, node)
+            if establishes_scrolling_box(&self.nodes, &self.styles, node)
                 && !self.overflow_propagates_to_viewport(id)
             {
                 containers.push(id);
             }
-            if fixed_to_viewport(node, root) {
+            if fixed_to_viewport(&self.styles, node, root) {
                 chain_fixed_to_viewport = true;
                 break;
             }
@@ -1112,7 +1124,7 @@ impl BaseDocument {
         let client_width = container.client_width() as f64;
         let client_height = container.client_height() as f64;
         #[cfg(feature = "writing-mode")]
-        let writing_mode = container.writing_mode();
+        let writing_mode = container.writing_mode(&self.styles);
         #[cfg(not(feature = "writing-mode"))]
         let writing_mode = WritingMode::empty();
         let (x, y) = Self::aligned_offsets(
@@ -1166,7 +1178,7 @@ impl BaseDocument {
         let writing_mode = self
             .nodes
             .get(root)
-            .map_or_else(WritingMode::empty, crate::Node::writing_mode);
+            .map_or_else(WritingMode::empty, |node| node.writing_mode(&self.styles));
         #[cfg(not(feature = "writing-mode"))]
         let writing_mode = WritingMode::empty();
         let (logical_width, logical_height) = self.viewport.logical_size();

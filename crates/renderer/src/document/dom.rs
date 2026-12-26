@@ -594,7 +594,7 @@ impl Document {
         let base = &parsed.document.base;
         if base
             .get_node(node.node)
-            .is_some_and(|n| n.has_boxes(base.tree()))
+            .is_some_and(|n| n.has_boxes(base.tree(), base.styles()))
         {
             parsed.document.base.scroll_into_view(
                 node.node,
@@ -855,7 +855,11 @@ impl Document {
                 if checkable {
                     (
                         Some(element.checkedness()),
-                        Some(element.form_state.indeterminate()),
+                        Some(
+                            element
+                                .form_state()
+                                .is_some_and(blitz_dom::FormControlState::indeterminate),
+                        ),
                         None,
                     )
                 } else {
@@ -928,7 +932,7 @@ fn node_flags(
     let has_shadow_root = tree
         .data
         .downcast_element()
-        .is_some_and(|element| element.shadow_root.is_some());
+        .is_some_and(|element| element.shadow_root().is_some());
     let in_shadow_tree = matches!(
         base.get_node(crate::dom::tree::shadow_including_root(base, node))
             .map(|root| &root.data),
@@ -971,12 +975,13 @@ fn is_node_rendered(
     !not_rendered(base, node)
         && match &tree.data {
             NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
-                tree.has_boxes(base.tree())
+                tree.has_boxes(base.tree(), base.styles())
                     && (tree.final_layout().size.width != 0.0
                         || tree.final_layout().size.height != 0.0)
             }
             NodeData::Text(text) => {
-                tree.has_boxes(base.tree()) && !text.content.as_lossy_str().trim().is_empty()
+                tree.has_boxes(base.tree(), base.styles())
+                    && !text.content.as_lossy_str().trim().is_empty()
             }
             NodeData::Document(_) => true,
             NodeData::Comment { .. }

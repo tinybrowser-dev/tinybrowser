@@ -149,17 +149,29 @@ impl Node {
     }
 
     pub fn write_outer_html(&self, tree: &crate::NodeTree, writer: &mut String) {
-        self.write_outer_html_in_style(tree, writer, SerializeOpts::html(OutputStyle::Normal), 0);
+        self.write_outer_html_in_style(
+            tree,
+            None,
+            writer,
+            SerializeOpts::html(OutputStyle::Normal),
+            0,
+        );
     }
 
     pub fn write_outer_html_pretty(&self, tree: &crate::NodeTree, writer: &mut String) {
-        self.write_outer_html_in_style(tree, writer, SerializeOpts::html(OutputStyle::Pretty), 0);
+        self.write_outer_html_in_style(
+            tree,
+            None,
+            writer,
+            SerializeOpts::html(OutputStyle::Pretty),
+            0,
+        );
     }
 
     /// Serializes this `<svg>` subtree as a standalone SVG document for usvg, with
     /// `currentColor` resolved against each element's computed `color`.
     #[cfg(feature = "svg")]
-    pub fn svg_source(&self, tree: &crate::NodeTree) -> String {
+    pub fn svg_source(&self, tree: &crate::NodeTree, styles: &crate::StyleTable) -> String {
         let mut output = String::new();
         let opts = SerializeOpts {
             style: OutputStyle::Normal,
@@ -168,13 +180,14 @@ impl Node {
             skip_root_transform: true,
             skip_root_background: true,
         };
-        self.write_outer_html_in_style(tree, &mut output, opts, 0);
+        self.write_outer_html_in_style(tree, Some(styles), &mut output, opts, 0);
         output
     }
 
     fn write_outer_html_in_style(
         &self,
         tree: &crate::NodeTree,
+        styles: Option<&crate::StyleTable>,
         writer: &mut String,
         opts: SerializeOpts,
         nesting: usize,
@@ -184,7 +197,7 @@ impl Node {
         let has_children = self.has_children();
         let current_color = opts
             .resolve_current_color
-            .then(|| self.primary_styles())
+            .then(|| styles.and_then(|styles| styles.primary_styles(self.id)))
             .flatten()
             .map(|style| style.clone_color())
             .map(|color| color.to_css_string());
@@ -306,7 +319,13 @@ impl Node {
 
                 if has_children {
                     for child_id in self.children_iter(tree) {
-                        tree[child_id].write_outer_html_in_style(tree, writer, opts, nesting + 1);
+                        tree[child_id].write_outer_html_in_style(
+                            tree,
+                            styles,
+                            writer,
+                            opts,
+                            nesting + 1,
+                        );
                     }
 
                     if matches!(style, OutputStyle::Pretty) {
@@ -367,7 +386,10 @@ mod tests {
         );
         doc.mutate().append_children(svg, &[foreign, rect]);
 
-        let source = doc.get_node(svg).unwrap().svg_source(doc.tree());
+        let source = doc
+            .get_node(svg)
+            .unwrap()
+            .svg_source(doc.tree(), doc.styles());
         assert_eq!(
             source,
             concat!(
@@ -406,7 +428,10 @@ mod tests {
             doc.mutate().append_children(style, &[text]);
             doc.mutate().append_children(svg, &[style]);
 
-            let source = doc.get_node(svg).unwrap().svg_source(doc.tree());
+            let source = doc
+                .get_node(svg)
+                .unwrap()
+                .svg_source(doc.tree(), doc.styles());
             let image =
                 crate::util::parse_svg(source.as_bytes(), &Default::default(), None).unwrap();
             assert!(image.tree.root().children().is_empty(), "{source}");

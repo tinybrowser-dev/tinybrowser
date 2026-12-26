@@ -178,7 +178,7 @@ fn table_wm(doc: &BaseDocument, table_root_node_id: NodeId) -> WritingMode {
         if doc.try_root_element().map(|root| root.id) == Some(table_root_node_id) {
             doc.root_layout_wm(table_root_node_id)
         } else {
-            doc.nodes[table_root_node_id].writing_mode()
+            doc.nodes[table_root_node_id].writing_mode(&doc.styles)
         }
     }
     #[cfg(not(feature = "writing-mode"))]
@@ -247,9 +247,8 @@ pub(crate) fn build_table_context(
 
     let wm = table_wm(doc, table_root_node_id);
     let children: Vec<NodeId> = doc.nodes.children(table_root_node_id).collect();
-    let root_node = &doc.nodes[table_root_node_id];
 
-    let Some(stylo_styles) = root_node.primary_styles() else {
+    let Some(stylo_styles) = doc.styles.primary_styles(table_root_node_id) else {
         panic!("Ignoring table because it has no styles");
     };
 
@@ -282,12 +281,12 @@ pub(crate) fn build_table_context(
     for child_id in children.iter().copied() {
         let node = &doc.nodes[child_id];
         if !node
-            .display_style()
+            .display_style(&doc.styles)
             .is_some_and(|display| display.outside() == DisplayOutside::TableCaption)
         {
             continue;
         }
-        let Some(styles) = node.primary_styles() else {
+        let Some(styles) = doc.styles.primary_styles(child_id) else {
             continue;
         };
         captions.push(TableCaption {
@@ -320,7 +319,7 @@ pub(crate) fn build_table_context(
     let mut calc_values: Vec<LengthPercentage> = Vec::new();
     // Header row groups are laid out before other rows, and footer row groups after
     let row_group_order = |doc: &BaseDocument, child_id: NodeId| -> u8 {
-        let display = doc.nodes[child_id].display_style();
+        let display = doc.nodes[child_id].display_style(&doc.styles);
         match display.map(|d| d.inside()) {
             Some(DisplayInside::TableHeaderGroup) => 0,
             Some(DisplayInside::TableFooterGroup) => 2,
@@ -579,7 +578,7 @@ fn collect_columns(
     if !node.is_element() {
         return;
     }
-    let Some(display) = node.display_style() else {
+    let Some(display) = node.display_style(&doc.styles) else {
         return;
     };
 
@@ -597,7 +596,7 @@ fn collect_columns(
             }
         }
         DisplayInside::TableColumn => {
-            let style = table_taffy_style(&node.primary_styles().unwrap(), wm);
+            let style = table_taffy_style(&doc.styles.primary_styles(node_id).unwrap(), wm);
             let span: u16 = node
                 .attr(local_name!("span"))
                 .and_then(|val| val.parse::<u16>().ok())
@@ -739,7 +738,7 @@ impl TableCollector<'_> {
 
                 let col = self.cursor.next_free();
                 let mut style =
-                    table_taffy_style(&self.doc.nodes[anon_id].primary_styles().unwrap(), self.wm);
+                    table_taffy_style(&self.doc.styles.primary_styles(anon_id).unwrap(), self.wm);
                 if self.border_collapse == BorderCollapse::Collapse {
                     style.border = taffy::Rect::ZERO.map(style_helpers::length);
                 }
@@ -807,19 +806,25 @@ impl TableCollector<'_> {
             NodeData::Element(_) | NodeData::AnonymousBlock(_) => {}
         }
 
-        let node = &mut self.doc.nodes[node_id];
-        let Some(display) = node.display_style() else {
+        let Some(display) = self.doc.nodes[node_id].display_style(&self.doc.styles) else {
             return;
         };
 
         if display.outside() == DisplayOutside::None {
-            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            self.doc
+                .styles
+                .remove_damage(node_id, CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             return;
         }
 
         // Absolutely positioned boxes are out-of-flow: they are laid out by their containing
         // block rather than as part of the table grid.
-        let position = node.primary_styles().unwrap().clone_position();
+        let position = self
+            .doc
+            .styles
+            .primary_styles(node_id)
+            .unwrap()
+            .clone_position();
         if position.is_absolutely_positioned() {
             self.oof_children
                 .push((node_id, stylo_taffy::convert::position(position)));
@@ -828,7 +833,9 @@ impl TableCollector<'_> {
 
         match display.inside() {
             DisplayInside::Contents => {
-                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                self.doc
+                    .styles
+                    .remove_damage(node_id, CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 let mut child = self.doc.nodes[node_id].first_child;
                 while let Some(child_id) = child {
                     let next = self.doc.nodes[child_id].next_sibling;
@@ -840,7 +847,9 @@ impl TableCollector<'_> {
             | DisplayInside::TableHeaderGroup
             | DisplayInside::TableFooterGroup => {
                 run.flush_row();
-                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                self.doc
+                    .styles
+                    .remove_damage(node_id, CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 let first_row = self.rows.len();
                 let mut group_run = AnonymousRun::new(false);
                 let mut child = self.doc.nodes[node_id].first_child;
@@ -855,11 +864,13 @@ impl TableCollector<'_> {
             }
             DisplayInside::TableRow => {
                 run.flush_row();
-                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                self.doc
+                    .styles
+                    .remove_damage(node_id, CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 *self.row += 1;
                 self.cursor.start_row();
 
-                let height = node.primary_styles().and_then(|style| {
+                let height = self.doc.styles.primary_styles(node_id).and_then(|style| {
                     let height = stylo_taffy::convert::dimension(style.get_height());
                     (height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| height.value())
                 });
@@ -882,7 +893,7 @@ impl TableCollector<'_> {
                 run.flush_cell();
                 self.ensure_row(run);
                 let node = &self.doc.nodes[node_id];
-                let stylo_style = &node.primary_styles().unwrap();
+                let stylo_style = &self.doc.styles.primary_styles(node_id).unwrap();
                 let colspan: u16 = node
                     .attr(local_name!("colspan"))
                     .and_then(|val| val.parse().ok())
@@ -1006,11 +1017,15 @@ impl TableCollector<'_> {
                 self.push_improper_child(style_parent_id, node_id, run);
             }
             DisplayInside::TableColumnGroup | DisplayInside::TableColumn => {
-                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                self.doc
+                    .styles
+                    .remove_damage(node_id, CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 run.flush_cell();
             }
             DisplayInside::None => {
-                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                self.doc
+                    .styles
+                    .remove_damage(node_id, CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             }
             DisplayInside::Ruby
             | DisplayInside::RubyBase
@@ -1018,10 +1033,14 @@ impl TableCollector<'_> {
             | DisplayInside::RubyText
             | DisplayInside::RubyTextContainer
             | DisplayInside::WebkitBox => {
-                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                self.doc
+                    .styles
+                    .remove_damage(node_id, CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             }
             DisplayInside::Math => {
-                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                self.doc
+                    .styles
+                    .remove_damage(node_id, CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 // Ignore unsupported MathML layout.
             }
         }

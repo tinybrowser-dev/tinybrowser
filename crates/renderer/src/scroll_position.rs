@@ -78,18 +78,21 @@ fn viewport_reaches(parsed: &Parsed, target: ScrollOffset) -> bool {
     };
     let size = root.final_layout().size;
     let (width, height) = base.viewport().logical_size();
-    let max_x = f64::from(size.width.max(root.scroll_width())) - f64::from(width);
-    let max_y = f64::from(size.height.max(root.scroll_height())) - f64::from(height);
+    let max_x = f64::from(size.width.max(root.scroll_width(base.styles()))) - f64::from(width);
+    let max_y = f64::from(size.height.max(root.scroll_height(base.styles()))) - f64::from(height);
     target.x <= max_x.max(0.0) + TOLERANCE && target.y <= max_y.max(0.0) + TOLERANCE
 }
 
 fn element_reaches(parsed: &Parsed, element: &ElementScroll) -> bool {
-    let Some(node) = find(parsed, element).and_then(|id| parsed.document.base.get_node(id)) else {
+    let base = &parsed.document.base;
+    let Some(node) = find(parsed, element).and_then(|id| base.get_node(id)) else {
         return false;
     };
     let size = node.final_layout().size;
-    element.offset.x <= f64::from(node.scroll_width() - size.width).max(0.0) + TOLERANCE
-        && element.offset.y <= f64::from(node.scroll_height() - size.height).max(0.0) + TOLERANCE
+    element.offset.x
+        <= f64::from(node.scroll_width(base.styles()) - size.width).max(0.0) + TOLERANCE
+        && element.offset.y
+            <= f64::from(node.scroll_height(base.styles()) - size.height).max(0.0) + TOLERANCE
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data

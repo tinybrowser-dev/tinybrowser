@@ -111,7 +111,7 @@ fn set_internals_semantic<'js>(
         else {
             return;
         };
-        let semantics = &mut element.custom_element.get_or_insert_default().semantics;
+        let semantics = &mut element.ensure_custom_element().semantics;
         semantics.retain(|(name, _)| *name != attribute);
         if let Some(value) = value {
             semantics.push((attribute, value));

@@ -5,10 +5,8 @@ use linebender_resource_handle::Blob;
 use markup5ever::{LocalName, QualName, local_name, ns};
 use selectors::matching::QuirksMode;
 use std::str::FromStr;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use crate::stylo::PresentationalHints;
 use crate::stylo::author_parser_context;
 use style::Atom;
 use style::properties::{Importance, PropertyDeclaration, PropertyId, SourcePropertyDeclaration};
@@ -26,8 +24,6 @@ use taffy::{Cache, prelude::Layout};
 use thin_vec::ThinVec;
 use url::Url;
 
-use super::AtomicSelectorFlags;
-use super::stylo_data::StyloData;
 #[cfg(feature = "svg")]
 use super::svg::SvgImageData;
 use super::{Attribute, Attributes};
@@ -44,6 +40,27 @@ macro_rules! local_names {
 
 pub(crate) fn parse_classes(value: &str) -> ThinVec<Atom> {
     value.split_ascii_whitespace().map(Atom::from).collect()
+}
+
+/// Cold DOM fields allocated lazily only for elements that carry form state,
+/// shadow roots, template contents, or custom element state.
+#[derive(Clone, Debug, Default)]
+pub struct ElementRareData {
+    pub form_state: FormControlState,
+    pub shadow_root: Option<NodeId>,
+    pub template_contents: Option<NodeId>,
+    pub custom_element: Option<CustomElementState>,
+    pub custom_element_registry: CustomElementRegistry,
+}
+
+impl ElementRareData {
+    fn is_default(&self) -> bool {
+        self.form_state.is_default()
+            && self.shadow_root.is_none()
+            && self.template_contents.is_none()
+            && self.custom_element.is_none()
+            && self.custom_element_registry == CustomElementRegistry::Global
+    }
 }
 
 pub struct ElementData {
@@ -75,25 +92,12 @@ pub struct ElementData {
     /// The element's parsed style attribute (used by stylo)
     pub style_attribute: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
 
-    /// The declaration blocks of the element's presentational hints, built from its
-    /// attributes when style matching first asks for them. Cleared when an attribute changes.
-    pub(crate) presentational_hints: OnceLock<PresentationalHints>,
-
     /// Heterogeneous data that depends on the element's type.
     /// For example:
     ///   - The image data for \<img\> elements.
     ///   - The parley Layout for inline roots.
     ///   - The text editor for input/textarea elements
     pub special_data: SpecialElementData,
-
-    pub background_images: ThinVec<Option<ImageResourceData>>,
-
-    pub mask_images: ThinVec<Option<ImageResourceData>>,
-
-    /// The images a `content` value names, fetched because the property makes
-    /// them load even when nothing paints them
-    /// (<https://drafts.csswg.org/css-content/#content-property>).
-    pub content_images: ThinVec<Option<ImageResourceData>>,
 
     /// Parley text layout (elements with inline inner display mode only)
     pub inline_layout_data: Option<Box<TextLayout>>,
@@ -102,52 +106,11 @@ pub struct ElementData {
     /// does not exclude inline_layout_data
     pub list_item_data: Option<Box<ListItemLayout>>,
 
-    /// The element's template contents (\<template\> elements only)
-    pub template_contents: Option<NodeId>,
+    /// Lazily allocated cold DOM fields (`form_state`, `shadow_root`,
+    /// `template_contents`, `custom_element`, `custom_element_registry`).
+    pub rare: Option<Box<ElementRareData>>,
 
-    /// The shadow root this element hosts, if it is a shadow host
-    /// (<https://dom.spec.whatwg.org/#dom-element-shadowroot>).
-    pub shadow_root: Option<NodeId>,
-
-    /// Current value, checkedness, selectedness, and indeterminate, with the
-    /// flags that decide whether a content attribute still drives them.
-    pub form_state: FormControlState,
-
-    /// What the element's custom element definition and its `ElementInternals`
-    /// set, for a custom element that uses either
-    /// (<https://html.spec.whatwg.org/multipage/custom-elements.html#the-elementinternals-interface>).
-    pub custom_element: Option<Box<CustomElementState>>,
-
-    /// The registry the element's custom element definition is looked up in
-    /// (<https://dom.spec.whatwg.org/#element-custom-element-registry>).
-    pub custom_element_registry: CustomElementRegistry,
-    // /// Whether the node is a [HTML integration point] (https://html.spec.whatwg.org/multipage/#html-integration-point)
-    // pub mathml_annotation_xml_integration_point: bool,
-
-    // ---------------------------------------------------------------------
-    // Fields moved from `Node`. These live on the element data so that the
-    // `Node` struct itself only carries tree-structure information.
-    // ---------------------------------------------------------------------
-    /// Style data from stylo, plus a lock guard that allows access to it.
-    pub stylo_element_data: StyloData,
-    pub selector_flags: AtomicSelectorFlags,
     pub element_state: ElementState,
-    pub has_snapshot: bool,
-    pub snapshot_handled: AtomicBool,
-    /// Whether any descendant of this node needs restyling.
-    /// Used by Stylo's incremental style traversal to skip unchanged subtrees.
-    pub dirty_descendants: AtomicBool,
-    /// Whether this node or any of its descendants may carry `RestyleDamage`.
-    /// Used by the damage propagation pass to skip unchanged subtrees.
-    pub damaged_descendants: AtomicBool,
-    /// Whether an animation or transition set has ever been stored for this
-    /// element (or its pseudo-elements). Lets Stylo skip the animation lookups
-    /// for elements that have never animated.
-    pub may_have_animations: AtomicBool,
-
-    // Pseudo element nodes
-    pub before: Option<NodeId>,
-    pub after: Option<NodeId>,
 
     /// Detailed layout information from the most recent layout (currently
     /// grid track sizing information for grid containers only). Used by
@@ -214,6 +177,18 @@ pub struct FormControlState {
     selectedness: bool,
     dirty_selectedness: bool,
     indeterminate: bool,
+}
+
+impl FormControlState {
+    fn is_default(&self) -> bool {
+        self.value.is_empty()
+            && !self.dirty_value
+            && !self.checkedness
+            && !self.dirty_checkedness
+            && !self.selectedness
+            && !self.dirty_selectedness
+            && !self.indeterminate
+    }
 }
 
 /// The custom element registry of an element, a shadow root, or a document
@@ -409,16 +384,7 @@ pub(crate) struct FrameMarginHints {
 /// carries the same style/layout fields that were previously stored directly on
 /// [`Node`](super::Node).
 pub struct DocumentData {
-    pub stylo_element_data: StyloData,
-    /// Selector flags deposited here by `apply_selector_flags` when a
-    /// `for_parent()` flag is applied while matching the root `<html>` element,
-    /// whose parent node is the document.
-    pub selector_flags: AtomicSelectorFlags,
-    pub dirty_descendants: AtomicBool,
-    pub damaged_descendants: AtomicBool,
     pub element_state: ElementState,
-    pub has_snapshot: bool,
-    pub snapshot_handled: AtomicBool,
     pub display_constructed_as: StyloDisplay,
     /// Whether this is an HTML document. XML documents (including XHTML) match
     /// attribute names case-sensitively, so the selector matcher needs to know
@@ -431,17 +397,10 @@ pub struct DocumentData {
     pub transform: Option<Box<Affine>>,
 }
 
-// Hand-written like `ElementData`'s, because `ElementSelectorFlags` does not
-// implement `Debug`. Every other field is still reported.
 impl std::fmt::Debug for DocumentData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DocumentData")
-            .field("stylo_element_data", &self.stylo_element_data)
-            .field("dirty_descendants", &self.dirty_descendants)
-            .field("damaged_descendants", &self.damaged_descendants)
             .field("element_state", &self.element_state)
-            .field("has_snapshot", &self.has_snapshot)
-            .field("snapshot_handled", &self.snapshot_handled)
             .field("display_constructed_as", &self.display_constructed_as)
             .field("layout_data", &self.layout_data)
             .field("transform", &self.transform)
@@ -452,13 +411,7 @@ impl std::fmt::Debug for DocumentData {
 impl DocumentData {
     pub fn new() -> Self {
         Self {
-            stylo_element_data: Default::default(),
-            selector_flags: AtomicSelectorFlags::default(),
-            dirty_descendants: AtomicBool::new(true),
-            damaged_descendants: AtomicBool::new(true),
             element_state: ElementState::empty(),
-            has_snapshot: false,
-            snapshot_handled: AtomicBool::new(false),
             display_constructed_as: StyloDisplay::Block,
             is_html_document: true,
             frame_margins: FrameMarginHints::default(),
@@ -491,12 +444,9 @@ impl std::fmt::Debug for ElementData {
             .field("is_focussable", &self.is_focussable)
             .field("style_attribute", &self.style_attribute)
             .field("special_data", &self.special_data)
-            .field("background_images", &self.background_images)
-            .field("mask_images", &self.mask_images)
-            .field("content_images", &self.content_images)
             .field("inline_layout_data", &self.inline_layout_data)
             .field("list_item_data", &self.list_item_data)
-            .field("template_contents", &self.template_contents)
+            .field("template_contents", &self.template_contents())
             .field("element_state", &self.element_state)
             .field("display_constructed_as", &self.display_constructed_as)
             .finish_non_exhaustive()
@@ -510,6 +460,25 @@ impl Clone for ElementData {
     /// the clone behaves like a freshly-created element that has not yet been
     /// styled or laid out.
     fn clone(&self) -> Self {
+        let rare = self.rare.as_deref().and_then(|rare| {
+            let cloned = ElementRareData {
+                // Cloning copies dirty value, checkedness, and selectedness
+                // (<https://html.spec.whatwg.org/multipage/input.html#input-element-cloning-steps>).
+                form_state: rare.form_state.clone(),
+                // The shadow tree is not element content. `deep_clone_node` copies a
+                // clonable one
+                // (<https://dom.spec.whatwg.org/#concept-node-clone>).
+                shadow_root: None,
+                template_contents: rare.template_contents,
+                // A clone is a new custom element, which its definition upgrades on
+                // its own (<https://dom.spec.whatwg.org/#concept-node-clone>).
+                custom_element: None,
+                // A clone in the same document keeps its registry
+                // (<https://dom.spec.whatwg.org/#clone-a-single-node>).
+                custom_element_registry: rare.custom_element_registry,
+            };
+            (!cloned.is_default()).then(|| Box::new(cloned))
+        });
         Self {
             name: self.name.clone(),
             id: self.id.clone(),
@@ -519,42 +488,14 @@ impl Clone for ElementData {
             in_html_document: self.in_html_document,
             style_attribute: self.style_attribute.clone(),
             special_data: self.special_data.clone(),
-            background_images: self.background_images.clone(),
-            mask_images: self.mask_images.clone(),
-            content_images: self.content_images.clone(),
             inline_layout_data: self.inline_layout_data.clone(),
             list_item_data: self.list_item_data.clone(),
-            template_contents: self.template_contents,
-            // The shadow tree is not element content. `deep_clone_node` copies a
-            // clonable one
-            // (<https://dom.spec.whatwg.org/#concept-node-clone>).
-            shadow_root: None,
-            // Cloning copies dirty value, checkedness, and selectedness
-            // (<https://html.spec.whatwg.org/multipage/input.html#input-element-cloning-steps>).
-            form_state: self.form_state.clone(),
-            // A clone is a new custom element, which its definition upgrades on
-            // its own (<https://dom.spec.whatwg.org/#concept-node-clone>).
-            custom_element: None,
-            // A clone in the same document keeps its registry
-            // (<https://dom.spec.whatwg.org/#clone-a-single-node>).
-            custom_element_registry: self.custom_element_registry,
-
-            // Runtime state: reset to defaults.
-            presentational_hints: OnceLock::new(),
-            stylo_element_data: Default::default(),
-            selector_flags: AtomicSelectorFlags::default(),
+            rare,
             element_state: (self.element_state - ElementState::DEFINED)
                 | initially_defined(
                     &self.name,
                     !self.element_state.contains(ElementState::DEFINED),
                 ),
-            has_snapshot: false,
-            snapshot_handled: AtomicBool::new(false),
-            dirty_descendants: AtomicBool::new(true),
-            damaged_descendants: AtomicBool::new(true),
-            may_have_animations: AtomicBool::new(false),
-            before: None,
-            after: None,
             detailed_layout_info: taffy::DetailedLayoutInfo::None,
             display_constructed_as: StyloDisplay::Block,
             layout_data: None,
@@ -653,29 +594,11 @@ impl ElementData {
             is_focussable: false,
             in_html_document: true,
             style_attribute: Default::default(),
-            presentational_hints: OnceLock::new(),
             inline_layout_data: None,
             list_item_data: None,
             special_data: SpecialElementData::None,
-            template_contents: None,
-            shadow_root: None,
-            form_state: FormControlState::default(),
-            custom_element: None,
-            custom_element_registry: CustomElementRegistry::Global,
-            background_images: ThinVec::new(),
-            mask_images: ThinVec::new(),
-            content_images: ThinVec::new(),
-
-            stylo_element_data: Default::default(),
-            selector_flags: AtomicSelectorFlags::default(),
+            rare: None,
             element_state: defined,
-            has_snapshot: false,
-            snapshot_handled: AtomicBool::new(false),
-            dirty_descendants: AtomicBool::new(true),
-            damaged_descendants: AtomicBool::new(true),
-            may_have_animations: AtomicBool::new(false),
-            before: None,
-            after: None,
             detailed_layout_info: taffy::DetailedLayoutInfo::None,
             display_constructed_as: StyloDisplay::Block,
             layout_data: None,
@@ -718,6 +641,82 @@ impl ElementData {
         data.flush_open_state();
 
         data
+    }
+
+    fn ensure_rare(&mut self) -> &mut ElementRareData {
+        self.rare
+            .get_or_insert_with(|| Box::new(ElementRareData::default()))
+    }
+
+    #[inline]
+    pub fn shadow_root(&self) -> Option<NodeId> {
+        self.rare.as_deref().and_then(|rare| rare.shadow_root)
+    }
+
+    pub fn set_shadow_root(&mut self, shadow_root: Option<NodeId>) {
+        if shadow_root.is_some() || self.rare.is_some() {
+            self.ensure_rare().shadow_root = shadow_root;
+        }
+    }
+
+    #[inline]
+    pub fn template_contents(&self) -> Option<NodeId> {
+        self.rare.as_deref().and_then(|rare| rare.template_contents)
+    }
+
+    pub fn set_template_contents(&mut self, contents: Option<NodeId>) {
+        if contents.is_some() || self.rare.is_some() {
+            self.ensure_rare().template_contents = contents;
+        }
+    }
+
+    #[inline]
+    pub fn custom_element(&self) -> Option<&CustomElementState> {
+        self.rare
+            .as_deref()
+            .and_then(|rare| rare.custom_element.as_ref())
+    }
+
+    pub fn custom_element_mut(&mut self) -> Option<&mut CustomElementState> {
+        self.rare
+            .as_deref_mut()
+            .and_then(|rare| rare.custom_element.as_mut())
+    }
+
+    pub fn ensure_custom_element(&mut self) -> &mut CustomElementState {
+        self.ensure_rare()
+            .custom_element
+            .get_or_insert_with(CustomElementState::default)
+    }
+
+    pub fn set_custom_element(&mut self, custom: Option<CustomElementState>) {
+        if custom.is_some() || self.rare.is_some() {
+            self.ensure_rare().custom_element = custom;
+        }
+    }
+
+    #[inline]
+    pub fn custom_element_registry(&self) -> CustomElementRegistry {
+        self.rare
+            .as_deref()
+            .map_or(CustomElementRegistry::Global, |rare| {
+                rare.custom_element_registry
+            })
+    }
+
+    pub fn set_custom_element_registry(&mut self, registry: CustomElementRegistry) {
+        if registry != CustomElementRegistry::Global || self.rare.is_some() {
+            self.ensure_rare().custom_element_registry = registry;
+        }
+    }
+
+    #[inline]
+    pub fn form_state(&self) -> Option<&FormControlState> {
+        self.rare.as_deref().map(|rare| &rare.form_state)
+    }
+
+    pub fn form_state_mut(&mut self) -> &mut FormControlState {
+        &mut self.ensure_rare().form_state
     }
 
     pub fn attrs(&self) -> &[Attribute] {
@@ -818,8 +817,7 @@ impl ElementData {
     /// Whether this is a form-associated custom element
     /// (<https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element>).
     pub fn is_form_associated_custom(&self) -> bool {
-        self.custom_element
-            .as_ref()
+        self.custom_element()
             .is_some_and(|custom| custom.form_associated)
     }
 
@@ -955,10 +953,13 @@ impl ElementData {
         let empty = if let Some(input) = self.text_input_data() {
             input.editor.raw_text().is_empty()
         } else {
+            let state = self.form_state();
             match self.name.local.as_ref() {
-                "textarea" if self.form_state.dirty_value() => self.form_state.value().is_empty(),
+                "textarea" if state.is_some_and(FormControlState::dirty_value) => {
+                    state.is_none_or(|s| s.value().is_empty())
+                }
                 "textarea" => fallback_value_empty,
-                "input" => self.form_state.value().is_empty(),
+                "input" => state.is_none_or(|s| s.value().is_empty()),
                 _ => return false,
             }
         };
@@ -972,13 +973,14 @@ impl ElementData {
     /// The current checkedness
     /// (<https://html.spec.whatwg.org/multipage/input.html#concept-input-checked>).
     pub fn checkedness(&self) -> bool {
-        self.form_state.checkedness()
+        self.form_state().is_some_and(FormControlState::checkedness)
     }
 
     /// The current selectedness
     /// (<https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-selectedness>).
     pub fn selectedness(&self) -> bool {
-        self.form_state.selectedness()
+        self.form_state()
+            .is_some_and(FormControlState::selectedness)
     }
 
     /// Whether the checkedness state applies: an input in the Checkbox or
@@ -996,9 +998,10 @@ impl ElementData {
     /// that reloads the default clears it; a sanitized rewrite keeps it
     /// (<https://html.spec.whatwg.org/multipage/input.html#concept-fe-value>).
     pub fn store_value(&mut self, value: String, dirtiness: Dirtiness) {
-        self.form_state.value = value;
-        dirtiness.apply(&mut self.form_state.dirty_value);
-        let empty = self.form_state.value().is_empty();
+        let empty = value.is_empty();
+        let state = self.form_state_mut();
+        state.value = value;
+        dirtiness.apply(&mut state.dirty_value);
         self.sync_placeholder_shown(empty);
     }
 
@@ -1009,8 +1012,9 @@ impl ElementData {
     /// checkedness state applies
     /// (<https://html.spec.whatwg.org/multipage/input.html#concept-input-checked-dirty>).
     pub fn store_checkedness(&mut self, checked: bool, dirtiness: Dirtiness) {
-        self.form_state.checkedness = checked;
-        dirtiness.apply(&mut self.form_state.dirty_checkedness);
+        let state = self.form_state_mut();
+        state.checkedness = checked;
+        dirtiness.apply(&mut state.dirty_checkedness);
         self.sync_checked_state();
     }
 
@@ -1020,15 +1024,18 @@ impl ElementData {
     /// clears it. Options match `:checked` from the same slot
     /// (<https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-dirtiness>).
     pub fn store_selectedness(&mut self, selected: bool, dirtiness: Dirtiness) {
-        self.form_state.selectedness = selected;
-        dirtiness.apply(&mut self.form_state.dirty_selectedness);
+        let state = self.form_state_mut();
+        state.selectedness = selected;
+        dirtiness.apply(&mut state.dirty_selectedness);
         self.sync_checked_state();
     }
 
     /// The indeterminate IDL flag. It is not a content attribute
     /// (<https://html.spec.whatwg.org/multipage/input.html#dom-input-indeterminate>).
     pub fn store_indeterminate(&mut self, indeterminate: bool) {
-        self.form_state.indeterminate = indeterminate;
+        if indeterminate || self.rare.is_some() {
+            self.form_state_mut().indeterminate = indeterminate;
+        }
         self.element_state
             .set(ElementState::INDETERMINATE, indeterminate);
     }
@@ -1038,14 +1045,22 @@ impl ElementData {
     /// (<https://html.spec.whatwg.org/multipage/input.html#concept-fe-value>,
     /// <https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset-control>).
     fn seed_from_attributes(&mut self) {
-        self.form_state = FormControlState::default();
+        if let Some(rare) = self.rare.as_deref_mut() {
+            rare.form_state = FormControlState::default();
+        }
         if self.name.local == local_name!("input") {
-            if let Some(value) = self.attr(local_name!("value")) {
-                self.form_state.value = value.to_owned();
+            let value = self.attr(local_name!("value")).map(str::to_owned);
+            let checked = self.has_attr(local_name!("checked"));
+            if value.is_some() || checked {
+                let state = self.form_state_mut();
+                if let Some(value) = value {
+                    state.value = value;
+                }
+                state.checkedness = checked;
             }
-            self.form_state.checkedness = self.has_attr(local_name!("checked"));
-        } else if self.name.local == local_name!("option") {
-            self.form_state.selectedness = self.has_attr(local_name!("selected"));
+        } else if self.name.local == local_name!("option") && self.has_attr(local_name!("selected"))
+        {
+            self.form_state_mut().selectedness = true;
         }
         self.sync_checked_state();
     }
@@ -1056,8 +1071,8 @@ impl ElementData {
     /// <https://html.spec.whatwg.org/multipage/input.html#attr-input-type>).
     pub(crate) fn sync_checked_state(&mut self) {
         let checked = match self.name.local.as_ref() {
-            "input" => self.checkedness_applies() && self.form_state.checkedness(),
-            "option" => self.form_state.selectedness(),
+            "input" => self.checkedness_applies() && self.checkedness(),
+            "option" => self.selectedness(),
             _ => false,
         };
         self.element_state.set(ElementState::CHECKED, checked);
@@ -1077,10 +1092,13 @@ impl ElementData {
     /// flags survive so a later `setAttribute` cannot override the clone
     /// (<https://html.spec.whatwg.org/multipage/input.html#input-element-cloning-steps>).
     pub fn adopt_cloned_state(&mut self, state: FormControlState) {
-        self.form_state = state;
+        let indeterminate = state.indeterminate();
+        if !state.is_default() || self.rare.is_some() {
+            *self.form_state_mut() = state;
+        }
         self.sync_checked_state();
         self.element_state
-            .set(ElementState::INDETERMINATE, self.form_state.indeterminate());
+            .set(ElementState::INDETERMINATE, indeterminate);
     }
 
     /// Whether this is an `input` in a state that edits text in a field. A missing or unknown
@@ -1243,7 +1261,10 @@ impl ElementData {
         if maximum <= minimum {
             return Some(0.0);
         }
-        let value = number(self.form_state.value()).unwrap_or(minimum + (maximum - minimum) / 2.0);
+        let value = self
+            .form_state()
+            .and_then(|state| number(state.value()))
+            .unwrap_or(minimum + (maximum - minimum) / 2.0);
         Some(((value - minimum) / (maximum - minimum)).clamp(0.0, 1.0))
     }
 
@@ -1619,7 +1640,7 @@ pub use file_data::FileData;
 
 #[cfg(test)]
 mod tests {
-    use super::{Attribute, Dirtiness, ElementData, TextInputData};
+    use super::{Attribute, Dirtiness, ElementData, FormControlState, TextInputData};
     use crate::qual_name;
     use parley::{FontContext, LayoutContext};
 
@@ -1640,14 +1661,14 @@ mod tests {
     #[test]
     fn checkedness_follows_the_attribute_in_every_state() {
         let text = input("text", true);
-        assert!(text.form_state.checkedness());
+        assert!(text.checkedness());
         assert!(
             !text.element_state.contains(super::ElementState::CHECKED),
             "a text input never matches :checked"
         );
 
         let checkbox = input("CHECKBOX", true);
-        assert!(checkbox.form_state.checkedness());
+        assert!(checkbox.checkedness());
         assert!(
             checkbox
                 .element_state
@@ -1664,32 +1685,43 @@ mod tests {
 
         checkbox.reset_control_state(false);
         assert!(checkbox.checkedness());
-        assert!(!checkbox.form_state.dirty_checkedness());
-        assert!(!checkbox.form_state.dirty_value());
-        assert_eq!(checkbox.form_state.value(), "");
+        assert!(
+            !checkbox
+                .form_state()
+                .is_some_and(FormControlState::dirty_checkedness)
+        );
+        assert!(
+            !checkbox
+                .form_state()
+                .is_some_and(FormControlState::dirty_value)
+        );
+        assert_eq!(
+            checkbox.form_state().map_or("", FormControlState::value),
+            ""
+        );
     }
 
     #[test]
     fn setters_apply_dirtiness_per_write() {
         let mut control = input("checkbox", false);
         control.store_value("first".to_owned(), Dirtiness::Set);
-        assert!(control.form_state.dirty_value());
+        assert!(control.form_state().unwrap().dirty_value());
         control.store_value("second".to_owned(), Dirtiness::Keep);
-        assert!(control.form_state.dirty_value());
+        assert!(control.form_state().unwrap().dirty_value());
         control.store_value("third".to_owned(), Dirtiness::Clear);
-        assert!(!control.form_state.dirty_value());
+        assert!(!control.form_state().unwrap().dirty_value());
 
         control.store_checkedness(true, Dirtiness::Set);
-        assert!(control.form_state.dirty_checkedness());
+        assert!(control.form_state().unwrap().dirty_checkedness());
         control.store_checkedness(false, Dirtiness::Keep);
-        assert!(control.form_state.dirty_checkedness());
+        assert!(control.form_state().unwrap().dirty_checkedness());
         control.store_checkedness(false, Dirtiness::Clear);
-        assert!(!control.form_state.dirty_checkedness());
+        assert!(!control.form_state().unwrap().dirty_checkedness());
 
         control.store_selectedness(true, Dirtiness::Keep);
-        assert!(!control.form_state.dirty_selectedness());
+        assert!(!control.form_state().unwrap().dirty_selectedness());
         control.store_selectedness(true, Dirtiness::Set);
-        assert!(control.form_state.dirty_selectedness());
+        assert!(control.form_state().unwrap().dirty_selectedness());
     }
 
     fn test_font_context() -> FontContext {

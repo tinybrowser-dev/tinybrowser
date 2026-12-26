@@ -25,22 +25,34 @@ use parley_web::{CaseTransform, InlineBuilder, InlineBuilderScratch};
 
 type Builder<'a> = InlineBuilder<'a, TextBrush>;
 
+pub(crate) struct InlineBuildInputs<'a> {
+    pub(crate) nodes: &'a crate::NodeTree,
+    pub(crate) styles: &'a crate::StyleTable,
+    pub(crate) scale: f32,
+}
+
 pub(crate) fn build_inline_layout_into(
-    nodes: &crate::NodeTree,
+    inputs: InlineBuildInputs<'_>,
     layout_ctx: &mut LayoutContext<TextBrush>,
     font_ctx: &mut FontContext,
     inline_scratch: &mut InlineBuilderScratch,
     text_layout: &mut TextLayout,
-    scale: f32,
     inline_context_root_node_id: NodeId,
 ) {
+    let InlineBuildInputs {
+        nodes,
+        styles,
+        scale,
+    } = inputs;
     // Get the inline context's root node's text styles
     let root_node = &nodes[inline_context_root_node_id];
-    let root_node_style = root_node.primary_styles().or_else(|| {
-        root_node
-            .parent
-            .and_then(|parent_id| nodes[parent_id].primary_styles())
-    });
+    let root_node_style = styles
+        .primary_styles(inline_context_root_node_id)
+        .or_else(|| {
+            root_node
+                .parent
+                .and_then(|parent_id| styles.primary_styles(parent_id))
+        });
 
     let parley_style = root_node_style
         .as_ref()
@@ -160,7 +172,7 @@ pub(crate) fn build_inline_layout_into(
         return;
     }
 
-    build_inline_children(&mut builder, text_layout, nodes, root_node);
+    build_inline_children(&mut builder, text_layout, nodes, styles, root_node);
 
     let (text, offset_map) = builder.build_into(&mut text_layout.layout);
     text_layout.text = text;
@@ -171,16 +183,17 @@ pub(crate) fn build_inline_layout_into(
         builder: &mut Builder,
         text_layout: &mut TextLayout,
         nodes: &crate::NodeTree,
+        styles: &crate::StyleTable,
         node: &crate::Node,
     ) {
-        if let Some(before_id) = node.before() {
-            build_inline_layout_recursive(builder, text_layout, nodes, before_id);
+        if let Some(before_id) = styles.before(node.id) {
+            build_inline_layout_recursive(builder, text_layout, nodes, styles, before_id);
         }
         for child_id in node.flat_children(nodes) {
-            build_inline_layout_recursive(builder, text_layout, nodes, child_id);
+            build_inline_layout_recursive(builder, text_layout, nodes, styles, child_id);
         }
-        if let Some(after_id) = node.after() {
-            build_inline_layout_recursive(builder, text_layout, nodes, after_id);
+        if let Some(after_id) = styles.after(node.id) {
+            build_inline_layout_recursive(builder, text_layout, nodes, styles, after_id);
         }
     }
 
@@ -188,11 +201,12 @@ pub(crate) fn build_inline_layout_into(
         builder: &mut Builder,
         text_layout: &mut TextLayout,
         nodes: &crate::NodeTree,
+        styles: &crate::StyleTable,
         node_id: NodeId,
     ) {
         let node = &nodes[node_id];
 
-        let style = node.primary_styles();
+        let style = styles.primary_styles(node_id);
         let style = style.as_ref();
 
         let text_transform = style
@@ -208,7 +222,7 @@ pub(crate) fn build_inline_layout_into(
                     return;
                 }
 
-                let display = node.display_style().unwrap_or(Display::inline());
+                let display = node.display_style(styles).unwrap_or(Display::inline());
                 let tag_name = &element_data.name.local;
                 match (display.outside(), display.inside()) {
                     (DisplayOutside::None, DisplayInside::None) => {}
@@ -230,7 +244,7 @@ pub(crate) fn build_inline_layout_into(
                         });
                         builder
                             .push_modified_span(properties.into_iter().flatten(), text_transform);
-                        build_inline_children(builder, text_layout, nodes, node);
+                        build_inline_children(builder, text_layout, nodes, styles, node);
                         builder.pop_span();
                     }
                     (DisplayOutside::Inline, DisplayInside::Flow)
@@ -255,9 +269,9 @@ pub(crate) fn build_inline_layout_into(
                             });
                         }
                         let follows_pending_space = builder.has_pending_whitespace();
-                        if node.before().is_some()
+                        if styles.before(node_id).is_some()
                             || !node.flat_children(nodes).is_empty()
-                            || node.after().is_some()
+                            || styles.after(node_id).is_some()
                         {
                             let style = style
                                 .map(|s| stylo_to_parley::style(node.id, s))
@@ -266,7 +280,7 @@ pub(crate) fn build_inline_layout_into(
                                     ..Default::default()
                                 });
                             builder.push_span(style, text_transform);
-                            build_inline_children(builder, text_layout, nodes, node);
+                            build_inline_children(builder, text_layout, nodes, styles, node);
                             builder.pop_span();
                         }
                         if builder.text().len() == text_index {
@@ -274,7 +288,7 @@ pub(crate) fn build_inline_layout_into(
                                 node_id,
                                 text_index,
                                 follows_pending_space,
-                                holds_collapsed_space: has_text(nodes, node),
+                                holds_collapsed_space: has_text(nodes, styles, node),
                             });
                         }
                     }
@@ -339,13 +353,14 @@ pub(crate) fn build_inline_layout_into(
 }
 
 /// Whether `node` has a rendered text descendant that isn't empty.
-fn has_text(nodes: &crate::NodeTree, node: &crate::Node) -> bool {
+fn has_text(nodes: &crate::NodeTree, styles: &crate::StyleTable, node: &crate::Node) -> bool {
     node.flat_children(nodes).any(|child_id| {
         let child = &nodes[child_id];
         match &child.data {
             NodeData::Text(data) => !data.content.is_empty(),
             NodeData::Element(_) => {
-                child.display_style().is_some_and(|d| !d.is_none()) && has_text(nodes, child)
+                child.display_style(styles).is_some_and(|d| !d.is_none())
+                    && has_text(nodes, styles, child)
             }
             _ => false,
         }

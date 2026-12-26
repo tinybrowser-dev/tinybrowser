@@ -255,8 +255,8 @@ impl<H: DocMutator> DocumentHtmlParser<H> {
             return false;
         }
         if !node.has_children()
-            && element.shadow_root.is_none()
-            && element.template_contents.is_none()
+            && element.shadow_root().is_none()
+            && element.template_contents().is_none()
         {
             return true;
         }

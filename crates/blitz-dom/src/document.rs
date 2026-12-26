@@ -1,5 +1,6 @@
 use crate::Dirtiness;
 use crate::NodeTree;
+use crate::StyleTable;
 use crate::layout::construct::ConstructionTask;
 use crate::layout::damage::ALL_DAMAGE;
 use crate::mutator::ViewportMut;
@@ -18,8 +19,8 @@ use crate::traversal::TreeTraverser;
 use crate::url::DocumentUrl;
 use crate::util::ImageType;
 use crate::{
-    DocumentConfig, DocumentMutator, DummyHtmlParserProvider, ElementData, HtmlParserProvider,
-    Node, NodeData, StyleThreading, TextNodeData, nsname,
+    DocumentConfig, DocumentMutator, DummyHtmlParserProvider, ElementData, FormControlState,
+    HtmlParserProvider, Node, NodeData, StyleThreading, TextNodeData, nsname,
 };
 use bitflags::bitflags;
 use blitz_traits::HitResult;
@@ -42,7 +43,6 @@ use style::Atom;
 use style::animation::{AnimationSetKey, DocumentAnimationSet};
 use style::attr::{AttrIdentifier, AttrValue};
 use style::computed_value_flags::ComputedValueFlags;
-use style::data::{ElementData as StyloElementData, ElementStyles};
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::media_queries::MediaType;
 use style::properties::style_structs::Font;
@@ -100,6 +100,7 @@ pub struct BaseDocument {
     pub(crate) redraw_requested: bool,
 
     pub(crate) nodes: NodeTree,
+    pub(crate) styles: StyleTable,
     pub(crate) root_node_id: NodeId,
 
     pub(crate) stylist: Stylist,
@@ -622,7 +623,7 @@ impl BaseDocument {
         let Some(node) = self.nodes.get(node_id) else {
             return false;
         };
-        if matches!(node.taffy_display(), taffy::Display::None) {
+        if matches!(node.taffy_display(&self.styles), taffy::Display::None) {
             return false;
         }
         let position = node.absolute_position(&self.nodes, 0.0, 0.0);
@@ -732,6 +733,7 @@ impl BaseDocument {
 
             guard,
             nodes,
+            styles: StyleTable::new(),
             root_node_id: NodeId::default(),
             stylist,
             animations: DocumentAnimationSet::default(),
@@ -817,20 +819,75 @@ impl BaseDocument {
         }
 
         // Stylo data on the root node container is needed to render the node
-        let stylo_element_data = StyloElementData {
-            styles: ElementStyles {
-                primary: Some(
-                    ComputedValues::initial_values_with_font_override(Font::initial_values())
-                        .to_arc(),
-                ),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let stylo_data = doc.root_node_mut().stylo_element_data_mut();
-        *stylo_data.ensure_init_mut() = stylo_element_data;
+        doc.init_root_style();
 
         doc
+    }
+
+    fn init_root_style(&mut self) {
+        let initial =
+            ComputedValues::initial_values_with_font_override(Font::initial_values()).to_arc();
+        self.styles
+            .ensure_root_initial_style(self.root_node_id, initial);
+    }
+
+    pub fn styles(&self) -> &StyleTable {
+        &self.styles
+    }
+
+    pub fn styles_mut(&mut self) -> &mut StyleTable {
+        &mut self.styles
+    }
+
+    pub fn primary_styles(&self, id: NodeId) -> Option<crate::node::StyleDataRef<'_>> {
+        self.styles.primary_styles(id)
+    }
+
+    pub fn computed_styles(&self, id: NodeId) -> Option<crate::node::ComputedStyleRef<'_>> {
+        self.styles.computed_styles(id)
+    }
+
+    pub fn before(&self, id: NodeId) -> Option<NodeId> {
+        self.styles.before(id)
+    }
+
+    pub fn after(&self, id: NodeId) -> Option<NodeId> {
+        self.styles.after(id)
+    }
+
+    pub fn mark_ancestors_dirty(&self, id: NodeId) {
+        self.styles.mark_ancestors_dirty(&self.nodes, id);
+    }
+
+    pub fn mark_damaged(&self, id: NodeId) {
+        self.styles.mark_damaged(&self.nodes, id);
+    }
+
+    pub fn set_restyle_hint(&mut self, id: NodeId, hint: RestyleHint) {
+        self.styles.set_restyle_hint(&self.nodes, id, hint);
+    }
+
+    pub fn insert_damage(&mut self, id: NodeId, damage: style::selector_parser::RestyleDamage) {
+        self.styles.insert_damage(&self.nodes, id, damage);
+    }
+
+    pub fn clear_image_data(&mut self, id: NodeId) {
+        let had_image = self
+            .nodes
+            .get_mut(id)
+            .and_then(Node::element_data_mut)
+            .is_some_and(|el| {
+                if matches!(el.special_data, SpecialElementData::Image(_)) {
+                    el.special_data = SpecialElementData::None;
+                    true
+                } else {
+                    false
+                }
+            });
+        if had_image {
+            self.nodes[id].clear_layout_cache();
+            self.insert_damage(id, ALL_DAMAGE);
+        }
     }
 
     pub fn set_html_parser_provider(&mut self, html_parser_provider: Arc<dyn HtmlParserProvider>) {
@@ -1015,7 +1072,7 @@ impl BaseDocument {
                     el.store_checkedness(checked, dirtiness);
                 }
             });
-            self.nodes.mark_ancestors_dirty(i);
+            self.mark_ancestors_dirty(i);
         }
     }
 
@@ -1100,7 +1157,7 @@ impl BaseDocument {
     pub fn look_up_custom_element_registry(&self, node_id: NodeId) -> CustomElementRegistry {
         match self.get_node(node_id).map(|node| &node.data) {
             Some(NodeData::Element(element) | NodeData::AnonymousBlock(element)) => {
-                element.custom_element_registry
+                element.custom_element_registry()
             }
             Some(NodeData::ShadowRoot { init, .. }) => init.custom_element_registry,
             Some(NodeData::Document(_)) => self.custom_element_registry,
@@ -1148,8 +1205,7 @@ impl BaseDocument {
                 quirks,
             );
         if did_change {
-            self.nodes
-                .set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+            self.set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
             self.has_changes = true;
         }
     }
@@ -1164,8 +1220,7 @@ impl BaseDocument {
             quirks,
         );
         if did_change {
-            self.nodes
-                .set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+            self.set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
             self.has_changes = true;
         }
     }
@@ -1253,8 +1308,7 @@ impl BaseDocument {
             quirks,
             CssRuleType::Style,
         ))));
-        self.nodes
-            .set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+        self.set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
         self.has_changes = true;
     }
 
@@ -1325,8 +1379,7 @@ impl BaseDocument {
             })
             .map(|body| body.id);
         if let Some(body_id) = body_id {
-            self.nodes
-                .set_restyle_hint(body_id, RestyleHint::RESTYLE_SELF);
+            self.set_restyle_hint(body_id, RestyleHint::RESTYLE_SELF);
         }
     }
 
@@ -1350,6 +1403,7 @@ impl BaseDocument {
     /// it so that stale NodeIds are never dereferenced after the slot is freed.
     pub(crate) fn remove_node_from_tree(&mut self, node_id: NodeId) -> Option<Node> {
         self.clear_interaction_state_for_removed_node(node_id);
+        self.styles.remove(node_id);
         self.nodes.remove(node_id)
     }
 
@@ -1401,6 +1455,7 @@ impl BaseDocument {
         }
         if self.focus_node_id == Some(node_id) {
             self.nodes.blur(node_id);
+            self.mark_ancestors_dirty(node_id);
             let mut maybe_id = Some(node_id);
             while let Some(node) = maybe_id.and_then(|id| self.get_node(id)) {
                 let id = node.id;
@@ -1412,9 +1467,10 @@ impl BaseDocument {
                             data.element_state.remove(ElementState::FOCUS_WITHIN);
                         }
                     });
-                    self.nodes.mark_ancestors_dirty(id);
+                    self.mark_ancestors_dirty(id);
                 } else {
                     self.nodes.remove_focus_within(id);
+                    self.mark_ancestors_dirty(id);
                 }
             }
             self.focus_node_id = None;
@@ -1435,13 +1491,15 @@ impl BaseDocument {
         node_id: NodeId,
         on_drop: &mut dyn FnMut(NodeId),
     ) -> Option<Node> {
+        let before = self.styles.before(node_id);
+        let after = self.styles.after(node_id);
         let mut node = self.remove_node_from_tree(node_id);
         if let Some(node) = &mut node {
             on_drop(node_id);
-            if let Some(before) = node.before() {
+            if let Some(before) = before {
                 self.drop_node_ignoring_parent_with(before, on_drop);
             }
-            if let Some(after) = node.after() {
+            if let Some(after) = after {
                 self.drop_node_ignoring_parent_with(after, on_drop);
             }
 
@@ -1468,7 +1526,7 @@ impl BaseDocument {
             // (Detach keeps the contents: the slot travels with the element,
             // so moves preserve it.)
             if let NodeData::Element(element) = &node.data
-                && let Some(contents) = element.template_contents
+                && let Some(contents) = element.template_contents()
             {
                 self.drop_node_ignoring_parent_with(contents, on_drop);
             }
@@ -1504,13 +1562,13 @@ impl BaseDocument {
         let mut pseudos = Vec::new();
         for (_, node) in self.nodes.iter_mut() {
             anon_blocks.extend(std::mem::take(&mut node.anonymous_blocks));
-            if let Some(el) = node.data.downcast_element_mut() {
-                if let Some(before) = el.before.take() {
-                    pseudos.push(before);
-                }
-                if let Some(after) = el.after.take() {
-                    pseudos.push(after);
-                }
+        }
+        for (_, slot) in self.styles.iter_mut() {
+            if let Some(before) = slot.before.take() {
+                pseudos.push(before);
+            }
+            if let Some(after) = slot.after.take() {
+                pseudos.push(after);
             }
         }
         for anon_id in anon_blocks {
@@ -1519,6 +1577,8 @@ impl BaseDocument {
         for pseudo_id in pseudos {
             self.drop_node_ignoring_parent(pseudo_id);
         }
+        self.styles.clear();
+        self.init_root_style();
         for (_, node) in self.nodes.iter_mut() {
             node.layout_parent.set(None);
             node.oof_containing_block.set(None);
@@ -1531,33 +1591,16 @@ impl BaseDocument {
             node.out_of_flow.store(false, Ordering::Relaxed);
             match &mut node.data {
                 NodeData::Element(el) => {
-                    el.stylo_element_data.clear();
                     el.layout_data = None;
                     el.inline_layout_data = None;
                     el.list_item_data = None;
                     el.table_root = None;
                     el.transform = None;
                     el.detailed_layout_info = taffy::DetailedLayoutInfo::None;
-                    el.background_images.clear();
-                    el.mask_images.clear();
-                    el.content_images.clear();
-                    el.presentational_hints = OnceLock::new();
-                    el.has_snapshot = false;
-                    el.snapshot_handled.store(false, Ordering::Relaxed);
-                    el.dirty_descendants.store(true, Ordering::Relaxed);
-                    el.damaged_descendants.store(true, Ordering::Relaxed);
-                    el.may_have_animations.store(false, Ordering::Relaxed);
                 }
                 NodeData::Document(doc) => {
-                    if let Some(mut data) = doc.stylo_element_data.get_mut() {
-                        data.damage = ALL_DAMAGE;
-                    }
                     doc.layout_data = None;
                     doc.transform = None;
-                    doc.has_snapshot = false;
-                    doc.snapshot_handled.store(false, Ordering::Relaxed);
-                    doc.dirty_descendants.store(true, Ordering::Relaxed);
-                    doc.damaged_descendants.store(true, Ordering::Relaxed);
                 }
                 _ => {}
             }
@@ -1640,10 +1683,10 @@ impl BaseDocument {
             }
             added = true;
             let node = &self.nodes[id];
-            if let Some(before) = node.before() {
+            if let Some(before) = self.styles.before(id) {
                 stack.push(before);
             }
-            if let Some(after) = node.after() {
+            if let Some(after) = self.styles.after(id) {
                 stack.push(after);
             }
             stack.extend(node.anonymous_blocks.iter().copied());
@@ -1653,10 +1696,10 @@ impl BaseDocument {
                 }
                 NodeData::Element(el) => {
                     stack.extend(node.children_iter(&self.nodes));
-                    if let Some(shadow_root) = el.shadow_root {
+                    if let Some(shadow_root) = el.shadow_root() {
                         stack.push(shadow_root);
                     }
-                    if let Some(contents) = el.template_contents {
+                    if let Some(contents) = el.template_contents() {
                         stack.push(contents);
                     }
                     if let SpecialElementData::Slot(assigned) = &el.special_data {
@@ -1785,14 +1828,14 @@ impl BaseDocument {
         // A cloned template element gets a cloned contents fragment: the
         // cloned element data still points at the original fragment.
         let old_contents = match &self.nodes[new_node_id].data {
-            NodeData::Element(elem) => elem.template_contents,
+            NodeData::Element(elem) => elem.template_contents(),
             _ => None,
         };
         if let Some(old_contents) = old_contents {
             if self.get_node(old_contents).is_some() {
                 let new_contents = self.deep_clone_node(old_contents);
                 if let Some(data) = self.nodes[new_node_id].data.downcast_element_mut() {
-                    data.template_contents = Some(new_contents);
+                    data.set_template_contents(Some(new_contents));
                 }
                 if let Some(NodeData::Fragment { host }) =
                     self.nodes.get_mut(new_contents).map(|node| &mut node.data)
@@ -1802,7 +1845,7 @@ impl BaseDocument {
             } else if let Some(data) = self.nodes[new_node_id].data.downcast_element_mut() {
                 // Original fragment is gone: clear the stale id rather than
                 // pointing at a dead node.
-                data.template_contents = None;
+                data.set_template_contents(None);
             }
         }
 
@@ -1841,7 +1884,7 @@ impl BaseDocument {
     fn clone_shadow_root(&mut self, node_id: NodeId, copy: NodeId) {
         let Some(shadow) = self.nodes[node_id]
             .element_data()
-            .and_then(|element| element.shadow_root)
+            .and_then(|element| element.shadow_root())
         else {
             return;
         };
@@ -1883,7 +1926,7 @@ impl BaseDocument {
                 // A dropped template element takes its contents fragment with
                 // it, like `drop_node_ignoring_parent_with`.
                 if let NodeData::Element(element) = &node.data
-                    && let Some(contents) = element.template_contents
+                    && let Some(contents) = element.template_contents()
                 {
                     remove_pe_ignoring_parent(doc, contents);
                 }
@@ -2138,19 +2181,19 @@ impl BaseDocument {
             .map(|node| node.children_iter(&self.nodes).collect())
             .unwrap_or_default();
         if self.nodes.contains_key(host) {
-            self.nodes.set_restyle_hint(
+            self.set_restyle_hint(
                 host,
                 style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
             );
-            self.nodes.insert_damage(host, ALL_DAMAGE);
+            self.insert_damage(host, ALL_DAMAGE);
         }
         for child in shadow_children.into_iter().chain(light_children) {
             if self.nodes.contains_key(child) {
-                self.nodes.set_restyle_hint(
+                self.set_restyle_hint(
                     child,
                     style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
                 );
-                self.nodes.insert_damage(child, ALL_DAMAGE);
+                self.insert_damage(child, ALL_DAMAGE);
             }
         }
         self.has_changes = true;
@@ -2662,18 +2705,17 @@ impl BaseDocument {
                     if element.text_input_data().is_none() {
                         continue;
                     }
-                    (node.id, element.form_state.value())
+                    (
+                        node.id,
+                        element.form_state().map_or("", FormControlState::value),
+                    )
                 }
                 _ => continue,
             };
             if content.is_empty() {
                 continue;
             }
-            let Some(styles) = self
-                .nodes
-                .get(style_node_id)
-                .and_then(|node| node.primary_styles())
-            else {
+            let Some(styles) = self.styles.primary_styles(style_node_id) else {
                 continue;
             };
             let font = styles.get_font();
@@ -2683,7 +2725,7 @@ impl BaseDocument {
                 width: font.font_width,
             };
             if matches!(
-                self.nodes[style_node_id].taffy_display(),
+                self.nodes[style_node_id].taffy_display(&self.styles),
                 taffy::Display::None
             ) {
                 continue;
@@ -2716,7 +2758,7 @@ impl BaseDocument {
                 let Some(current) = self.nodes.get(id) else {
                     break;
                 };
-                if matches!(current.taffy_display(), taffy::Display::None) {
+                if matches!(current.taffy_display(&self.styles), taffy::Display::None) {
                     displayed = false;
                     break;
                 }
@@ -3063,8 +3105,7 @@ impl BaseDocument {
 
                 // Font-relative CSS units can have been computed with the fallback face.
                 if let Some(root_id) = self.try_root_element().map(|root| root.id) {
-                    self.nodes
-                        .set_restyle_hint(root_id, RestyleHint::recascade_subtree());
+                    self.set_restyle_hint(root_id, RestyleHint::recascade_subtree());
                 }
                 // A font arrival changes the fonts inline layouts can use.
                 // Defer invalidation to the start of the next resolve pass so
@@ -3110,7 +3151,7 @@ impl BaseDocument {
                     element.special_data = SpecialElementData::Image(Box::new(image.clone()));
 
                     node.clear_layout_cache();
-                    self.nodes.insert_damage(node_id, ALL_DAMAGE);
+                    self.insert_damage(node_id, ALL_DAMAGE);
                     if let Some(request) = self.image_requests.get_mut(&node_id) {
                         request.status = ImageRequestStatus::Loaded;
                         request.final_url = final_url.clone();
@@ -3119,14 +3160,14 @@ impl BaseDocument {
                     self.notify_image_settled(node_id, ImageOutcome::Loaded);
                 }
                 ImageType::Background(idx) | ImageType::Mask(idx) | ImageType::Content(idx) => {
-                    let Some(node) = self.get_node_mut(node_id) else {
+                    if !self.nodes.contains_key(node_id) {
                         continue;
-                    };
-                    let layer_image = node.element_data_mut().and_then(|el| {
+                    }
+                    let layer_image = self.styles.get_mut(node_id).and_then(|slot| {
                         let images = match image_type {
-                            ImageType::Background(_) => &mut el.background_images,
-                            ImageType::Mask(_) => &mut el.mask_images,
-                            ImageType::Content(_) => &mut el.content_images,
+                            ImageType::Background(_) => &mut slot.background_images,
+                            ImageType::Mask(_) => &mut slot.mask_images,
+                            ImageType::Content(_) => &mut slot.content_images,
                             ImageType::Image => unreachable!(),
                         };
                         images.get_mut(idx)
@@ -3168,7 +3209,7 @@ impl BaseDocument {
             element.special_data = SpecialElementData::Image(Box::new(image));
         }
         node.clear_layout_cache();
-        self.nodes.insert_damage(node_id, ALL_DAMAGE);
+        self.insert_damage(node_id, ALL_DAMAGE);
         if let Some(request) = self.image_requests.get_mut(&node_id) {
             request.status = ImageRequestStatus::Loaded;
             request.final_url = final_url;
@@ -3205,24 +3246,23 @@ impl BaseDocument {
     }
 
     fn snapshot_node_impl(&mut self, node_id: NodeId, changed_attr: Option<&LocalName>) {
-        let node = &mut self.nodes[node_id];
-
         // Do not snapshot nodes that have never been styled. A snapshot records an element's
         // pre-mutation state so a restyle can diff selector matches then-vs-now. An element
         // that has never been styled has no "then" to diff against. Snapshotting it anyway
         // makes Stylo's invalidation unwrap its (absent) primary style and panic.
-        let has_been_styled = node.primary_styles().is_some();
-        if !has_been_styled {
+        if !self.styles.has_primary_styles(node_id) {
             return;
         }
 
-        let opaque_node_id = node.opaque();
-        node.set_has_snapshot(true);
-        node.snapshot_handled()
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let opaque_node_id = self.nodes[node_id].opaque();
+        if let Some(slot) = self.styles.get_mut(node_id) {
+            slot.has_snapshot = true;
+            slot.snapshot_handled
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         // The style traversal only reaches a snapshot below dirty ancestors, and
         // the flush discards the snapshots it did not reach.
-        self.nodes.mark_ancestors_dirty(node_id);
+        self.mark_ancestors_dirty(node_id);
         self.has_changes = true;
 
         // A snapshot records the element's state/attributes as they were *before the first
@@ -3366,12 +3406,13 @@ impl BaseDocument {
             ) {
                 continue;
             }
-            if node.selector_flags().get().intersects(
-                ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
-                    | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
-            ) {
-                self.nodes
-                    .set_restyle_hint(id, RestyleHint::restyle_subtree());
+            if self.styles.selector_flags(id).is_some_and(|flags| {
+                flags.get().intersects(
+                    ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
+                        | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
+                )
+            }) {
+                self.set_restyle_hint(id, RestyleHint::restyle_subtree());
             }
         }
     }
@@ -3391,7 +3432,7 @@ impl BaseDocument {
                     element.element_state.remove(ElementState::URLTARGET);
                 }
             });
-            self.nodes.mark_ancestors_dirty(previous);
+            self.mark_ancestors_dirty(previous);
             self.has_changes = true;
         }
         let Some(fragment) = fragment.filter(|fragment| !fragment.is_empty()) else {
@@ -3405,7 +3446,7 @@ impl BaseDocument {
                 element.element_state.insert(ElementState::URLTARGET);
             }
         });
-        self.nodes.mark_ancestors_dirty(target);
+        self.mark_ancestors_dirty(target);
         self.url_target = Some(target);
         self.has_changes = true;
     }
@@ -3439,6 +3480,7 @@ impl BaseDocument {
         let mut collector = crate::node::HitCollector::first();
         self.root_element().hit_inner(
             &self.nodes,
+            &self.styles,
             x + scroll.x as f32,
             y + scroll.y as f32,
             self.viewport().scale_f64(),
@@ -3494,6 +3536,7 @@ impl BaseDocument {
         let mut collector = crate::node::HitCollector::all();
         self.root_element().hit_inner(
             &self.nodes,
+            &self.styles,
             x + scroll.x as f32,
             y + scroll.y as f32,
             self.viewport().scale_f64(),
@@ -3578,14 +3621,14 @@ impl BaseDocument {
                         .remove(ElementState::FOCUS | ElementState::FOCUSRING);
                 }
             });
-            self.nodes.mark_ancestors_dirty(id);
+            self.mark_ancestors_dirty(id);
             for &ancestor in self.node_element_ancestors(id).iter() {
                 self.snapshot_node_and(ancestor, ElementState::FOCUS_WITHIN, |node| {
                     if let Some(data) = node.element_data_mut() {
                         data.element_state.remove(ElementState::FOCUS_WITHIN);
                     }
                 });
-                self.nodes.mark_ancestors_dirty(ancestor);
+                self.mark_ancestors_dirty(ancestor);
             }
             self.focus_node_id = None;
             self.request_redraw();
@@ -3617,7 +3660,7 @@ impl BaseDocument {
                             .set(ElementState::FOCUSRING, focus_visible);
                     }
                 });
-                self.nodes.mark_ancestors_dirty(focus_node_id);
+                self.mark_ancestors_dirty(focus_node_id);
             }
             return false;
         }
@@ -3633,7 +3676,7 @@ impl BaseDocument {
                         .remove(ElementState::FOCUS | ElementState::FOCUSRING);
                 }
             });
-            self.nodes.mark_ancestors_dirty(id);
+            self.mark_ancestors_dirty(id);
         }
 
         self.snapshot_node_and(
@@ -3647,7 +3690,7 @@ impl BaseDocument {
                 }
             },
         );
-        self.nodes.mark_ancestors_dirty(focus_node_id);
+        self.mark_ancestors_dirty(focus_node_id);
 
         let old_node_path = self.maybe_node_element_ancestors(self.focus_node_id);
         let new_node_path = self.node_element_ancestors(focus_node_id);
@@ -3662,7 +3705,7 @@ impl BaseDocument {
                     data.element_state.remove(ElementState::FOCUS_WITHIN);
                 }
             });
-            self.nodes.mark_ancestors_dirty(id);
+            self.mark_ancestors_dirty(id);
         }
         for &id in new_node_path.iter().skip(same_count) {
             self.snapshot_node_and(id, ElementState::FOCUS_WITHIN, |node| {
@@ -3670,7 +3713,7 @@ impl BaseDocument {
                     data.element_state.insert(ElementState::FOCUS_WITHIN);
                 }
             });
-            self.nodes.mark_ancestors_dirty(id);
+            self.mark_ancestors_dirty(id);
         }
 
         self.focus_node_id = Some(focus_node_id);
@@ -3705,9 +3748,11 @@ impl BaseDocument {
                     self.snapshot_node_state_only(id);
                 }
                 apply(&mut self.nodes, id);
+                self.mark_ancestors_dirty(id);
                 self.restyle_relative_selector_anchors(id);
             } else {
                 apply(&mut self.nodes, id);
+                self.mark_ancestors_dirty(id);
             }
         }
     }
@@ -3998,9 +4043,10 @@ impl BaseDocument {
             return false;
         };
         if !node.flags.is_in_document()
-            || !node
-                .element_data()
-                .is_some_and(|data| data.may_have_animations.load(Ordering::Relaxed))
+            || !self
+                .styles
+                .get(node_id)
+                .is_some_and(|slot| slot.may_have_animations.load(Ordering::Relaxed))
         {
             return false;
         }
@@ -4052,8 +4098,7 @@ impl BaseDocument {
         if changes.contains(DeviceChanges::COLOR_SCHEME)
             && let Some(root_id) = self.try_root_element().map(|el| el.id)
         {
-            self.nodes
-                .set_restyle_hint(root_id, RestyleHint::recascade_subtree());
+            self.set_restyle_hint(root_id, RestyleHint::recascade_subtree());
         }
     }
 
@@ -4066,7 +4111,7 @@ impl BaseDocument {
         // default font-size (16px) until the root's font-size next changes.
         let root_styles = self
             .try_root_element()
-            .and_then(|root| root.primary_styles());
+            .and_then(|root| self.styles.primary_styles(root.id));
         if let Some(root_style) = root_styles.as_deref() {
             device.set_root_style(root_style);
 
@@ -4122,7 +4167,7 @@ impl BaseDocument {
                 self.stylist.rebuild_initial_values_for_custom_properties();
             }
             if let Some(root_id) = self.try_root_element().map(|root| root.id) {
-                StyleView::enter(&self.nodes, &self.guard, |view| {
+                StyleView::enter(&self.nodes, Some(&self.styles), &self.guard, |view| {
                     style::invalidation::viewport_units::invalidate(view.node(root_id));
                 });
             }
@@ -4200,7 +4245,7 @@ impl BaseDocument {
     /// box anchored to the viewport (see [`Node::is_viewport_anchored`]), which does not move
     /// with the page.
     pub(crate) fn client_scroll_offset(&self, node: &Node) -> crate::Point<f64> {
-        match node.is_viewport_anchored(&self.nodes) {
+        match node.is_viewport_anchored(&self.nodes, &self.styles) {
             true => crate::Point::ZERO,
             false => self.viewport_scroll(),
         }
@@ -4219,8 +4264,8 @@ impl BaseDocument {
         let node = self.get_node(node_id)?;
 
         // Nodes with their own layout box: use it directly
-        let Some(fragments) = node.inline_fragment_boxes(&self.nodes) else {
-            let pos = node.offset_top_left(&self.nodes);
+        let Some(fragments) = node.inline_fragment_boxes(&self.nodes, &self.styles) else {
+            let pos = node.offset_top_left(&self.nodes, &self.styles);
             // A table with captions measures as its wrapper box, which starts at
             // the top captions and ends after the grid or the bottom captions.
             if let Some((grid_offset, wrapper_size)) = node.table_wrapper() {
@@ -4257,7 +4302,7 @@ impl BaseDocument {
             right: bounds.right.max(rect.right),
             bottom: bounds.bottom.max(rect.bottom),
         })?;
-        let pos = node.offset_top_left(&self.nodes);
+        let pos = node.offset_top_left(&self.nodes, &self.styles);
         Some(BoundingRect {
             x: f64::from(pos.x),
             y: f64::from(pos.y),
@@ -4614,8 +4659,7 @@ mod hover_invalidation_tests {
     fn bg_color(doc: &BaseDocument, id: NodeId) -> String {
         format!(
             "{:?}",
-            doc.nodes[id]
-                .primary_styles()
+            doc.primary_styles(id)
                 .unwrap()
                 .get_background()
                 .background_color
@@ -4625,11 +4669,7 @@ mod hover_invalidation_tests {
     fn text_color(doc: &BaseDocument, id: NodeId) -> String {
         format!(
             "{:?}",
-            doc.nodes[id]
-                .primary_styles()
-                .unwrap()
-                .get_inherited_text()
-                .color
+            doc.primary_styles(id).unwrap().get_inherited_text().color
         )
     }
 
@@ -4783,7 +4823,7 @@ mod hover_invalidation_tests {
                 BaseDocument::toggle_checkbox(el);
             }
         });
-        doc.nodes.mark_ancestors_dirty(input);
+        doc.mark_ancestors_dirty(input);
         doc.resolve_at_frame_time();
         assert_ne!(
             text_color(&doc, input),
@@ -4802,7 +4842,7 @@ mod hover_invalidation_tests {
                 BaseDocument::toggle_checkbox(el);
             }
         });
-        doc.nodes.mark_ancestors_dirty(input);
+        doc.mark_ancestors_dirty(input);
         doc.resolve_at_frame_time();
         assert_eq!(
             text_color(&doc, input),
@@ -4851,7 +4891,7 @@ mod hover_invalidation_tests {
         drop(mutator);
 
         doc.resolve_at_frame_time();
-        let before = doc.nodes[div].before().expect("::before node should exist");
+        let before = doc.before(div).expect("::before node should exist");
         let initial_color = text_color(&doc, before);
 
         doc.set_hover_to(10.0, 10.0);
@@ -4906,8 +4946,8 @@ mod hover_invalidation_tests {
         drop(mutator);
 
         let background_image_url = |doc: &BaseDocument, id: NodeId| -> Option<String> {
-            let elem = doc.nodes[id].data.downcast_element().unwrap();
-            elem.background_images
+            doc.styles()
+                .background_images(id)
                 .first()
                 .and_then(|img| img.as_ref())
                 .map(|img| img.url.as_str().to_string())
@@ -4966,8 +5006,8 @@ mod picture_display_tests {
         drop(mutator);
 
         doc.resolve_at_frame_time();
-        let display = doc.nodes[picture]
-            .primary_styles()
+        let display = doc
+            .primary_styles(picture)
             .expect("picture should be styled")
             .get_box()
             .display;
@@ -5975,11 +6015,7 @@ mod cascade_position_tests {
     fn text_color(doc: &BaseDocument, id: NodeId) -> String {
         format!(
             "{:?}",
-            doc.nodes[id]
-                .primary_styles()
-                .unwrap()
-                .get_inherited_text()
-                .color
+            doc.primary_styles(id).unwrap().get_inherited_text().color
         )
     }
 
@@ -6243,7 +6279,7 @@ mod cascade_position_tests {
             (div, shadow, child)
         };
         assert_eq!(
-            doc.nodes[div].element_data().unwrap().shadow_root,
+            doc.nodes[div].element_data().unwrap().shadow_root(),
             Some(shadow)
         );
         assert_eq!(doc.nodes[child].parent, Some(shadow));
@@ -6270,8 +6306,8 @@ mod cascade_position_tests {
             (shadow_child, light_child)
         };
         doc.resolve_at_time_origin();
-        assert!(doc.nodes[shadow_child].primary_styles().is_some());
-        assert!(doc.nodes[light_child].primary_styles().is_some());
+        assert!(doc.primary_styles(shadow_child).is_some());
+        assert!(doc.primary_styles(light_child).is_some());
     }
 
     #[test]
@@ -6438,7 +6474,7 @@ mod cascade_position_tests {
         };
         doc.resolve_at_time_origin();
         assert!(
-            doc.nodes[shadow_child].primary_styles().is_some(),
+            doc.primary_styles(shadow_child).is_some(),
             "a shadow child appended after layout must be styled"
         );
         let layout = doc.nodes[shadow_child].final_layout();
@@ -6508,5 +6544,61 @@ mod cascade_position_tests {
         ));
         doc.resolve_at_time_origin();
         assert_eq!(doc.nodes[vh_box].final_layout().size.height, 600.0);
+    }
+
+    #[test]
+    fn inert_document_selector_queries_allocate_no_element_style_slots() {
+        let mut doc = document();
+        let root = doc.root_node().id;
+        let (div, span) = {
+            let mut mutator = doc.mutate();
+            let html = mutator.create_element(qual_name!("html"), vec![]);
+            let body = mutator.create_element(qual_name!("body"), vec![]);
+            let div = mutator.create_element(
+                qual_name!("div"),
+                vec![Attribute {
+                    name: qual_name!("class"),
+                    value: "box".into(),
+                }],
+            );
+            let span = mutator.create_element(
+                qual_name!("span"),
+                vec![Attribute {
+                    name: qual_name!("id"),
+                    value: "leaf".into(),
+                }],
+            );
+            mutator.append_children(div, &[span]);
+            mutator.append_children(body, &[div]);
+            mutator.append_children(html, &[body]);
+            mutator.append_children(root, &[html]);
+            (div, span)
+        };
+        assert_eq!(
+            doc.styles().len(),
+            1,
+            "fresh document only has the root Document StyleSlot"
+        );
+        assert_eq!(
+            doc.query_selector(".box > #leaf").expect("valid selector"),
+            Some(span)
+        );
+        assert_eq!(
+            doc.query_selector_all("div, span")
+                .expect("valid selector")
+                .as_slice(),
+            &[div, span]
+        );
+        assert!(doc.matches_selector(span, "#leaf").expect("valid selector"));
+        assert_eq!(
+            doc.styles().len(),
+            1,
+            "selector matching on an unstyled document must not allocate element StyleSlots"
+        );
+        assert!(
+            std::mem::size_of::<ElementData>() <= 176,
+            "ElementData should stay compact after extracting StyleTable and ElementRareData, got {} bytes",
+            std::mem::size_of::<ElementData>()
+        );
     }
 }

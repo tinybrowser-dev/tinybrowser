@@ -914,7 +914,11 @@ impl JsNode {
                 .base
                 .get_node(self.handle.get().0.node)
                 .and_then(|node| node.data.downcast_element())
-                .is_some_and(|element| element.form_state.indeterminate())
+                .is_some_and(|element| {
+                    element
+                        .form_state()
+                        .is_some_and(blitz_dom::FormControlState::indeterminate)
+                })
         }))
     }
 

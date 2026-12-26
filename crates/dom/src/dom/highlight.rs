@@ -187,8 +187,7 @@ impl Collector<'_> {
 
     fn is_visible(&self, id: BlitzId) -> bool {
         self.base
-            .get_node(id)
-            .and_then(|node| node.primary_styles())
+            .primary_styles(id)
             .is_some_and(|style| style.clone_visibility() == Visibility::Visible)
     }
 
@@ -258,11 +257,7 @@ impl Collector<'_> {
     }
 
     fn authored_colors(&self, element: BlitzId) -> Option<HighlightColors> {
-        let data = self
-            .base
-            .get_node(element)?
-            .try_stylo_element_data()?
-            .get()?;
+        let data = self.base.styles().stylo_data(element)?.get()?;
         let originating = data.styles.get_primary()?.clone_color();
         let selection = data.styles.pseudos.get(&PseudoElement::Selection)?;
         let color = selection.clone_color();

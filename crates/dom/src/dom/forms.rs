@@ -66,7 +66,7 @@ pub fn initialize_control_state(parsed: &mut Parsed) -> Vec<BlitzId> {
             continue;
         };
         // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
-        if let Some(contents) = element.template_contents {
+        if let Some(contents) = element.template_contents() {
             stack.push(contents);
         }
         if element.name.ns != html_namespace() {
@@ -1004,10 +1004,11 @@ pub fn textarea_api_value(base: &blitz_dom::BaseDocument, node: BlitzId) -> Stri
     let raw = base
         .get_node(node)
         .and_then(|target| target.data.downcast_element())
-        .filter(|element| element.form_state.dirty_value())
+        .and_then(blitz_dom::ElementData::form_state)
+        .filter(|state| state.dirty_value())
         .map_or_else(
             || crate::dom::text::child_text_content(base, node),
-            |element| element.form_state.value().to_owned(),
+            |state| state.value().to_owned(),
         );
     crate::dom::text::normalize_newlines(&raw)
 }
@@ -1138,7 +1139,12 @@ pub fn option_selected_attribute_changed(parsed: &mut Parsed, option: BlitzId) {
         .base
         .get_node(option)
         .and_then(|node| node.data.downcast_element())
-        .is_some_and(|element| !element.form_state.dirty_selectedness() && element.selectedness());
+        .is_some_and(|element| {
+            !element
+                .form_state()
+                .is_some_and(blitz_dom::FormControlState::dirty_selectedness)
+                && element.selectedness()
+        });
     if selected && attr(&parsed.document.base, select, "multiple").is_none() {
         clear_other_options(parsed, select, option);
     }

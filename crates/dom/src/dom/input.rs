@@ -398,16 +398,23 @@ pub fn raw_value(parsed: &Parsed, node: BlitzId, kind: InputType) -> String {
         return String::new();
     };
     // https://html.spec.whatwg.org/multipage/input.html#color-state-(type=color
-    if kind == InputType::Color && !element.form_state.dirty_value() {
+    if kind == InputType::Color
+        && !element
+            .form_state()
+            .is_some_and(blitz_dom::FormControlState::dirty_value)
+    {
         return attr(base, node, "value").unwrap_or("").to_owned();
     }
-    element.form_state.value().to_owned()
+    element
+        .form_state()
+        .map_or_else(String::new, |state| state.value().to_owned())
 }
 
 fn value_slot(base: &BaseDocument, node: BlitzId) -> String {
     base.get_node(node)
         .and_then(|target| target.data.downcast_element())
-        .map_or_else(String::new, |element| element.form_state.value().to_owned())
+        .and_then(blitz_dom::ElementData::form_state)
+        .map_or_else(String::new, |state| state.value().to_owned())
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-value
@@ -421,7 +428,8 @@ pub fn current_value(parsed: &Parsed, node: BlitzId) -> String {
         ValueMode::Current => base
             .get_node(node)
             .and_then(|target| target.data.downcast_element())
-            .map_or_else(String::new, |element| element.form_state.value().to_owned()),
+            .and_then(blitz_dom::ElementData::form_state)
+            .map_or_else(String::new, |state| state.value().to_owned()),
         ValueMode::Default => attr(base, node, "value").unwrap_or("").to_owned(),
         ValueMode::DefaultOn => attr(base, node, "value").unwrap_or("on").to_owned(),
         ValueMode::Filename => String::new(),
@@ -860,12 +868,16 @@ pub fn sync_sanitized_value(document: &mut crate::documents::BlitzDocument, node
     else {
         return;
     };
-    let dirty = element.form_state.dirty_value();
+    let dirty = element
+        .form_state()
+        .is_some_and(blitz_dom::FormControlState::dirty_value);
     if dirty && !matches!(kind, InputType::Range | InputType::Color | InputType::Email) {
         return;
     }
     let raw = if dirty {
-        element.form_state.value().to_owned()
+        element
+            .form_state()
+            .map_or_else(String::new, |state| state.value().to_owned())
     } else {
         attr(base, node, "value").unwrap_or("").to_owned()
     };

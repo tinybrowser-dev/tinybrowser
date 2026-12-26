@@ -1842,7 +1842,7 @@ impl JsNode {
         let Some(node) = base.get_node(id.node) else {
             return false;
         };
-        if !node.has_boxes(base.tree()) {
+        if !node.has_boxes(base.tree(), base.styles()) {
             return false;
         }
 
@@ -1850,15 +1850,15 @@ impl JsNode {
         let opacity_requested = options.opacity_property || options.check_opacity;
         let visibility_requested = options.visibility_property || options.check_visibility_css;
         if visibility_requested
-            && node
-                .primary_styles()
+            && base
+                .primary_styles(id.node)
                 .is_some_and(|styles| styles.clone_visibility() != Visibility::Visible)
         {
             return false;
         }
         if opacity_requested
             && shadow_including_ancestors(base, Some(id.node)).any(|node| {
-                node.primary_styles()
+                base.primary_styles(node.id)
                     .is_some_and(|styles| styles.clone_opacity() == 0.0)
             })
         {
@@ -1887,12 +1887,9 @@ impl JsNode {
             .base
             .resolve_if_needed(world.runtime.animation_seconds());
         // https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview
-        if !parsed
-            .document
-            .base
-            .get_node(id.node)
-            .is_some_and(|node| node.has_boxes(parsed.document.base.tree()))
-        {
+        if !parsed.document.base.get_node(id.node).is_some_and(|node| {
+            node.has_boxes(parsed.document.base.tree(), parsed.document.base.styles())
+        }) {
             return Ok(());
         }
         parsed
@@ -1941,7 +1938,7 @@ impl JsNode {
     pub(super) fn layout_metric(
         &self,
         ctx: &Ctx<'_>,
-        read: impl FnOnce(&blitz_dom::NodeTree, &blitz_dom::Node) -> f64,
+        read: impl FnOnce(&blitz_dom::NodeTree, &blitz_dom::StyleTable, &blitz_dom::Node) -> f64,
     ) -> Result<f64> {
         let world = world(ctx)?;
         let world = world.borrow();
@@ -1953,7 +1950,7 @@ impl JsNode {
         let Some(node) = base.get_node(self.handle.get().0.node) else {
             return Ok(0.0);
         };
-        Ok(read(base.tree(), node))
+        Ok(read(base.tree(), base.styles(), node))
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-clientwidth
@@ -1974,7 +1971,7 @@ impl JsNode {
         let Some(node) = base.get_node(id.node) else {
             return Ok(0);
         };
-        if !node.has_boxes(base.tree()) {
+        if !node.has_boxes(base.tree(), base.styles()) {
             return Ok(0);
         }
         let edge = if viewport_client {
@@ -1993,7 +1990,12 @@ impl JsNode {
                 node.client_width()
             })
         };
-        Ok(cssom_round(super::zoom::unscaled(base.tree(), node, edge)))
+        Ok(cssom_round(super::zoom::unscaled(
+            base.tree(),
+            base.styles(),
+            node,
+            edge,
+        )))
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-clientwidth
@@ -2013,23 +2015,39 @@ impl JsNode {
 
     // https://drafts.csswg.org/cssom-view/#dom-element-clientleft
     pub(super) fn client_left(&self, ctx: &Ctx<'_>) -> Result<i32> {
-        Ok(cssom_round(self.layout_metric(ctx, |tree, node| {
-            // https://drafts.csswg.org/cssom-view/#dom-element-clientleft
-            if crate::dom::tree::is_html_tag(Some(&node.data), "table") {
-                return 0.0;
-            }
-            super::zoom::unscaled(tree, node, f64::from(client_border(tree, node, false)))
-        })?))
+        Ok(cssom_round(self.layout_metric(
+            ctx,
+            |tree, styles, node| {
+                // https://drafts.csswg.org/cssom-view/#dom-element-clientleft
+                if crate::dom::tree::is_html_tag(Some(&node.data), "table") {
+                    return 0.0;
+                }
+                super::zoom::unscaled(
+                    tree,
+                    styles,
+                    node,
+                    f64::from(client_border(tree, styles, node, false)),
+                )
+            },
+        )?))
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-clienttop
     pub(super) fn client_top(&self, ctx: &Ctx<'_>) -> Result<i32> {
-        Ok(cssom_round(self.layout_metric(ctx, |tree, node| {
-            if crate::dom::tree::is_html_tag(Some(&node.data), "table") {
-                return 0.0;
-            }
-            super::zoom::unscaled(tree, node, f64::from(client_border(tree, node, true)))
-        })?))
+        Ok(cssom_round(self.layout_metric(
+            ctx,
+            |tree, styles, node| {
+                if crate::dom::tree::is_html_tag(Some(&node.data), "table") {
+                    return 0.0;
+                }
+                super::zoom::unscaled(
+                    tree,
+                    styles,
+                    node,
+                    f64::from(client_border(tree, styles, node, true)),
+                )
+            },
+        )?))
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth
@@ -2049,6 +2067,7 @@ impl JsNode {
             return Ok(0);
         };
         let tree = parsed.document.base.tree();
+        let styles = parsed.document.base.styles();
         if super::scrolling::scroll_area_is_viewport(&parsed, id, vertical) {
             let viewport = world.win().viewport.get();
             let viewport = f64::from(if vertical {
@@ -2058,6 +2077,7 @@ impl JsNode {
             });
             return Ok(cssom_round(super::zoom::unscaled(
                 tree,
+                styles,
                 node,
                 super::scrolling::viewport_scroll_area(&parsed, vertical, viewport),
             )));
@@ -2066,23 +2086,25 @@ impl JsNode {
         // https://drafts.csswg.org/css-tables-3/#table-wrapper-box
         if let Some(table) = table_offset_edge(&parsed.document.base, id, vertical) {
             let scroll = f64::from(if vertical {
-                node.scroll_height()
+                node.scroll_height(styles)
             } else {
-                node.scroll_width()
+                node.scroll_width(styles)
             });
             return Ok(cssom_round(super::zoom::unscaled(
                 tree,
+                styles,
                 node,
                 table.max(scroll),
             )));
         }
         Ok(cssom_round(super::zoom::unscaled(
             tree,
+            styles,
             node,
             f64::from(if vertical {
-                node.scroll_height()
+                node.scroll_height(styles)
             } else {
-                node.scroll_width()
+                node.scroll_width(styles)
             }),
         )))
     }
@@ -3115,8 +3137,13 @@ fn access_key_label(value: &str) -> String {
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-element-clientleft
-fn client_border(tree: &blitz_dom::NodeTree, node: &blitz_dom::Node, vertical: bool) -> f32 {
-    if !node.has_boxes(tree) || node.is_non_atomic_inline() {
+fn client_border(
+    tree: &blitz_dom::NodeTree,
+    styles: &blitz_dom::StyleTable,
+    node: &blitz_dom::Node,
+    vertical: bool,
+) -> f32 {
+    if !node.has_boxes(tree, styles) || node.is_non_atomic_inline(styles) {
         return 0.0;
     }
     let border = node.final_layout().border;
@@ -3625,7 +3652,7 @@ pub(crate) fn with_boxes<T>(
     let base = &mut parsed.document.base;
     base.resolve_if_needed(world.runtime.animation_seconds());
     base.get_node(id.node)?
-        .has_boxes(base.tree())
+        .has_boxes(base.tree(), base.styles())
         .then(|| read(base))
 }
 

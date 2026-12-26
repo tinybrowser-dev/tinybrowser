@@ -147,7 +147,7 @@ pub(crate) fn resolve_decoration_entry(
     scale: f64,
     transforms: LineTransforms<'_>,
 ) -> DecorationStackEntry {
-    let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
+    let Some(styles) = doc.primary_styles(node_id) else {
         return DecorationStackEntry {
             node_id,
             fill_color: Color::BLACK,

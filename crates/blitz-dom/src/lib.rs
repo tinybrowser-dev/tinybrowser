@@ -24,6 +24,7 @@ mod scrolling;
 mod shadow_host;
 mod sheet_images;
 pub mod srcset;
+mod style_table;
 mod stylo;
 mod stylo_to_kurbo;
 pub mod text;
@@ -64,7 +65,7 @@ pub use mutator::DocumentMutator;
 pub use net::ResourceRequest;
 pub use node::{
     Attribute, CustomElementRegistry, CustomElementState, Dirtiness, DocumentData, ElementData,
-    FormControlState, Node, NodeData, ShadowRootInit, TextNodeData,
+    ElementRareData, FormControlState, Node, NodeData, ShadowRootInit, TextNodeData,
 };
 pub use parley::FontContext;
 pub use placeholder::PlaceholderText;
@@ -74,6 +75,7 @@ pub use scrolling::{
 };
 pub use selectors::matching::QuirksMode as StyleQuirksMode;
 pub use shadow_host::{is_valid_custom_element_name, is_valid_shadow_host};
+pub use style_table::{StyleSlot, StyleTable};
 pub use stylo::UserAgentStylesheet;
 pub use tree::{ChildIter, FlatChildren, NodeTree};
 

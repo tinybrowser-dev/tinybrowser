@@ -9,7 +9,7 @@ use parley::{BreakReason, Cluster, ClusterSide};
 use selectors::matching::ElementSelectorFlags;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write;
-use std::ops::{Deref, Range};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use style::computed_values::flex_direction::T as FlexDirection;
 use style::computed_values::isolation::T as Isolation;
@@ -18,8 +18,6 @@ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
-use style::selector_parser::RestyleDamage;
-use style::servo_arc::Arc as ServoArc;
 use style::shared_lock::SharedRwLock;
 use style::stylesheets::UrlExtraData;
 use style::values::computed::Display as StyloDisplay;
@@ -33,7 +31,7 @@ use stylo_taffy::WritingModeExt;
 use taffy::{Cache, prelude::Layout};
 use thin_vec::ThinVec;
 
-use super::stylo_data::{ComputedStyleRef, StyloData};
+use super::stylo_data::ComputedStyleRef;
 use super::{Attribute, DocumentData, ElementData, LayoutData};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,30 +193,12 @@ macro_rules! universal_accessors {
 }
 
 universal_accessors! {
-    stylo_element_data / stylo_element_data_mut: StyloData,
     transform / transform_mut: Option<Box<Affine>>,
     display_constructed_as / display_constructed_as_mut: StyloDisplay,
-    // The document node is styled/snapshotted like an element, so it also
-    // carries these:
     element_state / element_state_mut: ElementState,
-    snapshot_handled / snapshot_handled_mut: AtomicBool,
-    // `apply_selector_flags` deposits `for_parent()` flags on the parent node,
-    // and the parent of the root <html> element is the document -- so the
-    // document has to be able to hold selector flags too.
-    selector_flags / selector_flags_mut: AtomicSelectorFlags,
 }
 
 impl Node {
-    // https://drafts.csswg.org/css-values-5/#tree-counting — a shadow root or document fragment has no selector-flags slot, unlike elements, anonymous blocks, and the document node.
-    #[inline]
-    pub fn try_selector_flags(&self) -> Option<&AtomicSelectorFlags> {
-        match &self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => Some(&data.selector_flags),
-            NodeData::Document(data) => Some(&data.selector_flags),
-            _ => None,
-        }
-    }
-
     /// This node's layout output state, or a shared default if layout has
     /// never written to this node.
     ///
@@ -342,84 +322,6 @@ impl Node {
     pub fn scrollable_overflow_mut(&mut self) -> &mut KurboRect {
         &mut self.layout_data_mut().scrollable_overflow
     }
-
-    /// Style data from stylo, if this node kind carries it (element or document
-    /// nodes). Returns `None` for text/comment nodes.
-    #[inline]
-    pub fn try_stylo_element_data(&self) -> Option<&StyloData> {
-        match &self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => {
-                Some(&data.stylo_element_data)
-            }
-            NodeData::Document(data) => Some(&data.stylo_element_data),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub fn try_stylo_element_data_mut(&mut self) -> Option<&mut StyloData> {
-        match &mut self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => {
-                Some(&mut data.stylo_element_data)
-            }
-            NodeData::Document(data) => Some(&mut data.stylo_element_data),
-            _ => None,
-        }
-    }
-
-    /// The `dirty_descendants` flag, if this node kind carries it (element or
-    /// document nodes). Returns `None` for text/comment nodes.
-    #[inline]
-    fn dirty_descendants_flag(&self) -> Option<&AtomicBool> {
-        match &self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => {
-                Some(&data.dirty_descendants)
-            }
-            NodeData::Document(data) => Some(&data.dirty_descendants),
-            _ => None,
-        }
-    }
-
-    /// The `damaged_descendants` flag, if this node kind carries it (element or
-    /// document nodes). Returns `None` for text/comment nodes.
-    #[inline]
-    fn damaged_descendants_flag(&self) -> Option<&AtomicBool> {
-        match &self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => {
-                Some(&data.damaged_descendants)
-            }
-            NodeData::Document(data) => Some(&data.damaged_descendants),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub fn has_snapshot(&self) -> bool {
-        match &self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.has_snapshot,
-            NodeData::Document(data) => data.has_snapshot,
-            _ => false,
-        }
-    }
-
-    #[inline]
-    pub fn set_has_snapshot(&mut self, value: bool) {
-        match &mut self.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.has_snapshot = value,
-            NodeData::Document(data) => data.has_snapshot = value,
-            _ => {}
-        }
-    }
-
-    #[inline]
-    pub fn before(&self) -> Option<NodeId> {
-        self.element_data().and_then(|data| data.before)
-    }
-
-    #[inline]
-    pub fn after(&self) -> Option<NodeId> {
-        self.element_data().and_then(|data| data.after)
-    }
 }
 
 impl Node {
@@ -448,8 +350,8 @@ impl Node {
         }
     }
 
-    pub fn set_transform(&mut self, scale: f32) -> Option<Affine> {
-        let transform = self.primary_styles().and_then(|s| {
+    pub fn set_transform(&mut self, styles: &crate::StyleTable, scale: f32) -> Option<Affine> {
+        let transform = styles.primary_styles(self.id).and_then(|s| {
             let box_styles = s.get_box();
             let reference_box = crate::stylo_to_kurbo::css_transform_reference_box(
                 self.final_layout(),
@@ -473,33 +375,14 @@ impl Node {
         transform
     }
 
-    pub fn pe_by_index(&self, index: usize) -> Option<NodeId> {
-        match index {
-            0 => self.after(),
-            1 => self.before(),
-            _ => panic!("Invalid pseudo element index"),
-        }
-    }
-
-    pub fn set_pe_by_index(&mut self, index: usize, value: Option<NodeId>) {
-        let Some(data) = self.element_data_mut() else {
-            return;
-        };
-        match index {
-            0 => data.after = value,
-            1 => data.before = value,
-            _ => panic!("Invalid pseudo element index"),
-        }
-    }
-
     /// The `display` the node is laid out with. Buttons follow button layout
     /// (<https://html.spec.whatwg.org/multipage/rendering.html#button-layout>),
     /// so a button input acts as an inline-block or flow root. Any other
     /// replaced box whose computed value is layout-internal is laid out as
     /// inline (<https://drafts.csswg.org/css-display/#layout-specific-display>).
     /// Neither changes the computed value.
-    pub fn display_style(&self) -> Option<StyloDisplay> {
-        let display = self.primary_styles().as_ref()?.clone_display();
+    pub fn display_style(&self, styles: &crate::StyleTable) -> Option<StyloDisplay> {
+        let display = styles.primary_styles(self.id).as_ref()?.clone_display();
         let Some(element) = self.element_data() else {
             return Some(display);
         };
@@ -512,16 +395,16 @@ impl Node {
         })
     }
 
-    pub fn is_or_contains_block(&self, tree: &crate::NodeTree) -> bool {
-        let display = self.display_style().unwrap_or(StyloDisplay::inline());
+    pub fn is_or_contains_block(&self, tree: &crate::NodeTree, styles: &crate::StyleTable) -> bool {
+        let display = self.display_style(styles).unwrap_or(StyloDisplay::inline());
 
         // display: contents generates no box (so its own position and float don't apply):
         // its children participate in the parent's formatting context in its place
         if display.inside() == DisplayInside::Contents {
-            return self.any_child_is_or_contains_block(tree);
+            return self.any_child_is_or_contains_block(tree, styles);
         }
 
-        let style = self.primary_styles();
+        let style = styles.primary_styles(self.id);
         let style = style.as_ref();
 
         // Ignore out-of-flow items
@@ -547,7 +430,8 @@ impl Node {
             DisplayOutside::None => false,
             DisplayOutside::Block => true,
             _ => {
-                display.inside() == DisplayInside::Flow && self.any_child_is_or_contains_block(tree)
+                display.inside() == DisplayInside::Flow
+                    && self.any_child_is_or_contains_block(tree, styles)
             }
         }
     }
@@ -612,9 +496,13 @@ impl Node {
         }
     }
 
-    fn any_child_is_or_contains_block(&self, tree: &crate::NodeTree) -> bool {
+    fn any_child_is_or_contains_block(
+        &self,
+        tree: &crate::NodeTree,
+        styles: &crate::StyleTable,
+    ) -> bool {
         self.flat_children(tree)
-            .any(|child_id| tree[child_id].is_or_contains_block(tree))
+            .any(|child_id| tree[child_id].is_or_contains_block(tree, styles))
     }
 
     /// Whether box-tree construction found this to be an inline box with block-level in-flow content only.
@@ -638,7 +526,11 @@ impl Node {
 
     /// Whether this is an empty or whitespace-only text node whose whitespace may be collapsed
     /// away under the `white-space-collapse` it inherits from its parent.
-    pub fn is_collapsible_whitespace_node(&self, tree: &crate::NodeTree) -> bool {
+    pub fn is_collapsible_whitespace_node(
+        &self,
+        _tree: &crate::NodeTree,
+        styles: &crate::StyleTable,
+    ) -> bool {
         let NodeData::Text(data) = &self.data else {
             return false;
         };
@@ -651,7 +543,7 @@ impl Node {
         }
         let white_space_collapse = self
             .parent
-            .and_then(|parent_id| tree[parent_id].primary_styles())
+            .and_then(|parent_id| styles.primary_styles(parent_id))
             .map(|style| style.clone_white_space_collapse());
         match white_space_collapse {
             Some(
@@ -669,26 +561,6 @@ impl Node {
             .downcast_element()
             .map(|el| el.is_focussable)
             .unwrap_or(false)
-    }
-
-    /// Returns whether this node has any descendants that need restyling.
-    pub fn has_dirty_descendants(&self) -> bool {
-        self.dirty_descendants_flag()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
-    }
-
-    /// Sets the dirty_descendants flag on this node.
-    pub fn set_dirty_descendants(&self) {
-        if let Some(flag) = self.dirty_descendants_flag() {
-            flag.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// Clears the dirty_descendants flag on this node.
-    pub fn unset_dirty_descendants(&self) {
-        if let Some(flag) = self.dirty_descendants_flag() {
-            flag.store(false, Ordering::Relaxed);
-        }
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#the-slot-element
@@ -742,7 +614,7 @@ impl Node {
     // https://dom.spec.whatwg.org/#find-a-slot
     pub fn assigned_slot_id(&self, tree: &crate::NodeTree) -> Option<NodeId> {
         let parent_id = self.parent?;
-        let sr_id = tree[parent_id].element_data()?.shadow_root?;
+        let sr_id = tree[parent_id].element_data()?.shadow_root()?;
         let desired = match &self.data {
             NodeData::Element(el) => el.attr(local_name!("slot")).unwrap_or(""),
             NodeData::Text(_) => "",
@@ -799,7 +671,7 @@ impl Node {
 
     // https://drafts.csswg.org/css-scoping-1/#flat-tree
     pub fn flat_children<'a>(&'a self, tree: &'a crate::NodeTree) -> crate::FlatChildren<'a> {
-        if let Some(sr_id) = self.element_data().and_then(|el| el.shadow_root) {
+        if let Some(sr_id) = self.element_data().and_then(|el| el.shadow_root()) {
             return crate::FlatChildren::Iter(tree[sr_id].children_iter(tree));
         }
         if self.is_html_slot() {
@@ -824,95 +696,6 @@ impl Node {
             return Some(host);
         }
         Some(parent_id)
-    }
-
-    pub fn mark_ancestors_dirty(&self, tree: &crate::NodeTree) {
-        let mut current_id = self.flat_parent(tree);
-        while let Some(parent_id) = current_id {
-            let parent = &tree[parent_id];
-            // If this ancestor already has dirty_descendants set, we can stop
-            // because all further ancestors must also have it set
-            if let Some(flag) = parent.dirty_descendants_flag()
-                && flag.swap(true, Ordering::Relaxed)
-            {
-                break;
-            }
-            current_id = parent.flat_parent(tree);
-        }
-    }
-
-    /// Returns whether this node or any of its descendants may carry damage.
-    pub fn has_damaged_descendants(&self) -> bool {
-        self.damaged_descendants_flag()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
-    }
-
-    /// Clears the damaged_descendants flag on this node.
-    pub fn unset_damaged_descendants(&self) {
-        if let Some(flag) = self.damaged_descendants_flag() {
-            flag.store(false, Ordering::Relaxed);
-        }
-    }
-
-    /// Marks this node and all of its ancestors as (potentially) carrying
-    /// damage, so that the damage propagation pass visits this node's subtree.
-    ///
-    /// The invariant is: if a node carries damage (or needs damage-phase
-    /// processing such as pseudo-element style syncing), then it and all of
-    /// its ancestors have `damaged_descendants` set.
-    pub fn mark_damaged(&self, tree: &crate::NodeTree) {
-        if let Some(flag) = self.damaged_descendants_flag()
-            && flag.swap(true, Ordering::Relaxed)
-        {
-            return;
-        }
-        let mut current_id = self.flat_parent(tree);
-        while let Some(parent_id) = current_id {
-            let parent = &tree[parent_id];
-            // If this ancestor already has damaged_descendants set, we can stop
-            // because all further ancestors must also have it set
-            if let Some(flag) = parent.damaged_descendants_flag()
-                && flag.swap(true, Ordering::Relaxed)
-            {
-                break;
-            }
-            current_id = parent.flat_parent(tree);
-        }
-    }
-
-    // pub fn damage_mut(&mut self) -> Option<&mut RestyleDamage> {
-    //     self.stylo_element_data
-    //         .get_mut()
-    //         .map(|mut data: ElementDataMut<'a>| &'a mut data.damage)
-    // }
-
-    pub fn damage(&self) -> Option<RestyleDamage> {
-        self.try_stylo_element_data()
-            .and_then(|stylo| stylo.get().map(|data| data.damage))
-    }
-
-    pub fn set_damage(&mut self, damage: RestyleDamage) {
-        if let Some(stylo) = self.try_stylo_element_data_mut()
-            && let Some(mut data) = stylo.get_mut()
-        {
-            data.damage = damage;
-        }
-    }
-
-    pub fn remove_damage(&mut self, damage: RestyleDamage) {
-        if let Some(stylo) = self.try_stylo_element_data_mut()
-            && let Some(mut data) = stylo.get_mut()
-        {
-            data.damage.remove(damage);
-        }
-    }
-
-    pub fn clear_damage_mut(&mut self) {
-        if let Some(stylo) = self.try_stylo_element_data_mut()
-            && let Some(mut data) = stylo.get_mut()
-        {
-            data.damage = RestyleDamage::empty();
-        }
     }
 
     pub fn is_hovered(&self) -> bool {
@@ -1309,12 +1092,12 @@ impl Node {
     /// Whether the viewport positions this box rather than the page: a fixed box whose
     /// containing block is the root element, or a box inside one. Such a box does not move
     /// when the page scrolls.
-    pub fn is_viewport_anchored(&self, tree: &crate::NodeTree) -> bool {
+    pub fn is_viewport_anchored(&self, tree: &crate::NodeTree, styles: &crate::StyleTable) -> bool {
         let Some(containing_block) = self.containing_block().map(|id| &tree[id]) else {
             return false;
         };
-        (self.position() == Position::Fixed && containing_block.is_root_element(tree))
-            || containing_block.is_viewport_anchored(tree)
+        (self.position(styles) == Position::Fixed && containing_block.is_root_element(tree))
+            || containing_block.is_viewport_anchored(tree, styles)
     }
 
     pub fn is_anonymous(&self) -> bool {
@@ -1421,20 +1204,17 @@ impl Node {
         self.element_data()?.referrer_policy()
     }
 
-    pub fn primary_styles(&self) -> Option<impl Deref<Target = ServoArc<ComputedValues>>> {
-        self.try_stylo_element_data()
-            .and_then(|stylo| stylo.primary_styles())
-    }
-
     /// A lazy Taffy style backed by this node's primary stylo style.
     ///
     /// Panics if the node has no computed styles: layout always runs after
     /// styling, and the only unstyled nodes (text, comments, descendants of
     /// `display: none`) are never queried by Taffy.
-    pub fn layout_style(&self) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'_>> {
-        let styles = self
-            .try_stylo_element_data()
-            .and_then(|stylo| stylo.computed_styles())
+    pub fn layout_style<'a>(
+        &self,
+        styles: &'a crate::StyleTable,
+    ) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'a>> {
+        let styles = styles
+            .computed_styles(self.id)
             .expect("layout_style() called on a node without computed styles");
 
         let mut flags = stylo_taffy::StyleFlags::empty();
@@ -1468,11 +1248,12 @@ impl Node {
     /// The node's style for Taffy, expressed in the axes of the writing mode `layout_wm` (the writing
     /// mode of the box laying this node out). Used for the child-style getters.
     #[cfg(feature = "writing-mode")]
-    pub fn layout_style_in(
+    pub fn layout_style_in<'a>(
         &self,
+        styles: &'a crate::StyleTable,
         layout_wm: stylo_taffy::WritingMode,
-    ) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'_>> {
-        let mut style = self.layout_style();
+    ) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'a>> {
+        let mut style = self.layout_style(styles);
         style.layout_wm = layout_wm;
         style
     }
@@ -1480,16 +1261,17 @@ impl Node {
     /// Whether the node has any `contain` value, which blocks `writing-mode` propagation from
     /// `<body>` to the root (css-writing-modes-3 §8).
     #[cfg(feature = "writing-mode")]
-    pub(crate) fn has_containment(&self) -> bool {
-        self.primary_styles()
+    pub(crate) fn has_containment(&self, styles: &crate::StyleTable) -> bool {
+        styles
+            .primary_styles(self.id)
             .is_some_and(|style| !style.clone_contain().is_empty())
     }
 
     /// Whether the node is a flex container with a column `flex-direction`, i.e. aligns its
     /// children's `align-self` in its inline axis.
     #[cfg(feature = "writing-mode")]
-    pub(crate) fn is_column_flex_container(&self) -> bool {
-        self.primary_styles().is_some_and(|s| {
+    pub(crate) fn is_column_flex_container(&self, styles: &crate::StyleTable) -> bool {
+        styles.primary_styles(self.id).is_some_and(|s| {
             s.clone_display().inside() == DisplayInside::Flex
                 && !self.element_data().is_some_and(|el| el.is_button_input())
                 && matches!(
@@ -1501,16 +1283,18 @@ impl Node {
 
     /// The node's computed `writing-mode` (horizontal-tb for nodes without styles)
     #[cfg(feature = "writing-mode")]
-    pub fn writing_mode(&self) -> stylo_taffy::WritingMode {
-        self.primary_styles()
+    pub fn writing_mode(&self, styles: &crate::StyleTable) -> stylo_taffy::WritingMode {
+        styles
+            .primary_styles(self.id)
             .map(|s| s.writing_mode)
             .unwrap_or(stylo_taffy::WritingMode::empty())
     }
 
     /// The node's `display` as a [`taffy::Display`]. Returns [`taffy::Display::Block`]
     /// for nodes without computed styles (e.g. text nodes).
-    pub fn taffy_display(&self) -> taffy::Display {
-        self.primary_styles()
+    pub fn taffy_display(&self, styles: &crate::StyleTable) -> taffy::Display {
+        styles
+            .primary_styles(self.id)
             .map(|style| {
                 let display = style.clone_display();
                 if self.element_data().is_some_and(|el| el.is_button_input())
@@ -1528,8 +1312,9 @@ impl Node {
     }
 
     /// The node's computed `position` (`static` for nodes without styles).
-    pub fn position(&self) -> Position {
-        self.primary_styles()
+    pub fn position(&self, styles: &crate::StyleTable) -> Position {
+        styles
+            .primary_styles(self.id)
             .map(|s| s.get_box().position)
             .unwrap_or(Position::Static)
     }
@@ -1537,8 +1322,9 @@ impl Node {
     /// Whether the node is an out-of-flow box that Taffy positions from its containing
     /// block's hoisted child list rather than from its parent (`display: none` boxes
     /// generate no box and are never hoisted).
-    pub fn is_out_of_flow(&self) -> bool {
-        self.primary_styles()
+    pub fn is_out_of_flow(&self, styles: &crate::StyleTable) -> bool {
+        styles
+            .primary_styles(self.id)
             .is_some_and(|s| style_is_out_of_flow(&s))
     }
 
@@ -1600,22 +1386,28 @@ impl Node {
     /// sit first/last in the constructed list, and the sort is stable, so
     /// ties keep ::before first and ::after last. Out-of-flow children are
     /// not flex/grid items, so they key as 0 and keep source order.
-    pub fn order(&self) -> i32 {
-        self.primary_styles()
+    pub fn order(&self, styles: &crate::StyleTable) -> i32 {
+        styles
+            .primary_styles(self.id)
             .filter(|s| !matches!(s.get_box().position, Position::Absolute | Position::Fixed))
             .map(|s| s.clone_order())
             .unwrap_or(0)
     }
 
-    pub fn z_index(&self) -> i32 {
-        self.primary_styles()
+    pub fn z_index(&self, styles: &crate::StyleTable) -> i32 {
+        styles
+            .primary_styles(self.id)
             .map(|s| s.clone_z_index().integer_or(0))
             .unwrap_or(0)
     }
 
     // https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_positioned_layout/Stacking_context#features_creating_stacking_contexts
-    pub fn is_stacking_context_root(&self, is_flex_or_grid_item: bool) -> bool {
-        let Some(style) = self.primary_styles() else {
+    pub fn is_stacking_context_root(
+        &self,
+        styles: &crate::StyleTable,
+        is_flex_or_grid_item: bool,
+    ) -> bool {
+        let Some(style) = styles.primary_styles(self.id) else {
             return false;
         };
 
@@ -1644,7 +1436,7 @@ impl Node {
             return true;
         }
 
-        if self.applies_atomic_paint_effect() {
+        if self.applies_atomic_paint_effect(styles) {
             return true;
         }
 
@@ -1662,11 +1454,11 @@ impl Node {
 
     /// Whether this node's styles apply an atomic paint effect (opacity, filter,
     /// clip-path, mask) to its subtree.
-    pub(crate) fn applies_atomic_paint_effect(&self) -> bool {
+    pub(crate) fn applies_atomic_paint_effect(&self, styles: &crate::StyleTable) -> bool {
         use style::values::computed::basic_shape::ClipPath;
         use style::values::generics::image::GenericImage;
 
-        let Some(style) = self.primary_styles() else {
+        let Some(style) = styles.primary_styles(self.id) else {
             return false;
         };
 
@@ -1699,9 +1491,16 @@ impl Node {
     /// Hit testing may run between a DOM mutation and the next `resolve`, so the
     /// paint lists and inline layouts it walks can still name nodes the mutation
     /// dropped; those are skipped.
-    pub fn hit(&self, tree: &crate::NodeTree, x: f32, y: f32, scale: f64) -> Option<HitResult> {
+    pub fn hit(
+        &self,
+        tree: &crate::NodeTree,
+        styles: &crate::StyleTable,
+        x: f32,
+        y: f32,
+        scale: f64,
+    ) -> Option<HitResult> {
         let mut collector = HitCollector::first();
-        self.hit_inner(tree, x, y, scale, &mut collector);
+        self.hit_inner(tree, styles, x, y, scale, &mut collector);
         collector.into_hits().pop()
     }
 
@@ -1712,6 +1511,7 @@ impl Node {
     pub(crate) fn hit_inner(
         &self,
         tree: &crate::NodeTree,
+        styles: &crate::StyleTable,
         x: f32,
         y: f32,
         scale: f64,
@@ -1721,7 +1521,7 @@ impl Node {
         use style::computed_values::visibility::T as Visibility;
 
         // Don't hit on visbility:hidden elements
-        if let Some(style) = self.primary_styles()
+        if let Some(style) = styles.primary_styles(self.id)
             && matches!(
                 style.clone_visibility(),
                 Visibility::Hidden | Visibility::Collapse
@@ -1732,8 +1532,8 @@ impl Node {
 
         // pointer-events:none makes this element transparent to hits, but its
         // descendants are still tested (one may restore pointer-events:auto).
-        let pointer_events_none = self
-            .primary_styles()
+        let pointer_events_none = styles
+            .primary_styles(self.id)
             .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
 
         let mut x = x - self.final_layout().location.x;
@@ -1762,7 +1562,7 @@ impl Node {
         let overflow_rect = layout.scrollable_overflow_rect;
         // Not `layout_style()`: hit testing also reaches elements that have no computed styles
         // yet (a pointer event before the first resolve). Those count as left-to-right.
-        let is_rtl = self.primary_styles().is_some_and(|style| {
+        let is_rtl = styles.primary_styles(self.id).is_some_and(|style| {
             style.clone_direction() == style::computed_values::direction::T::Rtl
         });
         let (gutter_left, gutter_top) = (is_rtl, false);
@@ -1796,7 +1596,7 @@ impl Node {
             Some(sc) => {
                 // Both the point (after the scroll adjustment above) and the
                 // bbox are in this node's unscrolled content coordinates.
-                let bbox = sc.hoisted_content_bbox(tree, self.id, scale);
+                let bbox = sc.hoisted_content_bbox(tree, styles, self.id, scale);
                 x >= bbox.left && x <= bbox.right && y >= bbox.top && y <= bbox.bottom
             }
             None => false,
@@ -1851,10 +1651,10 @@ impl Node {
                 let Some(child) = tree.get(hoisted_child.node_id) else {
                     continue;
                 };
-                let pos = hoisted_child.position(tree, self.id);
+                let pos = hoisted_child.position(tree, styles, self.id);
                 let x = x - pos.x;
                 let y = y - pos.y;
-                child.hit_inner(tree, x, y, scale, collector);
+                child.hit_inner(tree, styles, x, y, scale, collector);
                 if collector.done() {
                     return;
                 }
@@ -1866,7 +1666,7 @@ impl Node {
             let Some(child) = tree.get(*child_id) else {
                 continue;
             };
-            let child_position = child.position();
+            let child_position = child.position(styles);
             let mut child_x = x;
             let mut child_y = y;
             if child_position.is_absolutely_positioned() {
@@ -1881,11 +1681,11 @@ impl Node {
                     child_x -= viewport_scroll.x as f32;
                     child_y -= viewport_scroll.y as f32;
                 }
-            } else if let Some(offset) = child.lifted_paint_offset(tree, self.id) {
+            } else if let Some(offset) = child.lifted_paint_offset(tree, styles, self.id) {
                 child_x -= offset.x;
                 child_y -= offset.y;
             }
-            child.hit_inner(tree, child_x, child_y, scale, collector);
+            child.hit_inner(tree, styles, child_x, child_y, scale, collector);
             if collector.done() {
                 return;
             }
@@ -1897,10 +1697,10 @@ impl Node {
                 let Some(child) = tree.get(hoisted_child.node_id) else {
                     continue;
                 };
-                let pos = hoisted_child.position(tree, self.id);
+                let pos = hoisted_child.position(tree, styles, self.id);
                 let x = x - pos.x;
                 let y = y - pos.y;
-                child.hit_inner(tree, x, y, scale, collector);
+                child.hit_inner(tree, styles, x, y, scale, collector);
                 if collector.done() {
                     return;
                 }
@@ -1908,7 +1708,7 @@ impl Node {
         }
 
         // Line boxes are clipped to the padding box on axes where overflow is not visible.
-        let clips_point = self.primary_styles().is_some_and(|style| {
+        let clips_point = styles.primary_styles(self.id).is_some_and(|style| {
             let x = x - self.scroll_offset().x as f32;
             let y = y - self.scroll_offset().y as f32;
             (style.clone_overflow_x() != Overflow::Visible
@@ -1927,9 +1727,9 @@ impl Node {
                 if !clips_point
                     && let Some((node_id, _)) =
                         self.inline_box_at(tree, ild, self.content_box_point_to_line(x, y))
-                    && let Some(text_node) = tree.get(node_id)
-                    && !text_node
-                        .primary_styles()
+                    && tree.contains_key(node_id)
+                    && !styles
+                        .primary_styles(node_id)
                         .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None)
                 {
                     collector.push(HitResult {
@@ -2050,14 +1850,14 @@ impl Node {
     /// Whether this node is a non-atomic inline element: one that has no layout box of its
     /// own because it is flattened into the containing inline root's text layout as a style
     /// span.
-    pub fn is_non_atomic_inline(&self) -> bool {
+    pub fn is_non_atomic_inline(&self, styles: &crate::StyleTable) -> bool {
         let Some(element) = self.element_data() else {
             return false;
         };
         if self.flags.is_inline_root() || crate::layout::replaced::is_replaced_box(element) {
             return false;
         }
-        self.primary_styles().is_some_and(|styles| {
+        styles.primary_styles(self.id).is_some_and(|styles| {
             let display = styles.clone_display();
             display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow
         })
@@ -2099,10 +1899,11 @@ impl Node {
     /// to ancestors that establish a containing block for `position: fixed`.
     pub(crate) fn is_offset_parent(
         &self,
+        styles: &crate::StyleTable,
         static_element: bool,
         in_fixed_containing_block: bool,
     ) -> bool {
-        let claims = self.containing_block_claims();
+        let claims = self.containing_block_claims(styles);
         if in_fixed_containing_block {
             return claims.fixed;
         }
@@ -2119,17 +1920,17 @@ impl Node {
     /// Transforms and containment do not apply to non-atomic inline boxes, so
     /// those use [`stylo_taffy::convert::inline_containing_block_claims`]
     /// (<https://drafts.csswg.org/css-transforms-1/#transformable-element>).
-    fn containing_block_claims(&self) -> taffy::ContainingBlockClaims {
-        let Some(styles) = self.primary_styles() else {
+    fn containing_block_claims(&self, styles: &crate::StyleTable) -> taffy::ContainingBlockClaims {
+        let Some(computed) = styles.primary_styles(self.id) else {
             return taffy::ContainingBlockClaims {
                 absolute: false,
                 fixed: false,
             };
         };
-        if self.is_non_atomic_inline() {
-            stylo_taffy::convert::inline_containing_block_claims(&styles)
+        if self.is_non_atomic_inline(styles) {
+            stylo_taffy::convert::inline_containing_block_claims(&computed)
         } else {
-            stylo_taffy::convert::containing_block_claims(&styles)
+            stylo_taffy::convert::containing_block_claims(&computed)
         }
     }
 
@@ -2147,18 +1948,19 @@ impl Node {
     /// Whether this node's computed `position` is `static`. A `td`, `th`, or
     /// `table` ancestor is an offset parent only for such an element
     /// (<https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent>).
-    pub(crate) fn is_statically_positioned(&self) -> bool {
-        self.primary_styles()
+    pub(crate) fn is_statically_positioned(&self, styles: &crate::StyleTable) -> bool {
+        styles
+            .primary_styles(self.id)
             .is_none_or(|styles| styles.get_box().position == Position::Static)
     }
 
     /// Whether this node is a non-positioned `body` element. When such an element is the
     /// `offsetParent`, `offsetLeft`/`offsetTop` are measured from the initial containing
     /// block origin rather than from the `body`'s padding edge.
-    pub(crate) fn is_static_body(&self) -> bool {
+    pub(crate) fn is_static_body(&self, styles: &crate::StyleTable) -> bool {
         self.is_html_body()
-            && self
-                .primary_styles()
+            && styles
+                .primary_styles(self.id)
                 .is_some_and(|styles| styles.get_box().position == Position::Static)
     }
 
@@ -2169,21 +1971,26 @@ impl Node {
     /// The nearest ancestor that is an offset parent, as in CSSOM View's
     /// `offsetParent`
     /// (<https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent>).
-    pub fn offset_parent<'a>(&self, tree: &'a crate::NodeTree) -> Option<&'a Node> {
-        if !self.has_boxes(tree) || self.is_root_element(tree) || self.is_html_body() {
+    pub fn offset_parent<'a>(
+        &self,
+        tree: &'a crate::NodeTree,
+        styles: &crate::StyleTable,
+    ) -> Option<&'a Node> {
+        if !self.has_boxes(tree, styles) || self.is_root_element(tree) || self.is_html_body() {
             return None;
         }
-        let position = self.primary_styles()?.get_box().position;
+        let position = styles.primary_styles(self.id)?.get_box().position;
         let in_fixed_containing_block = position == Position::Fixed
             && self
                 .flat_ancestors(tree)
-                .any(|ancestor| ancestor.containing_block_claims().fixed);
+                .any(|ancestor| ancestor.containing_block_claims(styles).fixed);
         if position == Position::Fixed && !in_fixed_containing_block {
             return None;
         }
         let static_element = position == Position::Static;
-        self.flat_ancestors(tree)
-            .find(|ancestor| ancestor.is_offset_parent(static_element, in_fixed_containing_block))
+        self.flat_ancestors(tree).find(|ancestor| {
+            ancestor.is_offset_parent(styles, static_element, in_fixed_containing_block)
+        })
     }
 
     /// The per-line-box fragment boxes of a non-atomic inline element, in CSS pixels relative
@@ -2193,10 +2000,11 @@ impl Node {
     pub fn inline_fragment_boxes<'a>(
         &'a self,
         tree: &'a crate::NodeTree,
+        styles: &crate::StyleTable,
     ) -> Option<impl Iterator<Item = taffy::Rect<f32>> + 'a> {
         use parley::PositionedLayoutItem;
 
-        if !self.is_non_atomic_inline() {
+        if !self.is_non_atomic_inline(styles) {
             return None;
         }
 
@@ -2526,16 +2334,20 @@ impl Node {
 
     /// CSSOM View's `offsetLeft`/`offsetTop`: the offset of this node's border box from the
     /// padding edge of its [`offset_parent`](Self::offset_parent).
-    pub fn offset_top_left(&self, tree: &crate::NodeTree) -> crate::util::Point<f32> {
+    pub fn offset_top_left(
+        &self,
+        tree: &crate::NodeTree,
+        styles: &crate::StyleTable,
+    ) -> crate::util::Point<f32> {
         let mut x = 0.0;
         let mut y = 0.0;
         let mut current = self;
-        let static_element = self.is_statically_positioned();
+        let static_element = self.is_statically_positioned(styles);
 
         // Non-atomic inlines have no layout box of their own: start from the first
         // fragment box (relative to the inline root's border box) and continue the
         // walk from the inline root.
-        if let Some(mut fragments) = self.inline_fragment_boxes(tree) {
+        if let Some(mut fragments) = self.inline_fragment_boxes(tree, styles) {
             if let Some(first) = fragments.next() {
                 x += first.left;
                 y += first.top;
@@ -2543,7 +2355,8 @@ impl Node {
             let Some(inline_root) = self.inline_root_ancestor(tree) else {
                 return crate::util::Point { x, y };
             };
-            if inline_root.is_offset_parent(static_element, false) && !inline_root.is_static_body()
+            if inline_root.is_offset_parent(styles, static_element, false)
+                && !inline_root.is_static_body(styles)
             {
                 let border = self.physical_unrounded_layout(tree, inline_root).border;
                 return crate::util::Point {
@@ -2566,7 +2379,9 @@ impl Node {
                 break;
             };
             let parent = &tree[parent_id];
-            if parent.is_offset_parent(static_element, false) && !parent.is_static_body() {
+            if parent.is_offset_parent(styles, static_element, false)
+                && !parent.is_static_body(styles)
+            {
                 let border = self.physical_unrounded_layout(tree, parent).border;
                 let (mut border_x, mut border_y) = (border.left, border.top);
                 // A table with captions is the wrapper box, whose content starts
@@ -2604,25 +2419,25 @@ impl Node {
 
     /// CSSOM View's `scrollWidth`: the width of the node's content, including
     /// content not visible due to overflow
-    pub fn scroll_width(&self) -> f32 {
-        self.cssom_scroll_size().width
+    pub fn scroll_width(&self, styles: &crate::StyleTable) -> f32 {
+        self.cssom_scroll_size(styles).width
     }
 
     /// CSSOM View's `scrollHeight`: the height of the node's content, including
     /// content not visible due to overflow
-    pub fn scroll_height(&self) -> f32 {
-        self.cssom_scroll_size().height
+    pub fn scroll_height(&self, styles: &crate::StyleTable) -> f32 {
+        self.cssom_scroll_size(styles).height
     }
 
-    fn cssom_scroll_size(&self) -> taffy::Size<f32> {
+    fn cssom_scroll_size(&self, styles: &crate::StyleTable) -> taffy::Size<f32> {
         let layout = self.final_layout();
-        if self.primary_styles().is_none() {
+        if !styles.has_primary_styles(self.id) {
             return taffy::Size {
                 width: self.client_width() + layout.scroll_width(),
                 height: self.client_height() + layout.scroll_height(),
             };
         }
-        let overflow = taffy::CoreStyle::overflow(&self.layout_style());
+        let overflow = taffy::CoreStyle::overflow(&self.layout_style(styles));
         if overflow.x.is_scroll_container() || overflow.y.is_scroll_container() {
             return taffy::Size {
                 width: self.client_width() + layout.scroll_width(),
@@ -2635,12 +2450,12 @@ impl Node {
         let mut inline = false;
         let mut block = false;
         let mut vertical = false;
-        if let Some(style) = self.primary_styles() {
+        if let Some(style) = styles.primary_styles(self.id) {
             let wm = style.writing_mode;
             inline = wm.direction().is_rtl();
             block = wm.block_left_is_end();
             vertical = wm.swaps_axes();
-            if self.display_style().is_some_and(|display| {
+            if self.display_style(styles).is_some_and(|display| {
                 matches!(
                     display.inside(),
                     DisplayInside::Flex | DisplayInside::WebkitBox
@@ -2719,8 +2534,8 @@ impl Node {
 
     /// Whether the node is a scroll container: its `overflow` is not `visible` or `clip` on
     /// at least one axis.
-    pub fn is_scroll_container(&self) -> bool {
-        self.primary_styles().is_some_and(|styles| {
+    pub fn is_scroll_container(&self, styles: &crate::StyleTable) -> bool {
+        styles.primary_styles(self.id).is_some_and(|styles| {
             let box_style = styles.get_box();
             box_style.overflow_x.is_scrollable() || box_style.overflow_y.is_scrollable()
         })
@@ -2728,7 +2543,7 @@ impl Node {
 
     /// Whether the node's `overscroll-behavior` stops scroll chaining on each axis.
     /// `contain` and `none` both do, as Blitz draws no overscroll effect.
-    pub(crate) fn contains_overscroll(&self) -> crate::Point<bool> {
+    pub(crate) fn contains_overscroll(&self, styles: &crate::StyleTable) -> crate::Point<bool> {
         use style::values::computed::OverscrollBehavior;
         let contains = |behavior| {
             matches!(
@@ -2736,7 +2551,7 @@ impl Node {
                 OverscrollBehavior::Contain | OverscrollBehavior::None
             )
         };
-        match self.primary_styles() {
+        match styles.primary_styles(self.id) {
             Some(styles) => crate::Point {
                 x: contains(styles.get_box().overscroll_behavior_x),
                 y: contains(styles.get_box().overscroll_behavior_y),
@@ -2751,7 +2566,7 @@ impl Node {
     ///
     /// A node moved into a `display: none` subtree keeps the style it had, so every
     /// flat tree ancestor is checked and not only the nearest styled one.
-    pub fn has_boxes(&self, tree: &crate::NodeTree) -> bool {
+    pub fn has_boxes(&self, tree: &crate::NodeTree, styles: &crate::StyleTable) -> bool {
         if !self.flags.is_in_document() {
             return false;
         }
@@ -2761,7 +2576,7 @@ impl Node {
         while let Some(dom_parent_id) = ancestor.parent {
             let dom_parent = &tree[dom_parent_id];
             if let Some(elem) = dom_parent.element_data() {
-                if elem.shadow_root.is_some() && ancestor.assigned_slot_id(tree).is_none() {
+                if elem.shadow_root().is_some() && ancestor.assigned_slot_id(tree).is_none() {
                     return false;
                 }
                 if elem.name.local == local_name!("canvas") {
@@ -2774,7 +2589,7 @@ impl Node {
             ancestor = &tree[flat_parent_id];
             // https://drafts.csswg.org/css-display-4/#valdef-display-none
             if ancestor
-                .display_style()
+                .display_style(styles)
                 .is_some_and(|display| display.is_none())
             {
                 return false;
@@ -2782,7 +2597,7 @@ impl Node {
         }
         let mut node = self;
         loop {
-            if let Some(display) = node.display_style() {
+            if let Some(display) = node.display_style(styles) {
                 return !matches!(
                     display.inside(),
                     style::values::specified::box_::DisplayInside::None
@@ -2808,7 +2623,6 @@ impl Eq for Node {}
 
 impl std::fmt::Debug for Node {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // FIXME: update to reflect changes to fields
         f.debug_struct("NodeData")
             .field("parent", &self.parent)
             .field("id", &self.id)
@@ -2818,11 +2632,7 @@ impl std::fmt::Debug for Node {
             .field("prev_sibling", &self.prev_sibling)
             .field("next_sibling", &self.next_sibling)
             .field("layout_children", &self.layout_children.borrow())
-            // .field("style", &self.style)
             .field("node", &self.data)
-            .field("stylo_element_data", &self.try_stylo_element_data())
-            // .field("unrounded_layout", &self.unrounded_layout)
-            // .field("final_layout", &self.final_layout)
             .finish()
     }
 }

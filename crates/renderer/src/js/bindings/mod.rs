@@ -1160,17 +1160,15 @@ fn has_computed_style<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
     };
     let base = &mut parsed.document.base;
     base.resolve_if_needed(world.runtime.animation_seconds());
-    base.get_node(container.node).is_some_and(|node| {
-        node.try_stylo_element_data()
-            .as_ref()
-            .and_then(|data| data.get())
-            .and_then(|data| {
-                data.styles
-                    .get_primary()
-                    .map(|styles| styles.get_box().get_display().is_none())
-            })
-            .is_some_and(|display_none| !display_none)
-    })
+    base.styles()
+        .stylo_data(container.node)
+        .and_then(blitz_dom::node::StyloData::get)
+        .and_then(|data| {
+            data.styles
+                .get_primary()
+                .map(|styles| styles.get_box().get_display().is_none())
+        })
+        .is_some_and(|display_none| !display_none)
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
@@ -3845,18 +3843,23 @@ mod realm_tests {
             let mut parsed = world_ref.main_document_mut().expect("main doc");
             parsed.document.base.resolve_if_needed(0.0);
             assert!(
-                parsed
+                parsed.document.base.tree().iter().any(|(id, _)| parsed
                     .document
                     .base
-                    .tree()
-                    .iter()
-                    .any(|(_, node)| node.primary_styles().is_some()),
+                    .primary_styles(id)
+                    .is_some()),
                 "resolved document should carry style data"
             );
             parsed.document.drop_rendering_state();
+            assert_eq!(
+                parsed.document.base.styles().len(),
+                1,
+                "drop_rendering_state must drop all element StyleSlots (keeping only root Document)"
+            );
             assert!(
-                !parsed.document.base.tree().iter().any(|(_, node)| {
-                    node.element_data().is_some() && node.primary_styles().is_some()
+                !parsed.document.base.tree().iter().any(|(id, node)| {
+                    node.element_data().is_some()
+                        && parsed.document.base.primary_styles(id).is_some()
                 }),
                 "drop_rendering_state must clear element stylo data"
             );
@@ -3872,8 +3875,9 @@ mod realm_tests {
             );
             parsed.document.base.resolve_if_needed(0.0);
             assert!(
-                parsed.document.base.tree().iter().any(|(_, node)| {
-                    node.element_data().is_some() && node.primary_styles().is_some()
+                parsed.document.base.tree().iter().any(|(id, node)| {
+                    node.element_data().is_some()
+                        && parsed.document.base.primary_styles(id).is_some()
                 }),
                 "resolve_if_needed must cleanly restyle after drop_rendering_state"
             );

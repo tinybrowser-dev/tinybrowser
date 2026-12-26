@@ -137,10 +137,16 @@ impl ElementCx<'_, '_> {
 
         let paints_text = self.element.inline_layout_data.is_some()
             || self.list_item.is_some()
-            || !self.element.content_images.is_empty();
+            || !self
+                .context
+                .dom
+                .styles()
+                .content_images(self.node.id)
+                .is_empty();
 
-        let paints_descendant =
-            self.node.has_children() || self.node.before().is_some() || self.node.after().is_some();
+        let paints_descendant = self.node.has_children()
+            || self.context.dom.before(self.node.id).is_some()
+            || self.context.dom.after(self.node.id).is_some();
 
         let effects = self.style.get_effects();
         let has_filter = convert_filters(&effects.filter.0, kurbo::Rect::ZERO).is_some()
@@ -221,7 +227,7 @@ impl ElementCx<'_, '_> {
     /// so that they can be composited with the other layers into an alpha mask.
     fn draw_css_mask(&self, scene: &mut impl PaintScene, convert_luminance_layers: bool) {
         let svg_styles = self.style.get_svg();
-        let image_data = &self.element.mask_images;
+        let image_data = self.context.dom.styles().mask_images(self.node.id);
         let layer_count = svg_styles.mask_image.0.len();
 
         for idx in (0..layer_count).rev() {

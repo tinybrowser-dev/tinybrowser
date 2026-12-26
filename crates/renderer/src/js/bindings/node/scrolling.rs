@@ -1,6 +1,6 @@
 // https://drafts.csswg.org/cssom-view/#scrolling
 
-use blitz_dom::{Node, NodeData};
+use blitz_dom::NodeData;
 use markup5ever::interface::QuirksMode;
 use rquickjs::{Ctx, Result, Value};
 use style::values::computed::Overflow;
@@ -17,8 +17,12 @@ fn scrollable_overflow(overflow: Overflow) -> bool {
     !matches!(overflow, Overflow::Visible | Overflow::Clip)
 }
 
-fn overflow(node: &Node, vertical: bool) -> Option<Overflow> {
-    let styles = node.primary_styles()?;
+fn overflow(
+    base: &blitz_dom::BaseDocument,
+    id: blitz_dom::NodeId,
+    vertical: bool,
+) -> Option<Overflow> {
+    let styles = base.primary_styles(id)?;
     Some(if vertical {
         styles.clone_overflow_y()
     } else {
@@ -39,7 +43,7 @@ fn used_overflow(parsed: &Parsed, element: NodeId, vertical: bool) -> Option<Ove
     if overflow_propagates_to_viewport(parsed, element) {
         return Some(Overflow::Visible);
     }
-    overflow(parsed.document.base.get_node(element.node)?, vertical)
+    overflow(&parsed.document.base, element.node, vertical)
 }
 
 // https://dom.spec.whatwg.org/#document-element
@@ -79,16 +83,16 @@ fn potentially_scrollable_in(
     let Some(node) = base.get_node(element.node) else {
         return false;
     };
-    if !node.has_boxes(base.tree()) {
+    if !node.has_boxes(base.tree(), base.styles()) {
         return false;
     }
     if !used_overflow(parsed, element, vertical).is_some_and(scrollable_overflow) {
         return false;
     }
-    let Some(parent) = node.parent.and_then(|parent| base.get_node(parent)) else {
+    let Some(parent) = node.parent else {
         return false;
     };
-    match overflow(parent, vertical) {
+    match overflow(base, parent, vertical) {
         Some(Overflow::Visible) | None => false,
         Some(Overflow::Clip) => parent_clip_counts_as_hidden,
         Some(_) => true,
@@ -107,13 +111,14 @@ fn potentially_scrollable_for_scrolling_element(parsed: &Parsed, element: NodeId
 
 // https://drafts.csswg.org/cssom-view/#dom-element-scrollheight
 pub(super) fn viewport_scroll_area(parsed: &Parsed, vertical: bool, viewport: f64) -> f64 {
+    let base = &parsed.document.base;
     let content = root_element(parsed)
-        .and_then(|root| parsed.document.base.get_node(root.node))
+        .and_then(|root| base.get_node(root.node))
         .map_or(0.0, |node| {
             f64::from(if vertical {
-                node.scroll_height()
+                node.scroll_height(base.styles())
             } else {
-                node.scroll_width()
+                node.scroll_width(base.styles())
             })
         });
     content.max(viewport)
@@ -158,9 +163,9 @@ fn viewport_offset(parsed: &Parsed, vertical: bool) -> f64 {
 fn scroll_position(parsed: &Parsed, element: NodeId, vertical: bool) -> f64 {
     let offset = scroll_position_scaled(parsed, element, vertical);
     let base = &parsed.document.base;
-    let zoom = base
-        .get_node(element.node)
-        .map_or(1.0, |node| super::zoom::effective_zoom(base.tree(), node));
+    let zoom = base.get_node(element.node).map_or(1.0, |node| {
+        super::zoom::effective_zoom(base.tree(), base.styles(), node)
+    });
     offset / zoom
 }
 
@@ -176,10 +181,11 @@ fn scroll_position_scaled(parsed: &Parsed, element: NodeId, vertical: bool) -> f
     if quirks && body_element(parsed) == Some(element) && !potentially_scrollable(parsed, element) {
         return viewport_offset(parsed, vertical);
     }
-    let Some(node) = parsed.document.base.get_node(element.node) else {
+    let base = &parsed.document.base;
+    let Some(node) = base.get_node(element.node) else {
         return 0.0;
     };
-    if !node.has_boxes(parsed.document.base.tree())
+    if !node.has_boxes(base.tree(), base.styles())
         || !used_overflow(parsed, element, vertical).is_some_and(scrollable_overflow)
     {
         return 0.0;
@@ -229,9 +235,10 @@ fn scroll_to(
     let (x, y) = match parsed.document.base.get_node(target.node) {
         Some(node) => {
             let tree = parsed.document.base.tree();
+            let styles = parsed.document.base.styles();
             (
-                super::zoom::scaled(tree, node, x),
-                super::zoom::scaled(tree, node, y),
+                super::zoom::scaled(tree, styles, node, x),
+                super::zoom::scaled(tree, styles, node, y),
             )
         }
         None => (x, y),

@@ -3836,8 +3836,8 @@ impl Document {
         let base = &mut parsed.document.base;
         // https://drafts.csswg.org/cssom-view/#scrolling-element
         let root = base.root_element();
-        content.0 = content.0.max(root.scroll_width());
-        content.1 = content.1.max(root.scroll_height());
+        content.0 = content.0.max(root.scroll_width(base.styles()));
+        content.1 = content.1.max(root.scroll_height(base.styles()));
         content
     }
 
