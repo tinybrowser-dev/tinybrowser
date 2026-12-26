@@ -114,9 +114,7 @@ pub(crate) fn set_content_box_subpixel_offset(
     if let Some(list_item) = layout.list_item_data_mut(node.id) {
         list_item.content_box_subpixel_offset = offset;
     }
-    if let Some(element) = node.element_data_mut()
-        && let Some(text_input) = element.text_input_data_mut()
-    {
+    if let Some(text_input) = layout.text_input_data_mut(node.id) {
         text_input.content_box_subpixel_offset = offset;
     }
 }

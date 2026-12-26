@@ -900,18 +900,13 @@ impl BaseDocument {
     }
 
     pub fn clear_image_data(&mut self, id: NodeId) {
-        let had_image = self
-            .nodes
-            .get_mut(id)
-            .and_then(Node::element_data_mut)
-            .is_some_and(|el| {
-                if matches!(el.special_data, SpecialElementData::Image(_)) {
-                    el.special_data = SpecialElementData::None;
-                    true
-                } else {
-                    false
-                }
-            });
+        let mut had_image = self.layout.clear_image_data(id);
+        if let Some(el) = self.nodes.get_mut(id).and_then(Node::element_data_mut)
+            && matches!(el.special_data, SpecialElementData::ObjectImage)
+        {
+            el.special_data = SpecialElementData::None;
+            had_image = true;
+        }
         if had_image {
             self.layout.clear_layout_cache(id);
             self.insert_damage(id, ALL_DAMAGE);
@@ -1219,18 +1214,15 @@ impl BaseDocument {
         important: bool,
     ) {
         let quirks = self.quirks_mode();
-        let node = &mut self.nodes[node_id];
-        let did_change = node
-            .element_data_mut()
-            .unwrap()
-            .set_style_property_with_importance(
-                name,
-                value,
-                important,
-                &self.guard,
-                self.url.url_extra_data(),
-                quirks,
-            );
+        let url_extra_data = self.url.url_extra_data();
+        let did_change = self.styles.set_style_property_with_importance(
+            node_id,
+            name,
+            value,
+            important,
+            &self.guard,
+            (&url_extra_data, quirks),
+        );
         if did_change {
             self.set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
             self.has_changes = true;
@@ -1239,8 +1231,8 @@ impl BaseDocument {
 
     pub fn remove_style_property(&mut self, node_id: NodeId, name: &str) {
         let quirks = self.quirks_mode();
-        let node = &mut self.nodes[node_id];
-        let did_change = node.element_data_mut().unwrap().remove_style_property(
+        let did_change = self.styles.remove_style_property(
+            node_id,
             name,
             &self.guard,
             self.url.url_extra_data(),
@@ -1259,10 +1251,8 @@ impl BaseDocument {
         &self,
         node_id: NodeId,
     ) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
-        self.get_node(node_id)?
-            .element_data()?
-            .style_attribute
-            .as_ref()
+        self.get_node(node_id)?;
+        self.styles.style_attribute(node_id)
     }
 
     /// The inline declaration block serialized per CSSOM, or `None` when the
@@ -1324,17 +1314,17 @@ impl BaseDocument {
     pub fn set_inline_style_css_text(&mut self, node_id: NodeId, css: &str) {
         let quirks = self.quirks_mode();
         let url = self.url.url_extra_data();
-        let node = &mut self.nodes[node_id];
-        let Some(element) = node.element_data_mut() else {
+        if self.nodes[node_id].element_data().is_none() {
             return;
-        };
-        element.style_attribute = Some(ServoArc::new(self.guard.wrap(parse_style_attribute(
+        }
+        let block = ServoArc::new(self.guard.wrap(parse_style_attribute(
             css,
             &url,
             None,
             quirks,
             CssRuleType::Style,
-        ))));
+        )));
+        self.styles.set_style_attribute(node_id, Some(block));
         self.set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
         self.has_changes = true;
     }
@@ -1377,22 +1367,17 @@ impl BaseDocument {
         let width = parse(width);
         let height = parse(height);
         let guard = self.guard.clone();
-        let changed = match &mut self.root_node_mut().data {
-            crate::node::NodeData::Document(document) => {
-                if document.frame_margins.width == width && document.frame_margins.height == height
-                {
-                    false
-                } else {
-                    document.frame_margins.width = width;
-                    document.frame_margins.height = height;
-                    document.frame_margins.horizontal =
-                        width.map(|pixels| crate::stylo::frame_margin_block(&guard, true, pixels));
-                    document.frame_margins.vertical = height
-                        .map(|pixels| crate::stylo::frame_margin_block(&guard, false, pixels));
-                    true
-                }
-            }
-            _ => false,
+        let frame_margins = self.styles.frame_margins_mut();
+        let changed = if frame_margins.width == width && frame_margins.height == height {
+            false
+        } else {
+            frame_margins.width = width;
+            frame_margins.height = height;
+            frame_margins.horizontal =
+                width.map(|pixels| crate::stylo::frame_margin_block(&guard, true, pixels));
+            frame_margins.vertical =
+                height.map(|pixels| crate::stylo::frame_margin_block(&guard, false, pixels));
+            true
         };
         if !changed {
             return;
@@ -1612,6 +1597,11 @@ impl BaseDocument {
         self.init_root_style();
         for (_, node) in self.nodes.iter_mut() {
             node.flags.reset_construction_flags();
+            if let Some(el) = node.element_data_mut()
+                && matches!(el.special_data, SpecialElementData::ObjectImage)
+            {
+                el.special_data = SpecialElementData::None;
+            }
         }
         self.snapshots.clear();
         self.animations = DocumentAnimationSet::default();
@@ -1815,30 +1805,20 @@ impl BaseDocument {
     pub fn deep_clone_node(&mut self, node_id: NodeId) -> NodeId {
         // Load existing node
         let node = &self.nodes[node_id];
-        let mut data = node.data.clone();
-
-        match &mut data {
-            NodeData::Element(elem) => {
-                if let Some(arc) = elem.style_attribute.as_mut() {
-                    let read_guard = self.guard().read();
-                    let block = arc.read_with(&read_guard);
-                    *arc = ServoArc::new(self.guard().wrap(block.clone()));
-                }
-            }
-            NodeData::AnonymousBlock(anon) => {
-                if let Some(arc) = anon.element.style_attribute.as_mut() {
-                    let read_guard = self.guard().read();
-                    let block = arc.read_with(&read_guard);
-                    *arc = ServoArc::new(self.guard().wrap(block.clone()));
-                }
-            }
-            _ => {}
-        }
+        let data = node.data.clone();
+        let cloned_style_attr = self.styles.style_attribute(node_id).map(|arc| {
+            let read_guard = self.guard().read();
+            let block = arc.read_with(&read_guard);
+            ServoArc::new(self.guard().wrap(block.clone()))
+        });
 
         let children: Vec<NodeId> = node.children_iter(&self.nodes).collect();
 
         // Create new node
         let new_node_id = self.create_node(data);
+        if let Some(block) = cloned_style_attr {
+            self.styles.set_style_attribute(new_node_id, Some(block));
+        }
 
         // A cloned template element gets a cloned contents fragment: the
         // cloned element data still points at the original fragment.
@@ -2301,8 +2281,9 @@ impl BaseDocument {
             self.font_faces
                 .retain(|pending| pending.node_id != Some(node_id));
             self.load_sheet_font_faces(&stylesheet, Some(node_id), cssom_sheet);
-            if let Some(element) = self.nodes[node_id].element_data_mut() {
-                element.special_data = SpecialElementData::Stylesheet(stylesheet.clone());
+            if self.nodes[node_id].element_data().is_some() {
+                self.styles
+                    .set_element_stylesheet(node_id, Some(stylesheet.clone()));
             }
             let insertion_point = self
                 .shadow_nodes_to_stylesheet
@@ -2320,39 +2301,38 @@ impl BaseDocument {
                     }
                 })
                 .map(|(_, (_, sheet))| sheet.clone());
-            if let Some(NodeData::ShadowRoot {
-                author_styles,
-                adopted_stylesheets,
-                ..
-            }) = self.nodes.get_mut(shadow_id).map(|node| &mut node.data)
-            {
+            if matches!(
+                self.nodes.get(shadow_id).map(|node| &node.data),
+                Some(NodeData::ShadowRoot { .. })
+            ) {
+                let slot = self.styles.ensure_shadow_styles(shadow_id);
                 let guard = self.guard.read();
                 if let Some((_, old_sheet)) = old {
-                    author_styles.0.stylesheets.remove_stylesheet(
+                    slot.author_styles.0.stylesheets.remove_stylesheet(
                         None,
-                        author_styles.0.data.custom_media_map(),
+                        slot.author_styles.0.data.custom_media_map(),
                         old_sheet,
                         &guard,
                     );
                 }
                 if let Some(before) = insertion_point {
-                    author_styles
+                    slot.author_styles
                         .0
                         .stylesheets
                         .insert_stylesheet_before(stylesheet, before, &guard);
-                } else if let Some(first_adopted) = adopted_stylesheets.first().cloned() {
-                    author_styles.0.stylesheets.insert_stylesheet_before(
+                } else if let Some(first_adopted) = slot.adopted_stylesheets.first().cloned() {
+                    slot.author_styles.0.stylesheets.insert_stylesheet_before(
                         stylesheet,
                         first_adopted,
                         &guard,
                     );
                 } else {
-                    author_styles
+                    slot.author_styles
                         .0
                         .stylesheets
                         .append_stylesheet(stylesheet, &guard);
                 }
-                author_styles.0.stylesheets.force_dirty();
+                slot.author_styles.0.stylesheets.force_dirty();
             }
             self.mark_shadow_tree_dirty(shadow_id);
             return;
@@ -2381,8 +2361,9 @@ impl BaseDocument {
         // without element storage; the owner map still records its tree
         // position
         // (<https://www.w3.org/TR/xml-stylesheet/#the-xml-stylesheet-processing-instruction>).
-        if let Some(element) = self.nodes[node_id].element_data_mut() {
-            element.special_data = SpecialElementData::Stylesheet(stylesheet.clone());
+        if self.nodes[node_id].element_data().is_some() {
+            self.styles
+                .set_element_stylesheet(node_id, Some(stylesheet.clone()));
         }
 
         self.insert_stylesheet_in_tree_order(node_id, stylesheet);
@@ -2718,7 +2699,7 @@ impl BaseDocument {
                     (parent, text.content.as_lossy_str())
                 }
                 NodeData::Element(element) => {
-                    if element.text_input_data().is_none() {
+                    if self.layout.text_input_data(node.id).is_none() {
                         continue;
                     }
                     (
@@ -3162,9 +3143,7 @@ impl BaseDocument {
                     {
                         continue;
                     }
-                    let node = &mut self.nodes[node_id];
-                    let element = node.element_data_mut().unwrap();
-                    element.special_data = SpecialElementData::Image(Box::new(image.clone()));
+                    self.layout.set_image_data(node_id, image.clone());
 
                     self.layout.clear_layout_cache(node_id);
                     self.insert_damage(node_id, ALL_DAMAGE);
@@ -3222,8 +3201,9 @@ impl BaseDocument {
         }
         let node = &mut self.nodes[node_id];
         if let Some(element) = node.element_data_mut() {
-            element.special_data = SpecialElementData::Image(Box::new(image));
+            element.special_data = SpecialElementData::ObjectImage;
         }
+        self.layout.set_image_data(node_id, image);
         self.layout.clear_layout_cache(node_id);
         self.insert_damage(node_id, ALL_DAMAGE);
         if let Some(request) = self.image_requests.get_mut(&node_id) {
@@ -3663,9 +3643,7 @@ impl BaseDocument {
         };
         let focus_visible = match source {
             FocusSource::Keyboard | FocusSource::Script => true,
-            FocusSource::Pointer => self.nodes[focus_node_id]
-                .element_data()
-                .is_some_and(|el| el.text_input_data().is_some()),
+            FocusSource::Pointer => self.layout.text_input_data(focus_node_id).is_some(),
         };
         if Some(focus_node_id) == self.focus_node_id {
             let has_ring = self.nodes[focus_node_id]
@@ -4375,14 +4353,7 @@ impl BaseDocument {
         node_id: NodeId,
         cb: impl FnOnce(TextEditorDriver<TextBrush>),
     ) {
-        let Some(node) = self.nodes.get_mut(node_id) else {
-            return;
-        };
-
-        if let Some(text_input) = node
-            .element_data_mut()
-            .and_then(|el| el.text_input_data_mut())
-        {
+        if let Some(text_input) = self.layout.text_input_data_mut(node_id) {
             let mut font_ctx = self.font_ctx.lock().unwrap();
             let driver = text_input
                 .editor
@@ -4394,18 +4365,15 @@ impl BaseDocument {
     /// Recompute the scroll offset of the text input at `node_id` (if any) so that its caret
     /// remains visible within the input's content box.
     pub(crate) fn clamp_text_input_scroll(&mut self, node_id: NodeId) {
-        let Some(node) = self.nodes.get_mut(node_id) else {
+        if !self.nodes.contains_key(node_id) {
             return;
-        };
+        }
 
         let final_layout = self.layout.final_layout(node_id);
         let content_box_width = final_layout.content_box_width();
         let content_box_height = final_layout.content_box_height();
 
-        if let Some(text_input) = node
-            .element_data_mut()
-            .and_then(|el| el.text_input_data_mut())
-        {
+        if let Some(text_input) = self.layout.text_input_data_mut(node_id) {
             text_input.clamp_scroll_offset(content_box_width, content_box_height);
         }
     }
@@ -4435,7 +4403,7 @@ impl BaseDocument {
     ) -> Option<crate::node::TextControlSelection> {
         let hit = self.hit(x, y).filter(|hit| hit.node_id == node_id);
         let node = self.get_node(node_id)?;
-        let input = node.element_data()?.text_input_data()?;
+        let input = self.layout.text_input_data(node_id)?;
         let local = match hit {
             Some(hit) => taffy::Point { x: hit.x, y: hit.y },
             None => {
@@ -4462,13 +4430,7 @@ impl BaseDocument {
                 + scroll_y,
         };
 
-        let SpecialElementData::TextInput(input) = &mut self.nodes[node_id]
-            .data
-            .downcast_element_mut()?
-            .special_data
-        else {
-            return None;
-        };
+        let input = self.layout.text_input_data_mut(node_id)?;
         input.click_at_point(
             &mut self.font_ctx.lock().unwrap(),
             &mut self.layout_ctx,

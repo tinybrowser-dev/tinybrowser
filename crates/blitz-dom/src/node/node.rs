@@ -15,8 +15,6 @@ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
-use style::shared_lock::SharedRwLock;
-use style::stylesheets::UrlExtraData;
 use style::values::computed::Display as StyloDisplay;
 use style::values::computed::Rotate;
 use style::values::generics::transform::{Scale, Translate};
@@ -536,15 +534,11 @@ impl Node {
     }
 
     pub fn text_input_v_centering_offset(&self, layout: &crate::LayoutTable) -> f64 {
-        self.element_data()
-            .and_then(|el| el.text_input_data())
-            .map_or(0.0, |input| {
-                f64::from(
-                    input.vertical_centering_offset(
-                        layout.final_layout(self.id).content_box_height(),
-                    ),
-                )
-            })
+        layout.text_input_data(self.id).map_or(0.0, |input| {
+            f64::from(
+                input.vertical_centering_offset(layout.final_layout(self.id).content_box_height()),
+            )
+        })
     }
 }
 
@@ -677,10 +671,6 @@ pub enum NodeData {
         host: NodeId,
         /// The flags the root was attached with.
         init: ShadowRootInit,
-        /// Shadow-scoped `<style>` and adopted stylesheets plus their compiled cascade data.
-        author_styles: ShadowStyles,
-        /// Adopted stylesheets for this shadow root, in cascade order.
-        adopted_stylesheets: Vec<style::stylesheets::DocumentStyleSheet>,
     },
 }
 
@@ -1197,17 +1187,6 @@ impl Node {
                 }
             }
             _ => {}
-        }
-    }
-
-    pub fn flush_style_attribute(
-        &mut self,
-        guard: &SharedRwLock,
-        url_extra_data: &UrlExtraData,
-        quirks: selectors::matching::QuirksMode,
-    ) {
-        if let NodeData::Element(ref mut elem_data) = self.data {
-            elem_data.flush_style_attribute(guard, url_extra_data, quirks);
         }
     }
 

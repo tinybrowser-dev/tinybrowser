@@ -51,11 +51,10 @@ impl crate::document::BaseDocument {
         {
             let author_guard = self.guard.read();
             for shadow_id in shadow_ids {
-                if let Some(crate::node::NodeData::ShadowRoot { author_styles, .. }) =
-                    self.nodes.get_mut(shadow_id).map(|node| &mut node.data)
-                    && author_styles.0.stylesheets.dirty()
+                if let Some(slot) = self.styles.shadow_styles_mut(shadow_id)
+                    && slot.author_styles.0.stylesheets.dirty()
                 {
-                    author_styles.0.flush(&mut self.stylist, &author_guard);
+                    slot.author_styles.0.flush(&mut self.stylist, &author_guard);
                     flushed_shadows.push(shadow_id);
                 }
             }

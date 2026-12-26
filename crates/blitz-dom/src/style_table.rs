@@ -2,18 +2,32 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use blitz_traits::node_id::NodeId;
+use cssparser::Parser;
+use selectors::matching::QuirksMode;
 use slotmap::SecondaryMap;
 use style::invalidation::element::restyle_hints::RestyleHint;
-use style::properties::ComputedValues;
+use style::properties::{
+    ComputedValues, Importance, PropertyDeclaration, PropertyDeclarationBlock, PropertyId,
+    SourcePropertyDeclaration, parse_style_attribute,
+};
 use style::selector_parser::RestyleDamage;
 use style::servo_arc::Arc as ServoArc;
+use style::shared_lock::{Locked, SharedRwLock};
+use style::stylesheets::{CssRuleType, DocumentStyleSheet, UrlExtraData};
 use thin_vec::ThinVec;
 
 use crate::node::{
-    AtomicSelectorFlags, ComputedStyleRef, ImageResourceData, NodeData, StyleDataRef, StyloData,
+    AtomicSelectorFlags, Attributes, ComputedStyleRef, ImageResourceData, NodeData, ShadowStyles,
+    StyleDataRef, StyloData,
 };
-use crate::stylo::PresentationalHints;
+use crate::stylo::{PresentationalHints, author_parser_context};
 use crate::tree::{NodeKey, NodeTree, to_key};
+
+#[derive(Default)]
+pub struct ShadowStyleSlot {
+    pub author_styles: ShadowStyles,
+    pub adopted_stylesheets: Vec<DocumentStyleSheet>,
+}
 
 pub struct StyleSlot {
     pub stylo_element_data: StyloData,
@@ -83,15 +97,25 @@ impl StyleSlot {
 }
 
 #[derive(Default)]
+pub struct FrameMarginHints {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub horizontal: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    pub vertical: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+}
+
+#[derive(Default)]
 pub struct StyleTable {
     slots: SecondaryMap<NodeKey, StyleSlot>,
+    style_attributes: SecondaryMap<NodeKey, ServoArc<Locked<PropertyDeclarationBlock>>>,
+    element_stylesheets: SecondaryMap<NodeKey, DocumentStyleSheet>,
+    shadow_styles: SecondaryMap<NodeKey, ShadowStyleSlot>,
+    frame_margins: FrameMarginHints,
 }
 
 impl StyleTable {
     pub fn new() -> Self {
-        Self {
-            slots: SecondaryMap::new(),
-        }
+        Self::default()
     }
 
     pub fn len(&self) -> usize {
@@ -126,11 +150,202 @@ impl StyleTable {
     }
 
     pub fn remove(&mut self, id: NodeId) -> Option<StyleSlot> {
-        self.slots.remove(to_key(id))
+        let key = to_key(id);
+        self.style_attributes.remove(key);
+        self.element_stylesheets.remove(key);
+        self.shadow_styles.remove(key);
+        self.slots.remove(key)
     }
 
     pub fn clear(&mut self) {
         self.slots.clear();
+    }
+
+    #[inline]
+    pub fn style_attribute(
+        &self,
+        id: NodeId,
+    ) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.style_attributes.get(to_key(id))
+    }
+
+    pub fn set_style_attribute(
+        &mut self,
+        id: NodeId,
+        block: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    ) {
+        let key = to_key(id);
+        match block {
+            Some(block) => {
+                self.style_attributes.insert(key, block);
+            }
+            None => {
+                self.style_attributes.remove(key);
+            }
+        }
+    }
+
+    pub fn flush_style_attribute(
+        &mut self,
+        id: NodeId,
+        attrs: &Attributes,
+        guard: &SharedRwLock,
+        url_extra_data: &UrlExtraData,
+        quirks_mode: QuirksMode,
+    ) {
+        let style = attrs.iter().find(|attr| {
+            attr.name.ns == markup5ever::ns!()
+                && attr.name.local == markup5ever::local_name!("style")
+        });
+        let block = style.map(|attr| {
+            ServoArc::new(guard.wrap(parse_style_attribute(
+                attr.value.as_lossy_str(),
+                url_extra_data,
+                None,
+                quirks_mode,
+                CssRuleType::Style,
+            )))
+        });
+        self.set_style_attribute(id, block);
+    }
+
+    fn mutable_style_attribute(
+        &mut self,
+        id: NodeId,
+        guard: &SharedRwLock,
+    ) -> &ServoArc<Locked<PropertyDeclarationBlock>> {
+        let key = to_key(id);
+        let cloned = match self.style_attributes.get(key) {
+            None => Some(PropertyDeclarationBlock::new()),
+            Some(arc) => {
+                let read = guard.read();
+                let block = arc.read_with(&read);
+                block
+                    .immutable
+                    .load(Ordering::Relaxed)
+                    .then(|| block.clone())
+            }
+        };
+        if let Some(block) = cloned {
+            self.style_attributes
+                .insert(key, ServoArc::new(guard.wrap(block)));
+        }
+        self.style_attributes.get(key).unwrap()
+    }
+
+    pub fn set_style_property_with_importance(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        value: &str,
+        important: bool,
+        guard: &SharedRwLock,
+        parse_ctx: (&UrlExtraData, QuirksMode),
+    ) -> bool {
+        let (url_extra_data, quirks_mode) = parse_ctx;
+        let mut context = author_parser_context(url_extra_data, CssRuleType::Style, quirks_mode);
+
+        let Ok(property_id) = PropertyId::parse(name, &context) else {
+            return false;
+        };
+        let mut source_property_declaration = SourcePropertyDeclaration::default();
+        let mut parser = Parser::new(value);
+        let Ok(_) = PropertyDeclaration::parse_into(
+            &mut source_property_declaration,
+            property_id.clone(),
+            &mut context,
+            &mut parser,
+        ) else {
+            return false;
+        };
+
+        let importance = if important {
+            Importance::Important
+        } else {
+            Importance::Normal
+        };
+        let block = self.mutable_style_attribute(id, guard);
+        let mut write_guard = guard.write();
+        let block = block.write_with(&mut write_guard);
+        while let Some(index) = block.first_declaration_to_remove(&property_id) {
+            block.remove_property(&property_id, index);
+        }
+        block.extend(source_property_declaration.drain(), importance);
+
+        true
+    }
+
+    pub fn remove_style_property(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        guard: &SharedRwLock,
+        url_extra_data: UrlExtraData,
+        quirks_mode: QuirksMode,
+    ) -> bool {
+        let context = author_parser_context(&url_extra_data, CssRuleType::Style, quirks_mode);
+        let Ok(property_id) = PropertyId::parse(name, &context) else {
+            return false;
+        };
+
+        if !self.style_attributes.contains_key(to_key(id)) {
+            return false;
+        }
+        let style = self.mutable_style_attribute(id, guard);
+        let mut guard = guard.write();
+        let style = style.write_with(&mut guard);
+        if let Some(index) = style.first_declaration_to_remove(&property_id) {
+            style.remove_property(&property_id, index);
+            return true;
+        }
+
+        false
+    }
+
+    #[inline]
+    pub fn element_stylesheet(&self, id: NodeId) -> Option<&DocumentStyleSheet> {
+        self.element_stylesheets.get(to_key(id))
+    }
+
+    pub fn set_element_stylesheet(&mut self, id: NodeId, sheet: Option<DocumentStyleSheet>) {
+        let key = to_key(id);
+        match sheet {
+            Some(sheet) => {
+                self.element_stylesheets.insert(key, sheet);
+            }
+            None => {
+                self.element_stylesheets.remove(key);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn shadow_styles(&self, id: NodeId) -> Option<&ShadowStyleSlot> {
+        self.shadow_styles.get(to_key(id))
+    }
+
+    #[inline]
+    pub fn shadow_styles_mut(&mut self, id: NodeId) -> Option<&mut ShadowStyleSlot> {
+        self.shadow_styles.get_mut(to_key(id))
+    }
+
+    #[inline]
+    pub fn ensure_shadow_styles(&mut self, id: NodeId) -> &mut ShadowStyleSlot {
+        let key = to_key(id);
+        if !self.shadow_styles.contains_key(key) {
+            self.shadow_styles.insert(key, ShadowStyleSlot::default());
+        }
+        &mut self.shadow_styles[key]
+    }
+
+    #[inline]
+    pub fn frame_margins(&self) -> &FrameMarginHints {
+        &self.frame_margins
+    }
+
+    #[inline]
+    pub fn frame_margins_mut(&mut self) -> &mut FrameMarginHints {
+        &mut self.frame_margins
     }
 
     #[inline]

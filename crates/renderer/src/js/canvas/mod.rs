@@ -2891,9 +2891,10 @@ fn source_element(
 ) -> Option<ImageLookup> {
     let element = parsed.document.base.get_node(id.node)?;
     let data = element.data.downcast_element()?;
+    let layout = parsed.document.base.layout();
     let zero_size = zero_size
         || matches!(
-            data.image_data(),
+            layout.image_data(id.node),
             Some(blitz_dom::node::ImageData::Svg(svg))
                 if svg.intrinsic_width() == Some(0.0) || svg.intrinsic_height() == Some(0.0)
         );
@@ -2919,7 +2920,7 @@ fn source_element(
                 && !attribute.value.as_lossy_str().trim().is_empty()
         });
         let connected = crate::dom::tree::is_connected(&parsed.document.base, id.node);
-        return Some(match data.raster_image_data() {
+        return Some(match layout.raster_image_data(id.node) {
             Some(raster) => ImageLookup::Decoded(SourceImage {
                 width: raster.width,
                 height: raster.height,
@@ -2942,7 +2943,7 @@ fn source_element(
         "img" => {}
         _ => return Some(ImageLookup::Unsupported),
     }
-    if let Some(blitz_dom::node::ImageData::Svg(svg)) = data.image_data() {
+    if let Some(blitz_dom::node::ImageData::Svg(svg)) = layout.image_data(id.node) {
         if zero_size {
             return Some(ImageLookup::NotReady);
         }
@@ -2961,7 +2962,7 @@ fn source_element(
         attribute.name.local.as_str() == "src" && !attribute.value.as_lossy_str().trim().is_empty()
     });
     let connected = crate::dom::tree::is_connected(&parsed.document.base, id.node);
-    match data.raster_image_data() {
+    match layout.raster_image_data(id.node) {
         Some(raster) => Some(ImageLookup::Decoded(SourceImage {
             width: raster.width,
             height: raster.height,

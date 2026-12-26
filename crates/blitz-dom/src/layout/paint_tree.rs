@@ -343,8 +343,8 @@ impl BaseDocument {
             hoisted_past_parent.sort_by_key(|&(anchor, _)| anchor);
             let mut next_hoisted = 0;
 
-            let is_layer_root =
-                stacking_context.is_none() || self.nodes[node_id].is_paint_layer_root(&self.styles);
+            let is_layer_root = stacking_context.is_none()
+                || self.nodes[node_id].is_paint_layer_root(&self.styles, &self.layout);
             let keyed_base = self.scratch.keyed_children.len();
 
             for (index, &child_id) in children.iter().enumerate() {
@@ -534,7 +534,7 @@ impl Node {
     /// Appendix E step 8) rather than leaving them to an ancestor: positioned
     /// boxes, and boxes that clip their contents. Stacking-context roots are
     /// handled by the caller.
-    fn is_paint_layer_root(&self, styles: &StyleTable) -> bool {
+    fn is_paint_layer_root(&self, styles: &StyleTable, layout: &LayoutTable) -> bool {
         use style::values::computed::{Contain, Overflow};
 
         let Some(style) = styles.primary_styles(self.id) else {
@@ -545,9 +545,8 @@ impl Node {
             || !matches!(box_style.overflow_x, Overflow::Visible)
             || !matches!(box_style.overflow_y, Overflow::Visible)
             || box_style.slow_clone_contain().contains(Contain::PAINT)
-            || self
-                .element_data()
-                .is_some_and(|e| e.raster_image_data().is_some() || e.text_input_data().is_some())
+            || layout.raster_image_data(self.id).is_some()
+            || layout.text_input_data(self.id).is_some()
     }
 
     /// Whether this is a `position: relative` or `sticky` box.

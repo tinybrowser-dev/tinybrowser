@@ -433,10 +433,8 @@ impl BaseDocument {
         if let Some((shadow_id, sheet)) = self.shadow_nodes_to_stylesheet.get(&node_id) {
             let shadow_id = *shadow_id;
             if sheet.0.set_disabled(disabled) {
-                if let Some(crate::node::NodeData::ShadowRoot { author_styles, .. }) =
-                    self.nodes.get_mut(shadow_id).map(|node| &mut node.data)
-                {
-                    author_styles.0.stylesheets.force_dirty();
+                if let Some(slot) = self.styles.shadow_styles_mut(shadow_id) {
+                    slot.author_styles.0.stylesheets.force_dirty();
                 }
                 self.mark_shadow_tree_dirty(shadow_id);
             }
@@ -462,10 +460,8 @@ impl BaseDocument {
             return;
         };
         for shadow_id in shadow_roots {
-            if let Some(crate::node::NodeData::ShadowRoot { author_styles, .. }) =
-                self.nodes.get_mut(shadow_id).map(|node| &mut node.data)
-            {
-                author_styles.0.stylesheets.force_dirty();
+            if let Some(slot) = self.styles.shadow_styles_mut(shadow_id) {
+                slot.author_styles.0.stylesheets.force_dirty();
             }
             self.mark_shadow_tree_dirty(shadow_id);
         }
@@ -838,30 +834,26 @@ impl BaseDocument {
             }
             sheets.push(record.sheet.clone());
         }
-        if let Some(crate::node::NodeData::ShadowRoot {
-            author_styles,
-            adopted_stylesheets,
-            ..
-        }) = self.nodes.get_mut(shadow_root).map(|node| &mut node.data)
         {
-            let old = std::mem::take(adopted_stylesheets);
+            let slot = self.styles.ensure_shadow_styles(shadow_root);
+            let old = std::mem::take(&mut slot.adopted_stylesheets);
             let guard = self.guard.read();
             for sheet in &old {
-                author_styles.0.stylesheets.remove_stylesheet(
+                slot.author_styles.0.stylesheets.remove_stylesheet(
                     None,
-                    author_styles.0.data.custom_media_map(),
+                    slot.author_styles.0.data.custom_media_map(),
                     sheet.clone(),
                     &guard,
                 );
             }
             for sheet in &sheets {
-                author_styles
+                slot.author_styles
                     .0
                     .stylesheets
                     .append_stylesheet(sheet.clone(), &guard);
             }
-            author_styles.0.stylesheets.force_dirty();
-            *adopted_stylesheets = sheets.clone();
+            slot.author_styles.0.stylesheets.force_dirty();
+            slot.adopted_stylesheets = sheets.clone();
         }
         for record in self.cssom_sheets.values_mut() {
             if record.constructable {

@@ -22,7 +22,7 @@ use style::values::specified::{
     NoCalcPercentage, XLang,
 };
 
-use crate::node::{ElementData, Node, NodeData};
+use crate::node::{ElementData, Node};
 use crate::{NodeTree, StyleTable};
 use crate::{matches_tag, nsname};
 
@@ -89,7 +89,7 @@ pub(crate) fn synthesize<'a, V>(
         return;
     };
     if elem.name.expanded() == nsname!(html:"body")
-        && let NodeData::Document(doc) = &node.owner_doc(tree).data
+        && let Some(styles) = styles
     {
         let has_width = elem.attr(local_name!("marginwidth")).is_some()
             || elem
@@ -99,11 +99,12 @@ pub(crate) fn synthesize<'a, V>(
             || elem
                 .attr(markup5ever::LocalName::from("topmargin"))
                 .is_some();
+        let frame_margins = styles.frame_margins();
         let horizontal = (!has_width)
-            .then_some(doc.frame_margins.horizontal.as_ref())
+            .then_some(frame_margins.horizontal.as_ref())
             .flatten();
         let vertical = (!has_height)
-            .then_some(doc.frame_margins.vertical.as_ref())
+            .then_some(frame_margins.vertical.as_ref())
             .flatten();
         for block in [horizontal, vertical].into_iter().flatten() {
             hints.push(ApplicableDeclarationBlock::from_declarations(

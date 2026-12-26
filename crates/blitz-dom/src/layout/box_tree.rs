@@ -14,7 +14,10 @@ use thin_vec::ThinVec;
 
 use crate::layout::paint_tree::{HoistedPaintChild, StackingContext};
 use crate::layout::table::TableContext;
-use crate::node::{DEFAULT_LAYOUT_DATA, LayoutData, ListItemLayout, TextLayout};
+use crate::node::{
+    DEFAULT_LAYOUT_DATA, ImageData, LayoutData, ListItemLayout, RasterImageData, TextInputData,
+    TextLayout,
+};
 use crate::tree::{NodeKey, NodeTree, to_id, to_key};
 use crate::{Point, StyleTable};
 
@@ -165,6 +168,8 @@ static DEFAULT_DETAILED_LAYOUT_INFO: DetailedLayoutInfo<Atom> = DetailedLayoutIn
 pub struct LayoutTable {
     slots: SecondaryMap<NodeKey, BoxSlot>,
     scroll_offsets: SecondaryMap<NodeKey, Point<f64>>,
+    images: SecondaryMap<NodeKey, Box<ImageData>>,
+    text_inputs: SecondaryMap<NodeKey, Box<TextInputData>>,
     fc_cache: FcSubtreeCache,
 }
 
@@ -178,7 +183,7 @@ impl LayoutTable {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.slots.is_empty() && self.images.is_empty() && self.text_inputs.is_empty()
     }
 
     pub fn contains_key(&self, id: NodeId) -> bool {
@@ -207,6 +212,8 @@ impl LayoutTable {
     pub fn remove(&mut self, id: NodeId) -> Option<BoxSlot> {
         let key = to_key(id);
         self.scroll_offsets.remove(key);
+        self.images.remove(key);
+        self.text_inputs.remove(key);
         self.fc_cache.invalidate_node(id);
         self.slots.remove(key)
     }
@@ -214,7 +221,68 @@ impl LayoutTable {
     pub fn clear(&mut self) {
         self.slots.clear();
         self.scroll_offsets.clear();
+        self.images.clear();
+        self.text_inputs.clear();
         self.fc_cache.clear();
+    }
+
+    #[inline]
+    pub fn image_data(&self, id: NodeId) -> Option<&ImageData> {
+        self.images.get(to_key(id)).map(Box::as_ref)
+    }
+
+    #[inline]
+    pub fn image_data_mut(&mut self, id: NodeId) -> Option<&mut ImageData> {
+        self.images.get_mut(to_key(id)).map(Box::as_mut)
+    }
+
+    #[inline]
+    pub fn raster_image_data(&self, id: NodeId) -> Option<&RasterImageData> {
+        match self.image_data(id)? {
+            ImageData::Raster(data) => Some(data),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "svg")]
+    #[inline]
+    pub fn svg_data(&self, id: NodeId) -> Option<&usvg::Tree> {
+        match self.image_data(id)? {
+            ImageData::Svg(data) => Some(&data.tree),
+            _ => None,
+        }
+    }
+
+    pub fn set_image_data(&mut self, id: NodeId, image: ImageData) {
+        self.images.insert(to_key(id), Box::new(image));
+    }
+
+    pub fn clear_image_data(&mut self, id: NodeId) -> bool {
+        self.images.remove(to_key(id)).is_some()
+    }
+
+    #[inline]
+    pub fn text_input_data(&self, id: NodeId) -> Option<&TextInputData> {
+        self.text_inputs.get(to_key(id)).map(Box::as_ref)
+    }
+
+    #[inline]
+    pub fn text_input_data_mut(&mut self, id: NodeId) -> Option<&mut TextInputData> {
+        self.text_inputs.get_mut(to_key(id)).map(Box::as_mut)
+    }
+
+    pub fn set_text_input_data(&mut self, id: NodeId, data: TextInputData) {
+        self.text_inputs.insert(to_key(id), Box::new(data));
+    }
+
+    pub fn clear_text_input_data(&mut self, id: NodeId) -> bool {
+        self.text_inputs.remove(to_key(id)).is_some()
+    }
+
+    pub fn text_inputs_mut(&mut self) -> impl Iterator<Item = (NodeId, &mut TextInputData)> {
+        self.text_inputs
+            .iter_mut()
+            .map(|(key, data)| (to_id(key), data.as_mut()))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (NodeId, &BoxSlot)> {

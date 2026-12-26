@@ -40,12 +40,7 @@ impl BaseDocument {
     /// Move the selection of the text control at `node_id` to match an embedder that keeps it
     /// elsewhere, without reporting a `selectionchange` back to it. Offsets are bytes of the value.
     pub fn sync_text_input_selection(&mut self, node_id: NodeId, anchor: usize, focus: usize) {
-        let Some(text_input) = self
-            .nodes
-            .get_mut(node_id)
-            .and_then(|node| node.element_data_mut())
-            .and_then(|element| element.text_input_data_mut())
-        else {
+        let Some(text_input) = self.layout.text_input_data_mut(node_id) else {
             return;
         };
         if text_input.editor.selection_anchor() == anchor

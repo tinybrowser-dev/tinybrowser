@@ -4,7 +4,7 @@
 //! However, in Blitz, we do a style pass then a layout pass.
 //! This is slower, yes, but happens fast enough that it's not a huge issue.
 
-use crate::node::{ComputedStyleRef, ImageData, NodeData, SpecialElementData};
+use crate::node::{ComputedStyleRef, ImageData, NodeData};
 use crate::text::parley::document::character_widths;
 use crate::{document::BaseDocument, dom_node_id, node::Node, taffy_node_id};
 use blitz_traits::node_id::NodeId as DomNodeId;
@@ -534,12 +534,7 @@ impl LayoutPassState<'_> {
                     if is_textarea && inputs.run_mode == RunMode::PerformLayout {
                         let content_width = (output.size.width - pb.horizontal_axis_sum()).max(0.0);
                         let doc = &mut *self.doc;
-                        let node = &mut doc.nodes[dom_node_id(node_id)];
-                        if let Some(input) = node
-                            .data
-                            .downcast_element_mut()
-                            .and_then(|el| el.text_input_data_mut())
-                        {
+                        if let Some(input) = doc.layout.text_input_data_mut(dom_node_id(node_id)) {
                             input.set_wrap_width(Some(content_width));
                             input.editor.refresh_layout(
                                 &mut doc.font_ctx.lock().unwrap(),
@@ -557,8 +552,7 @@ impl LayoutPassState<'_> {
                                 last: Some(output.size.height),
                             }
                         } else {
-                            let node = &self.doc.nodes[dom_node_id(node_id)];
-                            let input = node.element_data().and_then(|el| el.text_input_data());
+                            let input = self.doc.layout.text_input_data(dom_node_id(node_id));
                             let lines = input.and_then(|input| {
                                 let layout = input.editor.try_layout()?;
                                 let content_height = output.size.height - pb.vertical_axis_sum();
@@ -630,59 +624,49 @@ impl LayoutPassState<'_> {
                     };
 
                     // Get the element's intrinsic dimensions and default object size
-                    let (intrinsic_sizes, default_object_size) = match &element_data.special_data {
-                        SpecialElementData::Image(image_data) => match &**image_data {
-                            ImageData::Raster(image) => {
-                                let (width, height) = (image.width as f32, image.height as f32);
-                                (
-                                    IntrinsicSizes {
-                                        width: Some(width),
-                                        height: Some(height),
-                                        ratio: Some(width / height),
-                                    },
-                                    DEFAULT_OBJECT_SIZE,
-                                )
-                            }
-                            #[cfg(feature = "svg")]
-                            ImageData::Svg(svg) => {
-                                let mut width = svg.intrinsic_width();
-                                let mut height = svg.intrinsic_height();
-                                // An SVG with no declared dimensions and no viewBox has no
-                                // intrinsic dimensions per CSS, but usvg still resolves a
-                                // concrete size; use it in place of the default object size.
-                                if width.is_none()
-                                    && height.is_none()
-                                    && svg.viewbox_aspect_ratio().is_none()
-                                {
-                                    let size = svg.tree.size();
-                                    width = Some(size.width());
-                                    height = Some(size.height());
+                    let (intrinsic_sizes, default_object_size) =
+                        if let Some(image_data) = self.doc.layout.image_data(dom_id) {
+                            match image_data {
+                                ImageData::Raster(image) => {
+                                    let (width, height) = (image.width as f32, image.height as f32);
+                                    (
+                                        IntrinsicSizes {
+                                            width: Some(width),
+                                            height: Some(height),
+                                            ratio: Some(width / height),
+                                        },
+                                        DEFAULT_OBJECT_SIZE,
+                                    )
                                 }
-                                (
-                                    IntrinsicSizes {
-                                        width,
-                                        height,
-                                        ratio: Some(svg.aspect_ratio()),
-                                    },
-                                    DEFAULT_OBJECT_SIZE,
-                                )
+                                #[cfg(feature = "svg")]
+                                ImageData::Svg(svg) => {
+                                    let mut width = svg.intrinsic_width();
+                                    let mut height = svg.intrinsic_height();
+                                    // An SVG with no declared dimensions and no viewBox has no
+                                    // intrinsic dimensions per CSS, but usvg still resolves a
+                                    // concrete size; use it in place of the default object size.
+                                    if width.is_none()
+                                        && height.is_none()
+                                        && svg.viewbox_aspect_ratio().is_none()
+                                    {
+                                        let size = svg.tree.size();
+                                        width = Some(size.width());
+                                        height = Some(size.height());
+                                    }
+                                    (
+                                        IntrinsicSizes {
+                                            width,
+                                            height,
+                                            ratio: Some(svg.aspect_ratio()),
+                                        },
+                                        DEFAULT_OBJECT_SIZE,
+                                    )
+                                }
+                                ImageData::None => (IntrinsicSizes::default(), taffy::Size::ZERO),
                             }
-                            ImageData::None => (IntrinsicSizes::default(), taffy::Size::ZERO),
-                        },
-                        SpecialElementData::Canvas(_) | SpecialElementData::None => {
+                        } else {
                             tag_intrinsic_sizes(&element_data.name.local, attr_size)
-                        }
-                        SpecialElementData::Stylesheet(_)
-                        | SpecialElementData::TextInput(_)
-                        | SpecialElementData::CheckboxInput
-                        | SpecialElementData::Slot(_) => {
-                            tag_intrinsic_sizes(&element_data.name.local, attr_size)
-                        }
-                        #[cfg(feature = "file-input")]
-                        SpecialElementData::FileInput(_) => {
-                            tag_intrinsic_sizes(&element_data.name.local, attr_size)
-                        }
-                    };
+                        };
 
                     // A replaced element's intrinsic size is a physical length, so
                     // `zoom` scales it like any other used length; a `width: auto`

@@ -543,12 +543,8 @@ fn collect_layout_children_with_wrap(
                 Some((&doc.url, &doc.image_cache)),
             ) {
                 Ok(svg) => {
-                    doc.get_node_mut(container_node_id)
-                        .unwrap()
-                        .element_data_mut()
-                        .unwrap()
-                        .special_data =
-                        SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg)));
+                    doc.layout
+                        .set_image_data(container_node_id, crate::node::ImageData::Svg(svg));
                 }
                 Err(_err) => {}
             };
@@ -1064,18 +1060,15 @@ fn create_text_editor(
             .unwrap_or("")
             .to_string(),
     };
-    let node = &mut doc.nodes[input_element_id];
-    let element = &mut node.data.downcast_element_mut().unwrap();
-    if !matches!(element.special_data, SpecialElementData::TextInput(_)) {
+    if doc.layout.text_input_data(input_element_id).is_none() {
         let mut text_input_data = TextInputData::new(is_multiline);
         let editor = &mut text_input_data.editor;
         editor.set_text(&initial_text);
-        element.special_data = SpecialElementData::TextInput(text_input_data);
+        doc.layout
+            .set_text_input_data(input_element_id, text_input_data);
     }
 
-    let SpecialElementData::TextInput(text_input_data) = &mut element.special_data else {
-        unreachable!();
-    };
+    let text_input_data = doc.layout.text_input_data_mut(input_element_id).unwrap();
 
     text_input_data.set_scale(doc.viewport.scale());
     text_input_data.set_wrap_width(None);

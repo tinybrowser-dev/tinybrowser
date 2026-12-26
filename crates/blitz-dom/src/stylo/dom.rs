@@ -265,10 +265,9 @@ impl<'a> TShadowRoot for StyleNode<'a> {
     where
         Self: 'b,
     {
-        let NodeData::ShadowRoot { author_styles, .. } = &self.node().data else {
-            return None;
-        };
-        Some(&author_styles.0.data)
+        self.styles()
+            .and_then(|styles| styles.shadow_styles(self.id))
+            .map(|slot| &*slot.author_styles.0.data)
     }
 }
 
@@ -726,10 +725,8 @@ impl<'a> TElement for StyleNode<'a> {
     }
 
     fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
-        self.element_data()
-            .expect("Not an element")
-            .style_attribute
-            .as_ref()
+        self.styles()
+            .and_then(|styles| styles.style_attribute(self.id))
             .map(|f| f.borrow_arc())
     }
 
