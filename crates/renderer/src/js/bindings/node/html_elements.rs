@@ -142,7 +142,7 @@ impl<'js> html_slot_element_generated::HTMLSlotElement<'js> for JsNode {
                         .document
                         .base
                         .get_node(node.node)
-                        .is_some_and(blitz_dom::Node::is_element)
+                        .is_some_and(layout::Node::is_element)
                 })
             })
             .map(|node| wrap_node(&ctx, node))
@@ -530,7 +530,7 @@ impl JsNode {
                     .document
                     .base
                     .get_node(element.node)
-                    .and_then(blitz_dom::Node::first_child_id)
+                    .and_then(layout::Node::first_child_id)
                     .map(|node| NodeId { document, node });
                 insert_parsed(&mut parsed, element, title, reference);
                 title
@@ -618,14 +618,11 @@ fn document_title_element(parsed: &crate::Parsed) -> Option<NodeId> {
     None
 }
 
-fn is_element_node(node: &blitz_dom::Node) -> bool {
+fn is_element_node(node: &layout::Node) -> bool {
     node.data.downcast_element().is_some()
 }
 
-fn element_is_svg_svg(
-    document: &crate::documents::BlitzDocument,
-    node: blitz_traits::node_id::NodeId,
-) -> bool {
+fn element_is_svg_svg(document: &crate::documents::BlitzDocument, node: dom::NodeId) -> bool {
     document
         .base
         .get_node(node)

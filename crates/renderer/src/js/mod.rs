@@ -1962,7 +1962,7 @@ impl JsRealm {
     // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
     pub(crate) fn fire_scroll_events(
         &self,
-        events: &[blitz_dom::PendingScrollEvent],
+        events: &[layout::PendingScrollEvent],
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
@@ -1977,7 +1977,7 @@ impl JsRealm {
     // https://drafts.csswg.org/css-animations-1/#events
     pub(crate) fn fire_animation_events(
         &self,
-        events: &[blitz_dom::animation_events::PendingAnimationEvent],
+        events: &[layout::animation_events::PendingAnimationEvent],
     ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {

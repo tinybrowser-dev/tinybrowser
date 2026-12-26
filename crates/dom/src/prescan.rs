@@ -18,7 +18,8 @@ const fn is_space(byte: u8) -> bool {
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#prescan-a-byte-stream-to-determine-its-encoding — `None` means the scan ran out of bytes, where the caller either waits for more or falls back to `xml_encoding`.
-pub(crate) fn prescan(bytes: &[u8]) -> Option<&'static Encoding> {
+#[must_use]
+pub fn prescan(bytes: &[u8]) -> Option<&'static Encoding> {
     // https://html.spec.whatwg.org/multipage/parsing.html#prescan-a-byte-stream-to-determine-its-encoding
     if bytes.starts_with(&[0x3C, 0x00, 0x3F, 0x00, 0x78, 0x00]) {
         return Some(encoding_rs::UTF_16LE);
@@ -30,7 +31,7 @@ pub(crate) fn prescan(bytes: &[u8]) -> Option<&'static Encoding> {
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#xml-encoding
-pub(crate) fn xml_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
+pub fn xml_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
     const TOKEN: &[u8] = b"encoding";
     if !bytes.starts_with(b"<?xml") {
         return None;

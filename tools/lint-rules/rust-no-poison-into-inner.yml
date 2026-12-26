@@ -13,11 +13,9 @@ files:
   - examples/**/*.rs
 ignores:
   - crates/rt/src/sync.rs
-  - crates/blitz-dom/src/stylo/traversal.rs
 metadata:
   ignore-reasons:
     crates/rt/src/sync.rs: "defines the non-poisoning SyncMutex and SyncRwLock wrappers"
-    crates/blitz-dom/src/stylo/traversal.rs: "transitional Blitz crate being replaced in #859"
 rule:
   any:
     - kind: scoped_identifier

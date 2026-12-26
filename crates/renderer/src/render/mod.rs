@@ -57,7 +57,7 @@ const DEFAULT_OBJECT_WIDTH: u32 = 300;
 const DEFAULT_OBJECT_HEIGHT: u32 = 150;
 
 // https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS — viewBox-only SVG without width/height reports the 300x150 default natural size, matching Chromium
-pub(crate) fn svg_natural_size(svg: &blitz_dom::node::SvgImageData) -> (u32, u32) {
+pub(crate) fn svg_natural_size(svg: &layout::node::SvgImageData) -> (u32, u32) {
     let dims = &svg.intrinsic_dimensions;
     if let (Some(width), Some(height)) = (dims.width, dims.height)
         && let (Some(width), Some(height)) = (absolute_px(width), absolute_px(height))

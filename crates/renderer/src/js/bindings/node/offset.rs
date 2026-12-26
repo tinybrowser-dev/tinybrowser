@@ -1,3 +1,4 @@
+use layout::LayoutNodeExt;
 // https://drafts.csswg.org/cssom-view/#extensions-to-the-htmlelement-interface
 
 use rquickjs::{Ctx, Result, Value};
@@ -73,7 +74,7 @@ pub(super) fn offset_height(ctx: &Ctx<'_>, id: NodeId) -> i32 {
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsettop — static body offset stays relative to the initial containing block, matching Blink
-fn offset_rect(ctx: &Ctx<'_>, id: NodeId) -> Option<blitz_dom::BoundingRect> {
+fn offset_rect(ctx: &Ctx<'_>, id: NodeId) -> Option<layout::BoundingRect> {
     measure(ctx, id, |base, node| {
         if node.has_boxes(base.tree(), base.styles()) {
             base.offset_rect(node.id)
@@ -86,12 +87,12 @@ fn offset_rect(ctx: &Ctx<'_>, id: NodeId) -> Option<blitz_dom::BoundingRect> {
 
 // https://drafts.csswg.org/css-viewport/#zoom-dom-cssom — `node` has boxes.
 fn unscaled(
-    styles: &blitz_dom::StyleTable,
-    node: &blitz_dom::Node,
-    rect: blitz_dom::BoundingRect,
-) -> blitz_dom::BoundingRect {
+    styles: &layout::StyleTable,
+    node: &layout::Node,
+    rect: layout::BoundingRect,
+) -> layout::BoundingRect {
     let zoom = super::zoom::rendered_zoom(styles, node);
-    blitz_dom::BoundingRect {
+    layout::BoundingRect {
         x: rect.x / zoom,
         y: rect.y / zoom,
         width: rect.width / zoom,
@@ -114,7 +115,7 @@ fn offset_origin(ctx: &Ctx<'_>, id: NodeId) -> Option<(f64, f64)> {
 fn measure<T>(
     ctx: &Ctx<'_>,
     id: NodeId,
-    read: impl FnOnce(&blitz_dom::BaseDocument, &blitz_dom::Node) -> Option<T>,
+    read: impl FnOnce(&layout::BaseDocument, &layout::Node) -> Option<T>,
 ) -> Option<T> {
     let world = active_world(ctx, id)?;
     let world = world.borrow();
@@ -126,7 +127,7 @@ fn measure<T>(
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsettop
-fn is_html_body(node: &blitz_dom::Node) -> bool {
+fn is_html_body(node: &layout::Node) -> bool {
     is_html_tag(Some(&node.data), "body")
 }
 

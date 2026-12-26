@@ -1,12 +1,17 @@
-pub use ::dom::css::color::parse_rgba as parse_css_color;
-pub use ::dom::dom;
-pub use ::dom::{
-    DocumentLoadState, INVALID_BASE_URL, Parsed, ReadyState, RedirectGate, ScheduleState, csp, css,
-    documents, dom_string, emulation, html_parse, integrity_verifies, names, parse_html, protocol,
-    sniff, xml,
+pub use ::dom::{dom_string, names};
+pub use ::layout::{
+    INVALID_BASE_URL, Parsed, ReadyState, documents, html_parse, parse_html, web_dom as dom, xml,
 };
+pub use ::style::css;
+pub use ::style::css::color::parse_rgba as parse_css_color;
+pub use net::csp::{RedirectGate, integrity_verifies};
+pub use protocol::{NoBrowsingContextHost, NoNetwork};
+
+pub mod accessibility;
 mod body_streams;
+pub mod csp;
 mod document;
+pub mod emulation;
 mod engine;
 mod fonts;
 mod history_url;
@@ -14,19 +19,42 @@ mod js;
 mod links;
 mod locale;
 mod messaging;
+pub mod protocol;
 mod remote;
 mod render;
 mod scheduler;
 mod scroll_position;
+pub mod sniff;
 mod storage;
 mod tab_history;
 pub(crate) mod task_queue;
 #[cfg(test)]
 mod test_services;
-mod time_zone;
+pub mod time_zone;
 mod timers;
 mod window_features;
 mod worker;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DocumentLoadState {
+    pub ready_state: ReadyState,
+    pub url: String,
+    // https://html.spec.whatwg.org/multipage/browsers.html#concept-document-origin
+    pub origin: protocol::SerializedOrigin,
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loops
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScheduleState {
+    pub pending_dials: usize,
+    pub active_workers: bool,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+    pub next_task_nanos: Option<u64>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
+    pub next_frame_nanos: Option<u64>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
+    pub pending_images: bool,
+}
 
 pub use document::EventOverflow;
 pub use engine::{

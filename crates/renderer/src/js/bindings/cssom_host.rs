@@ -1,7 +1,7 @@
 // https://drafts.csswg.org/cssom/#concept-css-rule-list
 // https://drafts.csswg.org/cssom/#remove-a-css-style-sheet
 
-use blitz_dom::{BaseDocument, CssRuleInfo, CssomError};
+use layout::{BaseDocument, CssRuleInfo, CssomError};
 use rquickjs::{Array, Ctx, Exception, Object, Result, Value};
 
 use super::{host_node_id, throw_dom, world};
@@ -188,7 +188,7 @@ fn sheet_owner_nodes<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Array<'
         .document
         .base
         .get_node(id.node)
-        .is_some_and(|node| matches!(node.data, blitz_dom::NodeData::ShadowRoot { .. }));
+        .is_some_and(|node| matches!(node.data, layout::NodeData::ShadowRoot { .. }));
     let owners: Vec<NodeId> = if is_shadow {
         parsed
             .document
@@ -758,7 +758,7 @@ fn set_adopted_sheets<'js>(ctx: Ctx<'js>, address: Value<'js>, ids: Array<'js>) 
         .document
         .base
         .get_node(node.node)
-        .is_some_and(|entry| matches!(entry.data, blitz_dom::NodeData::ShadowRoot { .. }));
+        .is_some_and(|entry| matches!(entry.data, layout::NodeData::ShadowRoot { .. }));
     if is_shadow {
         parsed
             .document

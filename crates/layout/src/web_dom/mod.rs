@@ -1,0 +1,20 @@
+pub mod adoption;
+pub mod caret;
+pub mod custom_element_registry;
+pub mod equality;
+pub mod forms;
+pub mod highlight;
+pub mod input;
+pub mod insertion;
+pub mod namespaces;
+pub mod range;
+pub mod range_geometry;
+pub mod serialization;
+pub mod slots;
+pub mod text;
+pub mod tree;
+
+pub use dom::grapheme;
+pub use dom::microsyntaxes;
+pub use dom::parse;
+pub use dom::{ToggleState, TreeError};

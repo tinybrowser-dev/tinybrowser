@@ -219,12 +219,24 @@ valgrind_test() {
 
 run_crate_boundaries() {
   local status=0
-  if grep -qE '^\s*(renderer|dom)\s*=' crates/dial/Cargo.toml crates/net/Cargo.toml; then
-    echo "boundaries: crates/dial and crates/net must never depend on renderer or dom" >&2
+  if grep -qE '^\s*(renderer|dom|style|layout|paint)\s*=' crates/dial/Cargo.toml crates/net/Cargo.toml; then
+    echo "boundaries: crates/dial and crates/net must never depend on engine crates" >&2
     status=1
   fi
-  if grep -qE '^\s*(renderer|rquickjs)\s*=' crates/dom/Cargo.toml; then
-    echo "boundaries: crates/dom must never depend on renderer or rquickjs" >&2
+  if grep -qE '^\s*(style|servo_style|stylo|selectors|layout|paint|taffy|parley|anyrender|usvg|kurbo|image|net|renderer|rquickjs)\s*=' crates/dom/Cargo.toml; then
+    echo "boundaries: crates/dom must stay pure DOM with no style/layout/paint/net/renderer/rquickjs deps" >&2
+    status=1
+  fi
+  if grep -qE '^\s*(layout|paint|taffy|parley|anyrender|usvg|kurbo|image|net|renderer|rquickjs)\s*=' crates/style/Cargo.toml; then
+    echo "boundaries: crates/style must never depend on layout/paint/taffy/parley/anyrender/usvg/kurbo/image/net/renderer/rquickjs" >&2
+    status=1
+  fi
+  if grep -qE '^\s*(paint|anyrender|net|renderer|rquickjs)\s*=' crates/layout/Cargo.toml; then
+    echo "boundaries: crates/layout must never depend on paint/anyrender/net/renderer/rquickjs" >&2
+    status=1
+  fi
+  if grep -qE '^\s*(net|renderer|rquickjs)\s*=' crates/paint/Cargo.toml; then
+    echo "boundaries: crates/paint must never depend on net/renderer/rquickjs" >&2
     status=1
   fi
   return "$status"

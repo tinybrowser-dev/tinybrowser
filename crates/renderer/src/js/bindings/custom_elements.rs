@@ -4,10 +4,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use blitz_dom::node::Attribute;
-use blitz_dom::{
-    BaseDocument, CustomElementRegistry, Node, NodeData, is_valid_custom_element_name,
-};
+use layout::node::Attribute;
+use layout::{BaseDocument, CustomElementRegistry, Node, NodeData, is_valid_custom_element_name};
 use markup5ever::{LocalName, Prefix, QualName};
 use rquickjs::{Array, Ctx, Exception, Function, Object, Persistent, Result, Value};
 

@@ -5,7 +5,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use blitz_traits::node_id::NodeId as BlitzNodeId;
+use dom::NodeId as BlitzNodeId;
 use net::ReferrerPolicy;
 use rquickjs::{Constructor, Object, Persistent, Value, class::Trace, function::Function};
 use rustc_hash::FxHashMap;
@@ -1118,8 +1118,8 @@ pub(crate) struct FontRegistration {
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attributes
 #[derive(Default)]
 pub(crate) struct SubresourceOptions {
-    pub(crate) crossorigin: Option<blitz_traits::net::CorsSetting>,
-    pub(crate) referrer_policy: Option<blitz_traits::net::ReferrerPolicy>,
+    pub(crate) crossorigin: Option<dom::request::CorsSetting>,
+    pub(crate) referrer_policy: Option<dom::request::ReferrerPolicy>,
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#dedicatedworkerglobalscope
@@ -1794,8 +1794,8 @@ pub(crate) struct DocumentState {
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#blocking-attributes
 pub(crate) fn has_render_blocking_token(
-    base: &blitz_dom::BaseDocument,
-    element: blitz_dom::NodeId,
+    base: &layout::BaseDocument,
+    element: layout::NodeId,
 ) -> bool {
     crate::dom::tree::attr(base, element, "blocking").is_some_and(|tokens| {
         tokens
@@ -2802,9 +2802,9 @@ impl World {
         let base = &parsed.document.base;
         SubresourceOptions {
             crossorigin: crate::dom::tree::attr(base, element.node, "crossorigin")
-                .map(blitz_traits::net::CorsSetting::parse),
+                .map(dom::request::CorsSetting::parse),
             referrer_policy: crate::dom::tree::attr(base, element.node, "referrerpolicy")
-                .and_then(blitz_traits::net::ReferrerPolicy::parse),
+                .and_then(dom::request::ReferrerPolicy::parse),
         }
     }
 
@@ -4506,7 +4506,7 @@ impl World {
     }
 
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
-    pub(crate) fn image_request(&self, id: NodeId) -> Option<blitz_dom::ImageRequestState> {
+    pub(crate) fn image_request(&self, id: NodeId) -> Option<layout::ImageRequestState> {
         let parsed = self.document(id)?;
         parsed.document.base.image_request(id.node).cloned()
     }
@@ -4515,9 +4515,9 @@ impl World {
         let parsed = self.document(id)?;
         let _ = parsed.document.base.get_node(id.node)?;
         match parsed.document.base.layout().image_data(id.node)? {
-            blitz_dom::node::ImageData::Raster(raster) => Some((raster.width, raster.height)),
-            blitz_dom::node::ImageData::Svg(svg) => Some(crate::render::svg_natural_size(svg)),
-            blitz_dom::node::ImageData::None => None,
+            layout::node::ImageData::Raster(raster) => Some((raster.width, raster.height)),
+            layout::node::ImageData::Svg(svg) => Some(crate::render::svg_natural_size(svg)),
+            layout::node::ImageData::None => None,
         }
     }
 
@@ -5108,7 +5108,7 @@ fn clamp_time(millis: f64, resolution_micros: u32) -> f64 {
 
 // https://dom.spec.whatwg.org/#concept-mo-queue
 pub(super) fn match_observation(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     observer: &ObserverState,
     entry: &JournalEntry,
@@ -5216,7 +5216,7 @@ fn record(
 }
 
 pub(super) fn observes_region(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
     observer: &ObserverState,
     entry: &JournalEntry,
@@ -5236,7 +5236,7 @@ pub(super) fn observes_region(
 
 // https://dom.spec.whatwg.org/#concept-tree-inclusive-ancestor
 pub(super) fn inclusive_ancestors(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     node: NodeId,
 ) -> impl Iterator<Item = NodeId> {
     std::iter::successors(Some(node), |current| {
@@ -5347,7 +5347,7 @@ impl AttributeRegistry {
     pub(crate) fn attach(
         &mut self,
         id: u64,
-        base: &mut blitz_dom::BaseDocument,
+        base: &mut layout::BaseDocument,
         element: NodeId,
         value: String,
     ) -> Result<Option<u64>, AttrAttachError> {
@@ -5411,7 +5411,7 @@ impl AttributeRegistry {
     }
 }
 
-pub(crate) fn is_focusable_in(base: &blitz_dom::BaseDocument, node: BlitzId) -> bool {
+pub(crate) fn is_focusable_in(base: &layout::BaseDocument, node: BlitzId) -> bool {
     crate::js::bindings::focus::is_focusable_in(base, node)
 }
 

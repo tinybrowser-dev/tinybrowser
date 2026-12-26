@@ -1,6 +1,7 @@
+use layout::LayoutNodeExt;
 // https://drafts.csswg.org/css-viewport/#zoom-dom-cssom
 
-use blitz_dom::{Node, NodeTree, StyleTable};
+use layout::{Node, NodeTree, StyleTable};
 
 // https://drafts.csswg.org/cssom-view/#dom-element-currentcsszoom
 pub(super) fn effective_zoom(tree: &NodeTree, styles: &StyleTable, node: &Node) -> f64 {

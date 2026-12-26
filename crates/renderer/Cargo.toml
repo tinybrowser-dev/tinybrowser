@@ -10,7 +10,14 @@ workspace = true
 
 [dependencies]
 dom = { workspace = true }
+style = { workspace = true }
+layout = { workspace = true }
+paint = { workspace = true }
 extensions = { workspace = true }
+# ECMA-262 local time is the host zone. WASI libc ships no tzdb, and minimal
+# native hosts may lack /usr/share/zoneinfo, so the engine carries the IANA
+# database itself.
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 webstorage = { workspace = true }
 web-origin = { workspace = true }
 enumerated = { workspace = true }
@@ -94,22 +101,9 @@ parley = { version = "0.14", default-features = false, features = ["libm"] }
 png = "0.18"
 # SVG `naturalWidth`/`naturalHeight` read Blitz's parsed intrinsic lengths.
 svgtypes = "0.16"
-# Stylo is a `links` crate: one copy per graph. Blitz pins the crates.io
-# release, so the renderer's direct stylo use must require the same version or
-# the resolver builds a second servo_style_crate and fails.
-style = { package = "stylo", version = "0.26.0" }
+# Stylo is a `links` crate: one copy per graph.
+servo_style = { package = "stylo", version = "0.26.0" }
 style_traits = { package = "stylo_traits", version = "0.26.0" }
-blitz-dom = { workspace = true, features = [
-    "svg",
-    "woff",
-    "file-input",
-    "text-transform-icu",
-    "floats",
-    "writing-mode",
-] }
-blitz-html = { workspace = true }
-blitz-paint = { workspace = true, features = ["svg"] }
-stylo_taffy = { workspace = true }
 anyrender_tiny_skia = "0.2.0"
 # `PaintScene`'s signatures name `peniko`'s `Fill`, `StyleRef`, and `FontData`,
 # so the culling wrapper names that crate directly too. Both are already in
@@ -137,13 +131,12 @@ skrifa = "0.50"
 # feature the engine opts into: WPT's security-features endpoints encode their
 # payloads as BMP, and the choice belongs to the embedder, not the Blitz fork.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-blitz-traits = { workspace = true }
 # Inflates the build-compressed ICU blob (`js::intl`). Already in the dependency graph through `net`'s
 # `async-compression`, so this adds no new crate to the binary.
 brotli-decompressor = "6"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-blitz-dom = { workspace = true, features = ["system-fonts"] }
+layout = { workspace = true, features = ["system-fonts"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fontconfig-parser = "0.5"

@@ -23,6 +23,12 @@ ignores:
   - crates/browser/src/native/process/channel.rs
   - crates/browser/src/native/profile_store/unix_tests.rs
   - crates/cdp/src/lib.rs
+  - crates/dom/src/node/types.rs
+  - crates/dom/src/tree.rs
+  - crates/dom/src/url.rs
+  - crates/layout/src/resolve.rs
+  - crates/layout/src/text/mod.rs
+  - crates/layout/src/text/parley/stylo_to_parley.rs
   - crates/logging/src/crash.rs
   - crates/logging/src/file.rs
   - crates/logging/src/lib.rs
@@ -39,10 +45,6 @@ ignores:
   - src/daemon.rs
   - tests/browser/daemon.rs
   - tests/browser/modes.rs
-  - crates/blitz-dom/src/**
-  - crates/blitz-paint/src/**
-  - crates/parley-web/**
-  - crates/stylo-taffy/src/**
 metadata:
   ignore-reasons:
     crates/browser/src/download/file.rs: "platform boundary: a download is saved to the file system, which WASI embedders do not have"
@@ -56,6 +58,12 @@ metadata:
     crates/browser/src/native/process/channel.rs: "platform boundary: native process IPC channel and Unix fd passing"
     crates/browser/src/native/profile_store/unix_tests.rs: "platform boundary: Unix-only tests for file modes and inherited record locks"
     crates/cdp/src/lib.rs: "feature boundary: gates native HTTP/WebSocket CDP transport module and re-exports"
+    crates/dom/src/node/types.rs: "platform boundary: 32-bit vs 64-bit pointer-width OpaqueNodeId token field"
+    crates/dom/src/tree.rs: "platform boundary: 32-bit pointer-width StyloTokens table for wasm32 targets"
+    crates/dom/src/url.rs: "platform boundary: Windows drive-letter path normalization for relative URL resolution"
+    crates/layout/src/resolve.rs: "debug boundary: debug-only layout invariant assertions"
+    crates/layout/src/text/mod.rs: "platform boundary: system-fonts default gated by feature and non-wasm32 target"
+    crates/layout/src/text/parley/stylo_to_parley.rs: "platform boundary: Apple system font family mapping on macOS/iOS"
     crates/logging/src/crash.rs: "crash-path boundary: enforces no-panic clippy denies outside tests via cfg_attr"
     crates/logging/src/file.rs: "platform boundary: Unix 0o700/0o600 log file permissions and crash-path cfg_attr denies"
     crates/logging/src/lib.rs: "platform boundary: gates native file and stderr logging sink modules"
@@ -72,10 +80,6 @@ metadata:
     src/daemon.rs: "platform boundary: CLI daemon OS process, signal, and socket management"
     tests/browser/daemon.rs: "platform boundary: Linux-only daemon integration tests"
     tests/browser/modes.rs: "platform boundary: Linux-only sandbox and process-mode integration tests"
-    crates/blitz-dom/src/**: "transitional Blitz crate feature/target gates being replaced in #859"
-    crates/blitz-paint/src/**: "transitional Blitz crate feature/target gates being replaced in #859"
-    crates/parley-web/**: "transitional Blitz crate feature/target gates being replaced in #859"
-    crates/stylo-taffy/src/**: "transitional Blitz crate feature/target gates being replaced in #859"
 rule:
   any:
     - all:

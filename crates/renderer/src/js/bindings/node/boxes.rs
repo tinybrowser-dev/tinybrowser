@@ -5,12 +5,12 @@ use rquickjs::{Array, Ctx, Object, Result, Value};
 use super::super::{active_world, host_node_id};
 use super::element::{element_client_quads, with_boxes};
 
-fn area(name: &str) -> blitz_dom::BoxArea {
+fn area(name: &str) -> layout::BoxArea {
     match name {
-        "margin" => blitz_dom::BoxArea::Margin,
-        "padding" => blitz_dom::BoxArea::Padding,
-        "content" => blitz_dom::BoxArea::Content,
-        _ => blitz_dom::BoxArea::Border,
+        "margin" => layout::BoxArea::Margin,
+        "padding" => layout::BoxArea::Padding,
+        "content" => layout::BoxArea::Content,
+        _ => layout::BoxArea::Border,
     }
 }
 

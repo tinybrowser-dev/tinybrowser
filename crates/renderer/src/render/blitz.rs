@@ -22,7 +22,7 @@ pub(crate) fn blitz_base_url(url: &url::Url) -> String {
 }
 
 pub(crate) fn resolve_until_settled(
-    base: &mut blitz_dom::BaseDocument,
+    base: &mut layout::BaseDocument,
     animation_seconds: f64,
 ) -> u32 {
     let mut passes = 0;
@@ -59,24 +59,26 @@ impl ScenePainter {
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
     pub(crate) fn paint_with_sub_documents(
         &mut self,
-        base: &mut blitz_dom::BaseDocument,
+        base: &mut layout::BaseDocument,
         width: u32,
         height: u32,
         scale: f64,
         omit_background: bool,
-        sub_documents: Option<&dyn blitz_paint::ExternalSubDocumentProvider>,
+        sub_documents: Option<&dyn paint::ExternalSubDocumentProvider>,
     ) -> Result<RgbaImage, RenderError> {
         check_dims(width, height)?;
         self.painter.resize(width, height);
         let visual_zoom = scale / base.viewport().scale_f64();
-        blitz_paint::paint_scene_with_sub_documents(
+        paint::paint_scene_with_sub_documents(
             &mut self.painter,
             base,
-            visual_zoom,
-            width,
-            height,
-            0,
-            0,
+            paint::PaintViewport {
+                visual_zoom,
+                width,
+                height,
+                x_offset: 0,
+                y_offset: 0,
+            },
             sub_documents,
         );
         Ok(convert(

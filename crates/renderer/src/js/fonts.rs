@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use blitz_dom::text::FontFaceOverrides;
-use dom::css::font;
+use layout::text::FontFaceOverrides;
 use parley::fontique::{Blob, Collection, CollectionOptions};
 use rquickjs::{Array, Ctx, Object, Result, TypedArray, Value};
+use style::css::font;
 
 use crate::js::bindings::world;
 use crate::js::world::{FontFamilyEntry, FontRegistration};
@@ -85,12 +85,12 @@ fn font_face_status(ctx: Ctx<'_>, id: u64) -> Result<&'static str> {
     let status = match parsed
         .document
         .base
-        .font_face_status(blitz_dom::font_face_events::FontFaceId(id))
+        .font_face_status(layout::font_face_events::FontFaceId(id))
     {
-        blitz_dom::font_face_events::FontFaceRuleStatus::Unloaded => "unloaded",
-        blitz_dom::font_face_events::FontFaceRuleStatus::Loading => "loading",
-        blitz_dom::font_face_events::FontFaceRuleStatus::Loaded => "loaded",
-        blitz_dom::font_face_events::FontFaceRuleStatus::Error => "error",
+        layout::font_face_events::FontFaceRuleStatus::Unloaded => "unloaded",
+        layout::font_face_events::FontFaceRuleStatus::Loading => "loading",
+        layout::font_face_events::FontFaceRuleStatus::Loaded => "loaded",
+        layout::font_face_events::FontFaceRuleStatus::Error => "error",
     };
     Ok(status)
 }
@@ -105,7 +105,7 @@ fn font_face_load(ctx: Ctx<'_>, id: u64) -> Result<bool> {
     Ok(parsed
         .document
         .base
-        .load_font_face(blitz_dom::font_face_events::FontFaceId(id)))
+        .load_font_face(layout::font_face_events::FontFaceId(id)))
 }
 
 // https://drafts.csswg.org/css-font-loading/#font-face-constructor

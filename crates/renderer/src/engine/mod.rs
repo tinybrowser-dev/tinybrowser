@@ -4104,7 +4104,7 @@ fn sync_canvas_images(world: &crate::js::World, parsed: &mut crate::Parsed) {
         if parsed.document.base.get_node(blitz_id).is_some() {
             parsed.document.base.layout_mut().set_image_data(
                 blitz_id,
-                blitz_dom::node::ImageData::Raster(blitz_dom::node::RasterImageData::new(
+                layout::node::ImageData::Raster(layout::node::RasterImageData::new(
                     width,
                     height,
                     Arc::new(pixels),
@@ -6528,7 +6528,7 @@ mod messaging_tests {
     fn font_face_settlement_survives_cssom_insertion_before_the_rule() {
         use base64::Engine as _;
 
-        let encoded = base64::engine::general_purpose::STANDARD.encode(blitz_dom::BULLET_FONT);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(layout::BULLET_FONT);
         let html = format!(
             "<!doctype html><style>\
              @font-face {{ font-family: ShiftedFace; src: url(\"data:font/ttf;base64,{encoded}\"); }}\
@@ -6563,7 +6563,7 @@ mod messaging_tests {
     fn isolated_and_lazy_realms_observe_font_face_status_after_settlement() {
         use base64::Engine as _;
 
-        let encoded = base64::engine::general_purpose::STANDARD.encode(blitz_dom::BULLET_FONT);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(layout::BULLET_FONT);
         let html = format!(
             "<!doctype html><style>\
              @font-face {{ font-family: LoadedFace; src: url(\"data:font/ttf;base64,{encoded}\"); }}\

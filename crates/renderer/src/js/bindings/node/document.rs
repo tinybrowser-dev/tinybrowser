@@ -15,7 +15,7 @@ use rquickjs::function::Rest;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use blitz_dom::{CustomElementRegistry, NodeData};
+use layout::{CustomElementRegistry, NodeData};
 use markup5ever::{LocalName, Namespace, QualName};
 
 use rquickjs::{Ctx, Exception, Function, Persistent, Result, Value, context::EvalOptions};
@@ -1597,7 +1597,7 @@ impl JsNode {
                 "the custom element definition disables shadow roots",
             ));
         }
-        let init = blitz_dom::ShadowRootInit {
+        let init = layout::ShadowRootInit {
             closed: matches!(
                 init.mode,
                 super::element::element_generated::ShadowRootMode::Closed
@@ -1622,8 +1622,8 @@ impl JsNode {
             let base = &mut parsed.document.base;
             let element = base.get_node(id.node).and_then(|node| node.element_data());
             let valid_host =
-                element.is_some_and(|element| blitz_dom::is_valid_shadow_host(&element.name));
-            let current = element.and_then(blitz_dom::ElementData::shadow_root);
+                element.is_some_and(|element| layout::is_valid_shadow_host(&element.name));
+            let current = element.and_then(layout::ElementData::shadow_root);
             // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
             if !valid_host || !current.is_none_or(|shadow| claim_declarative(base, shadow, init)) {
                 return Err(throw_dom(
@@ -1702,7 +1702,7 @@ impl JsNode {
         )
     }
 
-    fn shadow_root_init(&self, ctx: &Ctx<'_>) -> Result<blitz_dom::ShadowRootInit> {
+    fn shadow_root_init(&self, ctx: &Ctx<'_>) -> Result<layout::ShadowRootInit> {
         with_node_data(ctx, self.handle.get().0, |data| match data {
             Some(NodeData::ShadowRoot { init, .. }) => Some(*init),
             _ => None,
@@ -1974,7 +1974,7 @@ pub(super) fn place_adjacent_rest(
                 .document
                 .base
                 .get_node(target.node)
-                .and_then(blitz_dom::Node::first_child_id)
+                .and_then(layout::Node::first_child_id)
                 .map(|node| NodeId {
                     document: target.document,
                     node,
@@ -2074,20 +2074,20 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
     } else {
         custom_elements::look_up(ctx, context)?
     };
-    let mut base = blitz_dom::BaseDocument::new(blitz_dom::DocumentConfig {
+    let mut base = layout::BaseDocument::new(layout::DocumentConfig {
         base_url: Some(base_url),
         font_ctx: Some(font_ctx),
         ua_stylesheets: Vec::new(),
         scripting_enabled: fragment_scripting_enabled(ctx, context),
         allow_declarative_shadow_roots: declarative_shadow_roots == DeclarativeShadowRoots::Allow,
-        ..blitz_dom::DocumentConfig::default()
+        ..layout::DocumentConfig::default()
     });
     base.set_custom_element_registry(custom_elements::document_registry(ctx, context)?);
     let context_id = {
         let mut mutator = base.mutate();
         let context_id = mutator.create_element(context_name, Vec::new());
         mutator.set_custom_element_registry(context_id, context_registry);
-        blitz_html::DocumentHtmlParser::parse_inner_html_into_mutator(
+        layout::html::DocumentHtmlParser::parse_inner_html_into_mutator(
             &mut mutator,
             context_id,
             markup,
@@ -2100,7 +2100,7 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
             .base
             .get_node(context_id)
             .map_or_default(|node| match &node.data {
-                blitz_dom::NodeData::Element(element)
+                layout::NodeData::Element(element)
                     if crate::dom::tree::is_template_tag(&element.name) =>
                 {
                     element
@@ -2329,7 +2329,7 @@ fn document_is_xml(world: &Rc<RefCell<World>>, document: u32) -> bool {
         .borrow()
         .document(NodeId {
             document,
-            node: blitz_traits::node_id::NodeId::default(),
+            node: dom::NodeId::default(),
         })
         .is_some_and(|parsed| parsed.xml_document)
 }
@@ -2721,9 +2721,9 @@ impl JsNode {
 
 // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
 fn claim_declarative(
-    base: &mut blitz_dom::BaseDocument,
+    base: &mut layout::BaseDocument,
     shadow: BlitzId,
-    requested: blitz_dom::ShadowRootInit,
+    requested: layout::ShadowRootInit,
 ) -> bool {
     let Some(NodeData::ShadowRoot { init, .. }) =
         base.get_node_mut(shadow).map(|node| &mut node.data)

@@ -6,7 +6,7 @@ use super::super::{
 };
 
 use crate::js::world::SameObject;
-use blitz_dom::Dirtiness;
+use layout::Dirtiness;
 use rquickjs::{Ctx, Exception, Result, Value};
 
 use crate::dom::insertion::replace_all_journaled;
@@ -778,8 +778,8 @@ impl JsNode {
         // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#limited-to-only-known-values
         match content_attr(&ctx, self.handle.get().0, "formmethod") {
             None => "",
-            Some(raw) => blitz_dom::form::FormMethod::from_str(&raw)
-                .unwrap_or(blitz_dom::form::FormMethod::Get)
+            Some(raw) => layout::form::FormMethod::from_str(&raw)
+                .unwrap_or(layout::form::FormMethod::Get)
                 .as_str(),
         }
     }
@@ -793,8 +793,8 @@ impl JsNode {
         // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#limited-to-only-known-values
         match content_attr(&ctx, self.handle.get().0, "formenctype") {
             None => "",
-            Some(raw) => blitz_dom::form::RequestContentType::from_str(&raw)
-                .unwrap_or(blitz_dom::form::RequestContentType::FormUrlEncoded)
+            Some(raw) => layout::form::RequestContentType::from_str(&raw)
+                .unwrap_or(layout::form::RequestContentType::FormUrlEncoded)
                 .as_str(),
         }
     }
@@ -850,7 +850,7 @@ impl JsNode {
                 .base
                 .get_node(self.handle.get().0.node)
                 .and_then(|node| node.data.downcast_element())
-                .is_some_and(blitz_dom::ElementData::checkedness)
+                .is_some_and(layout::ElementData::checkedness)
         }))
     }
 
@@ -917,7 +917,7 @@ impl JsNode {
                 .is_some_and(|element| {
                     element
                         .form_state()
-                        .is_some_and(blitz_dom::FormControlState::indeterminate)
+                        .is_some_and(layout::FormControlState::indeterminate)
                 })
         }))
     }
@@ -1279,7 +1279,7 @@ fn restore_outputs(
     ctx: &Ctx<'_>,
     world_rc: &std::rc::Rc<std::cell::RefCell<crate::js::World>>,
     document: u32,
-    outputs: Vec<(blitz_traits::node_id::NodeId, crate::dom_string::DomString)>,
+    outputs: Vec<(dom::NodeId, crate::dom_string::DomString)>,
 ) -> Result<()> {
     let iframes = {
         let world = world_rc.borrow();
@@ -1405,10 +1405,10 @@ pub(in crate::js::bindings) fn reset_form(ctx: &Ctx<'_>, form: NodeId) -> Result
 }
 
 fn form_controls(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     document: u32,
-    form: blitz_traits::node_id::NodeId,
-) -> Vec<blitz_traits::node_id::NodeId> {
+    form: dom::NodeId,
+) -> Vec<dom::NodeId> {
     let form_id = NodeId {
         document,
         node: form,

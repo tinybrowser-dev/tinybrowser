@@ -1,9 +1,10 @@
+use layout::LayoutNodeExt;
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/
 
-use blitz_dom::BoxArea;
+use layout::BoxArea;
 use std::collections::HashMap;
 
-use blitz_dom::NodeData;
+use layout::NodeData;
 use markup5ever::interface::QuirksMode;
 
 use super::Document;
@@ -598,10 +599,10 @@ impl Document {
         {
             parsed.document.base.scroll_into_view(
                 node.node,
-                blitz_dom::ScrollBehavior::Instant,
-                blitz_dom::ScrollLogicalPosition::Center,
-                blitz_dom::ScrollLogicalPosition::Center,
-                blitz_dom::ScrollIntoViewContainer::All,
+                layout::ScrollBehavior::Instant,
+                layout::ScrollLogicalPosition::Center,
+                layout::ScrollLogicalPosition::Center,
+                layout::ScrollIntoViewContainer::All,
             );
         }
         DomReply::Unit
@@ -703,7 +704,7 @@ impl Document {
                 .document
                 .base
                 .resolve_if_needed(world.runtime.animation_seconds());
-            let built = crate::dom::accessibility::build_ax_tree(
+            let built = crate::accessibility::build_ax_tree(
                 &mut parsed,
                 tree_root,
                 focused,
@@ -754,7 +755,7 @@ impl Document {
             .document
             .base
             .resolve_if_needed(world.runtime.animation_seconds());
-        let built = crate::dom::accessibility::build_ax_tree(
+        let built = crate::accessibility::build_ax_tree(
             &mut parsed,
             node,
             focused,
@@ -858,7 +859,7 @@ impl Document {
                         Some(
                             element
                                 .form_state()
-                                .is_some_and(blitz_dom::FormControlState::indeterminate),
+                                .is_some_and(layout::FormControlState::indeterminate),
                         ),
                         None,
                     )
@@ -868,7 +869,7 @@ impl Document {
             }
             Some(_) | None => (None, None, None),
         };
-        let value = crate::dom::accessibility::live_value(&mut parsed, node.node);
+        let value = crate::accessibility::live_value(&mut parsed, node.node);
         DomReply::NodeState {
             state: Some(DomNodeState {
                 node_type,
@@ -911,7 +912,7 @@ impl Document {
     }
 }
 
-fn not_rendered(base: &blitz_dom::BaseDocument, node: crate::dom::tree::BlitzId) -> bool {
+fn not_rendered(base: &layout::BaseDocument, node: crate::dom::tree::BlitzId) -> bool {
     let mut cursor = Some(node);
     while let Some(current) = cursor {
         if crate::dom::text::not_rendered(base, current) {
@@ -924,10 +925,10 @@ fn not_rendered(base: &blitz_dom::BaseDocument, node: crate::dom::tree::BlitzId)
 
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-Node
 fn node_flags(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     active: Option<crate::dom::tree::BlitzId>,
     node: crate::dom::tree::BlitzId,
-    tree: &blitz_dom::Node,
+    tree: &layout::Node,
 ) -> crate::NodeFlags {
     let has_shadow_root = tree
         .data
@@ -938,9 +939,9 @@ fn node_flags(
             .map(|root| &root.data),
         Some(NodeData::ShadowRoot { .. })
     );
-    let enabled = !crate::dom::accessibility::node_disabled(base, node);
+    let enabled = !crate::accessibility::node_disabled(base, node);
     let editable = is_editable_control(base, node, tree, enabled)
-        || crate::dom::accessibility::is_editing_host(base, node);
+        || crate::accessibility::is_editing_host(base, node);
     // https://w3c.github.io/aria/#aria-invalid
     let invalid = crate::dom::tree::attr(base, node, "aria-invalid").is_some_and(|value| {
         !value.trim().eq_ignore_ascii_case("false") && !value.trim().is_empty()
@@ -968,9 +969,9 @@ fn node_flags(
 }
 
 fn is_node_rendered(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     node: crate::dom::tree::BlitzId,
-    tree: &blitz_dom::Node,
+    tree: &layout::Node,
 ) -> bool {
     !not_rendered(base, node)
         && match &tree.data {
@@ -993,14 +994,14 @@ fn is_node_rendered(
         }
 }
 
-fn html_element_named(element: &blitz_dom::ElementData, name: &str) -> bool {
+fn html_element_named(element: &layout::ElementData, name: &str) -> bool {
     element.name.ns == crate::dom::tree::html_namespace() && element.name.local.as_str() == name
 }
 
 fn is_editable_control(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     node: crate::dom::tree::BlitzId,
-    tree: &blitz_dom::Node,
+    tree: &layout::Node,
     enabled: bool,
 ) -> bool {
     if !enabled {
@@ -1052,7 +1053,7 @@ fn collect_nodes(parsed: &Parsed, root: NodeId, out: &mut Vec<NodeId>) {
     }
 }
 
-fn element_attributes(element: &blitz_dom::ElementData) -> Vec<String> {
+fn element_attributes(element: &layout::ElementData) -> Vec<String> {
     let mut attributes = Vec::with_capacity(element.attrs().len() * 2);
     for attribute in element.attrs() {
         attributes.push(qualified_name(&attribute.name));

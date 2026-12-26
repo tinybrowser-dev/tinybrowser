@@ -4,7 +4,7 @@ use super::XPathError;
 use super::lexer::{Token, tokenize};
 
 #[derive(Clone, Debug)]
-pub(crate) enum Expr {
+pub enum Expr {
     Or(Box<Expr>, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
@@ -36,7 +36,7 @@ pub(crate) enum Expr {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BinOp {
+pub enum BinOp {
     Eq,
     NotEq,
     Lt,
@@ -51,7 +51,7 @@ pub(crate) enum BinOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Axis {
+pub enum Axis {
     Ancestor,
     AncestorOrSelf,
     Attribute,
@@ -68,7 +68,8 @@ pub(crate) enum Axis {
 }
 
 impl Axis {
-    pub(crate) fn is_reverse(self) -> bool {
+    #[must_use]
+    pub fn is_reverse(self) -> bool {
         matches!(
             self,
             Self::Ancestor | Self::AncestorOrSelf | Self::Preceding | Self::PrecedingSibling
@@ -96,7 +97,7 @@ impl Axis {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum NodeTest {
+pub enum NodeTest {
     Wildcard,
     PrefixWildcard {
         prefix: String,
@@ -114,10 +115,10 @@ pub(crate) enum NodeTest {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Step {
-    pub(crate) axis: Axis,
-    pub(crate) node_test: NodeTest,
-    pub(crate) predicates: Vec<Expr>,
+pub struct Step {
+    pub axis: Axis,
+    pub node_test: NodeTest,
+    pub predicates: Vec<Expr>,
 }
 
 struct Parser {
@@ -514,7 +515,7 @@ fn descendant_or_self_step() -> Step {
     }
 }
 
-pub(crate) fn parse_expr(src: &str) -> Result<Expr, XPathError> {
+pub fn parse_expr(src: &str) -> Result<Expr, XPathError> {
     let tokens = tokenize(src)?;
     if tokens.is_empty() {
         return Err(XPathError::Syntax("empty XPath expression".into()));

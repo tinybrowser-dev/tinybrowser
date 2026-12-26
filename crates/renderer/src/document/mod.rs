@@ -1,4 +1,5 @@
 use enumerated::Enumerated;
+use layout::LayoutNodeExt;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -91,7 +92,7 @@ struct ViewportChanges {
     // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
     media_environment_changed: bool,
     // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
-    last_scroll: Option<(u32, blitz_dom::Point<f64>)>,
+    last_scroll: Option<(u32, layout::Point<f64>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,16 +104,16 @@ enum ParserDrive {
 const MAX_PENDING_JS_FETCHES: usize = 256;
 const MAX_PENDING_EVENTS: usize = 2048;
 
-pub(crate) fn blitz_viewport(viewport: Viewport) -> blitz_traits::shell::Viewport {
+pub(crate) fn blitz_viewport(viewport: Viewport) -> ::dom::shell::Viewport {
     blitz_viewport_for_emulation(viewport, &crate::protocol::Emulation::default())
 }
 
 pub(crate) fn blitz_viewport_for_emulation(
     viewport: Viewport,
     emulation: &crate::protocol::Emulation,
-) -> blitz_traits::shell::Viewport {
+) -> ::dom::shell::Viewport {
     use crate::protocol::{ForcedColorsTheme, MediaFeature, MediaFeatureValue, MediaKeyword};
-    use blitz_traits::shell::{
+    use ::dom::shell::{
         ColorScheme, ContrastPreference, MediaOverrides, PointerAccuracy, PointerOverrides,
         ReducedMotionPreference, ReducedTransparencyPreference,
     };
@@ -173,7 +174,7 @@ pub(crate) fn blitz_viewport_for_emulation(
         primary_pointer: pointer_overrides(MediaFeature::Pointer, MediaFeature::Hover),
         all_pointers: pointer_overrides(MediaFeature::AnyPointer, MediaFeature::AnyHover),
     };
-    blitz_traits::shell::Viewport::new(physical_width, physical_height, scale, color_scheme)
+    ::dom::shell::Viewport::new(physical_width, physical_height, scale, color_scheme)
         .with_layout_size(width, height)
         .with_media_overrides(media_overrides)
 }
@@ -413,13 +414,13 @@ pub(crate) struct LocalDocumentState {
 
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-insertion-steps
 fn subresource_request(
-    kind: blitz_traits::net::RequestKind,
+    kind: ::dom::request::RequestKind,
     crossorigin: Option<CrossOrigin>,
 ) -> (
     crate::protocol::RequestPolicy,
     Option<net::csp::Destination>,
 ) {
-    use blitz_traits::net::RequestKind;
+    use ::dom::request::RequestKind;
     match kind {
         RequestKind::Stylesheet => (
             crate::protocol::RequestPolicy::Stylesheet { crossorigin },
@@ -456,11 +457,11 @@ fn object_resource_type(
 ) -> Option<net::mime::MimeType> {
     let octet_stream = |mime: &net::mime::MimeType| mime.essence() == "application/octet-stream";
     let content_type = net::combined_header_in(headers, "content-type")
-        .and_then(|value| ::dom::sniff::extract_mime_type(&value));
+        .and_then(|value| crate::sniff::extract_mime_type(&value));
     if let Some(content_type) = content_type {
         let binary = octet_stream(&content_type)
             || (content_type.essence() == "text/plain"
-                && ::dom::sniff::sniff_mime(body, Some(&content_type), false, true)
+                && crate::sniff::sniff_mime(body, Some(&content_type), false, true)
                     != "text/plain");
         if !binary {
             return Some(content_type);
@@ -470,7 +471,7 @@ fn object_resource_type(
             .cloned();
     }
     let tentative = type_attribute.cloned().or_else(|| {
-        net::mime::parse_mime_type(&::dom::sniff::sniff_mime(body, None, false, false))
+        net::mime::parse_mime_type(&crate::sniff::sniff_mime(body, None, false, false))
     });
     tentative.filter(|mime| !octet_stream(mime))
 }
@@ -604,7 +605,7 @@ struct ParseWalk {
     stack: Vec<crate::dom::tree::BlitzId>,
 }
 
-type SubresourceKey = (Url, Option<blitz_traits::net::CorsSetting>);
+type SubresourceKey = (Url, Option<::dom::request::CorsSetting>);
 
 const SUBRESOURCE_CACHE_CAPACITY: usize = 4 * 1024 * 1024;
 const SUBRESOURCE_ENTRY_MAX: usize = 2 * 1024 * 1024;
@@ -613,24 +614,24 @@ const NOSCRIPT_HIDDEN_CSS: &str = "@namespace html url(http://www.w3.org/1999/xh
 
 enum HeldSubresource {
     Blob(crate::protocol::BlobRecord),
-    Delivered(blitz_traits::net::Bytes),
+    Delivered(::dom::request::Bytes),
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
 #[derive(Default)]
 struct SubresourceBytes {
-    entries: HashMap<SubresourceKey, (blitz_traits::net::Bytes, u64)>,
+    entries: HashMap<SubresourceKey, (::dom::request::Bytes, u64)>,
     order: VecDeque<(SubresourceKey, u64)>,
     total: usize,
     next_sequence: u64,
 }
 
 impl SubresourceBytes {
-    fn get(&self, key: &SubresourceKey) -> Option<blitz_traits::net::Bytes> {
+    fn get(&self, key: &SubresourceKey) -> Option<::dom::request::Bytes> {
         self.entries.get(key).map(|(bytes, _)| bytes.clone())
     }
 
-    fn insert(&mut self, key: SubresourceKey, value: blitz_traits::net::Bytes) {
+    fn insert(&mut self, key: SubresourceKey, value: ::dom::request::Bytes) {
         if value.len() > SUBRESOURCE_ENTRY_MAX {
             return;
         }
@@ -666,8 +667,8 @@ struct BlitzRequest {
     id: u64,
     document: u32,
     resource_id: usize,
-    key: blitz_dom::ImageKey,
-    referrer_policy: Option<blitz_traits::net::ReferrerPolicy>,
+    key: layout::ImageKey,
+    referrer_policy: Option<::dom::request::ReferrerPolicy>,
     node: Option<crate::dom::tree::NodeId>,
     destination: Option<net::csp::Destination>,
 }
@@ -891,7 +892,7 @@ pub(super) fn script_blocking_stylesheet_pending(world: &RefCell<World>) -> bool
         return true;
     }
     // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
-    let owners: HashSet<blitz_traits::node_id::NodeId> = base.stylesheet_owner_nodes().collect();
+    let owners: HashSet<::dom::NodeId> = base.stylesheet_owner_nodes().collect();
     let doc = world.doc();
     doc.state.parser_inserted.iter().any(|id| {
         connected(*id)
@@ -913,7 +914,7 @@ pub(super) fn script_blocking_stylesheet_pending(world: &RefCell<World>) -> bool
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
-fn stylesheet_env_type(base: &blitz_dom::BaseDocument) -> String {
+fn stylesheet_env_type(base: &layout::BaseDocument) -> String {
     base.media_type().0.0.to_string()
 }
 
@@ -1482,7 +1483,7 @@ impl Document {
             }
             self.modulepreload_pending_roots
                 .extend(added.iter().copied());
-            let ::dom::documents::BlitzDocument { base, side, .. } = &mut parsed.document;
+            let layout::documents::BlitzDocument { base, side, .. } = &mut parsed.document;
             for root in &removed {
                 let mut stack = vec![root.node];
                 while let Some(node) = stack.pop() {
@@ -2542,8 +2543,8 @@ impl Document {
                 .join("\n"),
         };
         let style_origin = match origin {
-            ::extensions::StyleOrigin::User => style::stylesheets::Origin::User,
-            ::extensions::StyleOrigin::Author => style::stylesheets::Origin::Author,
+            ::extensions::StyleOrigin::User => servo_style::stylesheets::Origin::User,
+            ::extensions::StyleOrigin::Author => servo_style::stylesheets::Origin::Author,
         };
         let world = self.world.borrow();
         let Some(mut parsed) = world.main_document_mut() else {
@@ -3593,16 +3594,16 @@ impl Document {
         self.fire_js(crate::js::JsRealm::deliver_mutations);
     }
 
-    fn blitz_config(&self) -> blitz_dom::DocumentConfig {
+    fn blitz_config(&self) -> layout::DocumentConfig {
         // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
         let base_url = self.base_url();
         // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
         let scripting_enabled = !self.world.borrow().scripting_disabled();
-        let mut ua_stylesheets = vec![blitz_dom::UserAgentStylesheet::default_sheet()];
+        let mut ua_stylesheets = vec![layout::UserAgentStylesheet::default_sheet()];
         if scripting_enabled {
-            ua_stylesheets.push(blitz_dom::UserAgentStylesheet::parse(NOSCRIPT_HIDDEN_CSS));
+            ua_stylesheets.push(layout::UserAgentStylesheet::parse(NOSCRIPT_HIDDEN_CSS));
         }
-        blitz_dom::DocumentConfig {
+        layout::DocumentConfig {
             ua_stylesheets,
             scripting_enabled,
             // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
@@ -3610,7 +3611,7 @@ impl Document {
             resource_loading_enabled: true,
             base_url: Some(crate::render::blitz_base_url(&base_url)),
             font_ctx: Some(self.shared_font_ctx()),
-            ..blitz_dom::DocumentConfig::default()
+            ..layout::DocumentConfig::default()
         }
     }
 
@@ -3871,13 +3872,11 @@ impl Document {
             }
             // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode
             parsed.quirks_mode = match parsed.document.base.quirks_mode() {
-                blitz_dom::StyleQuirksMode::Quirks => markup5ever::interface::QuirksMode::Quirks,
-                blitz_dom::StyleQuirksMode::LimitedQuirks => {
+                layout::StyleQuirksMode::Quirks => markup5ever::interface::QuirksMode::Quirks,
+                layout::StyleQuirksMode::LimitedQuirks => {
                     markup5ever::interface::QuirksMode::LimitedQuirks
                 }
-                blitz_dom::StyleQuirksMode::NoQuirks => {
-                    markup5ever::interface::QuirksMode::NoQuirks
-                }
+                layout::StyleQuirksMode::NoQuirks => markup5ever::interface::QuirksMode::NoQuirks,
             };
             crate::dom::forms::initialize_control_state(&mut parsed);
         }
@@ -5113,7 +5112,7 @@ impl Document {
             return;
         }
         self.blitz_response_pending = true;
-        let shared = blitz_traits::net::Bytes::from(body.unwrap_or_default().to_vec());
+        let shared = ::dom::request::Bytes::from(body.unwrap_or_default().to_vec());
         if !destination.is_some_and(net::csp::Destination::settles_as_image) {
             self.subresource_bytes.insert(
                 (request.key.url.clone(), request.key.crossorigin),
@@ -5125,7 +5124,7 @@ impl Document {
             request.resource_id,
             outcome.final_url.to_string(),
             shared,
-            blitz_traits::net::ResponseInfo { origin_clean },
+            ::dom::request::ResponseInfo { origin_clean },
         );
         if destination == Some(net::csp::Destination::StyleSheet) {
             self.stylesheet_delivered(request.key.url.as_str(), request.node);
@@ -5279,7 +5278,7 @@ impl Document {
                 .map(|event| {
                     let loaded = matches!(
                         event.status,
-                        blitz_dom::font_face_events::FontFaceLoadStatus::Loaded
+                        layout::font_face_events::FontFaceLoadStatus::Loaded
                     );
                     (event.id.0, loaded)
                 })
@@ -5349,8 +5348,8 @@ impl Document {
         document: u32,
         resource_id: usize,
         resolved_url: String,
-        bytes: blitz_traits::net::Bytes,
-        info: blitz_traits::net::ResponseInfo,
+        bytes: ::dom::request::Bytes,
+        info: ::dom::request::ResponseInfo,
     ) {
         let world = self.world.borrow();
         if let Some(mut parsed) = world.document_mut_by_id(document) {
@@ -5407,9 +5406,9 @@ impl Document {
             let document = parsed.id;
             let mut arrivals = Vec::new();
             let mut candidates = Vec::new();
-            let mut visited: HashSet<blitz_dom::NodeId> = HashSet::new();
+            let mut visited: HashSet<layout::NodeId> = HashSet::new();
             if tree_changed {
-                let mut stack: Vec<blitz_dom::NodeId> = Vec::new();
+                let mut stack: Vec<layout::NodeId> = Vec::new();
                 if parsed.document.side.tree_roots_initialized {
                     stack.extend(
                         self.modulepreload_pending_roots
@@ -6266,7 +6265,7 @@ impl Document {
     fn held_subresource(
         &self,
         url: &url::Url,
-        crossorigin: Option<blitz_traits::net::CorsSetting>,
+        crossorigin: Option<::dom::request::CorsSetting>,
         destination: Option<net::csp::Destination>,
     ) -> Option<HeldSubresource> {
         // https://w3c.github.io/FileAPI/#blob-url-entry — a blob URL names bytes the document already holds, so it never reaches the network.
@@ -6294,7 +6293,7 @@ impl Document {
                         return;
                     }
                 }
-                blitz_traits::net::Bytes::from(record.contents)
+                ::dom::request::Bytes::from(record.contents)
             }
             HeldSubresource::Delivered(bytes) => bytes,
         };
@@ -6304,7 +6303,7 @@ impl Document {
             request.resource_id,
             request.key.url.to_string(),
             bytes,
-            blitz_traits::net::ResponseInfo {
+            ::dom::request::ResponseInfo {
                 origin_clean: false,
             },
         );
@@ -6316,10 +6315,10 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data — the fetch starts in a microtask, so a request that the same script replaced is never sent.
     fn image_request_replaced(
         &self,
-        request: &blitz_traits::net::Request,
-        newer: &VecDeque<(u32, blitz_dom::ResourceRequest)>,
+        request: &::dom::request::Request,
+        newer: &VecDeque<(u32, layout::ResourceRequest)>,
     ) -> bool {
-        if request.kind != blitz_traits::net::RequestKind::Image {
+        if request.kind != ::dom::request::RequestKind::Image {
             return false;
         }
         let restarted = newer.iter().any(|(_, fetch)| {
@@ -6336,7 +6335,7 @@ impl Document {
                     parsed
                         .document
                         .base
-                        .forget_unawaited_image_request(&blitz_dom::ImageKey {
+                        .forget_unawaited_image_request(&layout::ImageKey {
                             url: request.url.clone(),
                             crossorigin: request.crossorigin,
                         })
@@ -6344,9 +6343,9 @@ impl Document {
     }
 
     fn drain_blitz_fetches(&mut self) {
-        let mut queued: VecDeque<(u32, blitz_dom::ResourceRequest)> = VecDeque::new();
+        let mut queued: VecDeque<(u32, layout::ResourceRequest)> = VecDeque::new();
         loop {
-            let taken: Vec<(u32, blitz_dom::ResourceRequest)> = {
+            let taken: Vec<(u32, layout::ResourceRequest)> = {
                 let world = self.world.borrow();
                 world.main_document_mut().map_or_default(|mut parsed| {
                     let doc_id = parsed.id;
@@ -6381,7 +6380,7 @@ impl Document {
                 self.start_link_sheet_request(link, fetch_id);
             }
             let held = self.held_subresource(&incoming.url, incoming.crossorigin, destination);
-            let key = blitz_dom::ImageKey {
+            let key = layout::ImageKey {
                 url: incoming.url.clone(),
                 crossorigin: incoming.crossorigin,
             };
@@ -6474,7 +6473,7 @@ impl Document {
     fn blitz_fetch_referrer(
         &self,
         style_sheet: Option<url::Url>,
-        request_policy: Option<blitz_traits::net::ReferrerPolicy>,
+        request_policy: Option<::dom::request::ReferrerPolicy>,
     ) -> (crate::protocol::ReferrerRequest, net::ReferrerPolicy) {
         if let Some(sheet) = style_sheet {
             // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
@@ -6526,8 +6525,8 @@ impl Document {
                 document,
                 resource_id,
                 String::new(),
-                blitz_traits::net::Bytes::new(),
-                blitz_traits::net::ResponseInfo {
+                ::dom::request::Bytes::new(),
+                ::dom::request::ResponseInfo {
                     origin_clean: false,
                 },
             );
@@ -6679,10 +6678,7 @@ impl Document {
         })
     }
 
-    fn subresource_element(
-        &self,
-        node: Option<blitz_traits::node_id::NodeId>,
-    ) -> Option<crate::dom::tree::NodeId> {
+    fn subresource_element(&self, node: Option<::dom::NodeId>) -> Option<crate::dom::tree::NodeId> {
         let document = self.world.borrow().main_document().map(|parsed| parsed.id);
         document
             .zip(node)
@@ -6718,7 +6714,7 @@ impl Document {
                 node: settlement.node,
             };
             match settlement.outcome {
-                blitz_dom::ImageOutcome::Started { delays_load_event } => {
+                layout::ImageOutcome::Started { delays_load_event } => {
                     if delays_load_event {
                         let delay = self.load_delay.guard();
                         self.image_load_delays.insert(element, delay);
@@ -6726,19 +6722,19 @@ impl Document {
                         self.image_load_delays.remove(&element);
                     }
                 }
-                blitz_dom::ImageOutcome::Loaded => {
+                layout::ImageOutcome::Loaded => {
                     let delay = self.load_delay.guard();
                     self.image_load_delays.remove(&element);
                     self.queue_image_event(Task::ImageLoad(element, delay));
                     settled_image = true;
                 }
-                blitz_dom::ImageOutcome::Failed => {
+                layout::ImageOutcome::Failed => {
                     let delay = self.load_delay.guard();
                     self.image_load_delays.remove(&element);
                     self.queue_image_event(Task::ImageError(element, delay));
                     settled_image = true;
                 }
-                blitz_dom::ImageOutcome::Aborted => {
+                layout::ImageOutcome::Aborted => {
                     self.image_load_delays.remove(&element);
                 }
             }
@@ -6827,8 +6823,8 @@ impl Document {
 }
 
 fn modulepreload_arrival(
-    base: &blitz_dom::BaseDocument,
-    id: blitz_dom::NodeId,
+    base: &layout::BaseDocument,
+    id: layout::NodeId,
     document: u32,
 ) -> Option<(crate::dom::tree::NodeId, String)> {
     if !crate::dom::tree::is_html_element(base, id, "link")

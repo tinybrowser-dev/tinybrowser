@@ -10,8 +10,9 @@ use super::super::{
 };
 use crate::dom::adoption::{ShadowRoots, clone_within_document, materialize_import};
 use crate::dom::custom_element_registry::Registries;
+use layout::QueryNodeExt;
 
-use blitz_dom::NodeData;
+use layout::NodeData;
 
 use crate::dom_string::DomString;
 
@@ -604,7 +605,7 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
                 .document
                 .base
                 .get_node(parent.node)
-                .and_then(blitz_dom::Node::first_child_id)
+                .and_then(layout::Node::first_child_id)
                 .map(|node| NodeId {
                     document: parent.document,
                     node,
@@ -769,7 +770,7 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
                 sibling(base, previous, Sibling::Next)
             } else {
                 base.get_node(parent.node)
-                    .and_then(blitz_dom::Node::first_child_id)
+                    .and_then(layout::Node::first_child_id)
             };
             child.map(|node| NodeId {
                 document: parent.document,
@@ -1008,7 +1009,7 @@ impl JsNode {
                 .document
                 .base
                 .get_node(id.node)
-                .and_then(blitz_dom::Node::first_child_id)
+                .and_then(layout::Node::first_child_id)
                 .map(|node| NodeId {
                     document: parsed.id,
                     node,
@@ -1028,7 +1029,7 @@ impl JsNode {
                     .document
                     .base
                     .get_node(self.handle.get().0.node)
-                    .and_then(blitz_dom::Node::last_child_id)
+                    .and_then(layout::Node::last_child_id)
                     .map(|node| NodeId {
                         document: parsed.id,
                         node,
@@ -1125,7 +1126,7 @@ impl JsNode {
             .document
             .base
             .get_node(self.handle.get().0.node)
-            .is_some_and(blitz_dom::Node::has_children))
+            .is_some_and(layout::Node::has_children))
     }
 
     // https://dom.spec.whatwg.org/#dom-node-nodevalue
@@ -2710,7 +2711,7 @@ pub(super) fn whole_text(ctx: &Ctx<'_>, id: NodeId) -> Result<DomString> {
 }
 
 // https://dom.spec.whatwg.org/#contiguous-text-nodes
-pub(super) fn is_text_node(base: &blitz_dom::BaseDocument, id: BlitzId) -> bool {
+pub(super) fn is_text_node(base: &layout::BaseDocument, id: BlitzId) -> bool {
     matches!(
         base.get_node(id).map(|node| &node.data),
         Some(NodeData::Text(_) | NodeData::CDataSection { .. })

@@ -9,31 +9,16 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-blitz-dom = { workspace = true, features = [
-    "svg",
-    "woff",
-    "file-input",
-    "text-transform-icu",
-    "floats",
-    "writing-mode",
-] }
-blitz-html = { workspace = true }
-blitz-traits = { workspace = true }
+bitflags = "2.8"
+bytes = "1.7"
 encoding_rs = "0.8"
-extensions = { workspace = true }
-html5ever = { workspace = true }
+http = "1.1"
 icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
-# ECMA-262 local time is the host zone. WASI libc ships no tzdb, and minimal
-# native hosts may lack /usr/share/zoneinfo, so the engine carries the IANA
-# database itself.
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 markup5ever = { workspace = true }
-net = { workspace = true }
-parley = { version = "0.14", default-features = false, features = ["libm"] }
-rt = { workspace = true }
 serde = { version = "1", features = ["derive", "rc"] }
-service-workers = { workspace = true }
-style = { package = "stylo", version = "0.26.0" }
-style_traits = { package = "stylo_traits", version = "0.26.0" }
-url = { version = "2", features = ["serde"] }
-webstorage = { workspace = true }
+slotmap = "1.0.7"
+stylo_atoms = "0.26.0"
+stylo_dom = "0.26.0"
+thin-vec = "0.2"
+url = { version = "2.5", features = ["serde"] }
+xml5ever = { workspace = true }

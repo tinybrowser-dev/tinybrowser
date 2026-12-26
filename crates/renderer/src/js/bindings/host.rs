@@ -1043,12 +1043,12 @@ pub(crate) trait SharedClass {
 }
 
 fn node_interface_matches(
-    data: Option<&blitz_dom::NodeData>,
+    data: Option<&layout::NodeData>,
     xml_document: bool,
     html_document: bool,
     interface: &str,
 ) -> Option<bool> {
-    use blitz_dom::NodeData;
+    use layout::NodeData;
     let is_character_data = matches!(
         data,
         Some(
@@ -1137,9 +1137,9 @@ fn node_interface_matches(
 
 // https://html.spec.whatwg.org/multipage/dom.html#elements-in-the-dom
 // https://html.spec.whatwg.org/multipage/dom.html#html-unknown-element
-fn html_element_interface_matches(data: Option<&blitz_dom::NodeData>, interface: &str) -> bool {
+fn html_element_interface_matches(data: Option<&layout::NodeData>, interface: &str) -> bool {
     let element = match data {
-        Some(blitz_dom::NodeData::Element(element))
+        Some(layout::NodeData::Element(element))
             if element.name.ns == crate::dom::tree::html_namespace() =>
         {
             element
@@ -1337,7 +1337,7 @@ pub(crate) fn document_type_argument<'js>(
                 .document
                 .base
                 .get_node(id.node)
-                .is_some_and(|node| matches!(node.data, blitz_dom::NodeData::Doctype { .. }))
+                .is_some_and(|node| matches!(node.data, layout::NodeData::Doctype { .. }))
         })
     });
     if is_doctype {

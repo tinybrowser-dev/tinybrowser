@@ -16,11 +16,12 @@ use super::offset::cssom_round;
 use crate::dom::adoption::materialize_children;
 use crate::dom::custom_element_registry::Registries;
 use crate::js::bindings::focus::focus_container;
+use layout::LayoutNodeExt;
 use std::collections::HashSet;
 
-use blitz_dom::NodeData;
-use style::computed_values::visibility::T as Visibility;
-use stylo_taffy::CopyStyleGetters;
+use layout::NodeData;
+use layout::stylo_taffy::CopyStyleGetters;
+use servo_style::computed_values::visibility::T as Visibility;
 
 use rquickjs::{Array, Class, Ctx, Exception, Function, Persistent, Result, Value};
 
@@ -346,7 +347,7 @@ fn insertion_point(
                     .document
                     .base
                     .get_node(container.node)
-                    .and_then(blitz_dom::Node::first_child_id)
+                    .and_then(layout::Node::first_child_id)
                     .map(|node| NodeId {
                         document: container.document,
                         node,
@@ -1871,10 +1872,10 @@ impl JsNode {
     pub(super) fn scroll_into_view(
         &self,
         ctx: Ctx<'_>,
-        behavior: blitz_dom::ScrollBehavior,
-        block: blitz_dom::ScrollLogicalPosition,
-        inline: blitz_dom::ScrollLogicalPosition,
-        container: blitz_dom::ScrollIntoViewContainer,
+        behavior: layout::ScrollBehavior,
+        block: layout::ScrollLogicalPosition,
+        inline: layout::ScrollLogicalPosition,
+        container: layout::ScrollIntoViewContainer,
     ) -> Result<()> {
         let world = world_for_node(&ctx, self.handle.get().0)?;
         let world = world.borrow();
@@ -1931,7 +1932,7 @@ impl JsNode {
         } else {
             (value, current)
         };
-        super::scrolling::element_scroll(ctx, id, x, y, blitz_dom::ScrollBehavior::Auto);
+        super::scrolling::element_scroll(ctx, id, x, y, layout::ScrollBehavior::Auto);
     }
 
     // https://drafts.csswg.org/cssom-view/#extension-to-the-element-interface
@@ -1939,10 +1940,10 @@ impl JsNode {
         &self,
         ctx: &Ctx<'_>,
         read: impl FnOnce(
-            &blitz_dom::NodeTree,
-            &blitz_dom::StyleTable,
-            &blitz_dom::LayoutTable,
-            &blitz_dom::Node,
+            &layout::NodeTree,
+            &layout::StyleTable,
+            &layout::LayoutTable,
+            &layout::Node,
         ) -> f64,
     ) -> Result<f64> {
         let world = world(ctx)?;
@@ -2926,7 +2927,7 @@ impl JsNode {
     }
 }
 pub(super) fn attr_ns_value(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     id: BlitzId,
     namespace: &str,
     local: &str,
@@ -2970,7 +2971,7 @@ pub(super) fn insert_adjacent(
                 .document
                 .base
                 .get_node(element.node)
-                .and_then(blitz_dom::Node::first_child_id)
+                .and_then(layout::Node::first_child_id)
                 .map(|node| NodeId {
                     document: element.document,
                     node,
@@ -3065,7 +3066,7 @@ pub(super) fn argument_node_ids(nodes: &[NodeOrString<'_>]) -> HashSet<BlitzId> 
 }
 
 pub(super) fn sibling_not_in(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     id: BlitzId,
     forward: bool,
     excluded: &HashSet<BlitzId>,
@@ -3146,10 +3147,10 @@ fn access_key_label(value: &str) -> String {
 
 // https://drafts.csswg.org/cssom-view/#dom-element-clientleft
 fn client_border(
-    tree: &blitz_dom::NodeTree,
-    styles: &blitz_dom::StyleTable,
-    layout: &blitz_dom::LayoutTable,
-    node: &blitz_dom::Node,
+    tree: &layout::NodeTree,
+    styles: &layout::StyleTable,
+    layout: &layout::LayoutTable,
+    node: &layout::Node,
     vertical: bool,
 ) -> f32 {
     if !node.has_boxes(tree, styles) || node.is_non_atomic_inline(styles) {
@@ -3221,7 +3222,7 @@ pub(super) fn reflect_limited_double(raw: Option<&str>, default: f64) -> f64 {
 
 // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
 pub(crate) fn is_first_summary_child(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     parent: BlitzId,
     node: BlitzId,
 ) -> bool {
@@ -3243,7 +3244,7 @@ pub(crate) fn is_first_summary_child(
 
 // https://html.spec.whatwg.org/multipage/editing.html#writing-suggestions
 pub(super) fn writing_suggestions_value(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     node: BlitzId,
 ) -> &'static str {
     let mut cursor = Some(node);
@@ -3276,7 +3277,7 @@ pub(super) fn autocapitalize_keyword(raw: Option<&str>) -> &'static str {
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex — follows Chromium's default focusable set (a[href], non-hidden input, audio/video[controls]) rather than the spec's bare local-name list
 // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-pub(super) fn tab_index_default(base: &blitz_dom::BaseDocument, node: BlitzId) -> i32 {
+pub(super) fn tab_index_default(base: &layout::BaseDocument, node: BlitzId) -> i32 {
     let Some(tree) = base.get_node(node) else {
         return -1;
     };
@@ -3374,7 +3375,7 @@ pub(super) fn reflect_cross_origin<'js>(
 ) -> Result<Option<rquickjs::String<'js>>> {
     let Some(setting) = content_attr(ctx, id, "crossorigin")
         .as_deref()
-        .map(blitz_traits::net::CorsSetting::parse)
+        .map(dom::request::CorsSetting::parse)
     else {
         return Ok(None);
     };
@@ -3588,7 +3589,7 @@ impl JsNode {
     }
 }
 
-impl From<element_generated::ScrollBehavior> for blitz_dom::ScrollBehavior {
+impl From<element_generated::ScrollBehavior> for layout::ScrollBehavior {
     fn from(value: element_generated::ScrollBehavior) -> Self {
         match value {
             element_generated::ScrollBehavior::Auto => Self::Auto,
@@ -3598,7 +3599,7 @@ impl From<element_generated::ScrollBehavior> for blitz_dom::ScrollBehavior {
     }
 }
 
-impl From<element_generated::ScrollIntoViewContainer> for blitz_dom::ScrollIntoViewContainer {
+impl From<element_generated::ScrollIntoViewContainer> for layout::ScrollIntoViewContainer {
     fn from(value: element_generated::ScrollIntoViewContainer) -> Self {
         match value {
             element_generated::ScrollIntoViewContainer::All => Self::All,
@@ -3622,7 +3623,7 @@ pub(crate) fn element_client_rects(world: &World, id: NodeId) -> Vec<(f64, f64, 
 pub(crate) fn element_client_quads(
     world: &World,
     id: NodeId,
-    area: blitz_dom::BoxArea,
+    area: layout::BoxArea,
 ) -> Vec<[f64; 8]> {
     with_boxes(world, id, |base| {
         base.node_client_quads(id.node, area)
@@ -3655,7 +3656,7 @@ pub(crate) fn quads_bounds(quads: &[[f64; 8]]) -> Option<[f64; 4]> {
 pub(crate) fn with_boxes<T>(
     world: &World,
     id: NodeId,
-    read: impl FnOnce(&blitz_dom::BaseDocument) -> T,
+    read: impl FnOnce(&layout::BaseDocument) -> T,
 ) -> Option<T> {
     let mut parsed = world.document_mut(id)?;
     let base = &mut parsed.document.base;
@@ -3690,7 +3691,7 @@ pub(in crate::js::bindings) fn rect_array<'js>(
     Ok(array.into_value())
 }
 
-impl From<element_generated::ScrollLogicalPosition> for blitz_dom::ScrollLogicalPosition {
+impl From<element_generated::ScrollLogicalPosition> for layout::ScrollLogicalPosition {
     fn from(value: element_generated::ScrollLogicalPosition) -> Self {
         match value {
             element_generated::ScrollLogicalPosition::Start => Self::Start,
@@ -3704,7 +3705,7 @@ impl From<element_generated::ScrollLogicalPosition> for blitz_dom::ScrollLogical
 // https://drafts.csswg.org/cssom-view/#dom-element-clientwidth
 // https://drafts.csswg.org/css-tables-3/#table-wrapper-box
 fn table_offset_edge(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     id: crate::dom::tree::NodeId,
     vertical: bool,
 ) -> Option<f64> {

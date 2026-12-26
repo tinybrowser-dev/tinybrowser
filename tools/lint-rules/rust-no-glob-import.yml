@@ -11,15 +11,6 @@ files:
   - apps/**/*.rs
   - packages/**/*.rs
   - examples/**/*.rs
-ignores:
-  - crates/blitz-dom/src/**
-  - crates/blitz-paint/src/**
-  - crates/stylo-taffy/src/**
-metadata:
-  ignore-reasons:
-    crates/blitz-dom/src/**: "transitional Blitz crate being replaced in #859"
-    crates/blitz-paint/src/**: "transitional Blitz crate being replaced in #859"
-    crates/stylo-taffy/src/**: "transitional Blitz crate being replaced in #859"
 rule:
   kind: use_declaration
   has:

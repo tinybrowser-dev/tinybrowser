@@ -219,7 +219,7 @@ fn named_value<'js>(ctx: &Ctx<'js>, form: NodeId, name: &str) -> Result<Option<V
 }
 
 // https://html.spec.whatwg.org/multipage/forms.html#dom-form-nameditem
-fn named_matches(base: &blitz_dom::BaseDocument, form: NodeId, name: &str) -> Vec<NodeId> {
+fn named_matches(base: &layout::BaseDocument, form: NodeId, name: &str) -> Vec<NodeId> {
     let candidates = named_candidates(base, form);
     let listed = candidates
         .iter()
@@ -237,7 +237,7 @@ fn named_matches(base: &blitz_dom::BaseDocument, form: NodeId, name: &str) -> Ve
         .collect()
 }
 
-fn named_candidates(base: &blitz_dom::BaseDocument, form: NodeId) -> Vec<NodeId> {
+fn named_candidates(base: &layout::BaseDocument, form: NodeId) -> Vec<NodeId> {
     let mut candidates = form_listed_elements(base, form);
     candidates.extend(tree_elements(base, form).into_iter().filter(|element| {
         tree::is_html_element(base, element.node, "img")
@@ -247,7 +247,7 @@ fn named_candidates(base: &blitz_dom::BaseDocument, form: NodeId) -> Vec<NodeId>
     candidates
 }
 
-fn tree_elements(base: &blitz_dom::BaseDocument, form: NodeId) -> Vec<NodeId> {
+fn tree_elements(base: &layout::BaseDocument, form: NodeId) -> Vec<NodeId> {
     let mut elements = Vec::new();
     let mut stack: Vec<BlitzId> = base
         .get_node(tree::root_of(base, form.node))
@@ -266,14 +266,14 @@ fn tree_elements(base: &blitz_dom::BaseDocument, form: NodeId) -> Vec<NodeId> {
     elements
 }
 
-fn matches_name(base: &blitz_dom::BaseDocument, node: BlitzId, name: &str) -> bool {
+fn matches_name(base: &layout::BaseDocument, node: BlitzId, name: &str) -> bool {
     tree::attr(base, node, "id").is_some_and(|value| value == name)
         || tree::attr(base, node, "name").is_some_and(|value| value == name)
 }
 
 // https://html.spec.whatwg.org/multipage/forms.html#dom-form-nameditem
 fn supported_names(
-    base: &blitz_dom::BaseDocument,
+    base: &layout::BaseDocument,
     form: NodeId,
     past_names: &mut std::collections::HashMap<NodeId, Vec<(String, NodeId)>>,
 ) -> Vec<String> {
