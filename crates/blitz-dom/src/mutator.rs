@@ -979,7 +979,7 @@ impl DocumentMutator<'_> {
             self.load_linked_stylesheet(node_id);
         } else if (tag, attr) == tag_and_attr!("img", "src") && node_is_in_document {
             self.doc.remove_pending_image_waiter(node_id);
-            self.doc.styles.clear_image_data(node_id);
+            self.doc.clear_image_data(node_id);
         }
     }
 

@@ -871,6 +871,25 @@ impl BaseDocument {
         self.styles.insert_damage(&self.nodes, id, damage);
     }
 
+    pub fn clear_image_data(&mut self, id: NodeId) {
+        let had_image = self
+            .nodes
+            .get_mut(id)
+            .and_then(Node::element_data_mut)
+            .is_some_and(|el| {
+                if matches!(el.special_data, SpecialElementData::Image(_)) {
+                    el.special_data = SpecialElementData::None;
+                    true
+                } else {
+                    false
+                }
+            });
+        if had_image {
+            self.nodes[id].clear_layout_cache();
+            self.insert_damage(id, ALL_DAMAGE);
+        }
+    }
+
     pub fn set_html_parser_provider(&mut self, html_parser_provider: Arc<dyn HtmlParserProvider>) {
         self.html_parser_provider = html_parser_provider;
     }

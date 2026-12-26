@@ -271,14 +271,6 @@ impl StyleTable {
         &mut self.ensure(id).content_images
     }
 
-    pub fn clear_image_data(&mut self, id: NodeId) {
-        if let Some(slot) = self.get_mut(id) {
-            slot.background_images.clear();
-            slot.mask_images.clear();
-            slot.content_images.clear();
-        }
-    }
-
     pub fn clear_presentational_hints(&mut self, id: NodeId) {
         if let Some(slot) = self.get_mut(id) {
             slot.clear_presentational_hints();
@@ -395,9 +387,7 @@ impl StyleTable {
                 _ => continue,
             }
             stack.extend(node.anonymous_blocks.iter().copied());
-            if let NodeData::AnonymousBlock(el) = &node.data {
-                stack.extend(el.anon_children.iter().copied());
-            } else {
+            if !node.is_anonymous() {
                 stack.extend(node.children_iter(tree));
             }
         }
