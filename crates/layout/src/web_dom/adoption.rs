@@ -421,6 +421,9 @@ pub fn adopt_across_store(
     target.document.journal_adoption(node, old_document);
 
     store.sync_adopted_manual_slots(&subtree);
+    if let Some(mut target) = store.blitz_mut(to) {
+        target.base_mut().update_adopted_images(&subtree);
+    }
     Ok(subtree)
 }
 

@@ -1231,6 +1231,17 @@ impl Engine {
             } else {
                 MainNavigationHistory::Auto
             };
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — the new document sees its own entry in history.length.
+            let handling = if history == MainNavigationHistory::Auto {
+                crate::protocol::HistoryHandling::Push
+            } else {
+                crate::protocol::HistoryHandling::Replace
+            };
+            self.runtime
+                .shared
+                .lock()
+                .history
+                .expect_commit(frame, handling);
             self.navigation_events.push((
                 sequence,
                 frame,

@@ -94,6 +94,7 @@ impl TabHistory {
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object — the browser drops the events of the documents a new top-level document replaces, so their revisions are over.
     pub(crate) fn mount(&mut self, snapshot: &JointHistorySnapshot) {
         self.published_revision = snapshot.revision;
+        self.pending_commits.clear();
         self.joint = snapshot.history.clone();
     }
 

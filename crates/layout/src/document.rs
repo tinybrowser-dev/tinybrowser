@@ -727,6 +727,17 @@ impl DocMut<'_> {
             .load_image(node, crate::mutator::ImageMutation::Src);
     }
 
+    // https://html.spec.whatwg.org/multipage/images.html#reacting-to-dom-mutations — the adopting steps of an img element update its image data.
+    pub(crate) fn update_adopted_images(&mut self, subtree: &[NodeId]) {
+        for &id in subtree {
+            let is_image = crate::web_dom::tree::is_html_element(self.as_ref(), id, "img");
+            if is_image {
+                self.mutate()
+                    .load_image(id, crate::mutator::ImageMutation::Adopt);
+            }
+        }
+    }
+
     pub fn deliver_resource(
         &mut self,
         request_id: usize,
@@ -2067,7 +2078,10 @@ impl BaseDocument {
             self.node_cssom_sheet.remove(id);
             self.controls_to_form.remove(id);
             self.pi_stylesheet_requests.remove(id);
-            self.image_requests.remove(id);
+            // https://html.spec.whatwg.org/multipage/images.html#abort-the-image-request — the request no longer delays the load event of this document.
+            if self.image_requests.remove(id).is_some() {
+                self.notify_image_settled(*id, ImageOutcome::Aborted);
+            }
             self.object_elements.remove(id);
         }
         let gone: HashSet<NodeId> = ids.iter().copied().collect();

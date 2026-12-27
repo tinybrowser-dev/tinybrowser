@@ -1666,6 +1666,8 @@ impl<'doc> DocumentMutator<'doc> {
 pub(crate) enum ImageMutation {
     Src,
     Insert,
+    // https://html.spec.whatwg.org/multipage/images.html#reacting-to-dom-mutations — the element is adopted before it is inserted, so a lazy image waits for its new document.
+    Adopt,
     // https://html.spec.whatwg.org/multipage/images.html#reacting-to-dom-mutations
     SourceSet,
     CrossOrigin,
@@ -2470,11 +2472,12 @@ impl DocumentMutator<'_> {
         // https://html.spec.whatwg.org/multipage/images.html#lazy-loading
         if mutation != ImageMutation::LazyTrigger
             && lazy
-            && self
-                .doc
-                .nodes
-                .get(target_id)
-                .is_some_and(|node| node.flags.is_in_document())
+            && (mutation == ImageMutation::Adopt
+                || self
+                    .doc
+                    .nodes
+                    .get(target_id)
+                    .is_some_and(|node| node.flags.is_in_document()))
         {
             if let Some(request) = self.doc.image_requests.get_mut(&target_id) {
                 request.deferred = true;
