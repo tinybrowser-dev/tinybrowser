@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{DocRef, NodeData};
 
-use crate::documents::{BlitzDocMut, BlitzDocument, DocumentStore, JournalEntry};
+use crate::documents::{DocumentStore, JournalEntry, WebDocMut, WebDocument};
 use crate::web_dom::tree::{NodeId, attr, shadow_root};
 
 #[derive(Default)]
@@ -176,7 +176,7 @@ pub fn flattened_slottables(base: DocRef<'_>, slot: NodeId) -> Vec<NodeId> {
     result
 }
 
-impl BlitzDocument {
+impl WebDocument {
     // https://dom.spec.whatwg.org/#concept-node-adopt
     #[must_use]
     pub(crate) fn move_slot_state(&mut self, target: &mut Self, slot: NodeId) -> bool {
@@ -197,7 +197,7 @@ impl BlitzDocument {
     }
 }
 
-impl BlitzDocMut<'_> {
+impl WebDocMut<'_> {
     // https://dom.spec.whatwg.org/#assign-slotables
     fn assign_slottables(&mut self, slot: NodeId) {
         let slottables = self
@@ -342,7 +342,7 @@ impl BlitzDocMut<'_> {
     }
 }
 
-impl BlitzDocument {
+impl WebDocument {
     // https://dom.spec.whatwg.org/#notify-mutation-observers
     pub(crate) fn take_slot_signals(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.side.slots.signals)
@@ -390,14 +390,14 @@ impl DocumentStore {
         }
         self.manual_slots.nodes.insert(slot, assigned);
         self.sync_manual_slot(slot);
-        if let Some(mut doc) = self.blitz_of_mut(slot)
+        if let Some(mut doc) = self.web_doc_of_mut(slot)
             && let Some(root) = shadow_tree_root(doc.base(), slot)
         {
             doc.assign_slottables_for_tree(root);
         }
         // https://html.spec.whatwg.org/multipage/scripting.html#dom-slot-assign — the losing slot fires too in WPT imperative-slot-api-cross-shadow-root.html
         for slot in robbed {
-            if let Some(mut doc) = self.blitz_of_mut(slot) {
+            if let Some(mut doc) = self.web_doc_of_mut(slot) {
                 doc.assign_slottables(slot);
             }
         }
@@ -413,7 +413,7 @@ impl DocumentStore {
                 .filter(|&node| self.owner_document(node) == owner)
                 .collect()
         });
-        if let Some(mut doc) = self.blitz_of_mut(slot)
+        if let Some(mut doc) = self.web_doc_of_mut(slot)
             && doc.base().get_node(slot).is_some()
         {
             doc.base_mut()

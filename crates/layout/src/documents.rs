@@ -12,7 +12,7 @@ use crate::{DocMut, DocRef, NodeData, NodeStore};
 
 static NEXT_JOURNAL_POSITION: AtomicU64 = AtomicU64::new(0);
 
-pub struct BlitzDocument {
+pub struct WebDocument {
     pub base: crate::BaseDocument,
     pub side: SideTables,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
@@ -26,14 +26,14 @@ pub struct BlitzDocument {
 }
 
 #[derive(Clone, Copy)]
-pub struct BlitzDocRef<'a> {
+pub struct WebDocRef<'a> {
     pub nodes: &'a NodeStore,
-    pub doc: &'a BlitzDocument,
+    pub doc: &'a WebDocument,
 }
 
-pub struct BlitzDocMut<'a> {
+pub struct WebDocMut<'a> {
     pub nodes: &'a mut NodeStore,
-    pub doc: &'a mut BlitzDocument,
+    pub doc: &'a mut WebDocument,
 }
 
 #[derive(Clone, Copy)]
@@ -47,32 +47,32 @@ pub struct ParsedMut<'a> {
     pub parsed: &'a mut Parsed,
 }
 
-impl Deref for BlitzDocRef<'_> {
-    type Target = BlitzDocument;
+impl Deref for WebDocRef<'_> {
+    type Target = WebDocument;
 
     #[inline]
-    fn deref(&self) -> &BlitzDocument {
+    fn deref(&self) -> &WebDocument {
         self.doc
     }
 }
 
-impl Deref for BlitzDocMut<'_> {
-    type Target = BlitzDocument;
+impl Deref for WebDocMut<'_> {
+    type Target = WebDocument;
 
     #[inline]
-    fn deref(&self) -> &BlitzDocument {
+    fn deref(&self) -> &WebDocument {
         self.doc
     }
 }
 
-impl DerefMut for BlitzDocMut<'_> {
+impl DerefMut for WebDocMut<'_> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut BlitzDocument {
+    fn deref_mut(&mut self) -> &mut WebDocument {
         self.doc
     }
 }
 
-impl<'a> BlitzDocRef<'a> {
+impl<'a> WebDocRef<'a> {
     #[inline]
     #[must_use]
     pub fn base(self) -> DocRef<'a> {
@@ -80,19 +80,19 @@ impl<'a> BlitzDocRef<'a> {
     }
 }
 
-impl BlitzDocMut<'_> {
+impl WebDocMut<'_> {
     #[inline]
     #[must_use]
-    pub fn as_ref(&self) -> BlitzDocRef<'_> {
-        BlitzDocRef {
+    pub fn as_ref(&self) -> WebDocRef<'_> {
+        WebDocRef {
             nodes: self.nodes,
             doc: self.doc,
         }
     }
 
     #[inline]
-    pub fn reborrow(&mut self) -> BlitzDocMut<'_> {
-        BlitzDocMut {
+    pub fn reborrow(&mut self) -> WebDocMut<'_> {
+        WebDocMut {
             nodes: self.nodes,
             doc: self.doc,
         }
@@ -167,8 +167,8 @@ impl<'a> ParsedRef<'a> {
 
     #[inline]
     #[must_use]
-    pub fn doc(self) -> BlitzDocRef<'a> {
-        BlitzDocRef {
+    pub fn doc(self) -> WebDocRef<'a> {
+        WebDocRef {
             nodes: self.nodes,
             doc: &self.parsed.document,
         }
@@ -211,16 +211,16 @@ impl ParsedMut<'_> {
 
     #[inline]
     #[must_use]
-    pub fn doc(&self) -> BlitzDocRef<'_> {
-        BlitzDocRef {
+    pub fn doc(&self) -> WebDocRef<'_> {
+        WebDocRef {
             nodes: self.nodes,
             doc: &self.parsed.document,
         }
     }
 
     #[inline]
-    pub fn doc_mut(&mut self) -> BlitzDocMut<'_> {
-        BlitzDocMut {
+    pub fn doc_mut(&mut self) -> WebDocMut<'_> {
+        WebDocMut {
             nodes: self.nodes,
             doc: &mut self.parsed.document,
         }
@@ -370,7 +370,7 @@ pub enum ElementReference {
     Elements(Vec<NodeId>),
 }
 
-impl BlitzDocument {
+impl WebDocument {
     #[must_use]
     pub fn new_in(nodes: &mut NodeStore, doc_id: u32, config: crate::DocumentConfig) -> Self {
         Self::from_base(crate::BaseDocument::new_in(nodes, doc_id, config))
@@ -455,7 +455,7 @@ impl BlitzDocument {
     }
 }
 
-impl BlitzDocRef<'_> {
+impl WebDocRef<'_> {
     fn recorded_position(self, node: NodeId) -> Option<(NodeId, Option<NodeId>, Option<NodeId>)> {
         if !self.doc.side.recording {
             return None;
@@ -517,7 +517,7 @@ impl BlitzDocRef<'_> {
     }
 }
 
-impl BlitzDocMut<'_> {
+impl WebDocMut<'_> {
     pub fn record(&mut self, entry: JournalEntry) {
         // https://dom.spec.whatwg.org/#dom-xpathresult-invaliditeratorstate
         self.doc.side.mutation_generation = self.doc.side.mutation_generation.wrapping_add(1);
@@ -737,7 +737,7 @@ impl BlitzDocMut<'_> {
     }
 }
 
-impl BlitzDocument {
+impl WebDocument {
     pub fn tree_generation(&self) -> u64 {
         self.side.tree_generation
     }
@@ -1245,17 +1245,17 @@ impl DocumentStore {
     }
 
     #[must_use]
-    pub fn blitz_ref(&self, id: u32) -> Option<BlitzDocRef<'_>> {
+    pub fn web_doc_ref(&self, id: u32) -> Option<WebDocRef<'_>> {
         let parsed = self.get(id)?;
-        Some(BlitzDocRef {
+        Some(WebDocRef {
             nodes: &self.nodes,
             doc: &parsed.document,
         })
     }
 
-    pub fn blitz_mut(&mut self, id: u32) -> Option<BlitzDocMut<'_>> {
+    pub fn web_doc_mut(&mut self, id: u32) -> Option<WebDocMut<'_>> {
         let parsed = self.documents.get_mut(id)?;
-        Some(BlitzDocMut {
+        Some(WebDocMut {
             nodes: &mut self.nodes,
             doc: &mut parsed.document,
         })
@@ -1369,8 +1369,8 @@ impl DocumentStore {
     }
 
     // https://dom.spec.whatwg.org/#concept-node-document
-    pub(crate) fn blitz_of_mut(&mut self, id: NodeId) -> Option<BlitzDocMut<'_>> {
-        self.blitz_mut(self.owner_document(id)?)
+    pub(crate) fn web_doc_of_mut(&mut self, id: NodeId) -> Option<WebDocMut<'_>> {
+        self.web_doc_mut(self.owner_document(id)?)
     }
 
     #[must_use]
@@ -1400,7 +1400,7 @@ impl DocumentStore {
         for parsed in self.documents.iter_mut() {
             let removed = DocMut::new(nodes, &mut parsed.document.base).sweep_unreachable(&live);
             if removed > 0 {
-                BlitzDocMut {
+                WebDocMut {
                     nodes,
                     doc: &mut parsed.document,
                 }

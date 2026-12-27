@@ -1,6 +1,7 @@
 use super::{ALMOST_OPAQUE, ElementCx, to_image_quality, to_peniko_image};
 use crate::color::{Color, ToColorColor};
 use crate::gradient::to_peniko_gradient;
+use crate::layers::LayerEffects;
 use anyrender::{AntiAliasing, NonUniformRoundedRect, PaintScene};
 use kurbo::{self, Affine, Point, Rect, Shape, Size, Vec2};
 use layout::CopyStyleGetters;
@@ -29,10 +30,7 @@ use servo_style::{
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::enum_variant_names,
-    reason = "variants match CSS box keywords (#859)"
-)]
+#[expect(clippy::enum_variant_names, reason = "variants match CSS box keywords")]
 pub(super) enum BoxModelBox {
     BorderBox,
     PaddingBox,
@@ -159,12 +157,9 @@ impl ElementCx<'_, '_> {
             self.context.layer_manager.maybe_with_layer(
                 scene,
                 true,
-                peniko::BlendMode::default(),
-                1.0,
+                LayerEffects::clip_only(),
                 self.transform,
                 &background_clip_path,
-                None,
-                None,
                 |scene| {
                     self.draw_image_layer(scene, &layer);
                 },
@@ -605,25 +600,27 @@ impl ElementCx<'_, '_> {
 
         let x = raster_axis_tiling(
             *repeat_x,
-            origin_rect.x0,
-            origin_rect.width(),
-            clip_rect.x0,
-            clip_rect.width(),
-            bg_pos.x,
-            bg_size.width,
-            image_width,
-            x_ratio,
+            &RasterAxis {
+                origin_start: origin_rect.x0,
+                origin_len: origin_rect.width(),
+                clip_start: clip_rect.x0,
+                clip_len: clip_rect.width(),
+                bg_pos: bg_pos.x,
+                tile_len: bg_size.width,
+                image_len: image_width,
+            },
         );
         let y = raster_axis_tiling(
             *repeat_y,
-            origin_rect.y0,
-            origin_rect.height(),
-            clip_rect.y0,
-            clip_rect.height(),
-            bg_pos.y,
-            bg_size.height,
-            image_height,
-            y_ratio,
+            &RasterAxis {
+                origin_start: origin_rect.y0,
+                origin_len: origin_rect.height(),
+                clip_start: clip_rect.y0,
+                clip_len: clip_rect.height(),
+                bg_pos: bg_pos.y,
+                tile_len: bg_size.height,
+                image_len: image_height,
+            },
         );
 
         let base_transform = base_transform.pre_translate(Vec2 {
@@ -915,12 +912,7 @@ struct AxisTiling {
     stride: f64,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "transitional blitz-paint tiling helper (#859)"
-)]
-fn raster_axis_tiling(
-    repeat: BackgroundRepeatKeyword,
+struct RasterAxis {
     origin_start: f64,
     origin_len: f64,
     clip_start: f64,
@@ -928,9 +920,20 @@ fn raster_axis_tiling(
     bg_pos: f64,
     tile_len: f64,
     image_len: f64,
-    ratio: f64,
-) -> AxisTiling {
+}
+
+fn raster_axis_tiling(repeat: BackgroundRepeatKeyword, axis: &RasterAxis) -> AxisTiling {
     use BackgroundRepeatKeyword::{NoRepeat, Repeat, Round, Space};
+
+    let RasterAxis {
+        origin_start,
+        origin_len,
+        clip_start,
+        clip_len,
+        bg_pos,
+        tile_len,
+        image_len,
+    } = *axis;
 
     match repeat {
         Repeat | Round => {
@@ -948,7 +951,7 @@ fn raster_axis_tiling(
             let translate = anchor - ((anchor - start) / tile_len).ceil() * tile_len;
             AxisTiling {
                 translate,
-                rect_len: (end - translate) / ratio,
+                rect_len: (end - translate) / (tile_len / image_len),
                 count: 1,
                 stride: 0.0,
             }

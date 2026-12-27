@@ -21,7 +21,7 @@ pub enum InsertedNode {
 
 // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insert-validity
 #[must_use]
-pub fn classify_inserted(doc: crate::documents::BlitzDocRef<'_>, id: NodeId) -> InsertedNode {
+pub fn classify_inserted(doc: crate::documents::WebDocRef<'_>, id: NodeId) -> InsertedNode {
     // https://dom.spec.whatwg.org/#concept-node-insert
     let base = doc.base();
     if doc.is_fragment(id) {
@@ -51,7 +51,7 @@ pub fn classify_inserted(doc: crate::documents::BlitzDocRef<'_>, id: NodeId) -> 
 }
 
 #[must_use]
-pub fn is_doctype(doc: crate::documents::BlitzDocRef<'_>, id: NodeId) -> bool {
+pub fn is_doctype(doc: crate::documents::WebDocRef<'_>, id: NodeId) -> bool {
     doc.base()
         .get_node(id)
         .is_some_and(|node| matches!(node.data, NodeData::Doctype { .. }))
@@ -60,7 +60,7 @@ pub fn is_doctype(doc: crate::documents::BlitzDocRef<'_>, id: NodeId) -> bool {
 // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insert-validity
 #[must_use]
 pub fn parent_has_doctype(
-    doc: crate::documents::BlitzDocRef<'_>,
+    doc: crate::documents::WebDocRef<'_>,
     parent: NodeId,
     excluded: &[NodeId],
 ) -> bool {
@@ -73,7 +73,7 @@ pub fn parent_has_doctype(
 
 #[must_use]
 pub fn sibling_doctype_follows(
-    doc: crate::documents::BlitzDocRef<'_>,
+    doc: crate::documents::WebDocRef<'_>,
     parent: NodeId,
     child: NodeId,
 ) -> bool {
@@ -96,7 +96,7 @@ pub fn sibling_doctype_follows(
 
 #[must_use]
 pub fn sibling_element_precedes(
-    doc: crate::documents::BlitzDocRef<'_>,
+    doc: crate::documents::WebDocRef<'_>,
     parent: NodeId,
     child: NodeId,
 ) -> bool {
@@ -120,7 +120,7 @@ pub fn sibling_element_precedes(
 // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insert-validity
 #[must_use]
 pub fn parent_has_element(
-    doc: crate::documents::BlitzDocRef<'_>,
+    doc: crate::documents::WebDocRef<'_>,
     parent: NodeId,
     excluded: &[NodeId],
 ) -> bool {
@@ -532,7 +532,7 @@ pub fn ensure_no_cycle(
 
 // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insertion-validity
 pub fn ensure_document_content_model(
-    doc: crate::documents::BlitzDocRef<'_>,
+    doc: crate::documents::WebDocRef<'_>,
     parent: NodeId,
     reference: Option<NodeId>,
     excluded: &[NodeId],
@@ -569,7 +569,7 @@ pub fn ensure_document_content_model(
 
 // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insert-validity
 pub fn ensure_doctype_position(
-    doc: crate::documents::BlitzDocRef<'_>,
+    doc: crate::documents::WebDocRef<'_>,
     parent: NodeId,
     reference: Option<NodeId>,
     excluded: &[NodeId],
@@ -594,7 +594,7 @@ pub enum MoveTarget {
 
 // https://dom.spec.whatwg.org/#move
 pub fn ensure_can_move(
-    doc: crate::documents::BlitzDocRef<'_>,
+    doc: crate::documents::WebDocRef<'_>,
     parent: NodeId,
     node: NodeId,
     target: &MoveTarget,
@@ -753,7 +753,7 @@ fn adjust_replace_removal(
 }
 
 #[must_use]
-pub fn fragment_children(doc: crate::documents::BlitzDocRef<'_>, fragment: NodeId) -> Vec<NodeId> {
+pub fn fragment_children(doc: crate::documents::WebDocRef<'_>, fragment: NodeId) -> Vec<NodeId> {
     crate::web_dom::tree::child_ids(doc.base(), fragment)
 }
 

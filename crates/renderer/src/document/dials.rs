@@ -224,13 +224,13 @@ fn delays_load(context: &DialContext) -> bool {
     match context {
         DialContext::JsFetch { .. }
         | DialContext::CspReport
-        | DialContext::BlitzResource {
+        | DialContext::DocumentResource {
             destination: Some(net::csp::Destination::Img | net::csp::Destination::Object),
             ..
         } => false,
         DialContext::ModuleScript { delays_load, .. } => *delays_load,
         DialContext::ClassicScript { .. }
         | DialContext::FrameLoad { .. }
-        | DialContext::BlitzResource { .. } => true,
+        | DialContext::DocumentResource { .. } => true,
     }
 }

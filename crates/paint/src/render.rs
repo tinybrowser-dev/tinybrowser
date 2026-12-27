@@ -16,11 +16,11 @@ use crate::blend::convert_blend_mode;
 use crate::color::{Color, ToColorColor};
 use crate::filters::convert_filters;
 use crate::kurbo_css::NonUniformRoundedRectRadii;
-use crate::layers::LayerManager;
+use crate::layers::{LayerEffects, LayerManager};
 use crate::sizing::compute_object_fit;
 use crate::text::{DrawTextContext, LineTransforms, TextPaintOptions};
 use anyrender::{AntiAliasing, PaintScene};
-use layout::Point as BlitzPoint;
+use layout::Point as LayoutPoint;
 use layout::node::{
     ListItemLayout, ListItemLayoutPosition, Marker, NodeData, RasterImageData, TextInputData,
 };
@@ -100,7 +100,7 @@ impl<'a> PhysicalTracks<'a> {
     }
 }
 
-pub struct BlitzDomPainter<'dom, 'a> {
+pub struct DocumentPainter<'dom, 'a> {
     pub(crate) dom: DocRef<'dom>,
     pub(crate) scale: f64,
     pub(crate) visual_zoom: f64,
@@ -117,7 +117,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) external_sub_documents: Option<&'a dyn crate::ExternalSubDocumentProvider>,
 }
 
-impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+impl<'dom, 'a> DocumentPainter<'dom, 'a> {
     pub fn new(
         dom: DocRef<'dom>,
         visual_zoom: f64,
@@ -177,7 +177,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         let viewport_scroll = self.dom.as_ref().viewport_scroll();
 
-        let fragments = self.dom.as_ref().fragment_tree();
+        let fragments = self.dom.fragment_tree();
         let Some(root_frag_id) = fragments.root() else {
             return;
         };
@@ -267,8 +267,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         self.layer_manager.maybe_with_layer(
             scene,
             true,
-            BlendMode::default(),
-            1.0 - f32::EPSILON,
+            LayerEffects::opacity(1.0 - f32::EPSILON),
             Affine::IDENTITY,
             &Rect::new(
                 self.initial_x,
@@ -276,15 +275,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 self.initial_x + f64::from(self.width),
                 self.initial_y + f64::from(self.height),
             ),
-            None,
-            None,
             |scene| anyrender_svg::render_svg_tree(scene, tree, transform),
         );
     }
 
-    fn clipped_axes(&self, node: &Node, styles: &ComputedValues) -> BlitzPoint<bool> {
+    fn clipped_axes(&self, node: &Node, styles: &ComputedValues) -> LayoutPoint<bool> {
         if self.root_element_id == Some(node.id) {
-            return BlitzPoint { x: false, y: false };
+            return LayoutPoint { x: false, y: false };
         }
         let box_style = styles.get_box();
         let contain_paint = box_style.slow_clone_contain().contains(Contain::PAINT) && {
@@ -299,9 +296,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             || layout.text_input_data(node.id).is_some()
             || contain_paint;
         if clips_both_axes {
-            return BlitzPoint { x: true, y: true };
+            return LayoutPoint { x: true, y: true };
         }
-        BlitzPoint {
+        LayoutPoint {
             x: !matches!(box_style.overflow_x, Overflow::Visible),
             y: !matches!(box_style.overflow_y, Overflow::Visible),
         }
@@ -340,12 +337,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let pushed = self.layer_manager.maybe_push_layer(
             scene,
             clipped_axes.x || clipped_axes.y,
-            BlendMode::default(),
-            1.0,
+            LayerEffects::clip_only(),
             transform,
             &clip,
-            None,
-            None,
         );
         let transform = self.scrolled_transform(node_id, transform);
         if node.flags.is_inline_root()
@@ -379,7 +373,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 );
             }
         }
-        self.layer_manager.maybe_pop_layer(scene, pushed);
+        if pushed {
+            scene.pop_layer();
+        }
     }
 
     #[expect(
@@ -393,7 +389,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         parent_style_transform: Affine,
         clip_rect: Rect,
     ) {
-        let frag = self.dom.as_ref().fragment_tree().get(frag_id);
+        let frag = self.dom.fragment_tree().get(frag_id);
         let node_id = frag.node_id;
         let node = &self.dom.tree()[node_id];
         if !matches!(
@@ -520,12 +516,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let css_clip_layer_pushed = self.layer_manager.maybe_push_layer(
             scene,
             css_clip_rect.is_some(),
-            BlendMode::default(),
-            1.0,
+            LayerEffects::clip_only(),
             cx.transform,
             &css_clip_rect.unwrap_or(Rect::ZERO),
-            None,
-            None,
         );
 
         let blend = convert_blend_mode(effects.mix_blend_mode);
@@ -533,8 +526,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let blend_layer_pushed = self.layer_manager.maybe_push_layer(
             scene,
             isolate || blend != BlendMode::default(),
-            blend,
-            if isolate { 1.0 - f32::EPSILON } else { 1.0 },
+            LayerEffects {
+                blend_mode: blend,
+                opacity: if isolate { 1.0 - f32::EPSILON } else { 1.0 },
+                filter: None,
+                backdrop_filter: None,
+            },
             Affine::IDENTITY,
             &Rect::new(
                 self.initial_x,
@@ -542,8 +539,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 self.initial_x + f64::from(self.width),
                 self.initial_y + f64::from(self.height),
             ),
-            None,
-            None,
         );
 
         let paints_own_box = !node.is_inline_with_only_block_children();
@@ -556,12 +551,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         self.layer_manager.maybe_with_layer(
             scene,
             has_clip_path,
-            BlendMode::default(),
-            1.0,
+            LayerEffects::clip_only(),
             cx.transform,
             &clip_path_for_layer,
-            None,
-            None,
             |scene| {
                 let mask_layer_pushed = cx.maybe_push_css_mask_layer(scene);
                 let unscrolled_transform = cx.transform;
@@ -583,12 +575,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 self.layer_manager.maybe_with_layer(
                     scene,
                     has_opacity || filter.is_some() || backdrop_filter.is_some(),
-                    BlendMode::default(),
-                    opacity,
+                    LayerEffects {
+                        blend_mode: BlendMode::default(),
+                        opacity,
+                        filter,
+                        backdrop_filter,
+                    },
                     cx.transform,
                     &effect_layer_clip,
-                    filter,
-                    backdrop_filter,
                     |scene| {
                         if paints_own_box {
                             // https://drafts.csswg.org/css-backgrounds-3/#body-background
@@ -612,12 +606,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         self.layer_manager.maybe_with_layer(
                             scene,
                             should_clip,
-                            BlendMode::default(),
-                            1.0, // opacity
+                            LayerEffects::clip_only(),
                             cx.transform,
                             clip,
-                            None,
-                            None,
                             |scene| {
                                 cx.transform = self.fragment_scrolled_transform(frag, cx.transform);
                                 cx.draw_image(scene);
@@ -640,10 +631,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             },
         );
 
-        self.layer_manager
-            .maybe_pop_layer(scene, blend_layer_pushed);
-        self.layer_manager
-            .maybe_pop_layer(scene, css_clip_layer_pushed);
+        if blend_layer_pushed {
+            scene.pop_layer();
+        }
+        if css_clip_layer_pushed {
+            scene.pop_layer();
+        }
     }
 
     fn element_cx(
@@ -726,7 +719,7 @@ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> pe
 }
 
 struct ElementCx<'dom, 'a> {
-    context: &'dom BlitzDomPainter<'dom, 'a>,
+    context: &'dom DocumentPainter<'dom, 'a>,
     frame: CssBox,
     style: servo_style::servo_arc::Arc<ComputedValues>,
     scale: f64,
@@ -916,12 +909,9 @@ impl ElementCx<'_, '_> {
         self.context.layer_manager.maybe_with_layer(
             scene,
             placeholder.opacity < 1.0,
-            BlendMode::default(),
-            placeholder.opacity,
+            LayerEffects::opacity(placeholder.opacity),
             self.transform,
             &content_box,
-            None,
-            None,
             |scene| {
                 crate::text::stroke_text(
                     scene,
@@ -1092,7 +1082,7 @@ impl ElementCx<'_, '_> {
         let Some(frag) = self.fragment else {
             return;
         };
-        let fragments = self.context.dom.as_ref().fragment_tree();
+        let fragments = self.context.dom.fragment_tree();
 
         for hoisted_child in fragments.neg_z_hoisted(frag) {
             let pos = kurbo::Vec2 {
@@ -1214,12 +1204,9 @@ impl ElementCx<'_, '_> {
         self.context.layer_manager.maybe_with_layer(
             scene,
             true,
-            BlendMode::default(),
-            1.0,
+            LayerEffects::clip_only(),
             self.transform,
             &viewport_rect.intersect(content_box),
-            None,
-            None,
             |scene| {
                 self.draw_svg_image(scene, &svg.tree, transform);
             },
@@ -1242,12 +1229,9 @@ impl ElementCx<'_, '_> {
         self.context.layer_manager.maybe_with_layer(
             scene,
             overflows,
-            BlendMode::default(),
-            1.0,
+            LayerEffects::clip_only(),
             self.transform,
             &self.frame.content_box_path(),
-            None,
-            None,
             paint,
         );
     }
@@ -1329,19 +1313,16 @@ impl ElementCx<'_, '_> {
             self.context.layer_manager.maybe_with_layer(
                 scene,
                 true,
-                BlendMode::default(),
-                1.0,
+                LayerEffects::clip_only(),
                 self.transform,
                 &self.frame.content_box_path(),
-                None,
-                None,
                 |scene| scene.append_scene(sub_scene.clone(), transform),
             );
         }
     }
 }
 impl<'dom, 'a> std::ops::Deref for ElementCx<'dom, 'a> {
-    type Target = BlitzDomPainter<'dom, 'a>;
+    type Target = DocumentPainter<'dom, 'a>;
     fn deref(&self) -> &Self::Target {
         self.context
     }
@@ -1424,10 +1405,10 @@ const UNCLIPPED_REACH: f64 = 1.0e6;
 
 fn overflow_clip_shape(
     frame: &CssBox,
-    clipped_axes: BlitzPoint<bool>,
+    clipped_axes: LayoutPoint<bool>,
 ) -> anyrender::NonUniformRoundedRect {
     match clipped_axes {
-        BlitzPoint { x: true, y: false } => {
+        LayoutPoint { x: true, y: false } => {
             let rect = frame.padding_box();
             Rect::new(
                 rect.x0,
@@ -1437,7 +1418,7 @@ fn overflow_clip_shape(
             )
             .into()
         }
-        BlitzPoint { x: false, y: true } => {
+        LayoutPoint { x: false, y: true } => {
             let rect = frame.padding_box();
             Rect::new(
                 rect.x0 - UNCLIPPED_REACH,

@@ -1,10 +1,10 @@
-mod blitz;
 mod png;
+mod scene;
 
-pub(crate) use blitz::{
-    INVALID_BASE_URL, MAX_VIEWPORT_SIDE, ScenePainter, blitz_base_url, resolve_until_settled,
-};
 pub(crate) use png::encode_screenshot;
+pub(crate) use scene::{
+    INVALID_BASE_URL, MAX_VIEWPORT_SIDE, ScenePainter, layout_base_url, resolve_until_settled,
+};
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast — maxWidth/maxHeight bound the frame, so the snapshot scales to fit both bounds and keeps the surface aspect ratio.
 pub(crate) fn scale_to_fit(

@@ -317,7 +317,7 @@ fn escape_xml_attribute(value: &str) -> String {
 
 // https://html.spec.whatwg.org/multipage/xhtml.html#parsing-xml-fragments
 fn xml_scope(
-    document: crate::documents::BlitzDocRef<'_>,
+    document: crate::documents::WebDocRef<'_>,
     context: NodeId,
     default_override: Option<&str>,
 ) -> (Option<String>, BTreeMap<String, String>) {
@@ -438,8 +438,8 @@ fn xml_contextual_fragment<'js>(
             "markup is not well-formed XML",
         ));
     }
-    let scratch = crate::documents::BlitzDocument::from_base(base);
-    let scratch = crate::documents::BlitzDocRef {
+    let scratch = crate::documents::WebDocument::from_base(base);
+    let scratch = crate::documents::WebDocRef {
         nodes: &nodes,
         doc: &scratch,
     };

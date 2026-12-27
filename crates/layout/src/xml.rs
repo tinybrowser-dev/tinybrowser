@@ -1,7 +1,7 @@
 use rt::SyncMutex;
 use std::collections::HashSet;
 
-use crate::documents::{BlitzDocMut, ParsedMut};
+use crate::documents::{ParsedMut, WebDocMut};
 use crate::parsed::Parsed;
 use dom::NodeStore;
 
@@ -68,7 +68,7 @@ fn parse_with_config(
     config: crate::DocumentConfig,
 ) -> Parsed {
     let base = crate::html::HtmlDocument::from_xml_in(nodes, doc_id, input, config);
-    let mut document = crate::documents::BlitzDocument::from_base(base);
+    let mut document = crate::documents::WebDocument::from_base(base);
     let errors = document.base.take_parse_errors();
     if !errors.is_empty() {
         return parser_error_document(
@@ -104,14 +104,14 @@ fn parse_with_config(
 fn parser_error_document(
     nodes: &mut NodeStore,
     doc_id: u32,
-    mut document: crate::documents::BlitzDocument,
+    mut document: crate::documents::WebDocument,
     content_type: &'static str,
     ready_state: dom::ReadyState,
     xml_document: bool,
     errors: &[String],
 ) -> Parsed {
     let root = document.base.root_node_id();
-    let mut doc = BlitzDocMut {
+    let mut doc = WebDocMut {
         nodes,
         doc: &mut document,
     };

@@ -269,7 +269,7 @@ fn modify<'js>(
 
 // https://w3c.github.io/selection-api/#dom-selection-modify
 fn modify_selection(
-    document: &mut crate::documents::BlitzDocMut<'_>,
+    document: &mut crate::documents::WebDocMut<'_>,
     alteration: Alteration,
     direction: MoveDirection,
     granularity: Granularity,
@@ -357,7 +357,7 @@ fn unit_at<'js>(
         base.resolve_if_needed(borrowed.runtime.animation_seconds());
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "Blitz layout is f32; a point inside the viewport is exactly representable"
+            reason = "layout is f32; a point inside the viewport is exactly representable"
         )]
         let request = PointRequest {
             target,
@@ -400,7 +400,7 @@ fn field_at<'js>(
         base.resolve_if_needed(borrowed.runtime.animation_seconds());
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "Blitz layout is f32; a point inside the viewport is exactly representable"
+            reason = "layout is f32; a point inside the viewport is exactly representable"
         )]
         base.select_text_control_at(element, x as f32, y as f32, clicks)
     };

@@ -236,10 +236,23 @@ fn decoration_size(
     .max(1.0) as f32
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "transitional blitz-paint decoration helper (#859)"
-)]
+struct DecorationPen {
+    transform: Affine,
+    scale: f64,
+    x: f64,
+    width: f64,
+    baseline: f32,
+    brush: anyrender::Paint,
+    style: TextDecorationStyle,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LineDecorations<'a> {
+    pub(crate) boxes: &'a [LineDecoration],
+    pub(crate) inline_root_id: NodeId,
+    pub(crate) line_baseline: f32,
+}
+
 #[expect(
     clippy::many_single_char_names,
     clippy::too_many_lines,
@@ -247,21 +260,20 @@ fn decoration_size(
 )]
 fn draw_decoration_line<S: PaintScene>(
     scene: &mut S,
-    transform: Affine,
-    scale: f64,
-    x0: f64,
-    width: f64,
-    baseline: f32,
+    pen: &DecorationPen,
     offset: f32,
     size: f32,
-    brush: &anyrender::Paint,
     double_dir: f64,
-    deco_style: TextDecorationStyle,
-    inset_start: f64,
-    inset_end: f64,
 ) {
-    let x = x0 + inset_start;
-    let w = width - inset_start - inset_end;
+    let DecorationPen {
+        transform,
+        scale,
+        x,
+        width: w,
+        baseline,
+        ref brush,
+        style: deco_style,
+    } = *pen;
     if w <= 0.0 {
         return;
     }
@@ -386,10 +398,6 @@ fn draw_decoration_line<S: PaintScene>(
 }
 
 #[expect(
-    clippy::too_many_arguments,
-    reason = "transitional blitz-paint decoration helper (#859)"
-)]
-#[expect(
     clippy::cast_possible_truncation,
     clippy::too_many_lines,
     reason = "CSS layout/paint geometry and multi-branch spec rules"
@@ -398,10 +406,8 @@ pub(crate) fn flush_line_decorations(
     scene: &mut impl PaintScene,
     transform: Affine,
     options: TextPaintOptions,
-    deco_boxes: &[LineDecoration],
+    decorations: LineDecorations<'_>,
     win_ascent_ratios: &mut WinAscentCache,
-    inline_root_id: NodeId,
-    line_baseline: f32,
     shadow: Option<RunShadow<'_>>,
 ) {
     let TextPaintOptions {
@@ -416,7 +422,7 @@ pub(crate) fn flush_line_decorations(
         ),
         None => (transform, brush_override),
     };
-    for acc in deco_boxes.iter().rev() {
+    for acc in decorations.boxes.iter().rev() {
         let shadow_clip = shadow.map(|shadow| shadow.clip);
         if let Some(RunShadow { clip, offset, .. }) = shadow
             && (acc.offset != offset || acc.max_x <= clip.x0 || acc.min_x >= clip.x1)
@@ -430,8 +436,8 @@ pub(crate) fn flush_line_decorations(
             (Some(own), _) => own.clone(),
             (None, Some(first)) => {
                 let mut geom = first.clone();
-                if acc.node_id == inline_root_id {
-                    geom.baseline = line_baseline;
+                if acc.node_id == decorations.inline_root_id {
+                    geom.baseline = decorations.line_baseline;
                 }
                 geom
             }
@@ -458,6 +464,15 @@ pub(crate) fn flush_line_decorations(
             }
             GenericTextDecorationInset::Auto => (0.0, 0.0),
         };
+        let pen = DecorationPen {
+            transform,
+            scale,
+            x: acc.min_x + inset_start,
+            width: width - inset_start - inset_end,
+            baseline: geom.baseline,
+            brush,
+            style: deco.style,
+        };
 
         if deco.line.contains(TextDecorationLine::UNDERLINE) {
             let size = decoration_size(
@@ -480,21 +495,7 @@ pub(crate) fn flush_line_decorations(
             };
             let offset = base_offset - extra_underline_offset as f32;
 
-            draw_decoration_line(
-                scene,
-                transform,
-                scale,
-                acc.min_x,
-                width,
-                geom.baseline,
-                offset,
-                size,
-                &brush,
-                1.0,
-                deco.style,
-                inset_start,
-                inset_end,
-            );
+            draw_decoration_line(scene, &pen, offset, size, 1.0);
         }
         if deco.line.contains(TextDecorationLine::OVERLINE) {
             let size = decoration_size(
@@ -507,21 +508,7 @@ pub(crate) fn flush_line_decorations(
                 win_ascent(win_ascent_ratios, &geom.font, geom.font_size).unwrap_or(geom.ascent);
             let offset = ascent + size;
 
-            draw_decoration_line(
-                scene,
-                transform,
-                scale,
-                acc.min_x,
-                width,
-                geom.baseline,
-                offset,
-                size,
-                &brush,
-                -1.0,
-                deco.style,
-                inset_start,
-                inset_end,
-            );
+            draw_decoration_line(scene, &pen, offset, size, -1.0);
         }
         if deco.line.contains(TextDecorationLine::LINE_THROUGH) {
             let size = decoration_size(
@@ -535,21 +522,7 @@ pub(crate) fn flush_line_decorations(
                 win_ascent(win_ascent_ratios, &geom.font, geom.font_size).unwrap_or(geom.ascent);
             let offset = ascent / 3.0 + size / 2.0;
 
-            draw_decoration_line(
-                scene,
-                transform,
-                scale,
-                acc.min_x,
-                width,
-                geom.baseline,
-                offset,
-                size,
-                &brush,
-                1.0,
-                deco.style,
-                inset_start,
-                inset_end,
-            );
+            draw_decoration_line(scene, &pen, offset, size, 1.0);
         }
         if clip.is_some() {
             scene.pop_layer();
@@ -558,10 +531,6 @@ pub(crate) fn flush_line_decorations(
 }
 
 #[expect(
-    clippy::too_many_arguments,
-    reason = "transitional blitz-paint text-shadow helper (#859)"
-)]
-#[expect(
     clippy::cast_possible_truncation,
     reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
 )]
@@ -569,14 +538,12 @@ pub(crate) fn draw_line_text_shadows(
     scene: &mut impl PaintScene,
     line: &Line<'_, TextBrush>,
     run_records: &[RunRecord],
-    deco_boxes: &[LineDecoration],
+    decorations: LineDecorations<'_>,
     win_ascent_ratios: &mut WinAscentCache,
     transform: Affine,
     options: TextPaintOptions,
-    inline_root_id: NodeId,
 ) {
     let line_metrics = line.metrics();
-    let line_baseline = line_metrics.baseline;
     let line_height = f64::from(line_metrics.block_max_coord - line_metrics.block_min_coord);
 
     let mut start = 0;
@@ -604,7 +571,7 @@ pub(crate) fn draw_line_text_shadows(
             .map(|run| glyph_run_rect(&run))
             .reduce(|a, b| a.union(b))
             .unwrap_or(Rect::ZERO);
-        let has_decorations = deco_boxes.iter().any(|acc| {
+        let has_decorations = decorations.boxes.iter().any(|acc| {
             acc.offset == offset && acc.max_x > glyph_bounds.x0 && acc.min_x < glyph_bounds.x1
         });
         let deco_clip = Rect::new(
@@ -651,10 +618,8 @@ pub(crate) fn draw_line_text_shadows(
                     scene,
                     transform,
                     options,
-                    deco_boxes,
+                    decorations,
                     win_ascent_ratios,
-                    inline_root_id,
-                    line_baseline,
                     Some(RunShadow {
                         shadow,
                         clip: deco_clip,

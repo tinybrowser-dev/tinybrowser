@@ -1,14 +1,10 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use dom::NodeId;
 use kurbo::{Affine, Rect as KurboRect};
 use servo_style::Atom;
 use servo_style::values::computed::Display as StyloDisplay;
-use taffy::{
-    AvailableSpace, Cache, DetailedLayoutInfo, Layout, LayoutInput, LayoutOutput, RequestedAxis,
-    RunMode, SizingMode,
-};
+use taffy::{Cache, DetailedLayoutInfo, Layout};
 use thin_vec::ThinVec;
 
 use crate::layout::paint_tree::{HoistedPaintChild, StackingContext};
@@ -19,109 +15,6 @@ use crate::node::{
 };
 use crate::{Point, StyleTable};
 use dom::{NodeMap, NodeTree};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum SpaceKey {
-    Definite(u32),
-    MinContent,
-    MaxContent,
-}
-
-impl From<AvailableSpace> for SpaceKey {
-    fn from(space: AvailableSpace) -> Self {
-        match space {
-            AvailableSpace::Definite(v) => Self::Definite(v.to_bits()),
-            AvailableSpace::MinContent => Self::MinContent,
-            AvailableSpace::MaxContent => Self::MaxContent,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct FcConstraintKey {
-    known_width: Option<u32>,
-    known_height: Option<u32>,
-    known_definite_width: bool,
-    known_definite_height: bool,
-    parent_width: Option<u32>,
-    parent_height: Option<u32>,
-    available_width: SpaceKey,
-    available_height: SpaceKey,
-    vertical_margins_collapsible: (bool, bool),
-    run_mode: u8,
-    sizing_mode: u8,
-    axis: u8,
-}
-
-impl FcConstraintKey {
-    pub fn from_input(input: &LayoutInput) -> Self {
-        Self {
-            known_width: input.known_dimensions.width.map(f32::to_bits),
-            known_height: input.known_dimensions.height.map(f32::to_bits),
-            known_definite_width: input.known_dimensions_are_definite.width,
-            known_definite_height: input.known_dimensions_are_definite.height,
-            parent_width: input.parent_size.width.map(f32::to_bits),
-            parent_height: input.parent_size.height.map(f32::to_bits),
-            available_width: SpaceKey::from(input.available_space.width),
-            available_height: SpaceKey::from(input.available_space.height),
-            vertical_margins_collapsible: (
-                input.vertical_margins_are_collapsible.start,
-                input.vertical_margins_are_collapsible.end,
-            ),
-            run_mode: match input.run_mode {
-                RunMode::PerformLayout => 0,
-                RunMode::ComputeSize => 1,
-                RunMode::PerformHiddenLayout => 2,
-            },
-            sizing_mode: match input.sizing_mode {
-                SizingMode::ContentSize => 0,
-                SizingMode::InherentSize => 1,
-            },
-            axis: match input.axis {
-                RequestedAxis::Horizontal => 0,
-                RequestedAxis::Vertical => 1,
-                RequestedAxis::Both => 2,
-            },
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct FcSubtreeCache {
-    entries: HashMap<(NodeId, FcConstraintKey), LayoutOutput>,
-}
-
-impl FcSubtreeCache {
-    #[must_use]
-    pub fn get(&self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
-        self.entries
-            .get(&(id, FcConstraintKey::from_input(input)))
-            .cloned()
-    }
-
-    pub fn insert(&mut self, id: NodeId, input: &LayoutInput, output: LayoutOutput) {
-        self.entries
-            .insert((id, FcConstraintKey::from_input(input)), output);
-    }
-
-    pub fn invalidate_node(&mut self, target: NodeId) {
-        self.entries.retain(|(id, _), _| *id != target);
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
 
 pub struct BoxSlot {
     pub layout_parent: Option<NodeId>,
@@ -135,7 +28,7 @@ pub struct BoxSlot {
     pub layout_data: Option<Box<LayoutData>>,
     pub inline_layout_data: Option<Box<TextLayout>>,
     pub list_item_data: Option<Box<ListItemLayout>>,
-    pub table_root: Option<Arc<TableContext>>,
+    pub table_root: Option<Rc<TableContext>>,
     pub transform: Option<Box<Affine>>,
     pub detailed_layout_info: DetailedLayoutInfo<Atom>,
     pub display_constructed_as: StyloDisplay,
@@ -240,7 +133,6 @@ pub struct LayoutTable {
     images: NodeMap<Box<ImageData>>,
     text_inputs: NodeMap<Box<TextInputData>>,
     style_images: StyleImageTable,
-    fc_cache: FcSubtreeCache,
 }
 
 impl LayoutTable {
@@ -285,7 +177,6 @@ impl LayoutTable {
         self.images.remove(id);
         self.text_inputs.remove(id);
         self.style_images.remove(id);
-        self.fc_cache.invalidate_node(id);
         self.slots.remove(id)
     }
 
@@ -295,7 +186,6 @@ impl LayoutTable {
         self.images.clear();
         self.text_inputs.clear();
         self.style_images.clear();
-        self.fc_cache.clear();
     }
 
     #[inline]
@@ -408,15 +298,6 @@ impl LayoutTable {
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (NodeId, &mut BoxSlot)> {
         self.slots.iter_mut()
-    }
-
-    #[must_use]
-    pub fn fc_cache(&self) -> &FcSubtreeCache {
-        &self.fc_cache
-    }
-
-    pub fn fc_cache_mut(&mut self) -> &mut FcSubtreeCache {
-        &mut self.fc_cache
     }
 
     #[inline]
@@ -605,7 +486,6 @@ impl LayoutTable {
 
     #[inline]
     pub fn clear_layout_cache(&mut self, id: NodeId) {
-        self.fc_cache.invalidate_node(id);
         if let Some(data) = self
             .get_mut(id)
             .and_then(|slot| slot.layout_data.as_deref_mut())
@@ -720,12 +600,12 @@ impl LayoutTable {
 
     #[inline]
     #[must_use]
-    pub fn table_root(&self, id: NodeId) -> Option<&Arc<TableContext>> {
+    pub fn table_root(&self, id: NodeId) -> Option<&Rc<TableContext>> {
         self.get(id).and_then(|slot| slot.table_root.as_ref())
     }
 
     #[inline]
-    pub fn set_table_root(&mut self, id: NodeId, table: Option<Arc<TableContext>>) {
+    pub fn set_table_root(&mut self, id: NodeId, table: Option<Rc<TableContext>>) {
         if table.is_some() {
             self.ensure(id).table_root = table;
         } else if let Some(slot) = self.get_mut(id) {

@@ -3,7 +3,7 @@
 use crate::NodeData;
 use markup5ever::QualName;
 
-use crate::documents::{BlitzDocRef, DocumentStore};
+use crate::documents::{DocumentStore, WebDocRef};
 use crate::dom_string::DomString;
 use crate::web_dom::tree::NodeId;
 
@@ -35,7 +35,7 @@ enum EqualKind {
     Other,
 }
 
-fn equal_view(doc: BlitzDocRef<'_>, id: NodeId) -> Option<EqualView> {
+fn equal_view(doc: WebDocRef<'_>, id: NodeId) -> Option<EqualView> {
     let (kind, children) = {
         let node = doc.base().get_node(id)?;
         let children = node.children_iter(doc.nodes).collect();
@@ -143,11 +143,11 @@ fn kinds_equal(left: &EqualKind, right: &EqualKind) -> bool {
 pub fn nodes_equal(store: &DocumentStore, left: NodeId, right: NodeId) -> bool {
     let left_view = store
         .owner_document(left)
-        .and_then(|document| store.blitz_ref(document))
+        .and_then(|document| store.web_doc_ref(document))
         .and_then(|doc| equal_view(doc, left));
     let right_view = store
         .owner_document(right)
-        .and_then(|document| store.blitz_ref(document))
+        .and_then(|document| store.web_doc_ref(document))
         .and_then(|doc| equal_view(doc, right));
     let (Some(left_view), Some(right_view)) = (left_view, right_view) else {
         return false;

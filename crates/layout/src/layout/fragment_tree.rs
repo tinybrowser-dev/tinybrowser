@@ -265,15 +265,6 @@ impl FragmentTree {
         id
     }
 
-    pub fn clear(&mut self) {
-        self.root = None;
-        self.root_element_id = None;
-        self.fragments.clear();
-        self.by_node.clear();
-        self.paint_children.clear();
-        self.hoisted_children.clear();
-    }
-
     #[inline]
     #[must_use]
     pub fn root(&self) -> Option<FragmentId> {

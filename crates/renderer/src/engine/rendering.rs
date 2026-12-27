@@ -804,7 +804,7 @@ mod tests {
         );
         assert_eq!(doc.styles().len(), 1);
         assert!(doc.layout().is_empty());
-        assert!(doc.fragment_tree().is_empty());
+        assert!(doc.as_ref().fragment_tree().is_empty());
         assert!(
             std::mem::size_of::<dom::ElementData>() <= 128,
             "ElementData size regressed to {} bytes",
@@ -818,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn layout_table_fragment_tree_and_fc_cache_lifecycle() {
+    fn layout_table_and_fragment_tree_lifecycle() {
         let mut standalone = layout::StandaloneDocument::new(layout::DocumentConfig::default());
         let mut doc = standalone.as_mut();
         doc.set_viewport(dom::shell::Viewport::new(
@@ -857,14 +857,14 @@ mod tests {
             fc_box
         };
         assert!(doc.layout().is_empty());
-        assert!(doc.fragment_tree().is_empty());
+        assert!(doc.as_ref().fragment_tree().is_empty());
 
         doc.resolve_at_time_origin();
         assert!(!doc.layout().is_empty());
-        assert!(!doc.fragment_tree().is_empty());
-        assert!(!doc.layout().fc_cache().is_empty());
+        assert!(!doc.as_ref().fragment_tree().is_empty());
         assert_eq!(doc.layout().final_layout(fc_box).size.width, 120.0);
         let frag = doc
+            .as_ref()
             .fragment_tree()
             .fragment_for_node(fc_box)
             .expect("fc_box fragment");
@@ -879,7 +879,8 @@ mod tests {
         doc.resolve_at_time_origin();
         assert_eq!(doc.layout().final_layout(fc_box).size.width, 240.0);
         assert_eq!(
-            doc.fragment_tree()
+            doc.as_ref()
+                .fragment_tree()
                 .fragment_for_node(fc_box)
                 .expect("fc_box fragment")
                 .final_layout
@@ -890,13 +891,14 @@ mod tests {
 
         doc.drop_rendering_state();
         assert!(doc.layout().is_empty());
-        assert!(doc.fragment_tree().is_empty());
+        assert!(doc.as_ref().fragment_tree().is_empty());
 
         doc.resolve_at_time_origin();
         assert!(!doc.layout().is_empty());
-        assert!(!doc.fragment_tree().is_empty());
+        assert!(!doc.as_ref().fragment_tree().is_empty());
         assert_eq!(
-            doc.fragment_tree()
+            doc.as_ref()
+                .fragment_tree()
                 .fragment_for_node(fc_box)
                 .expect("fc_box fragment")
                 .final_layout

@@ -1796,7 +1796,7 @@ fn clear_active<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
 // https://drafts.csswg.org/selectors/#the-hover-pseudo
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Blitz layout is f32; a point inside the viewport is exactly representable"
+    reason = "layout is f32; a point inside the viewport is exactly representable"
 )]
 fn set_hover<'js>(ctx: Ctx<'js>, document: Value<'js>, x: f64, y: f64) -> Result<()> {
     with_document_of(&ctx, &document, |base, _| {

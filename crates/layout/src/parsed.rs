@@ -1,11 +1,11 @@
 use dom::{INVALID_BASE_URL, NodeId, NodeStore, QuirksMode, ReadyState};
 use style::to_style_quirks_mode;
 
-use crate::documents::{BlitzDocument, ParsedMut};
+use crate::documents::{ParsedMut, WebDocument};
 
 pub struct Parsed {
     pub id: u32,
-    pub document: BlitzDocument,
+    pub document: WebDocument,
     pub quirks_mode: QuirksMode,
     pub content_type: &'static str,
     // https://dom.spec.whatwg.org/#xmldocument
@@ -39,7 +39,7 @@ impl Parsed {
         };
         Self {
             id: doc_id,
-            document: BlitzDocument::new_in(nodes, doc_id, config),
+            document: WebDocument::new_in(nodes, doc_id, config),
             quirks_mode: QuirksMode::NoQuirks,
             content_type,
             xml_document: content_type != "text/html",
@@ -59,7 +59,7 @@ impl Parsed {
     ) -> Self {
         Self {
             id: doc_id,
-            document: BlitzDocument::new_in(nodes, doc_id, config),
+            document: WebDocument::new_in(nodes, doc_id, config),
             quirks_mode: QuirksMode::NoQuirks,
             content_type: "text/html",
             xml_document: false,
@@ -82,7 +82,7 @@ pub fn parse_html_in(
     let quirks_mode = sniff_quirks_mode(input);
     config.quirks_mode = Some(to_style_quirks_mode(quirks_mode));
     let base = crate::html::HtmlDocument::from_html_in(nodes, doc_id, input, config);
-    let document = BlitzDocument::from_base(base);
+    let document = WebDocument::from_base(base);
     let mut parsed = Parsed {
         id: doc_id,
         document,

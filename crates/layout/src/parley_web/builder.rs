@@ -3,7 +3,7 @@ use parley::{
     StyleProperty, StyleRunBuilder, TextStyle,
 };
 
-use super::collapse::{Collapser, SpanStyle, WhiteSpace};
+use super::collapse::{Collapser, SpanStyle, TransformedText, WhiteSpace};
 use super::{CaseTransform, TextOffsetMap, TextTransformer};
 
 #[derive(Debug, Default)]
@@ -125,8 +125,7 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
             style,
             node,
             source,
-            text,
-            changes,
+            TransformedText { text, changes },
             white_space,
         );
     }

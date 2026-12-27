@@ -33,7 +33,7 @@ impl Document {
         self.adopt_body_events();
         self.adopt_js_work();
         self.note_modulepreloads();
-        self.drain_blitz_fetches();
+        self.drain_document_resources();
         self.launch_queued_dials();
         self.adopt_dial_completions();
         let Some(task) = self.next_task() else {
@@ -48,7 +48,7 @@ impl Document {
         if !self.load_fired && !parser_active {
             let _ = self.check_load_after_task();
         } else {
-            self.pump_blitz_messages();
+            self.pump_document_resources();
         }
         self.world.borrow().prune_dead_wrappers();
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentdocument
@@ -96,10 +96,10 @@ impl Document {
         if self.has_pending_frame_install() {
             return true;
         }
-        if self.has_pending_blitz_fetches() || self.bodies.has_event() {
+        if self.has_pending_document_resources() || self.bodies.has_event() {
             return true;
         }
-        if self.blitz_response_pending {
+        if self.resource_response_pending {
             return true;
         }
         if !self.tasks.is_empty() || self.frame_loads.has_event() || self.dials.has_queued() {
@@ -439,7 +439,7 @@ impl Document {
             if !completed_locally {
                 break;
             }
-            self.drain_blitz_fetches();
+            self.drain_document_resources();
         }
         if self.dials.has_queued() {
             self.wake.notify_one();

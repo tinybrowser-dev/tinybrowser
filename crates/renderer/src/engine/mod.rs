@@ -1990,7 +1990,7 @@ impl Engine {
                 parsed
                     .document
                     .base
-                    .set_viewport(crate::document::blitz_viewport(viewport));
+                    .set_viewport(crate::document::layout_viewport(viewport));
             }
             sync_canvas_images(&world, &mut parsed.view_mut());
             let mut passes = crate::render::resolve_until_settled(
@@ -2011,7 +2011,7 @@ impl Engine {
                 parsed
                     .document
                     .base
-                    .set_viewport(crate::document::blitz_viewport(previous));
+                    .set_viewport(crate::document::layout_viewport(previous));
                 passes += crate::render::resolve_until_settled(
                     &mut parsed.base_mut(),
                     world.runtime.animation_seconds(),
@@ -4110,10 +4110,10 @@ fn sync_canvas_images(world: &crate::js::World, parsed: &mut crate::documents::P
         .registry
         .borrow()
         .document_canvas_snapshots(parsed.base());
-    for (blitz_id, width, height, pixels) in snapshots {
-        if parsed.base().get_node(blitz_id).is_some() {
+    for (node_id, width, height, pixels) in snapshots {
+        if parsed.base().get_node(node_id).is_some() {
             parsed.document.base.layout_mut().set_image_data(
-                blitz_id,
+                node_id,
                 layout::node::ImageData::Raster(layout::node::RasterImageData::new(
                     width,
                     height,
@@ -5974,7 +5974,7 @@ mod messaging_tests {
             .frames
             .get_mut(&FrameId::MAIN)
             .expect("main frame")
-            .reset_blitz_resolve_passes();
+            .reset_layout_resolve_passes();
         engine
             .eval_in(
                 FrameId::MAIN,
@@ -5990,7 +5990,7 @@ mod messaging_tests {
                 .frames
                 .get(&FrameId::MAIN)
                 .expect("main frame")
-                .blitz_resolve_passes(),
+                .layout_resolve_passes(),
             1,
             "fifty tasks' mutations before the next paint must share one resolve"
         );

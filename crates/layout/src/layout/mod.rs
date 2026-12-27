@@ -878,19 +878,6 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     }
 }
 
-impl LayoutPassState<'_> {
-    fn is_fc_root_node(&self, dom_id: DomNodeId) -> bool {
-        let node = &self.doc.nodes[dom_id];
-        if node.flags.is_table_root() {
-            return true;
-        }
-        matches!(
-            node.taffy_display(&self.doc.styles),
-            Display::FlowRoot | Display::Flex | Display::Grid | Display::GridLanes
-        )
-    }
-}
-
 impl taffy::CacheTree for LayoutPassState<'_> {
     #[inline]
     fn cache_get(
@@ -899,12 +886,6 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         inputs: &taffy::LayoutInput,
     ) -> Option<taffy::LayoutOutput> {
         let dom_id = dom_node_id(node_id);
-        if inputs.run_mode == taffy::RunMode::ComputeSize
-            && self.orthogonal_percent_basis_of(dom_id).is_none()
-            && let Some(output) = self.doc.layout.fc_cache().get(dom_id, inputs)
-        {
-            return Some(output);
-        }
         self.doc.layout.try_layout_data(dom_id)?.cache.get(inputs)
     }
 
@@ -916,15 +897,6 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         layout_output: taffy::LayoutOutput,
     ) {
         let dom_id = dom_node_id(node_id);
-        if inputs.run_mode == taffy::RunMode::ComputeSize
-            && self.orthogonal_percent_basis_of(dom_id).is_none()
-            && self.is_fc_root_node(dom_id)
-        {
-            self.doc
-                .layout
-                .fc_cache_mut()
-                .insert(dom_id, inputs, layout_output.clone());
-        }
         self.doc
             .layout
             .cache_mut(dom_id)

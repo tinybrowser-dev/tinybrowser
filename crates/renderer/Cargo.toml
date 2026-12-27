@@ -26,7 +26,7 @@ rt = { workspace = true }
 logging = { workspace = true }
 secure-context = { workspace = true }
 service-workers = { workspace = true }
-# Parser QualNames flow into Blitz as one type, no conversion layer.
+# Parser QualNames flow into `dom` as one type, no conversion layer.
 markup5ever = { workspace = true }
 # The XML `Name` production for `createProcessingInstruction`; the parser fork
 # owns the only copy of the table.
@@ -40,7 +40,7 @@ data-url = "0.3"
 percent-encoding = "2"
 base64 = "0.23"
 # `@font-face` and `FontFace` sources may be WOFF/WOFF2; the font table wants
-# an sfnt, so both loaders decode through the same crate Blitz uses.
+# an sfnt, so both loaders decode through the same crate `layout` uses.
 wuff = { workspace = true }
 sha2 = "0.11"
 # Compression Streams. Already in the graph through `net`'s
@@ -77,7 +77,7 @@ icu_list = { version = "2.4.0", default-features = false, features = ["serde"] }
 icu_locale = { version = "2.4.0", default-features = false, features = ["serde"] }
 icu_locale_core = "2.4.0"
 icu_plurals = { version = "2.4.0", default-features = false, features = ["serde", "unstable"] }
-# ID_Start and ID_Continue for `URLPattern` group names; already linked by Blitz.
+# ID_Start and ID_Continue for `URLPattern` group names; already linked by `layout`.
 icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 icu_provider = { version = "2.4.0", default-features = false }
 icu_provider_adapters = { version = "2.4.0", features = ["serde"] }
@@ -99,7 +99,7 @@ serde_json = "1"
 
 parley = { version = "0.14", default-features = false, features = ["libm"] }
 png = "0.18"
-# SVG `naturalWidth`/`naturalHeight` read Blitz's parsed intrinsic lengths.
+# SVG `naturalWidth`/`naturalHeight` read `layout`'s parsed intrinsic lengths.
 svgtypes = "0.16"
 # Stylo is a `links` crate: one copy per graph.
 servo_style = { package = "stylo", version = "0.26.0" }
@@ -111,9 +111,9 @@ anyrender_tiny_skia = "0.2.0"
 anyrender = "0.16.0"
 peniko = "0.6"
 # SVG <img> sources must be rasterized into pixels for drawImage; the SVG
-# renderer is already linked through blitz-paint, so this adds no new code.
-# Match the requirements blitz-paint declares so a Blitz bump cannot pull a
-# second copy of either crate into the graph.
+# renderer is already linked through `paint`, so this adds no new code.
+# Match the requirements `paint` declares so a bump cannot pull a second copy
+# of either crate into the graph.
 anyrender_svg = "0.17.0"
 kurbo = "0.13.1"
 # Canvas 2D rasterization. Already in the graph through anyrender_tiny_skia,
@@ -124,12 +124,12 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 # through `image` and `icu`, so this adds no new crate.
 num-traits = "0.2"
 # Canvas text draws the glyph outlines parley shaped. The same skrifa version
-# is already linked by blitz-dom and anyrender_tiny_skia.
+# is already linked by `layout` and anyrender_tiny_skia.
 skrifa = "0.50"
-# createImageBitmap decodes Blob bytes. Blitz already enables these formats
+# createImageBitmap decodes Blob bytes. `layout` already enables these formats
 # for <img>, so the decoders are in the binary either way. BMP is a decode
 # feature the engine opts into: WPT's security-features endpoints encode their
-# payloads as BMP, and the choice belongs to the embedder, not the Blitz fork.
+# payloads as BMP, and the choice belongs to the embedder, not `layout`.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 # Inflates the build-compressed ICU blob (`js::intl`). Already in the dependency graph through `net`'s
 # `async-compression`, so this adds no new crate to the binary.

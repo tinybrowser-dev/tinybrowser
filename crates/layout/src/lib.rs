@@ -46,7 +46,7 @@ pub use document::{
     BaseDocument, BoundingRect, DocMut, DocRef, FocusSource, ImageKey, ImageOutcome,
     ImageRequestState, ImageRequestStatus, ImageSettlement, StandaloneDocument,
 };
-pub use documents::{BlitzDocMut, BlitzDocRef, BlitzDocument, DocumentStore, ParsedMut, ParsedRef};
+pub use documents::{DocumentStore, ParsedMut, ParsedRef, WebDocMut, WebDocRef, WebDocument};
 pub use dom::dom_string;
 pub use dom::{
     AnonymousBlockData, Atom, Attribute, Attributes, CanvasData, ChildIter, CustomElementRegistry,
@@ -63,7 +63,7 @@ pub use geometry::{BoxArea, ClientQuad};
 pub use highlight::{HighlightColors, Highlights};
 pub use html_provider::{DummyHtmlParserProvider, HtmlParserProvider};
 pub use layout::LayoutPassState;
-pub use layout::box_tree::{BoxSlot, FcConstraintKey, FcSubtreeCache, LayoutTable};
+pub use layout::box_tree::{BoxSlot, LayoutTable};
 pub use layout::fragment_tree::{
     Fragment, FragmentHoistedChild, FragmentId, FragmentPaintChild, FragmentTree,
 };

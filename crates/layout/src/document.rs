@@ -112,7 +112,7 @@ pub struct BaseDocument {
     pub(crate) is_html_document: bool,
     pub(crate) styles: StyleTable,
     pub(crate) layout: crate::LayoutTable,
-    pub(crate) fragment_tree: crate::FragmentTree,
+    fragment_tree: std::cell::OnceCell<crate::FragmentTree>,
     pub(crate) root_node_id: NodeId,
 
     pub(crate) stylist: Stylist,
@@ -1041,7 +1041,7 @@ impl BaseDocument {
             guard,
             styles: StyleTable::new(),
             layout: crate::LayoutTable::new(),
-            fragment_tree: crate::FragmentTree::empty(),
+            fragment_tree: std::cell::OnceCell::from(crate::FragmentTree::empty()),
             root_node_id: NodeId::default(),
             stylist,
             animations: DocumentAnimationSet::default(),
@@ -1187,23 +1187,39 @@ impl BaseDocument {
         &mut self.layout
     }
 
-    pub fn fragment_tree(&self) -> &crate::FragmentTree {
-        &self.fragment_tree
+    pub(crate) fn drop_fragment_tree(&mut self) {
+        self.fragment_tree = std::cell::OnceCell::from(crate::FragmentTree::empty());
+    }
+
+    pub(crate) fn rebuild_fragment_tree_on_next_read(&mut self) {
+        self.fragment_tree = std::cell::OnceCell::new();
+    }
+
+    pub(crate) fn note_fragment_tree_scrolled(&mut self) {
+        if self
+            .fragment_tree
+            .get()
+            .is_some_and(|fragments| !fragments.is_empty())
+        {
+            self.rebuild_fragment_tree_on_next_read();
+        }
     }
 }
 
-impl DocMut<'_> {
-    pub(crate) fn rebuild_fragment_tree(&mut self) {
-        let root_element_id = self.try_root_element().map(|root| root.id);
-        self.doc.fragment_tree = crate::FragmentTree::build(
-            self.nodes,
-            &self.doc.styles,
-            &self.doc.layout,
-            root_element_id,
-            self.doc.viewport.scale_f64(),
-            self.doc.viewport_scroll,
-            self.doc.geometry_generation(),
-        );
+impl<'a> DocRef<'a> {
+    #[must_use]
+    pub fn fragment_tree(self) -> &'a crate::FragmentTree {
+        self.doc.fragment_tree.get_or_init(|| {
+            crate::FragmentTree::build(
+                self.nodes,
+                &self.doc.styles,
+                &self.doc.layout,
+                self.try_root_element().map(|root| root.id),
+                self.doc.viewport.scale_f64(),
+                self.doc.viewport_scroll,
+                self.doc.geometry_generation(),
+            )
+        })
     }
 }
 
@@ -1837,7 +1853,7 @@ impl DocMut<'_> {
         }
         self.styles.clear();
         self.layout.clear();
-        self.fragment_tree.clear();
+        self.drop_fragment_tree();
         self.init_root_style();
         let doc_id = self.doc.doc_id;
         for id in self.nodes.document_nodes(doc_id).to_vec() {
@@ -3632,7 +3648,7 @@ impl DocRef<'_> {
     pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
         self.root_node().first_element_child(self.nodes)?;
         let scroll = self.viewport_scroll();
-        self.fragment_tree.hit(
+        self.fragment_tree().hit(
             self.nodes,
             &self.styles,
             &self.layout,
@@ -3674,8 +3690,9 @@ impl DocRef<'_> {
 
         let scroll = self.viewport_scroll();
         let mut collector = crate::node::HitCollector::all();
-        if let Some(root) = self.fragment_tree.root() {
-            self.fragment_tree.hit_inner(
+        let fragments = self.fragment_tree();
+        if let Some(root) = fragments.root() {
+            fragments.hit_inner(
                 self.nodes,
                 &self.styles,
                 &self.layout,
@@ -4271,8 +4288,8 @@ impl DocMut<'_> {
         let prev = self.doc.viewport_scroll;
         self.doc.viewport_scroll = scroll;
         self.doc.bump_geometry_generation();
-        if scroll != prev && !self.doc.fragment_tree.is_empty() {
-            self.rebuild_fragment_tree();
+        if scroll != prev {
+            self.doc.note_fragment_tree_scrolled();
         }
     }
 }

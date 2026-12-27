@@ -95,7 +95,7 @@ html5ever = { path = "third_party/html5ever/html5ever" }
 markup5ever = { path = "third_party/html5ever/markup5ever" }
 tendril = { path = "third_party/html5ever/tendril" }
 web_atoms = { path = "third_party/html5ever/web_atoms" }
-# The xml5ever parser fork, shared with blitz-dom so the XML name and
+# The xml5ever parser fork, shared with `layout` so the XML name and
 # processing-instruction grammar has one implementation.
 xml5ever = { path = "third_party/html5ever/xml5ever" }
 rquickjs = { path = "third_party/rquickjs" }

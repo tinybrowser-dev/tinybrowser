@@ -244,7 +244,7 @@ pub fn is_character_data(base: crate::DocRef<'_>, id: NodeId) -> bool {
 // https://dom.spec.whatwg.org/#dom-range-stringifier
 #[must_use]
 pub fn range_text(
-    document: crate::documents::BlitzDocRef<'_>,
+    document: crate::documents::WebDocRef<'_>,
     _document_id: u32,
     state: &RangeState,
 ) -> Vec<u16> {
@@ -272,7 +272,7 @@ pub fn range_text(
 }
 
 fn append_contained_text(
-    document: crate::documents::BlitzDocRef<'_>,
+    document: crate::documents::WebDocRef<'_>,
     state: &RangeState,
     ancestor: NodeId,
     units: &mut Vec<u16>,

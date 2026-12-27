@@ -16,7 +16,7 @@ use html5ever::{
 };
 use xml5ever::tree_builder::XmlTreeSink;
 
-fn html5ever_to_blitz_attr(attr: html5ever::Attribute) -> Attribute {
+fn html5ever_to_dom_attr(attr: html5ever::Attribute) -> Attribute {
     Attribute {
         name: attr.name,
         value: attr.value.as_ref().into(),
@@ -440,7 +440,7 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
         attrs: Vec<html5ever::Attribute>,
         _flags: ElementFlags,
     ) -> Self::Handle {
-        let attrs = attrs.into_iter().map(html5ever_to_blitz_attr).collect();
+        let attrs = attrs.into_iter().map(html5ever_to_dom_attr).collect();
         let element = self
             .document_mutator
             .with_mutator(|mutr| mutr.create_element(name, attrs));
@@ -459,7 +459,7 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
         // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token — the element belongs to the node document of its intended parent.
         let intended_parent = self.intended_parent(intended_parent);
         let registry = self.registry_for_token(&name, &attrs, intended_parent);
-        let attrs: Vec<_> = attrs.into_iter().map(html5ever_to_blitz_attr).collect();
+        let attrs: Vec<_> = attrs.into_iter().map(html5ever_to_dom_attr).collect();
         let constructed = if self.fragment_registry.is_none()
             && name.ns == ns!(html)
             && is_valid_custom_element_name(&name.local)
@@ -702,7 +702,7 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
     }
 
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<html5ever::Attribute>) {
-        let attrs = attrs.into_iter().map(html5ever_to_blitz_attr).collect();
+        let attrs = attrs.into_iter().map(html5ever_to_dom_attr).collect();
         self.document_mutator
             .with_mutator_of(*target, |mutr| mutr.add_attrs_if_missing(*target, attrs));
         // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes — an implicitly created `<html>`/`<body>` gains its attributes after insertion.

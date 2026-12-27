@@ -69,7 +69,7 @@ When optional dependencies are disabled (`--no-optional`), `TINYBROWSER_VERSION`
 ```sh
 git clone https://github.com/tinybrowser-dev/tinybrowser
 cd tinybrowser
-git submodule update --init third_party/blitz third_party/rquickjs third_party/html5ever
+git submodule update --init third_party/rquickjs third_party/html5ever
 git -C third_party/rquickjs submodule update --init sys/quickjs
 nix develop          # or rustup; rust-toolchain.toml selects the pinned nightly
 cargo build --release

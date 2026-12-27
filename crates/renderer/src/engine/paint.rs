@@ -32,7 +32,7 @@ impl SubDocumentScenes {
 }
 
 impl Engine {
-    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — "the content navigable's content document is rendered in the iframe's content box". The child document belongs to the frame tree, not to the parent's Blitz sub-document slot, so the paint scene is assembled from both trees before the parent is painted.
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — "the content navigable's content document is rendered in the iframe's content box". The child document belongs to the frame tree, not to the parent's document, so the paint scene is assembled from both trees before the parent is painted.
     pub(crate) fn sub_document_scenes(&self, root: FrameId, scale: f64) -> SubDocumentScenes {
         let order = self.sub_document_paint_order(root);
         let mut scales = HashMap::new();

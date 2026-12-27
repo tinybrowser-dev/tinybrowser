@@ -119,17 +119,17 @@ fn advance_of(
 }
 
 #[derive(Clone)]
-pub(crate) struct BlitzFontMetricsProvider {
+pub(crate) struct LayoutFontMetricsProvider {
     pub(crate) font_ctx: Arc<Mutex<FontContext>>,
 }
 
-impl core::fmt::Debug for BlitzFontMetricsProvider {
+impl core::fmt::Debug for LayoutFontMetricsProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "BlitzFontMetricsProvider")
+        write!(f, "LayoutFontMetricsProvider")
     }
 }
 
-impl FontMetricsProvider for BlitzFontMetricsProvider {
+impl FontMetricsProvider for LayoutFontMetricsProvider {
     fn query_font_metrics(
         &self,
         _vertical: bool,

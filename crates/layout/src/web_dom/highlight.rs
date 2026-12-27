@@ -8,7 +8,7 @@ use servo_style::color::AbsoluteColor;
 use servo_style::computed_values::visibility::T as Visibility;
 use servo_style::selector_parser::PseudoElement;
 
-use crate::documents::{BlitzDocMut, BlitzDocument, SelectionDirection, TextSelection};
+use crate::documents::{SelectionDirection, TextSelection, WebDocMut, WebDocument};
 use crate::web_dom::caret::{byte_offset, character_data, containing_root, is_selectable};
 use crate::web_dom::range::BoundaryPoint;
 use crate::web_dom::tree::NodeId;
@@ -27,7 +27,7 @@ pub struct HighlightKey {
     focused: Option<(NodeId, TextSelection)>,
 }
 
-impl BlitzDocument {
+impl WebDocument {
     #[must_use]
     pub fn highlight_key(&self) -> HighlightKey {
         HighlightKey {
@@ -46,7 +46,7 @@ impl BlitzDocument {
     }
 }
 
-impl BlitzDocMut<'_> {
+impl WebDocMut<'_> {
     pub fn sync_highlights(&mut self) {
         let mut highlights = Highlights::default();
         self.sync_text_control(&mut highlights);

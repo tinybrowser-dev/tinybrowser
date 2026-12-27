@@ -11,7 +11,7 @@ mod text_decorations;
 
 use anyrender::{PaintScene, Scene};
 use layout::{DocRef, NodeId};
-use render::BlitzDomPainter;
+use render::DocumentPainter;
 
 const FONT_EMBOLDEN_ENABLED: bool = false;
 
@@ -43,7 +43,7 @@ pub fn paint_scene_with_sub_documents(
         return;
     }
 
-    let generator = BlitzDomPainter::new(
+    let generator = DocumentPainter::new(
         doc,
         viewport.visual_zoom,
         viewport.width,

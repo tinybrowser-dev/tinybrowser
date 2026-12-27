@@ -15,9 +15,9 @@ use std::sync::Arc;
 use crate::FONT_EMBOLDEN_ENABLED;
 use crate::color::{Color, ToColorColor as _};
 use crate::text_decorations::{
-    DecorationRunGeometry, DecorationStackEntry, LineDecoration, ResolvedDecoration,
-    ResolvedTextShadow, WinAscentCache, draw_line_text_shadows, flush_line_decorations,
-    resolve_decoration_entry,
+    DecorationRunGeometry, DecorationStackEntry, LineDecoration, LineDecorations,
+    ResolvedDecoration, ResolvedTextShadow, WinAscentCache, draw_line_text_shadows,
+    flush_line_decorations, resolve_decoration_entry,
 };
 
 #[derive(Clone, Copy)]
@@ -320,16 +320,20 @@ pub(crate) fn stroke_text<'a>(
             }
         }
 
+        let decorations = LineDecorations {
+            boxes: deco_boxes,
+            inline_root_id,
+            line_baseline: line.metrics().baseline,
+        };
         if line_has_shadows {
             draw_line_text_shadows(
                 scene,
                 &line,
                 run_records,
-                deco_boxes,
+                decorations,
                 win_ascent_ratios,
                 transform,
                 options,
-                inline_root_id,
             );
         }
 
@@ -342,10 +346,8 @@ pub(crate) fn stroke_text<'a>(
             scene,
             transform,
             options,
-            deco_boxes,
+            decorations,
             win_ascent_ratios,
-            inline_root_id,
-            line.metrics().baseline,
             None,
         );
         if let Some(composing) = composing {
@@ -353,10 +355,11 @@ pub(crate) fn stroke_text<'a>(
                 scene,
                 transform,
                 options,
-                std::slice::from_ref(&composing),
+                LineDecorations {
+                    boxes: std::slice::from_ref(&composing),
+                    ..decorations
+                },
                 win_ascent_ratios,
-                inline_root_id,
-                line.metrics().baseline,
                 None,
             );
         }

@@ -2526,7 +2526,7 @@ pub(super) fn is_text_node(base: layout::DocRef<'_>, id: NodeId) -> bool {
 
 // https://dom.spec.whatwg.org/#dom-text-wholetext
 pub(super) fn append_text_data(
-    doc: crate::documents::BlitzDocRef<'_>,
+    doc: crate::documents::WebDocRef<'_>,
     id: NodeId,
     out: &mut DomString,
 ) {

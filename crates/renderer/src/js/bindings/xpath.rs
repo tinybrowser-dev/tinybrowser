@@ -563,10 +563,10 @@ fn build_result(
             pins = nodes
                 .iter()
                 .map(|node| {
-                    let blitz_id = match node {
+                    let node_id = match node {
                         XPathNode::Tree(id) | XPathNode::Attr { owner: id, .. } => *id,
                     };
-                    wrappers.pin(blitz_id)
+                    wrappers.pin(node_id)
                 })
                 .collect();
             result_nodes = nodes;

@@ -2,7 +2,7 @@ use crate::stylo_taffy::CopyStyleGetters;
 use crate::{LayoutNodeExt, SerializeNodeExt};
 use core::str;
 use dom::NodeId;
-use std::sync::Arc;
+use std::rc::Rc;
 use style::StyledNodeExt;
 
 use markup5ever::{QualName, local_name, ns};
@@ -577,11 +577,7 @@ fn collect_layout_children_with_wrap(
         DisplayInside::Table => {
             let (table_context, tlayout_children) =
                 build_table_context(doc, container_node_id, &mut out.anonymous_blocks);
-            #[expect(
-                clippy::arc_with_non_send_sync,
-                reason = "transitional blitz-dom table context (#859)"
-            )]
-            let context = Arc::new(table_context);
+            let context = Rc::new(table_context);
             doc.nodes[container_node_id]
                 .flags
                 .insert(NodeFlags::IS_TABLE_ROOT);

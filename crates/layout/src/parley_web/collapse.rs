@@ -73,6 +73,12 @@ pub struct TextChange {
     pub text: Range<usize>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TransformedText<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) changes: &'a [TextChange],
+}
+
 #[derive(Default)]
 pub(crate) struct Collapser {
     map: TextOffsetMapBuilder,
@@ -100,20 +106,16 @@ impl Collapser {
         self.pending.is_some()
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "transitional parley-web collapse helper (#859)"
-    )]
     pub(crate) fn push_text(
         &mut self,
         runs: &mut StyleRunBuilder<'_, impl Brush>,
         style: SpanStyle,
         node: u64,
         source: &str,
-        text: &str,
-        changes: &[TextChange],
+        transformed: TransformedText<'_>,
         white_space: WhiteSpace,
     ) {
+        let TransformedText { text, changes } = transformed;
         self.map.begin_node(node);
         if !text.is_empty() {
             self.next_change = 0;
@@ -134,7 +136,17 @@ impl Collapser {
             source: Range::from(0..0),
             text: Range::from(0..text.len()),
         };
-        self.push_text(runs, style, node, "", text, &[generated], white_space);
+        self.push_text(
+            runs,
+            style,
+            node,
+            "",
+            TransformedText {
+                text,
+                changes: &[generated],
+            },
+            white_space,
+        );
     }
 
     pub(crate) fn push_line_break(

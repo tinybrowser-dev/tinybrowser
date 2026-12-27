@@ -1,16 +1,16 @@
 use crate::CustomElementRegistry;
 
-use crate::documents::BlitzDocument;
+use crate::documents::WebDocument;
 
 // https://dom.spec.whatwg.org/#is-a-global-custom-element-registry
 #[must_use]
-pub fn is_global(doc: &BlitzDocument, registry: CustomElementRegistry) -> bool {
+pub fn is_global(doc: &WebDocument, registry: CustomElementRegistry) -> bool {
     registry == CustomElementRegistry::Global && !doc.is_without_browsing_context()
 }
 
 // https://dom.spec.whatwg.org/#element-custom-element-registry
 #[must_use]
-pub fn is_null(doc: &BlitzDocument, registry: CustomElementRegistry) -> bool {
+pub fn is_null(doc: &WebDocument, registry: CustomElementRegistry) -> bool {
     match registry {
         CustomElementRegistry::Global => doc.is_without_browsing_context(),
         CustomElementRegistry::Null | CustomElementRegistry::KeptNull => true,
@@ -38,7 +38,7 @@ pub enum Registries {
 impl Registries {
     // https://dom.spec.whatwg.org/#concept-node-adopt
     #[must_use]
-    pub fn adopt_from(source: &BlitzDocument) -> Self {
+    pub fn adopt_from(source: &WebDocument) -> Self {
         Self::Adopt {
             source_is_global: is_global(source, CustomElementRegistry::Global),
             parent: None,
@@ -47,7 +47,7 @@ impl Registries {
 
     // https://dom.spec.whatwg.org/#dom-document-importnode
     #[must_use]
-    pub fn clone_from(source: &BlitzDocument, fallback: CustomElementRegistry) -> Self {
+    pub fn clone_from(source: &WebDocument, fallback: CustomElementRegistry) -> Self {
         Self::Clone {
             source_is_global: is_global(source, CustomElementRegistry::Global),
             fallback,

@@ -1478,7 +1478,7 @@ pub(crate) use node::element::{
 // https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Blitz layout is f32; a point inside the viewport is exactly representable"
+    reason = "layout is f32; a point inside the viewport is exactly representable"
 )]
 pub(crate) fn element_at_point(world: &World, document: NodeId, x: f64, y: f64) -> Option<NodeId> {
     let mut parsed = world.document_mut(document)?;
@@ -1489,7 +1489,7 @@ pub(crate) fn element_at_point(world: &World, document: NodeId, x: f64, y: f64) 
 // https://drafts.csswg.org/cssom-view/#dom-document-elementsfrompoint
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Blitz layout is f32; a point inside the viewport is exactly representable"
+    reason = "layout is f32; a point inside the viewport is exactly representable"
 )]
 pub(crate) fn elements_at_point(world: &World, document: NodeId, x: f64, y: f64) -> Vec<NodeId> {
     let Some(mut parsed) = world.document_mut(document) else {
@@ -3771,13 +3771,13 @@ mod realm_tests {
                 "drop_rendering_state must clear LayoutTable"
             );
             assert!(
-                parsed.document.base.fragment_tree().is_empty(),
+                parsed.base().fragment_tree().is_empty(),
                 "drop_rendering_state must clear FragmentTree"
             );
             parsed.base_mut().resolve_if_needed(0.0);
             assert!(
                 !parsed.document.base.layout().is_empty()
-                    && !parsed.document.base.fragment_tree().is_empty(),
+                    && !parsed.base().fragment_tree().is_empty(),
                 "resolve_if_needed must rebuild LayoutTable and FragmentTree after drop_rendering_state"
             );
             assert!(

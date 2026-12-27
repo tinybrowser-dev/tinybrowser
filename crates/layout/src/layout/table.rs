@@ -3,7 +3,7 @@ use crate::stylo_taffy::CopyStyleGetters;
 use dom::NodeId;
 use servo_style::logical_geometry::WritingMode;
 use servo_style::properties::ComputedValues;
-use std::{range, sync::Arc};
+use std::{range, rc::Rc};
 
 use atomic_refcell::AtomicRefCell;
 use markup5ever::local_name;
@@ -39,7 +39,7 @@ use super::resolve_calc_value;
 
 pub struct TableTreeWrapper<'a, 'doc> {
     pub(crate) doc: &'a mut LayoutPassState<'doc>,
-    pub(crate) ctx: Arc<TableContext>,
+    pub(crate) ctx: Rc<TableContext>,
 }
 
 // https://drafts.csswg.org/css-tables-3/#table-wrapper-box
@@ -66,7 +66,7 @@ pub struct TableContext {
     pub border_collapse: BorderCollapse,
     #[expect(
         dead_code,
-        reason = "keeps calc() backing storage alive for Taffy raw pointers (#859)"
+        reason = "keeps calc() backing storage alive for Taffy raw pointers"
     )]
     calc_values: Vec<LengthPercentage>,
 }
@@ -942,17 +942,13 @@ impl TableCollector<'_, '_> {
 // https://drafts.csswg.org/css-tables-3/#table-wrapper-box
 pub struct TableWrapperTree<'a, 'doc> {
     doc: &'a mut LayoutPassState<'doc>,
-    ctx: Arc<TableContext>,
+    ctx: Rc<TableContext>,
     grid: taffy::NodeId,
     children: Vec<taffy::NodeId>,
 }
 
 impl<'a, 'doc> TableWrapperTree<'a, 'doc> {
-    fn new(
-        doc: &'a mut LayoutPassState<'doc>,
-        ctx: Arc<TableContext>,
-        grid: taffy::NodeId,
-    ) -> Self {
+    fn new(doc: &'a mut LayoutPassState<'doc>, ctx: Rc<TableContext>, grid: taffy::NodeId) -> Self {
         let mut children = Vec::with_capacity(ctx.captions.len() + 1);
         let mut placed = false;
         for caption in &ctx.captions {
@@ -1079,7 +1075,7 @@ pub(crate) fn layout_table_with_captions(
     doc: &mut LayoutPassState<'_>,
     table_node_id: taffy::NodeId,
     inputs: taffy::LayoutInput,
-    context: Arc<TableContext>,
+    context: Rc<TableContext>,
     grid: &taffy::LayoutOutput,
 ) -> taffy::LayoutOutput {
     // https://drafts.csswg.org/css-tables-3/#computing-the-table-width

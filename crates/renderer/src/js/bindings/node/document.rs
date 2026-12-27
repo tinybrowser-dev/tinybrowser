@@ -2005,8 +2005,8 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
         context_id
     };
     let layout::StandaloneDocument { nodes, base } = standalone;
-    let scratch = crate::documents::BlitzDocument::from_base(base);
-    let scratch = crate::documents::BlitzDocRef {
+    let scratch = crate::documents::WebDocument::from_base(base);
+    let scratch = crate::documents::WebDocRef {
         nodes: &nodes,
         doc: &scratch,
     };

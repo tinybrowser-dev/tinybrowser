@@ -8,45 +8,47 @@ const LAYER_LIMIT: u32 = 1024;
 #[derive(Default)]
 pub(crate) struct LayerManager {
     layers_used: Cell<u32>,
-    layer_depth: Cell<u32>,
-    layers_wanted: Cell<u32>,
+}
+
+pub(crate) struct LayerEffects {
+    pub(crate) blend_mode: BlendMode,
+    pub(crate) opacity: f32,
+    pub(crate) filter: Option<Arc<Filter>>,
+    pub(crate) backdrop_filter: Option<Arc<Filter>>,
+}
+
+impl LayerEffects {
+    pub(crate) fn clip_only() -> Self {
+        Self::opacity(1.0)
+    }
+
+    pub(crate) fn opacity(opacity: f32) -> Self {
+        Self {
+            blend_mode: BlendMode::default(),
+            opacity,
+            filter: None,
+            backdrop_filter: None,
+        }
+    }
 }
 
 impl LayerManager {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "transitional blitz-paint layer helper (#859)"
-    )]
     pub(crate) fn maybe_with_layer<S: PaintScene, F: FnOnce(&mut S)>(
         &self,
         scene: &mut S,
         condition: bool,
-        blend_mode: BlendMode,
-        opacity: f32,
+        effects: LayerEffects,
         transform: Affine,
         shape: &impl Shape,
-        filter: Option<Arc<Filter>>,
-        backdrop_filter: Option<Arc<Filter>>,
         paint_layer: F,
     ) {
-        let layer_used = self.maybe_push_layer(
-            scene,
-            condition,
-            blend_mode,
-            opacity,
-            transform,
-            shape,
-            filter,
-            backdrop_filter,
-        );
+        let layer_used = self.maybe_push_layer(scene, condition, effects, transform, shape);
         paint_layer(scene);
-        self.maybe_pop_layer(scene, layer_used);
+        if layer_used {
+            scene.pop_layer();
+        }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "transitional blitz-paint layer helper (#859)"
-    )]
     #[expect(
         clippy::float_cmp,
         reason = "exact CSS default/identity float comparison"
@@ -55,23 +57,24 @@ impl LayerManager {
         &self,
         scene: &mut impl PaintScene,
         condition: bool,
-        blend_mode: BlendMode,
-        opacity: f32,
+        effects: LayerEffects,
         transform: Affine,
         shape: &impl Shape,
-        filter: Option<Arc<Filter>>,
-        backdrop_filter: Option<Arc<Filter>>,
     ) -> bool {
         if !condition {
             return false;
         }
-        self.layers_wanted.update(|x| x + 1);
-
         let layers_available = self.layers_used.get() <= LAYER_LIMIT;
         if !layers_available {
             return false;
         }
 
+        let LayerEffects {
+            blend_mode,
+            opacity,
+            filter,
+            backdrop_filter,
+        } = effects;
         if blend_mode == BlendMode::default()
             && opacity == 1.0
             && filter.is_none()
@@ -91,16 +94,7 @@ impl LayerManager {
         }
 
         self.layers_used.update(|x| x + 1);
-        self.layer_depth.update(|x| x + 1);
-        self.layer_depth.update(|x| x.max(self.layer_depth.get()));
 
         true
-    }
-
-    pub(crate) fn maybe_pop_layer(&self, scene: &mut impl PaintScene, condition: bool) {
-        if condition {
-            scene.pop_layer();
-            self.layer_depth.update(|x| x - 1);
-        }
     }
 }

@@ -14,7 +14,7 @@ Read [AGENTS.md](AGENTS.md) for the full set of engineering invariants.
 
 1. Initialize the required submodules:
    ```sh
-   git submodule update --init --depth 1 third_party/blitz third_party/rquickjs third_party/html5ever
+   git submodule update --init --depth 1 third_party/rquickjs third_party/html5ever
    git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
    ```
 2. Use the pinned nightly toolchain in [rust-toolchain.toml](rust-toolchain.toml), or enter the Nix shell with `nix develop`.
@@ -32,6 +32,6 @@ Read [AGENTS.md](AGENTS.md) for the full set of engineering invariants.
 
 ## Engine forks
 
-Fixes for `third_party/blitz`, `third_party/html5ever`, and `third_party/rquickjs`
+Fixes for `third_party/html5ever` and `third_party/rquickjs`
 live on the `tinybrowser-dev/*` forks. [third_party/README.md](third_party/README.md)
 documents the fork branches and update workflow.

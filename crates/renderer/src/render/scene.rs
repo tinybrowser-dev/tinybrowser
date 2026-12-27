@@ -13,7 +13,7 @@ pub(crate) const MAX_VIEWPORT_SIDE: u32 = 4096;
 
 pub(crate) use crate::INVALID_BASE_URL;
 
-pub(crate) fn blitz_base_url(url: &url::Url) -> String {
+pub(crate) fn layout_base_url(url: &url::Url) -> String {
     if url.cannot_be_a_base() {
         INVALID_BASE_URL.to_owned()
     } else {

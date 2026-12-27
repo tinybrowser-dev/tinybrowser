@@ -238,7 +238,7 @@ fn parse_string_document<'js>(
     };
     let base = url.parse::<url::Url>().map_or_else(
         |_| crate::render::INVALID_BASE_URL.to_owned(),
-        |url| crate::render::blitz_base_url(&url),
+        |url| crate::render::layout_base_url(&url),
     );
     let mut parsed = if content_type == "text/html" {
         let mut parsed = documents.borrow_mut().parse_html(

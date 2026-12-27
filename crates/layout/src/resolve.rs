@@ -40,7 +40,7 @@ impl DocMut<'_> {
         let current_time_for_animations = self.animation_time();
         if self.root_node().first_element_child(self.nodes).is_none() {
             self.has_changes = false;
-            self.fragment_tree.clear();
+            self.drop_fragment_tree();
             self.scroll_animations.clear();
             self.animations.sets.write().clear();
             self.has_active_animations = false;
@@ -102,7 +102,7 @@ impl DocMut<'_> {
         self.load_deferred_images();
 
         self.build_paint_tree(root_node_id);
-        self.rebuild_fragment_tree();
+        self.rebuild_fragment_tree_on_next_read();
 
         let doc_node_id = self.root_node().id;
         self.clear_damage_and_dirty_flags(doc_node_id);

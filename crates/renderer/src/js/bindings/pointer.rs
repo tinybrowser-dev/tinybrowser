@@ -23,7 +23,7 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
 fn with_document_of<T>(
     ctx: &Ctx<'_>,
     node: NodeId,
-    update: impl FnOnce(&mut crate::documents::BlitzDocMut<'_>) -> T,
+    update: impl FnOnce(&mut crate::documents::WebDocMut<'_>) -> T,
 ) -> Result<Option<T>> {
     let world = world_for_node(ctx, node)?;
     let world = world.borrow();

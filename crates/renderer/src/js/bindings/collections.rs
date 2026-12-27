@@ -225,7 +225,7 @@ fn query_ids(ctx: &Ctx<'_>, scope: NodeId, kind: &CollectionKind) -> Vec<NodeId>
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-scripts
-fn collect_html_scripts(doc: crate::documents::BlitzDocRef<'_>, scope: NodeId) -> Vec<NodeId> {
+fn collect_html_scripts(doc: crate::documents::WebDocRef<'_>, scope: NodeId) -> Vec<NodeId> {
     let mut order = Vec::new();
     let mut stack: Vec<NodeId> = doc
         .base()
@@ -245,7 +245,7 @@ fn collect_html_scripts(doc: crate::documents::BlitzDocRef<'_>, scope: NodeId) -
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-links
-fn collect_html_links(doc: crate::documents::BlitzDocRef<'_>, scope: NodeId) -> Vec<NodeId> {
+fn collect_html_links(doc: crate::documents::WebDocRef<'_>, scope: NodeId) -> Vec<NodeId> {
     let mut order = Vec::new();
     let mut stack: Vec<NodeId> = doc
         .base()
@@ -267,7 +267,7 @@ fn collect_html_links(doc: crate::documents::BlitzDocRef<'_>, scope: NodeId) -> 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-images
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-forms
 fn collect_html_descendants(
-    doc: crate::documents::BlitzDocRef<'_>,
+    doc: crate::documents::WebDocRef<'_>,
     scope: NodeId,
     local: &str,
 ) -> Vec<NodeId> {
@@ -289,7 +289,7 @@ fn collect_html_descendants(
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-scripts
 // https://dom.spec.whatwg.org/#connected
-fn script_is_in_document(doc: crate::documents::BlitzDocRef<'_>, mut id: NodeId) -> bool {
+fn script_is_in_document(doc: crate::documents::WebDocRef<'_>, mut id: NodeId) -> bool {
     if !doc
         .base()
         .get_node(id)

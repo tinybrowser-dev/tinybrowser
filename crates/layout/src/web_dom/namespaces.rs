@@ -1,19 +1,19 @@
 // https://dom.spec.whatwg.org/#locate-a-namespace
 
 use crate::NodeData;
-use crate::documents::BlitzDocRef;
+use crate::documents::WebDocRef;
 
 use crate::web_dom::tree::{NodeId, is_element};
 
 // https://dom.spec.whatwg.org/#parent-element
 #[must_use]
-pub fn parent_element_of(doc: BlitzDocRef<'_>, id: NodeId) -> Option<NodeId> {
+pub fn parent_element_of(doc: WebDocRef<'_>, id: NodeId) -> Option<NodeId> {
     let parent = doc.base().get_node(id)?.parent?;
     is_element(doc.base(), parent).then_some(parent)
 }
 
 #[must_use]
-pub fn document_element_of(doc: BlitzDocRef<'_>, id: NodeId) -> Option<NodeId> {
+pub fn document_element_of(doc: WebDocRef<'_>, id: NodeId) -> Option<NodeId> {
     doc.base()
         .get_node(id)?
         .children_iter(doc.nodes)
@@ -22,11 +22,7 @@ pub fn document_element_of(doc: BlitzDocRef<'_>, id: NodeId) -> Option<NodeId> {
 
 // https://dom.spec.whatwg.org/#locate-a-namespace
 #[must_use]
-pub fn locate_namespace(
-    doc: BlitzDocRef<'_>,
-    node: NodeId,
-    prefix: Option<&str>,
-) -> Option<String> {
+pub fn locate_namespace(doc: WebDocRef<'_>, node: NodeId, prefix: Option<&str>) -> Option<String> {
     if doc.is_fragment(node) {
         return None;
     }
@@ -47,7 +43,7 @@ pub fn locate_namespace(
 
 // https://dom.spec.whatwg.org/#locate-a-namespace
 pub fn locate_element_namespace(
-    doc: BlitzDocRef<'_>,
+    doc: WebDocRef<'_>,
     id: NodeId,
     prefix: Option<&str>,
 ) -> Option<String> {
@@ -91,7 +87,7 @@ pub fn locate_element_namespace(
 
 // https://dom.spec.whatwg.org/#locate-a-namespace-prefix
 #[must_use]
-pub fn locate_prefix(doc: BlitzDocRef<'_>, node: NodeId, namespace: &str) -> Option<String> {
+pub fn locate_prefix(doc: WebDocRef<'_>, node: NodeId, namespace: &str) -> Option<String> {
     if doc.is_fragment(node) {
         return None;
     }
@@ -111,7 +107,7 @@ pub fn locate_prefix(doc: BlitzDocRef<'_>, node: NodeId, namespace: &str) -> Opt
 }
 
 // https://dom.spec.whatwg.org/#locate-a-namespace-prefix
-pub fn locate_element_prefix(doc: BlitzDocRef<'_>, id: NodeId, namespace: &str) -> Option<String> {
+pub fn locate_element_prefix(doc: WebDocRef<'_>, id: NodeId, namespace: &str) -> Option<String> {
     let element = doc.base().get_node(id)?.data.downcast_element()?;
     if element.name.ns.as_str() == namespace
         && let Some(prefix) = element

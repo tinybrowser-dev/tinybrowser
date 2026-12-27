@@ -144,6 +144,14 @@ fn fixed_to_viewport(
             .is_none_or(|containing_block| containing_block == root)
 }
 
+struct ScrollIntoViewGeometry {
+    current: (f64, f64),
+    viewport: (f64, f64),
+    target: (f64, f64),
+    target_size: (f64, f64),
+    writing_mode: WritingMode,
+}
+
 #[derive(Clone, Copy)]
 struct LogicalAxis {
     horizontal: bool,
@@ -585,7 +593,7 @@ impl DocMut<'_> {
                 }
                 self.doc.layout.set_scroll_offset(node_id, offset);
                 self.doc.bump_geometry_generation();
-                self.rebuild_fragment_tree();
+                self.doc.note_fragment_tree_scrolled();
 
                 self.note_scrolled(ScrollEventTarget::Element(node_id));
                 self.request_redraw();
@@ -959,15 +967,16 @@ impl DocMut<'_> {
         let client_height = f64::from(container.client_height(&self.layout));
         let writing_mode = container.writing_mode(&self.styles);
         let (x, y) = Self::aligned_offsets(
-            (scroll.x, scroll.y),
-            (client_width, client_height),
-            (
-                target_rect.x0 - f64::from(container_position.x + border.left) - pending.x,
-                target_rect.y0 - f64::from(container_position.y + border.top) - pending.y,
-            ),
-            (target_rect.width(), target_rect.height()),
-            LogicalAxis::block(writing_mode),
-            LogicalAxis::inline(writing_mode),
+            &ScrollIntoViewGeometry {
+                current: (scroll.x, scroll.y),
+                viewport: (client_width, client_height),
+                target: (
+                    target_rect.x0 - f64::from(container_position.x + border.left) - pending.x,
+                    target_rect.y0 - f64::from(container_position.y + border.top) - pending.y,
+                ),
+                target_size: (target_rect.width(), target_rect.height()),
+                writing_mode,
+            },
             block,
             inline,
         );
@@ -1019,32 +1028,33 @@ impl DocMut<'_> {
         let viewport_height = f64::from(logical_height);
         let scroll = self.viewport_scroll();
         let (x, y) = Self::aligned_offsets(
-            (scroll.x, scroll.y),
-            (viewport_width, viewport_height),
-            (target_rect.x0 - pending.x, target_rect.y0 - pending.y),
-            (target_rect.width(), target_rect.height()),
-            LogicalAxis::block(writing_mode),
-            LogicalAxis::inline(writing_mode),
+            &ScrollIntoViewGeometry {
+                current: (scroll.x, scroll.y),
+                viewport: (viewport_width, viewport_height),
+                target: (target_rect.x0 - pending.x, target_rect.y0 - pending.y),
+                target_size: (target_rect.width(), target_rect.height()),
+                writing_mode,
+            },
             block,
             inline,
         );
         self.scroll_to(root, x, y, behavior);
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "transitional blitz-dom scroll alignment helper (#859)"
-    )]
     fn aligned_offsets(
-        current: (f64, f64),
-        viewport: (f64, f64),
-        target: (f64, f64),
-        target_size: (f64, f64),
-        block_axis: LogicalAxis,
-        inline_axis: LogicalAxis,
+        geometry: &ScrollIntoViewGeometry,
         block: ScrollLogicalPosition,
         inline: ScrollLogicalPosition,
     ) -> (f64, f64) {
+        let ScrollIntoViewGeometry {
+            current,
+            viewport,
+            target,
+            target_size,
+            writing_mode,
+        } = *geometry;
+        let block_axis = LogicalAxis::block(writing_mode);
+        let inline_axis = LogicalAxis::inline(writing_mode);
         let block = block_axis.position(block);
         let inline = inline_axis.position(inline);
         if block_axis.horizontal {

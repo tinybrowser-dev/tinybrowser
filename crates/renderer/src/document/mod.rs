@@ -104,11 +104,11 @@ enum ParserDrive {
 const MAX_PENDING_JS_FETCHES: usize = 256;
 const MAX_PENDING_EVENTS: usize = 2048;
 
-pub(crate) fn blitz_viewport(viewport: Viewport) -> ::dom::shell::Viewport {
-    blitz_viewport_for_emulation(viewport, &crate::protocol::Emulation::default())
+pub(crate) fn layout_viewport(viewport: Viewport) -> ::dom::shell::Viewport {
+    layout_viewport_for_emulation(viewport, &crate::protocol::Emulation::default())
 }
 
-pub(crate) fn blitz_viewport_for_emulation(
+pub(crate) fn layout_viewport_for_emulation(
     viewport: Viewport,
     emulation: &crate::protocol::Emulation,
 ) -> ::dom::shell::Viewport {
@@ -337,7 +337,7 @@ pub(crate) enum DialContext {
         from_container: bool,
         persisted: crate::protocol::PersistedState,
     },
-    BlitzResource {
+    DocumentResource {
         id: u64,
         destination: Option<net::csp::Destination>,
     },
@@ -679,7 +679,7 @@ impl SubresourceBytes {
 }
 
 // https://fetch.spec.whatwg.org/#concept-request-client
-struct BlitzRequest {
+struct DocumentResourceRequest {
     id: u64,
     document: u32,
     resource_id: usize,
@@ -701,12 +701,12 @@ pub(crate) struct Document {
     js_runtime: JsRuntimeHandle,
     wake: Arc<Notify>,
     #[cfg(test)]
-    blitz_resolve_passes: u64,
-    next_blitz_fetch_id: u64,
-    blitz_requests: HashMap<u64, BlitzRequest>,
+    layout_resolve_passes: u64,
+    next_document_resource_id: u64,
+    resource_requests: HashMap<u64, DocumentResourceRequest>,
     // https://drafts.csswg.org/css-fonts-4/#font-face-loading
     // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
-    blitz_response_pending: bool,
+    resource_response_pending: bool,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — a committed frame response waits one turn so the host hears the commit before the new document's scripts run.
     pending_frame_install: Option<Box<PendingFrameInstall>>,
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
@@ -1153,10 +1153,10 @@ impl Document {
             js_runtime: runtime.js_runtime.clone(),
             wake: Arc::clone(&runtime.wake),
             #[cfg(test)]
-            blitz_resolve_passes: 0,
-            next_blitz_fetch_id: 1,
-            blitz_requests: HashMap::new(),
-            blitz_response_pending: false,
+            layout_resolve_passes: 0,
+            next_document_resource_id: 1,
+            resource_requests: HashMap::new(),
+            resource_response_pending: false,
             pending_frame_install: None,
             subresource_bytes: SubresourceBytes::default(),
             style_policies: HashMap::new(),
@@ -1490,7 +1490,7 @@ impl Document {
             self.modulepreload_pending_roots
                 .extend(added.iter().copied());
             let layout::documents::ParsedMut { nodes, parsed } = parsed.view_mut();
-            let layout::documents::BlitzDocument { base, side, .. } = &mut parsed.document;
+            let layout::documents::WebDocument { base, side, .. } = &mut parsed.document;
             let base = layout::DocRef::new(nodes, base);
             for root in &removed {
                 let mut stack = vec![*root];
@@ -2843,7 +2843,7 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
     fn start_streaming_parser(&mut self) {
-        let config = self.blitz_config();
+        let config = self.layout_config();
         let documents = Rc::clone(&self.world.borrow().runtime.documents);
         let mut parsed = documents.borrow_mut().create_empty_html(config);
         parsed.character_set = encoding_rs::UTF_8;
@@ -3482,7 +3482,7 @@ impl Document {
             self.timers.remove(id);
         }
         self.frame_loads = FrameLoads::default();
-        self.blitz_requests.clear();
+        self.resource_requests.clear();
         self.subresource_bytes.clear();
         self.style_policies.clear();
         self.deferred_image_events.clear();
@@ -3597,7 +3597,7 @@ impl Document {
         self.fire_js(crate::js::JsRealm::deliver_mutations);
     }
 
-    fn blitz_config(&self) -> layout::DocumentConfig {
+    fn layout_config(&self) -> layout::DocumentConfig {
         // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
         let base_url = self.base_url();
         // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
@@ -3612,7 +3612,7 @@ impl Document {
             // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
             allow_declarative_shadow_roots: true,
             resource_loading_enabled: true,
-            base_url: Some(crate::render::blitz_base_url(&base_url)),
+            base_url: Some(crate::render::layout_base_url(&base_url)),
             font_ctx: Some(self.shared_font_ctx()),
             ..layout::DocumentConfig::default()
         }
@@ -3775,7 +3775,7 @@ impl Document {
         parsed
             .document
             .base
-            .set_viewport(blitz_viewport_for_emulation(self.viewport, &emulation));
+            .set_viewport(layout_viewport_for_emulation(self.viewport, &emulation));
     }
 
     fn restart_images(&mut self) {
@@ -3918,7 +3918,7 @@ impl Document {
         self.response.sniff_content_type();
         // https://html.spec.whatwg.org/multipage/parsing.html#xml-parser
         // https://mimesniff.spec.whatwg.org/#xml-mime-type
-        let config = self.blitz_config();
+        let config = self.layout_config();
         let documents = Rc::clone(&self.world.borrow().runtime.documents);
         let parsed = if let Some(content_type) = self
             .response
@@ -4728,10 +4728,12 @@ impl Document {
                     });
                 self.deliver_frame_body(head, body, referrer, timing);
             }
-            DialContext::BlitzResource { id, .. } => {
+            DialContext::DocumentResource { id, .. } => {
                 let cors_clean = req.policy.cors().mode == net::cors::RequestMode::Cors;
-                if let Some(request) = self.blitz_requests.remove(&id) {
-                    self.deliver_blitz_resource(&outcome, request, redirected, cors_clean, timing);
+                if let Some(request) = self.resource_requests.remove(&id) {
+                    self.deliver_document_resource(
+                        &outcome, request, redirected, cors_clean, timing,
+                    );
                 }
             }
             DialContext::CspReport => {}
@@ -5076,7 +5078,7 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
-    fn link_sheet_request_superseded(&self, request: &BlitzRequest) -> bool {
+    fn link_sheet_request_superseded(&self, request: &DocumentResourceRequest) -> bool {
         request.destination == Some(net::csp::Destination::StyleSheet)
             && request
                 .node
@@ -5101,10 +5103,10 @@ impl Document {
         );
     }
 
-    fn deliver_blitz_resource(
+    fn deliver_document_resource(
         &mut self,
         outcome: &DialOutcome,
-        request: BlitzRequest,
+        request: DocumentResourceRequest,
         redirected: bool,
         cors_clean: bool,
         timing: DialTiming,
@@ -5171,10 +5173,10 @@ impl Document {
                     body.unwrap_or_default(),
                 ));
         if !succeeded || self.link_sheet_request_superseded(&request) {
-            self.fail_blitz_request(request);
+            self.fail_document_resource(request);
             return;
         }
-        self.blitz_response_pending = true;
+        self.resource_response_pending = true;
         let shared = ::dom::request::Bytes::from(body.unwrap_or_default().to_vec());
         if !destination.is_some_and(net::csp::Destination::settles_as_image) {
             self.subresource_bytes.insert(
@@ -5182,7 +5184,7 @@ impl Document {
                 shared.clone(),
             );
         }
-        self.ingest_blitz_resource(
+        self.ingest_document_resource(
             request.document,
             request.resource_id,
             outcome.final_url.to_string(),
@@ -5269,9 +5271,9 @@ impl Document {
                 }
             }
             DialContext::CspReport => {}
-            DialContext::BlitzResource { id, .. } => {
-                if let Some(request) = self.blitz_requests.remove(id) {
-                    self.fail_blitz_request(request);
+            DialContext::DocumentResource { id, .. } => {
+                if let Some(request) = self.resource_requests.remove(id) {
+                    self.fail_document_resource(request);
                 }
             }
         }
@@ -5311,14 +5313,14 @@ impl Document {
         Some(passes)
     }
 
-    fn settle_blitz_layout(&mut self) {
+    fn settle_layout_and_drain(&mut self) {
         let Some(passes) = self.settle_layout() else {
             return;
         };
         let _ = passes;
         #[cfg(test)]
         {
-            self.blitz_resolve_passes += u64::from(passes);
+            self.layout_resolve_passes += u64::from(passes);
         }
         // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — this resolve only queues the events it creates; `update_animations_and_send_events` is the one dispatcher.
         self.note_linked_stylesheets();
@@ -5390,23 +5392,23 @@ impl Document {
     }
 
     #[cfg(test)]
-    pub(crate) fn blitz_resolve_passes(&self) -> u64 {
-        self.blitz_resolve_passes
+    pub(crate) fn layout_resolve_passes(&self) -> u64 {
+        self.layout_resolve_passes
     }
 
     #[cfg(test)]
-    pub(crate) fn reset_blitz_resolve_passes(&mut self) {
-        self.blitz_resolve_passes = 0;
+    pub(crate) fn reset_layout_resolve_passes(&mut self) {
+        self.layout_resolve_passes = 0;
     }
 
-    pub(super) fn has_pending_blitz_fetches(&self) -> bool {
+    pub(super) fn has_pending_document_resources(&self) -> bool {
         self.world
             .borrow()
             .with_main_document(|parsed| parsed.document.base.has_pending_resource_requests())
             .unwrap_or(false)
     }
 
-    fn ingest_blitz_resource(
+    fn ingest_document_resource(
         &self,
         document: u32,
         resource_id: usize,
@@ -5423,8 +5425,8 @@ impl Document {
     }
 
     fn layout_work_pending(&self) -> bool {
-        self.blitz_response_pending
-            || self.has_pending_blitz_fetches()
+        self.resource_response_pending
+            || self.has_pending_document_resources()
             || self
                 .world
                 .borrow()
@@ -5437,15 +5439,15 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
-    fn pump_blitz_messages(&mut self) {
-        let arrived = self.blitz_response_pending;
+    fn pump_document_resources(&mut self) {
+        let arrived = self.resource_response_pending;
         {
             let world = self.world.borrow();
             if let Some(mut parsed) = world.main_document_mut() {
                 parsed.base_mut().flush_pending_image_failures();
             }
         }
-        self.blitz_response_pending = false;
+        self.resource_response_pending = false;
         if arrived {
             self.bump_layout_epoch();
         }
@@ -5660,7 +5662,7 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-pending-parsing-blocking-scripts
     fn resume_stylesheet_blocked_scripts(&mut self) {
-        self.pump_blitz_messages();
+        self.pump_document_resources();
         if self.has_script_blocking_stylesheet() {
             return;
         }
@@ -6210,10 +6212,10 @@ impl Document {
             self.drain_image_settlements();
             self.drain_font_face_settlements();
         } else {
-            self.pump_blitz_messages();
+            self.pump_document_resources();
             match check {
                 // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
-                LoadCheck::AfterDocumentClose => self.settle_blitz_layout(),
+                LoadCheck::AfterDocumentClose => self.settle_layout_and_drain(),
                 LoadCheck::EndOfTask => {
                     if let Some(mut parsed) = self.world.borrow().main_document_mut() {
                         parsed.document.base.take_redraw_requested();
@@ -6222,7 +6224,7 @@ impl Document {
                     self.drain_font_face_settlements();
                 }
             }
-            self.drain_blitz_fetches();
+            self.drain_document_resources();
         }
         if !self.world.borrow().doc().parser_active {
             self.tasks.append(&mut self.deferred_image_events);
@@ -6323,14 +6325,18 @@ impl Document {
             .map(HeldSubresource::Delivered)
     }
 
-    fn deliver_held_subresource(&mut self, held: HeldSubresource, request: BlitzRequest) {
+    fn deliver_held_subresource(
+        &mut self,
+        held: HeldSubresource,
+        request: DocumentResourceRequest,
+    ) {
         let bytes = match held {
             HeldSubresource::Blob(record) => {
                 // https://w3c.github.io/FileAPI/#blob-url-entry — the entry's type is the response's Content-Type.
                 if request.destination == Some(net::csp::Destination::Object) {
                     let headers = [("content-type".to_owned(), record.content_type)];
                     if !self.object_resource_is_image(request.node, &headers, &record.contents) {
-                        self.fail_blitz_request(request);
+                        self.fail_document_resource(request);
                         return;
                     }
                 }
@@ -6338,8 +6344,8 @@ impl Document {
             }
             HeldSubresource::Delivered(bytes) => bytes,
         };
-        self.blitz_response_pending = true;
-        self.ingest_blitz_resource(
+        self.resource_response_pending = true;
+        self.ingest_document_resource(
             request.document,
             request.resource_id,
             request.key.url.to_string(),
@@ -6383,7 +6389,7 @@ impl Document {
                 })
     }
 
-    fn drain_blitz_fetches(&mut self) {
+    fn drain_document_resources(&mut self) {
         let mut queued: VecDeque<(u32, layout::ResourceRequest)> = VecDeque::new();
         loop {
             let taken: Vec<(u32, layout::ResourceRequest)> = {
@@ -6406,8 +6412,8 @@ impl Document {
             if self.image_request_replaced(&fetch.request, &queued) {
                 continue;
             }
-            let fetch_id = self.next_blitz_fetch_id;
-            self.next_blitz_fetch_id = self.next_blitz_fetch_id.wrapping_add(1).max(1);
+            let fetch_id = self.next_document_resource_id;
+            self.next_document_resource_id = self.next_document_resource_id.wrapping_add(1).max(1);
             let incoming = fetch.request;
             let element = incoming.node;
             let (policy, destination) = subresource_request(
@@ -6426,7 +6432,7 @@ impl Document {
                 crossorigin: incoming.crossorigin,
             };
             let image_initiator = self.image_initiator(element);
-            let request = BlitzRequest {
+            let request = DocumentResourceRequest {
                 id: fetch_id,
                 document,
                 resource_id: fetch.id,
@@ -6459,7 +6465,7 @@ impl Document {
                     self.fire_csp_violations(target, &violations);
                 }
                 if net::csp::blocks(&violations) {
-                    self.fail_blitz_request(request);
+                    self.fail_document_resource(request);
                     continue;
                 }
             }
@@ -6467,10 +6473,10 @@ impl Document {
                 self.deliver_held_subresource(held, request);
                 continue;
             }
-            let (referrer, referrer_policy) =
-                self.blitz_fetch_referrer(incoming.style_sheet.clone(), request.referrer_policy);
+            let (referrer, referrer_policy) = self
+                .document_resource_referrer(incoming.style_sheet.clone(), request.referrer_policy);
             let mut dial = QueuedDial::new(
-                DialContext::BlitzResource {
+                DialContext::DocumentResource {
                     id: fetch_id,
                     destination,
                 },
@@ -6478,7 +6484,7 @@ impl Document {
                 &incoming.url,
                 &self.dial_initiator(),
             );
-            self.blitz_requests.insert(fetch_id, request);
+            self.resource_requests.insert(fetch_id, request);
             dial.req.image_initiator = image_initiator;
             dial.req.referrer = referrer;
             dial.req.referrer_policy = referrer_policy;
@@ -6511,7 +6517,7 @@ impl Document {
     }
 
     // https://fetch.spec.whatwg.org/#concept-request-initiator
-    fn blitz_fetch_referrer(
+    fn document_resource_referrer(
         &self,
         style_sheet: Option<url::Url>,
         request_policy: Option<::dom::request::ReferrerPolicy>,
@@ -6540,9 +6546,9 @@ impl Document {
         }
     }
 
-    fn fail_blitz_request(&mut self, request: BlitzRequest) {
+    fn fail_document_resource(&mut self, request: DocumentResourceRequest) {
         let superseded = self.link_sheet_request_superseded(&request);
-        let BlitzRequest {
+        let DocumentResourceRequest {
             document,
             resource_id,
             key,
@@ -6550,7 +6556,7 @@ impl Document {
             destination,
             ..
         } = request;
-        self.blitz_response_pending = true;
+        self.resource_response_pending = true;
         if superseded {
             let world = self.world.borrow();
             if let Some(mut parsed) = world.document_mut_by_id(document) {
@@ -6562,7 +6568,7 @@ impl Document {
             }
         } else {
             // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet — Chromium and WPT keep an empty sheet for a link that failed; the spec gives it none.
-            self.ingest_blitz_resource(
+            self.ingest_document_resource(
                 document,
                 resource_id,
                 String::new(),

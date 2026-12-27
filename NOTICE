@@ -12,19 +12,19 @@ links). MPL-2.0 requires offering Corresponding Source for those covered
 files; the crates.io / GitHub links below are that offer for unmodified
 dependencies.
 
-## MIT OR Apache-2.0 (in-tree Blitz-derived crates)
+## MIT OR Apache-2.0 (in-tree Blitz-derived code)
 
-The rendering crates under `crates/blitz-dom`, `crates/blitz-html`,
-`crates/blitz-paint`, `crates/blitz-traits`, `crates/parley-web`, and
-`crates/stylo-taffy` originate from Blitz (https://github.com/DioxusLabs/blitz)
-and are dual-licensed under MIT OR Apache-2.0 (`crates/stylo-taffy` is
-additionally licensed under MPL-2.0).
+Parts of `crates/dom`, `crates/style`, `crates/layout`, and `crates/paint`
+originate from Blitz (https://github.com/DioxusLabs/blitz) and are
+dual-licensed under MIT OR Apache-2.0. `crates/layout/src/stylo_taffy` and
+the `stylo-taffy` code in `crates/style` are additionally licensed under
+MPL-2.0.
 
 ## MPL-2.0
 
 In-tree files under MPL-2.0:
 
-- crates/blitz-dom/assets/default.css — user-agent stylesheet derived from
+- crates/style/assets/default.css — user-agent stylesheet derived from
   Mozilla Gecko / Blitz (Mozilla Public License 2.0)
 
 Stylo and related CSS crates (Mozilla Public License 2.0):
@@ -79,7 +79,7 @@ Static Linux and Android builds enabled with the `vendored-tls` feature statical
 
 ## SIL Open Font License 1.1 (built-in fonts)
 
-crates/blitz-dom/assets/moz-bullet-font.otf ("Mozilla Bullet", Mats Palmgren /
+crates/layout/assets/moz-bullet-font.otf ("Mozilla Bullet", Mats Palmgren /
 Mozilla) is distributed under the SIL Open Font License, Version 1.1.
 
 crates/renderer/assets/fallback-sans.woff2 ("TinyBrowser Sans") is a Basic Latin

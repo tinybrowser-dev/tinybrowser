@@ -860,7 +860,7 @@ fn serialize_color_function(space: &str, [red, green, blue]: [f32; 3], alpha: f3
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#concept-fe-value
-pub fn sync_sanitized_value(document: &mut crate::documents::BlitzDocMut<'_>, node: NodeId) {
+pub fn sync_sanitized_value(document: &mut crate::documents::WebDocMut<'_>, node: NodeId) {
     let base = document.base();
     let Some(kind) = input_type(base, node) else {
         return;

@@ -2,7 +2,7 @@
 
 use crate::{Dirtiness, DocRef, NodeData};
 
-use crate::documents::{BlitzDocMut, BlitzDocRef, ParsedMut, ParsedRef, Selectedness};
+use crate::documents::{ParsedMut, ParsedRef, Selectedness, WebDocMut, WebDocRef};
 use crate::web_dom::tree::{
     NodeId, attr, form_owner_of, html_namespace, is_connected, is_html_element, root_of,
 };
@@ -613,7 +613,7 @@ fn option_inserted(parsed: &mut ParsedMut<'_>, option: NodeId, selected: bool) {
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
-fn queue_selectedcontent_update(doc: &mut BlitzDocMut<'_>, select: NodeId) {
+fn queue_selectedcontent_update(doc: &mut WebDocMut<'_>, select: NodeId) {
     if doc.selectedcontent_update_pending(select)
         || attr(doc.base(), select, "multiple").is_some()
         || enabled_selectedcontents(doc.base(), select).is_empty()
@@ -660,7 +660,7 @@ pub fn option_children_parsed(parsed: &mut ParsedMut<'_>, option: NodeId) {
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
-pub fn select_descendants_leaving(doc: &mut BlitzDocMut<'_>, root: NodeId) {
+pub fn select_descendants_leaving(doc: &mut WebDocMut<'_>, root: NodeId) {
     if let Some(select) = select_unsettled_by_removal(doc.as_ref(), root) {
         doc.invalidate_selectedness(select);
         queue_selectedcontent_update(doc, select);
@@ -668,7 +668,7 @@ pub fn select_descendants_leaving(doc: &mut BlitzDocMut<'_>, root: NodeId) {
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
-fn select_unsettled_by_removal(doc: BlitzDocRef<'_>, root: NodeId) -> Option<NodeId> {
+fn select_unsettled_by_removal(doc: WebDocRef<'_>, root: NodeId) -> Option<NodeId> {
     let base = doc.base();
     let select = option_select_owner(base, root)?;
     let some_selected = doc.settled_selectedness(select)? == Selectedness::SomeSelected;
@@ -696,7 +696,7 @@ pub struct SelectBeforeMove {
 
 impl SelectBeforeMove {
     #[must_use]
-    pub fn of(doc: BlitzDocRef<'_>, root: NodeId) -> Self {
+    pub fn of(doc: WebDocRef<'_>, root: NodeId) -> Self {
         Self {
             owner: option_select_owner(doc.base(), root),
             unsettled: select_unsettled_by_removal(doc, root),
@@ -1257,7 +1257,7 @@ fn cloned_option_contents(parsed: &mut ParsedMut<'_>, option: NodeId) -> Vec<Nod
 }
 
 // https://dom.spec.whatwg.org/#concept-node-remove
-fn remove_unclonable(doc: &mut crate::documents::BlitzDocMut<'_>, roots: &[NodeId]) {
+fn remove_unclonable(doc: &mut crate::documents::WebDocMut<'_>, roots: &[NodeId]) {
     let mut doomed = Vec::new();
     let mut stack: Vec<NodeId> = roots.iter().rev().copied().collect();
     while let Some(current) = stack.pop() {

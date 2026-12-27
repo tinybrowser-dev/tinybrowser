@@ -18,7 +18,7 @@ use servo_style::queries::values::{
 };
 use servo_style::servo::media_features::PointerCapabilities;
 
-use crate::text::parley::document::BlitzFontMetricsProvider;
+use crate::text::parley::document::LayoutFontMetricsProvider;
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -61,7 +61,7 @@ pub(crate) fn make_device(
 ) -> Device {
     Device::new(
         ComputedValues::initial_values_with_font_override(Font::initial_values()),
-        Box::new(BlitzFontMetricsProvider { font_ctx }),
+        Box::new(LayoutFontMetricsProvider { font_ctx }),
         "Submit Query".into(),
         document_random_hasher_key(),
         make_media_data(viewport, media_type),

@@ -2,9 +2,7 @@ use std::cell::{Ref, RefCell, RefMut};
 use std::ops::{Deref, DerefMut};
 
 use dom::{NodeId, NodeStore};
-use layout::documents::{
-    BlitzDocMut, BlitzDocRef, DocumentStore, DocumentTable, ParsedMut, ParsedRef,
-};
+use layout::documents::{DocumentStore, DocumentTable, ParsedMut, ParsedRef, WebDocMut, WebDocRef};
 use layout::{DocMut, DocRef, DocumentMutator};
 
 use crate::Parsed;
@@ -46,7 +44,7 @@ impl<'a> DocumentRef<'a> {
         self.view().base()
     }
 
-    pub(crate) fn doc(&self) -> BlitzDocRef<'_> {
+    pub(crate) fn doc(&self) -> WebDocRef<'_> {
         self.view().doc()
     }
 }
@@ -96,12 +94,12 @@ impl<'a> DocumentRefMut<'a> {
         DocumentMutator::new(self.base_mut())
     }
 
-    pub(crate) fn doc(&self) -> BlitzDocRef<'_> {
+    pub(crate) fn doc(&self) -> WebDocRef<'_> {
         self.view().doc()
     }
 
-    pub(crate) fn doc_mut(&mut self) -> BlitzDocMut<'_> {
-        BlitzDocMut {
+    pub(crate) fn doc_mut(&mut self) -> WebDocMut<'_> {
+        WebDocMut {
             nodes: &mut self.nodes,
             doc: &mut self.parsed.document,
         }

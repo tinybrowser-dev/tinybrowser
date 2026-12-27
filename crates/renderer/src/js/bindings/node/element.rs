@@ -3266,7 +3266,7 @@ pub(super) fn set_cross_origin(
 }
 
 // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
-fn template_contents_target(doc: crate::documents::BlitzDocRef<'_>, id: NodeId) -> NodeId {
+fn template_contents_target(doc: crate::documents::WebDocRef<'_>, id: NodeId) -> NodeId {
     if let Some(node) = doc.template_owner(id) {
         return node;
     }

@@ -580,7 +580,7 @@ fn is_element_node(node: &layout::Node) -> bool {
     node.data.downcast_element().is_some()
 }
 
-fn element_is_svg_svg(document: crate::documents::BlitzDocRef<'_>, node: NodeId) -> bool {
+fn element_is_svg_svg(document: crate::documents::WebDocRef<'_>, node: NodeId) -> bool {
     document
         .base()
         .get_node(node)
