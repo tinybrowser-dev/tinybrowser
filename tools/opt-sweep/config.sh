@@ -13,11 +13,12 @@ case "$group" in
   image) crates=(image zune-jpeg zune-core) ;;
   quickjs) crates=(rquickjs-sys) ;;
   blur) crates=(anyrender_tiny_skia) ;;
+  layout) crates=(layout) ;;
   profile)
     crates=(tiny-skia tiny-skia-path)
     printf -- '--config\nprofile.release.opt-level=%s\n' "$value"
     ;;
-  *) echo "config.sh: unknown group $group (tiny-skia, png, image, quickjs, blur, profile)" >&2; exit 2 ;;
+  *) echo "config.sh: unknown group $group (tiny-skia, png, image, quickjs, blur, layout, profile)" >&2; exit 2 ;;
 esac
 for crate in "${crates[@]}"; do
   printf -- '--config\nprofile.release.package.%s.opt-level=%s\n' "$crate" "$value"

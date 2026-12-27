@@ -28,6 +28,7 @@ const warmup = Number(values.warmup);
 async function open(dist) {
   const at = (file) => pathToFileURL(join(resolve(dist), file)).href;
   const { createTinyBrowser } = await import(at("promise/index.js"));
+  const { domWebSocket } = await import(at("web-socket.js"));
   const { instantiate } = await import(at("wasm/tinybrowser.js"));
   const names = [
     "tinybrowser.core.wasm",
@@ -44,6 +45,8 @@ async function open(dist) {
     instantiate,
     module: { bytes: Object.fromEntries(modules) },
     fetch: globalThis.fetch,
+    webSocket: domWebSocket,
+    files: {},
     fonts: [font],
   });
   const tab = browser.createUserContext().createTab();

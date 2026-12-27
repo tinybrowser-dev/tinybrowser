@@ -272,6 +272,15 @@ opt-level = 2
 [profile.release.package.zune-core]
 opt-level = 2
 
+# Loads, relayouts and restyles spend much of their time in `layout`. On a page
+# of 600 flex rows, "s" cut renderer instructions against "z" from 432.9 M to
+# 365.4 M for a load (-16%), 74.4 M to 58.4 M for a relayout (-22%) and 244.5 M
+# to 206.1 M for a restyle (-16%), for +670,336 B native and +225,214 B gzipped
+# wasm. Cards mounted 0-6% faster in the wasm build. 2 reached 341 M, 51 M and
+# 191 M but cost 1.74 MB native.
+[profile.release.package.layout]
+opt-level = "s"
+
 # QuickJS executes every page and shim script inside `JS_CallInternal`. At "z"
 # (`-Oz`), full cached BBC News took 2,417 ms and a 1M JS loop took 54.3 ms; at
 # 2 they fell to 1,830 ms (-24%) and 37.6 ms (-31%) for +91,441 B gzipped wasm
