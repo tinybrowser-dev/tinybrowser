@@ -1078,7 +1078,7 @@ impl Engine {
         parsed
             .document
             .base
-            .primary_styles(container.node)
+            .primary_styles(container)
             .map_or(1.0, |styles| styles.effective_zoom.value())
     }
 
@@ -1098,7 +1098,7 @@ impl Engine {
             let Some(parsed) = world.document(container) else {
                 return;
             };
-            let Some(node) = parsed.document.base.get_node(container.node) else {
+            let Some(node) = parsed.base().get_node(container) else {
                 return;
             };
             (
@@ -1117,8 +1117,7 @@ impl Engine {
             return;
         };
         parsed
-            .document
-            .base
+            .base_mut()
             .set_frame_margins(width.as_deref(), height.as_deref());
     }
 
@@ -1133,7 +1132,7 @@ impl Engine {
             let world = world.borrow();
             let mut parsed = world.document_mut(container)?;
             crate::render::resolve_until_settled(
-                &mut parsed.document.base,
+                &mut parsed.base_mut(),
                 world.runtime.animation_seconds(),
             );
         }
@@ -1150,8 +1149,8 @@ impl Engine {
         let world = document.world();
         let world = world.borrow();
         let parsed = world.document(container)?;
-        let _ = parsed.document.base.get_node(container.node)?;
-        let layout = parsed.document.base.layout().final_layout(container.node);
+        let _ = parsed.base().get_node(container)?;
+        let layout = parsed.document.base.layout().final_layout(container);
         // https://drafts.csswg.org/css-viewport/#effective-zoom — the child viewport takes the content box's unscaled CSS length, so the layout size is divided by the effective zoom.
         let width = (layout.size.width
             - layout.border.left
@@ -1982,15 +1981,15 @@ impl Engine {
                     .base
                     .set_viewport(crate::document::blitz_viewport(viewport));
             }
-            sync_canvas_images(&world, &mut parsed);
+            sync_canvas_images(&world, &mut parsed.view_mut());
             let mut passes = crate::render::resolve_until_settled(
-                &mut parsed.document.base,
+                &mut parsed.base_mut(),
                 world.runtime.animation_seconds(),
             );
-            parsed.document.sync_highlights();
+            parsed.doc_mut().sync_highlights();
             let provider = sub_document_scenes.provider(frame);
             let painted = self.scene.paint_with_sub_documents(
-                &mut parsed.document.base,
+                &mut parsed.base_mut(),
                 width,
                 height,
                 viewport.device_scale_factor.get(),
@@ -2003,7 +2002,7 @@ impl Engine {
                     .base
                     .set_viewport(crate::document::blitz_viewport(previous));
                 passes += crate::render::resolve_until_settled(
-                    &mut parsed.document.base,
+                    &mut parsed.base_mut(),
                     world.runtime.animation_seconds(),
                 );
             }
@@ -3539,7 +3538,7 @@ impl Engine {
         {
             let mut violations = violations;
             for violation in &mut violations {
-                violation.element = container.map(crate::dom::tree::NodeId::to_raw);
+                violation.element = container.map(crate::dom::tree::NodeId::as_u64);
             }
             document.fire_csp_violations(target, &violations);
         }
@@ -4094,14 +4093,14 @@ fn percent_decode(source: &str) -> String {
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#the-canvas-element
-fn sync_canvas_images(world: &crate::js::World, parsed: &mut crate::Parsed) {
+fn sync_canvas_images(world: &crate::js::World, parsed: &mut crate::documents::ParsedMut<'_>) {
     let snapshots = world
         .runtime
         .registry
         .borrow()
-        .document_canvas_snapshots(parsed.id);
+        .document_canvas_snapshots(parsed.base());
     for (blitz_id, width, height, pixels) in snapshots {
-        if parsed.document.base.get_node(blitz_id).is_some() {
+        if parsed.base().get_node(blitz_id).is_some() {
             parsed.document.base.layout_mut().set_image_data(
                 blitz_id,
                 layout::node::ImageData::Raster(layout::node::RasterImageData::new(

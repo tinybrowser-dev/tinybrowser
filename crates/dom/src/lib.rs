@@ -4,6 +4,7 @@ pub mod microsyntaxes;
 pub mod names;
 pub mod node;
 pub mod node_id;
+pub mod node_map;
 pub mod number;
 pub mod parse;
 pub mod point;
@@ -31,11 +32,12 @@ pub use node::{
     SpecialElementData, SpecialElementType, TextNodeData, VerticalLines,
 };
 pub use node_id::NodeId;
+pub use node_map::NodeMap;
 pub use point::{HitCollector, HitResult, Point};
 pub use shadow_host::{is_valid_custom_element_name, is_valid_shadow_host};
 pub use stylo_atoms::Atom;
 pub use stylo_dom::ElementState;
-pub use tree::{ChildIter, FlatChildren, NodeKey, NodeTree, OpaqueNodeId, to_id, to_key};
+pub use tree::{ChildIter, FlatChildren, NodeStore, NodeTree, OpaqueNodeId};
 pub use url::DocumentUrl;
 
 pub const INVALID_BASE_URL: &str = "http://invalid/";

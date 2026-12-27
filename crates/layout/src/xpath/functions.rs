@@ -1,6 +1,6 @@
 // https://www.w3.org/TR/1999/REC-xpath-19991116/#corelib
 
-use crate::{BaseDocument, NodeData};
+use crate::{DocRef, NodeData};
 use markup5ever::ns;
 
 use super::eval::{EvalContext, eval_expr};
@@ -30,7 +30,7 @@ pub fn to_boolean(val: &XPathValue) -> bool {
 
 // https://www.w3.org/TR/1999/REC-xpath-19991116/#function-number
 #[must_use]
-pub fn to_number(base: &BaseDocument, val: &XPathValue) -> f64 {
+pub fn to_number(base: DocRef<'_>, val: &XPathValue) -> f64 {
     match val {
         XPathValue::Number(n) => *n,
         XPathValue::Boolean(b) => {
@@ -63,7 +63,7 @@ pub(crate) fn str_to_number(s: &str) -> f64 {
 
 // https://www.w3.org/TR/1999/REC-xpath-19991116/#function-string
 #[must_use]
-pub fn to_string(base: &BaseDocument, val: &XPathValue) -> String {
+pub fn to_string(base: DocRef<'_>, val: &XPathValue) -> String {
     match val {
         XPathValue::String(s) => s.clone(),
         XPathValue::Boolean(b) => if *b { "true" } else { "false" }.to_owned(),
@@ -95,7 +95,7 @@ pub(crate) fn number_to_string(n: f64) -> String {
 }
 
 // https://www.w3.org/TR/1999/REC-xpath-19991116/#dt-string-value
-pub(crate) fn node_string_value(base: &BaseDocument, node: &XPathNode) -> String {
+pub(crate) fn node_string_value(base: DocRef<'_>, node: &XPathNode) -> String {
     match node {
         XPathNode::Attr { value, .. } => value.clone(),
         XPathNode::Tree(id) => {
@@ -123,7 +123,7 @@ pub(crate) fn node_string_value(base: &BaseDocument, node: &XPathNode) -> String
     }
 }
 
-fn collect_descendant_text(base: &BaseDocument, id: dom::NodeId, out: &mut String) {
+fn collect_descendant_text(base: DocRef<'_>, id: dom::NodeId, out: &mut String) {
     let Some(node) = base.get_node(id) else {
         return;
     };
@@ -252,7 +252,7 @@ fn fn_id(ctx: &EvalContext<'_>, args: &[Expr]) -> Result<XPathValue, XPathError>
 }
 
 fn collect_elements_by_ids(
-    base: &BaseDocument,
+    base: DocRef<'_>,
     node_id: dom::NodeId,
     ids: &[String],
     seen: &mut std::collections::HashSet<String>,
@@ -304,7 +304,7 @@ fn fn_name_info(
     Ok(XPathValue::String(text))
 }
 
-fn node_local_name(base: &BaseDocument, node: &XPathNode) -> String {
+fn node_local_name(base: DocRef<'_>, node: &XPathNode) -> String {
     match node {
         XPathNode::Attr { local, .. } => local.clone(),
         XPathNode::Tree(id) => match base.get_node(*id).map(|n| &n.data) {
@@ -315,7 +315,7 @@ fn node_local_name(base: &BaseDocument, node: &XPathNode) -> String {
     }
 }
 
-fn node_namespace_uri(base: &BaseDocument, node: &XPathNode) -> String {
+fn node_namespace_uri(base: DocRef<'_>, node: &XPathNode) -> String {
     match node {
         XPathNode::Attr { ns, .. } => ns.clone(),
         XPathNode::Tree(id) => match base.get_node(*id).map(|n| &n.data) {
@@ -325,7 +325,7 @@ fn node_namespace_uri(base: &BaseDocument, node: &XPathNode) -> String {
     }
 }
 
-fn node_qname(base: &BaseDocument, node: &XPathNode) -> String {
+fn node_qname(base: DocRef<'_>, node: &XPathNode) -> String {
     match node {
         XPathNode::Attr { prefix, local, .. } => match prefix {
             Some(p) if !p.is_empty() => format!("{p}:{local}"),

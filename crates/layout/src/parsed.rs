@@ -1,7 +1,7 @@
-use dom::{INVALID_BASE_URL, NodeId, QuirksMode, ReadyState};
+use dom::{INVALID_BASE_URL, NodeId, NodeStore, QuirksMode, ReadyState};
 use style::to_style_quirks_mode;
 
-use crate::documents::BlitzDocument;
+use crate::documents::{BlitzDocument, ParsedMut};
 
 pub struct Parsed {
     pub id: u32,
@@ -23,7 +23,12 @@ pub struct Parsed {
 
 impl Parsed {
     #[must_use]
-    pub fn script(content_type: &'static str, font_ctx: parley::FontContext) -> Self {
+    pub fn script_in(
+        nodes: &mut NodeStore,
+        doc_id: u32,
+        content_type: &'static str,
+        font_ctx: parley::FontContext,
+    ) -> Self {
         let config = crate::DocumentConfig {
             font_ctx: Some(font_ctx),
             ua_stylesheets: Vec::new(),
@@ -33,8 +38,8 @@ impl Parsed {
             ..crate::DocumentConfig::default()
         };
         Self {
-            id: 0,
-            document: BlitzDocument::new(config),
+            id: doc_id,
+            document: BlitzDocument::new_in(nodes, doc_id, config),
             quirks_mode: QuirksMode::NoQuirks,
             content_type,
             xml_document: content_type != "text/html",
@@ -47,10 +52,14 @@ impl Parsed {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes — the streaming parser fills this document as tokens arrive.
     #[must_use]
-    pub fn empty_html(config: crate::DocumentConfig) -> Self {
+    pub fn empty_html_in(
+        nodes: &mut NodeStore,
+        doc_id: u32,
+        config: crate::DocumentConfig,
+    ) -> Self {
         Self {
-            id: 0,
-            document: BlitzDocument::new(config),
+            id: doc_id,
+            document: BlitzDocument::new_in(nodes, doc_id, config),
             quirks_mode: QuirksMode::NoQuirks,
             content_type: "text/html",
             xml_document: false,
@@ -64,13 +73,18 @@ impl Parsed {
 
 // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode — treats an empty HTML 4.01 system identifier as missing (quirks mode), matching the spec and Chromium over html5ever
 #[must_use]
-pub fn parse_html(input: &str, mut config: crate::DocumentConfig) -> Parsed {
+pub fn parse_html_in(
+    nodes: &mut NodeStore,
+    doc_id: u32,
+    input: &str,
+    mut config: crate::DocumentConfig,
+) -> Parsed {
     let quirks_mode = sniff_quirks_mode(input);
     config.quirks_mode = Some(to_style_quirks_mode(quirks_mode));
-    let base: crate::BaseDocument = crate::html::HtmlDocument::from_html(input, config).into();
+    let base = crate::html::HtmlDocument::from_html_in(nodes, doc_id, input, config);
     let document = BlitzDocument::from_base(base);
     let mut parsed = Parsed {
-        id: 0,
+        id: doc_id,
         document,
         quirks_mode,
         content_type: "text/html",
@@ -80,8 +94,19 @@ pub fn parse_html(input: &str, mut config: crate::DocumentConfig) -> Parsed {
         character_set: encoding_rs::UTF_8,
         script_lines: std::collections::HashMap::new(),
     };
-    crate::web_dom::forms::initialize_controls(&mut parsed);
+    crate::web_dom::forms::initialize_controls(&mut ParsedMut {
+        nodes,
+        parsed: &mut parsed,
+    });
     parsed
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode — treats an empty HTML 4.01 system identifier as missing (quirks mode), matching the spec and Chromium over html5ever
+#[must_use]
+pub fn parse_html(input: &str, config: crate::DocumentConfig) -> (NodeStore, Parsed) {
+    let mut nodes = NodeStore::new();
+    let parsed = parse_html_in(&mut nodes, 0, input, config);
+    (nodes, parsed)
 }
 
 const QUIRKS_PREFIXES: &[&str] = &[

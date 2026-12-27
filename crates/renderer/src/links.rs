@@ -1,4 +1,3 @@
-use layout::BaseDocument;
 use url::Url;
 
 use crate::dom::tree::{attr, is_html_element};
@@ -23,7 +22,7 @@ pub(crate) fn resolve_target(element_target: Option<&str>, base_target: Option<&
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#get-an-element's-target
-pub(crate) fn document_base_target(document: &BaseDocument) -> Option<String> {
+pub(crate) fn document_base_target(document: layout::DocRef<'_>) -> Option<String> {
     let mut pending = vec![document.root_node().id];
     while let Some(id) = pending.pop() {
         let node = document.get_node(id)?;
@@ -39,7 +38,7 @@ pub(crate) fn document_base_target(document: &BaseDocument) -> Option<String> {
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm
 pub(crate) fn form_target(
-    document: &BaseDocument,
+    document: layout::DocRef<'_>,
     form: layout::NodeId,
     submitter: Option<layout::NodeId>,
 ) -> String {

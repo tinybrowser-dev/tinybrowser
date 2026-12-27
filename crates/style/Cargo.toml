@@ -17,7 +17,6 @@ markup5ever = { workspace = true }
 parlance = { version = "0.1.2", default-features = false, features = ["std"] }
 selectors = "0.44.0"
 servo_style = { package = "stylo", version = "0.26.0" }
-slotmap = "1.0.7"
 style_config = { package = "stylo_static_prefs", version = "0.26.0" }
 style_dom = { package = "stylo_dom", version = "0.26.0" }
 style_traits = { package = "stylo_traits", version = "0.26.0" }

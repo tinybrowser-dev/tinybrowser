@@ -12,7 +12,7 @@ use servo_style::properties::generated::longhands::position::computed_value::T a
 use servo_style::values::computed::Overflow;
 
 use crate::util::Point;
-use crate::{BaseDocument, Node};
+use crate::{BaseDocument, DocMut, DocRef, Node};
 
 #[expect(
     clippy::similar_names,
@@ -273,7 +273,31 @@ fn ease_in_out_cubic(t: f64) -> f64 {
     }
 }
 
-impl BaseDocument {
+impl DocRef<'_> {
+    // https://drafts.csswg.org/css-overflow-3/#overflow-propagation
+    #[must_use]
+    pub fn overflow_propagates_to_viewport(self, id: NodeId) -> bool {
+        let Some(root) = self.try_root_element() else {
+            return false;
+        };
+        if id == root.id {
+            return true;
+        }
+        let Some(node) = self.nodes.get(id) else {
+            return false;
+        };
+        if node.parent != Some(root.id) || !node.data.is_element_with_tag_name(&local_name!("body"))
+        {
+            return false;
+        }
+        self.styles.primary_styles(root.id).is_some_and(|styles| {
+            styles.clone_overflow_x() == Overflow::Visible
+                && styles.clone_overflow_y() == Overflow::Visible
+        })
+    }
+}
+
+impl DocMut<'_> {
     pub(crate) fn clamp_node_scroll_offset(&mut self, node_id: NodeId) {
         let node = &self.nodes[node_id];
         let current = self.layout.scroll_offset(node_id);
@@ -291,15 +315,15 @@ impl BaseDocument {
             y: current.y.clamp(min.y, max.y),
         };
         if clamped != current {
-            self.layout.set_scroll_offset(node_id, clamped);
-            self.nodes.bump_geometry_generation();
+            self.doc.layout.set_scroll_offset(node_id, clamped);
+            self.doc.bump_geometry_generation();
         }
     }
 
     pub(crate) fn reset_node_scroll_state(&mut self, node_id: NodeId) {
-        if self.layout.scroll_offset(node_id) != Point::ZERO {
-            self.layout.set_scroll_offset(node_id, Point::ZERO);
-            self.nodes.bump_geometry_generation();
+        if self.doc.layout.scroll_offset(node_id) != Point::ZERO {
+            self.doc.layout.set_scroll_offset(node_id, Point::ZERO);
+            self.doc.bump_geometry_generation();
         }
         self.scroll_animations
             .abort_smooth(ScrollTarget::Node(node_id));
@@ -503,7 +527,9 @@ impl BaseDocument {
             self.pending_scrollends.push(target);
         }
     }
+}
 
+impl BaseDocument {
     // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
     pub fn has_pending_scroll_events(&self) -> bool {
         !self.pending_scrolls.is_empty() || !self.pending_scrollends.is_empty()
@@ -532,7 +558,9 @@ impl BaseDocument {
     pub fn has_scroll_animation(&self) -> bool {
         self.scroll_animations.is_animating()
     }
+}
 
+impl DocMut<'_> {
     fn write_scroll_offset(&mut self, target: ScrollTarget, offset: Point<f64>) -> bool {
         match self.canonical_scroll_target(target) {
             ScrollTarget::Viewport => {
@@ -555,8 +583,8 @@ impl BaseDocument {
                 if offset == initial {
                     return false;
                 }
-                self.layout.set_scroll_offset(node_id, offset);
-                self.nodes.bump_geometry_generation();
+                self.doc.layout.set_scroll_offset(node_id, offset);
+                self.doc.bump_geometry_generation();
                 self.rebuild_fragment_tree();
 
                 self.note_scrolled(ScrollEventTarget::Element(node_id));
@@ -813,27 +841,6 @@ impl BaseDocument {
         }
     }
 
-    // https://drafts.csswg.org/css-overflow-3/#overflow-propagation
-    pub fn overflow_propagates_to_viewport(&self, id: NodeId) -> bool {
-        let Some(root) = self.try_root_element() else {
-            return false;
-        };
-        if id == root.id {
-            return true;
-        }
-        let Some(node) = self.nodes.get(id) else {
-            return false;
-        };
-        if node.parent != Some(root.id) || !node.data.is_element_with_tag_name(&local_name!("body"))
-        {
-            return false;
-        }
-        self.styles.primary_styles(root.id).is_some_and(|styles| {
-            styles.clone_overflow_x() == Overflow::Visible
-                && styles.clone_overflow_y() == Overflow::Visible
-        })
-    }
-
     // https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview
     /// <https://drafts.csswg.org/cssom-view/#scroll-a-target-into-view>).
     pub fn scroll_into_view(
@@ -847,7 +854,7 @@ impl BaseDocument {
         let Some(target) = self.nodes.get(node_id) else {
             return;
         };
-        if !target.has_boxes(&self.nodes, &self.styles) {
+        if !target.has_boxes(self.nodes, &self.styles) {
             return;
         }
         let root = self.try_root_element().map(|root| root.id);
@@ -861,8 +868,8 @@ impl BaseDocument {
             let Some(node) = self.nodes.get(id) else {
                 break;
             };
-            if establishes_scrolling_box(&self.nodes, &self.styles, node)
-                && !self.overflow_propagates_to_viewport(id)
+            if establishes_scrolling_box(self.nodes, &self.styles, node)
+                && !self.as_ref().overflow_propagates_to_viewport(id)
             {
                 containers.push(id);
             }
@@ -927,14 +934,14 @@ impl BaseDocument {
         };
         let target_scroll = self.layout.scroll_offset(target_id);
         let target_position = target.absolute_position(
-            &self.nodes,
+            self.nodes,
             &self.layout,
             target_scroll.x as f32,
             target_scroll.y as f32,
         );
         let target_size = self.layout.final_layout(target_id).size;
         // https://drafts.csswg.org/cssom-view/#determine-the-scroll-into-view-position
-        let target_rect = self.transformed_below(
+        let target_rect = self.as_ref().transformed_below(
             target_id,
             Some(container_id),
             kurbo::Rect::from_origin_size(
@@ -945,7 +952,7 @@ impl BaseDocument {
         let Some(container) = self.nodes.get(container_id) else {
             return;
         };
-        let container_position = container.absolute_position(&self.nodes, &self.layout, 0.0, 0.0);
+        let container_position = container.absolute_position(self.nodes, &self.layout, 0.0, 0.0);
         let border = self.layout.final_layout(container_id).border;
         let scroll = self.layout.scroll_offset(container_id);
         let client_width = f64::from(container.client_width(&self.layout));
@@ -988,14 +995,14 @@ impl BaseDocument {
         };
         let target_scroll = self.layout.scroll_offset(target_id);
         let target_position = target.absolute_position(
-            &self.nodes,
+            self.nodes,
             &self.layout,
             target_scroll.x as f32,
             target_scroll.y as f32,
         );
         let target_size = self.layout.final_layout(target_id).size;
         // https://drafts.csswg.org/cssom-view/#determine-the-scroll-into-view-position
-        let target_rect = self.transformed_below(
+        let target_rect = self.as_ref().transformed_below(
             target_id,
             None,
             kurbo::Rect::from_origin_size(

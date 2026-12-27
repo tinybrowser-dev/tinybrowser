@@ -1,6 +1,6 @@
 use super::{BlockContext, LayoutPassState, resolve_calc_value};
 use crate::LayoutNodeExt;
-use crate::document::BaseDocument;
+use crate::document::DocRef;
 use crate::dom_node_id;
 use crate::stylo_taffy::WritingMode;
 use crate::stylo_taffy::WritingModeExt;
@@ -10,14 +10,14 @@ use taffy::{
     LayoutOutput, NodeId, Point, ResolveOrZero, RoundTree, RunMode, Size, TraversePartialTree,
 };
 
-impl BaseDocument {
+impl DocRef<'_> {
     pub(crate) fn root_layout_wm(&self, root_id: crate::NodeId) -> WritingMode {
         let root = &self.nodes[root_id];
         let wm = root.writing_mode(&self.styles);
         if root.has_containment(&self.styles) {
             return wm;
         }
-        root.children_iter(&self.nodes)
+        root.children_iter(self.nodes)
             .map(|child| &self.nodes[child])
             .find(|child| {
                 child
@@ -236,7 +236,7 @@ impl LayoutPassState<'_> {
         self.doc.layout.layout_data_mut(dom_id).writing_mode = wm;
         super::round::set_content_box_subpixel_offset(
             &mut self.doc.nodes[dom_id],
-            &mut self.doc.layout,
+            &mut self.doc.doc.layout,
             rounded.content_box_subpixel_offset,
         );
         for index in 0..self.child_count(node_id) {
@@ -380,7 +380,7 @@ fn physical_layout(
     }
 }
 
-impl BaseDocument {
+impl DocRef<'_> {
     #[expect(
         clippy::cast_possible_truncation,
         reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"

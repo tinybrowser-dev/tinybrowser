@@ -43,7 +43,7 @@ fn font_face_layout(ctx: Ctx<'_>) -> Result<()> {
     let Some(mut parsed) = world.main_document_mut() else {
         return Ok(());
     };
-    parsed.document.base.resolve_if_needed(seconds);
+    parsed.base_mut().resolve_if_needed(seconds);
     Ok(())
 }
 
@@ -54,7 +54,7 @@ fn font_face_pending(ctx: Ctx<'_>) -> Result<bool> {
     let Some(parsed) = world.main_document() else {
         return Ok(false);
     };
-    let base = &parsed.document.base;
+    let base = parsed.base();
     Ok(parsed.ready_state == crate::ReadyState::Loading
         || world.doc().parser_active
         || base.has_changes()
@@ -69,8 +69,7 @@ fn font_face_rule_id(ctx: Ctx<'_>, sheet: u64, path: Vec<usize>) -> Result<u64> 
         return Ok(0);
     };
     Ok(parsed
-        .document
-        .base
+        .base_mut()
         .cssom_font_face_id(sheet, &path)
         .map_or(0, |id| id.0))
 }
@@ -103,8 +102,7 @@ fn font_face_load(ctx: Ctx<'_>, id: u64) -> Result<bool> {
         return Ok(false);
     };
     Ok(parsed
-        .document
-        .base
+        .base_mut()
         .load_font_face(layout::font_face_events::FontFaceId(id)))
 }
 

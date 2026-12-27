@@ -3,15 +3,15 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::{BaseDocument, CopyStyleGetters, HighlightColors, Highlights};
+use crate::{CopyStyleGetters, DocRef, HighlightColors, Highlights};
 use servo_style::color::AbsoluteColor;
 use servo_style::computed_values::visibility::T as Visibility;
 use servo_style::selector_parser::PseudoElement;
 
-use crate::documents::{BlitzDocument, SelectionDirection, TextSelection};
+use crate::documents::{BlitzDocMut, BlitzDocument, SelectionDirection, TextSelection};
 use crate::web_dom::caret::{byte_offset, character_data, containing_root, is_selectable};
 use crate::web_dom::range::BoundaryPoint;
-use crate::web_dom::tree::BlitzId;
+use crate::web_dom::tree::NodeId;
 
 // https://drafts.csswg.org/css-pseudo-4/#highlight-styling — Chromium's active selection, #1967D2 blended with white to 80% opacity under white text
 fn default_colors() -> HighlightColors {
@@ -24,7 +24,7 @@ fn default_colors() -> HighlightColors {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HighlightKey {
     range: Option<(BoundaryPoint, BoundaryPoint)>,
-    focused: Option<(BlitzId, TextSelection)>,
+    focused: Option<(NodeId, TextSelection)>,
 }
 
 impl BlitzDocument {
@@ -39,29 +39,31 @@ impl BlitzDocument {
         }
     }
 
+    fn selected_range(&self) -> Option<(BoundaryPoint, BoundaryPoint)> {
+        let selection = self.document_selection()?;
+        let range = self.ranges.borrow().get(selection.range_slot)?;
+        (range.start != range.end).then_some((range.start, range.end))
+    }
+}
+
+impl BlitzDocMut<'_> {
     pub fn sync_highlights(&mut self) {
         let mut highlights = Highlights::default();
         self.sync_text_control(&mut highlights);
         if let Some((start, end)) = self.selected_range() {
             Collector {
-                base: &self.base,
+                base: DocRef::new(self.nodes, &self.doc.base),
                 colors: HashMap::new(),
                 highlights: &mut highlights,
             }
             .collect(start, end);
         }
-        self.base.set_highlights(Some(highlights));
-    }
-
-    fn selected_range(&self) -> Option<(BoundaryPoint, BoundaryPoint)> {
-        let selection = self.document_selection()?;
-        let range = self.side.ranges.get(selection.range_slot)?;
-        (range.start != range.end).then_some((range.start, range.end))
+        self.doc.base.set_highlights(Some(highlights));
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
     fn sync_text_control(&mut self, highlights: &mut Highlights) {
-        let Some(id) = self.base.get_focussed_node_id() else {
+        let Some(id) = self.doc.base.get_focussed_node_id() else {
             return;
         };
         let Some(selection) = self.recorded_text_selection(id) else {
@@ -88,7 +90,7 @@ impl BlitzDocument {
         self.base.sync_text_input_selection(id, anchor, focus);
         if start != end {
             let colors = Collector {
-                base: &self.base,
+                base: DocRef::new(self.nodes, &self.doc.base),
                 colors: HashMap::new(),
                 highlights,
             }
@@ -99,15 +101,15 @@ impl BlitzDocument {
 }
 
 struct Collector<'a> {
-    base: &'a BaseDocument,
-    colors: HashMap<BlitzId, HighlightColors>,
+    base: DocRef<'a>,
+    colors: HashMap<NodeId, HighlightColors>,
     highlights: &'a mut Highlights,
 }
 
 impl Collector<'_> {
     // https://dom.spec.whatwg.org/#contained
     fn collect(&mut self, start: BoundaryPoint, end: BoundaryPoint) {
-        let (start_node, end_node) = (start.node.node, end.node.node);
+        let (start_node, end_node) = (start.node, end.node);
         let mut pending = self.after(start);
         if self.text(start_node).is_some() {
             pending.push(start_node);
@@ -138,14 +140,14 @@ impl Collector<'_> {
         }
     }
 
-    fn text(&self, id: BlitzId) -> Option<&str> {
+    fn text(&self, id: NodeId) -> Option<&str> {
         self.base.get_node(id).and_then(character_data)
     }
 
     // https://dom.spec.whatwg.org/#concept-tree-following — the roots of the subtrees after the point, the nearest one last
-    fn after(&self, point: BoundaryPoint) -> Vec<BlitzId> {
-        let mut levels: Vec<Vec<BlitzId>> = Vec::new();
-        let Some(start) = self.base.get_node(point.node.node) else {
+    fn after(&self, point: BoundaryPoint) -> Vec<NodeId> {
+        let mut levels: Vec<Vec<NodeId>> = Vec::new();
+        let Some(start) = self.base.get_node(point.node) else {
             return Vec::new();
         };
         levels.push(
@@ -175,7 +177,7 @@ impl Collector<'_> {
     }
 
     // https://html.spec.whatwg.org/multipage/rendering.html#replaced-elements
-    fn is_replaced(&self, id: BlitzId) -> bool {
+    fn is_replaced(&self, id: NodeId) -> bool {
         self.base
             .get_node(id)
             .and_then(|node| node.element_data())
@@ -184,13 +186,13 @@ impl Collector<'_> {
             })
     }
 
-    fn is_visible(&self, id: BlitzId) -> bool {
+    fn is_visible(&self, id: NodeId) -> bool {
         self.base
             .primary_styles(id)
             .is_some_and(|style| style.clone_visibility() == Visibility::Visible)
     }
 
-    fn add_text(&mut self, id: BlitzId, source: Range<usize>) {
+    fn add_text(&mut self, id: NodeId, source: Range<usize>) {
         let Some(node) = self.base.get_node(id) else {
             return;
         };
@@ -227,7 +229,7 @@ impl Collector<'_> {
         }
     }
 
-    fn add_replaced(&mut self, id: BlitzId) {
+    fn add_replaced(&mut self, id: NodeId) {
         if !self.is_visible(id) || !is_selectable(self.base, id) {
             return;
         }
@@ -236,7 +238,7 @@ impl Collector<'_> {
     }
 
     // https://drafts.csswg.org/css-pseudo-4/#highlight-cascade
-    fn colors(&mut self, element: BlitzId) -> HighlightColors {
+    fn colors(&mut self, element: NodeId) -> HighlightColors {
         if let Some(&colors) = self.colors.get(&element) {
             return colors;
         }
@@ -250,7 +252,7 @@ impl Collector<'_> {
         colors
     }
 
-    fn authored_colors(&self, element: BlitzId) -> Option<HighlightColors> {
+    fn authored_colors(&self, element: NodeId) -> Option<HighlightColors> {
         let data = self.base.styles().stylo_data(element)?.get()?;
         let originating = data.styles.get_primary()?.clone_color();
         let selection = data.styles.pseudos.get(&PseudoElement::Selection)?;

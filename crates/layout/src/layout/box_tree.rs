@@ -5,7 +5,6 @@ use dom::NodeId;
 use kurbo::{Affine, Rect as KurboRect};
 use servo_style::Atom;
 use servo_style::values::computed::Display as StyloDisplay;
-use slotmap::SecondaryMap;
 use taffy::{
     AvailableSpace, Cache, DetailedLayoutInfo, Layout, LayoutInput, LayoutOutput, RequestedAxis,
     RunMode, SizingMode,
@@ -19,7 +18,7 @@ use crate::node::{
     TextInputData, TextLayout,
 };
 use crate::{Point, StyleTable};
-use dom::tree::{NodeKey, NodeTree, to_id, to_key};
+use dom::{NodeMap, NodeTree};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SpaceKey {
@@ -89,25 +88,24 @@ impl FcConstraintKey {
 
 #[derive(Default)]
 pub struct FcSubtreeCache {
-    entries: HashMap<(NodeKey, FcConstraintKey), LayoutOutput>,
+    entries: HashMap<(NodeId, FcConstraintKey), LayoutOutput>,
 }
 
 impl FcSubtreeCache {
     #[must_use]
     pub fn get(&self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         self.entries
-            .get(&(to_key(id), FcConstraintKey::from_input(input)))
+            .get(&(id, FcConstraintKey::from_input(input)))
             .cloned()
     }
 
     pub fn insert(&mut self, id: NodeId, input: &LayoutInput, output: LayoutOutput) {
         self.entries
-            .insert((to_key(id), FcConstraintKey::from_input(input)), output);
+            .insert((id, FcConstraintKey::from_input(input)), output);
     }
 
-    pub fn invalidate_node(&mut self, id: NodeId) {
-        let target = to_key(id);
-        self.entries.retain(|(key, _), _| *key != target);
+    pub fn invalidate_node(&mut self, target: NodeId) {
+        self.entries.retain(|(id, _), _| *id != target);
     }
 
     pub fn clear(&mut self) {
@@ -176,12 +174,12 @@ pub struct StyleImageLayers {
 
 #[derive(Default)]
 pub struct StyleImageTable {
-    layers: SecondaryMap<NodeKey, StyleImageLayers>,
+    layers: NodeMap<StyleImageLayers>,
 }
 
 impl StyleImageTable {
     pub fn remove(&mut self, id: NodeId) {
-        self.layers.remove(to_key(id));
+        self.layers.remove(id);
     }
 
     pub fn clear(&mut self) {
@@ -190,21 +188,18 @@ impl StyleImageTable {
 
     #[inline]
     pub fn get_mut(&mut self, id: NodeId) -> Option<&mut StyleImageLayers> {
-        self.layers.get_mut(to_key(id))
+        self.layers.get_mut(id)
     }
 
     fn ensure(&mut self, id: NodeId) -> &mut StyleImageLayers {
-        let key = to_key(id);
-        if !self.layers.contains_key(key) {
-            self.layers.insert(key, StyleImageLayers::default());
-        }
-        &mut self.layers[key]
+        self.layers
+            .get_or_insert_with(id, StyleImageLayers::default)
     }
 
     #[inline]
     pub fn background_images(&self, id: NodeId) -> &[Option<ImageResourceData>] {
         self.layers
-            .get(to_key(id))
+            .get(id)
             .map_or(&[], |layers| layers.background.as_slice())
     }
 
@@ -216,7 +211,7 @@ impl StyleImageTable {
     #[inline]
     pub fn mask_images(&self, id: NodeId) -> &[Option<ImageResourceData>] {
         self.layers
-            .get(to_key(id))
+            .get(id)
             .map_or(&[], |layers| layers.mask.as_slice())
     }
 
@@ -228,7 +223,7 @@ impl StyleImageTable {
     #[inline]
     pub fn content_images(&self, id: NodeId) -> &[Option<ImageResourceData>] {
         self.layers
-            .get(to_key(id))
+            .get(id)
             .map_or(&[], |layers| layers.content.as_slice())
     }
 
@@ -240,10 +235,10 @@ impl StyleImageTable {
 
 #[derive(Default)]
 pub struct LayoutTable {
-    slots: SecondaryMap<NodeKey, BoxSlot>,
-    scroll_offsets: SecondaryMap<NodeKey, Point<f64>>,
-    images: SecondaryMap<NodeKey, Box<ImageData>>,
-    text_inputs: SecondaryMap<NodeKey, Box<TextInputData>>,
+    slots: NodeMap<BoxSlot>,
+    scroll_offsets: NodeMap<Point<f64>>,
+    images: NodeMap<Box<ImageData>>,
+    text_inputs: NodeMap<Box<TextInputData>>,
     style_images: StyleImageTable,
     fc_cache: FcSubtreeCache,
 }
@@ -266,37 +261,32 @@ impl LayoutTable {
 
     #[must_use]
     pub fn contains_key(&self, id: NodeId) -> bool {
-        self.slots.contains_key(to_key(id))
+        self.slots.contains_key(id)
     }
 
     #[inline]
     #[must_use]
     pub fn get(&self, id: NodeId) -> Option<&BoxSlot> {
-        self.slots.get(to_key(id))
+        self.slots.get(id)
     }
 
     #[inline]
     pub fn get_mut(&mut self, id: NodeId) -> Option<&mut BoxSlot> {
-        self.slots.get_mut(to_key(id))
+        self.slots.get_mut(id)
     }
 
     #[inline]
     pub fn ensure(&mut self, id: NodeId) -> &mut BoxSlot {
-        let key = to_key(id);
-        if !self.slots.contains_key(key) {
-            self.slots.insert(key, BoxSlot::default());
-        }
-        &mut self.slots[key]
+        self.slots.get_or_insert_with(id, BoxSlot::default)
     }
 
     pub fn remove(&mut self, id: NodeId) -> Option<BoxSlot> {
-        let key = to_key(id);
-        self.scroll_offsets.remove(key);
-        self.images.remove(key);
-        self.text_inputs.remove(key);
+        self.scroll_offsets.remove(id);
+        self.images.remove(id);
+        self.text_inputs.remove(id);
         self.style_images.remove(id);
         self.fc_cache.invalidate_node(id);
-        self.slots.remove(key)
+        self.slots.remove(id)
     }
 
     pub fn clear(&mut self) {
@@ -354,12 +344,12 @@ impl LayoutTable {
 
     #[inline]
     pub fn image_data(&self, id: NodeId) -> Option<&ImageData> {
-        self.images.get(to_key(id)).map(Box::as_ref)
+        self.images.get(id).map(Box::as_ref)
     }
 
     #[inline]
     pub fn image_data_mut(&mut self, id: NodeId) -> Option<&mut ImageData> {
-        self.images.get_mut(to_key(id)).map(Box::as_mut)
+        self.images.get_mut(id).map(Box::as_mut)
     }
 
     #[inline]
@@ -381,43 +371,43 @@ impl LayoutTable {
     }
 
     pub fn set_image_data(&mut self, id: NodeId, image: ImageData) {
-        self.images.insert(to_key(id), Box::new(image));
+        self.images.insert(id, Box::new(image));
     }
 
     pub fn clear_image_data(&mut self, id: NodeId) -> bool {
-        self.images.remove(to_key(id)).is_some()
+        self.images.remove(id).is_some()
     }
 
     #[inline]
     pub fn text_input_data(&self, id: NodeId) -> Option<&TextInputData> {
-        self.text_inputs.get(to_key(id)).map(Box::as_ref)
+        self.text_inputs.get(id).map(Box::as_ref)
     }
 
     #[inline]
     pub fn text_input_data_mut(&mut self, id: NodeId) -> Option<&mut TextInputData> {
-        self.text_inputs.get_mut(to_key(id)).map(Box::as_mut)
+        self.text_inputs.get_mut(id).map(Box::as_mut)
     }
 
     pub fn set_text_input_data(&mut self, id: NodeId, data: TextInputData) {
-        self.text_inputs.insert(to_key(id), Box::new(data));
+        self.text_inputs.insert(id, Box::new(data));
     }
 
     pub fn clear_text_input_data(&mut self, id: NodeId) -> bool {
-        self.text_inputs.remove(to_key(id)).is_some()
+        self.text_inputs.remove(id).is_some()
     }
 
     pub fn text_inputs_mut(&mut self) -> impl Iterator<Item = (NodeId, &mut TextInputData)> {
         self.text_inputs
             .iter_mut()
-            .map(|(key, data)| (to_id(key), data.as_mut()))
+            .map(|(id, data)| (id, data.as_mut()))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (NodeId, &BoxSlot)> {
-        self.slots.iter().map(|(key, slot)| (to_id(key), slot))
+        self.slots.iter()
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (NodeId, &mut BoxSlot)> {
-        self.slots.iter_mut().map(|(key, slot)| (to_id(key), slot))
+        self.slots.iter_mut()
     }
 
     #[must_use]
@@ -667,19 +657,15 @@ impl LayoutTable {
     #[inline]
     #[must_use]
     pub fn scroll_offset(&self, id: NodeId) -> Point<f64> {
-        self.scroll_offsets
-            .get(to_key(id))
-            .copied()
-            .unwrap_or(Point::ZERO)
+        self.scroll_offsets.get(id).copied().unwrap_or(Point::ZERO)
     }
 
     #[inline]
     pub fn set_scroll_offset(&mut self, id: NodeId, offset: Point<f64>) {
-        let key = to_key(id);
         if offset == Point::ZERO {
-            self.scroll_offsets.remove(key);
+            self.scroll_offsets.remove(id);
         } else {
-            self.scroll_offsets.insert(key, offset);
+            self.scroll_offsets.insert(id, offset);
         }
     }
 

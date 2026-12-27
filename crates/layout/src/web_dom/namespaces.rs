@@ -1,40 +1,36 @@
 // https://dom.spec.whatwg.org/#locate-a-namespace
 
 use crate::NodeData;
+use crate::documents::BlitzDocRef;
 
 use crate::web_dom::tree::{NodeId, is_element};
 
 // https://dom.spec.whatwg.org/#parent-element
-pub fn parent_element_of(doc: &crate::documents::BlitzDocument, id: NodeId) -> Option<NodeId> {
-    let parent = doc.base.get_node(id.node)?.parent?;
-    is_element(&doc.base, parent).then_some(NodeId {
-        document: id.document,
-        node: parent,
-    })
+#[must_use]
+pub fn parent_element_of(doc: BlitzDocRef<'_>, id: NodeId) -> Option<NodeId> {
+    let parent = doc.base().get_node(id)?.parent?;
+    is_element(doc.base(), parent).then_some(parent)
 }
 
-pub fn document_element_of(doc: &crate::documents::BlitzDocument, id: NodeId) -> Option<NodeId> {
-    doc.base
-        .get_node(id.node)?
-        .children_iter(doc.base.tree())
-        .find_map(|child| {
-            is_element(&doc.base, child).then_some(NodeId {
-                document: id.document,
-                node: child,
-            })
-        })
+#[must_use]
+pub fn document_element_of(doc: BlitzDocRef<'_>, id: NodeId) -> Option<NodeId> {
+    doc.base()
+        .get_node(id)?
+        .children_iter(doc.nodes)
+        .find(|&child| is_element(doc.base(), child))
 }
 
 // https://dom.spec.whatwg.org/#locate-a-namespace
+#[must_use]
 pub fn locate_namespace(
-    doc: &crate::documents::BlitzDocument,
+    doc: BlitzDocRef<'_>,
     node: NodeId,
     prefix: Option<&str>,
 ) -> Option<String> {
-    if doc.is_fragment(node.node) {
+    if doc.is_fragment(node) {
         return None;
     }
-    let data = &doc.base.get_node(node.node)?.data;
+    let data = &doc.base().get_node(node)?.data;
     if matches!(data, NodeData::Doctype { .. }) {
         return None;
     }
@@ -42,7 +38,7 @@ pub fn locate_namespace(
         return document_element_of(doc, node)
             .and_then(|element| locate_namespace(doc, element, prefix));
     }
-    if !is_element(&doc.base, node.node) {
+    if !is_element(doc.base(), node) {
         return parent_element_of(doc, node)
             .and_then(|element| locate_namespace(doc, element, prefix));
     }
@@ -51,7 +47,7 @@ pub fn locate_namespace(
 
 // https://dom.spec.whatwg.org/#locate-a-namespace
 pub fn locate_element_namespace(
-    doc: &crate::documents::BlitzDocument,
+    doc: BlitzDocRef<'_>,
     id: NodeId,
     prefix: Option<&str>,
 ) -> Option<String> {
@@ -60,7 +56,7 @@ pub fn locate_element_namespace(
         Some("xmlns") => return Some("http://www.w3.org/2000/xmlns/".to_owned()),
         _ => {}
     }
-    let element = doc.base.get_node(id.node)?.data.downcast_element()?;
+    let element = doc.base().get_node(id)?.data.downcast_element()?;
     let actual = element
         .name
         .prefix
@@ -94,15 +90,12 @@ pub fn locate_element_namespace(
 }
 
 // https://dom.spec.whatwg.org/#locate-a-namespace-prefix
-pub fn locate_prefix(
-    doc: &crate::documents::BlitzDocument,
-    node: NodeId,
-    namespace: &str,
-) -> Option<String> {
-    if doc.is_fragment(node.node) {
+#[must_use]
+pub fn locate_prefix(doc: BlitzDocRef<'_>, node: NodeId, namespace: &str) -> Option<String> {
+    if doc.is_fragment(node) {
         return None;
     }
-    let data = &doc.base.get_node(node.node)?.data;
+    let data = &doc.base().get_node(node)?.data;
     if matches!(data, NodeData::Doctype { .. }) {
         return None;
     }
@@ -110,7 +103,7 @@ pub fn locate_prefix(
         return document_element_of(doc, node)
             .and_then(|element| locate_prefix(doc, element, namespace));
     }
-    if !is_element(&doc.base, node.node) {
+    if !is_element(doc.base(), node) {
         return parent_element_of(doc, node)
             .and_then(|element| locate_prefix(doc, element, namespace));
     }
@@ -118,12 +111,8 @@ pub fn locate_prefix(
 }
 
 // https://dom.spec.whatwg.org/#locate-a-namespace-prefix
-pub fn locate_element_prefix(
-    doc: &crate::documents::BlitzDocument,
-    id: NodeId,
-    namespace: &str,
-) -> Option<String> {
-    let element = doc.base.get_node(id.node)?.data.downcast_element()?;
+pub fn locate_element_prefix(doc: BlitzDocRef<'_>, id: NodeId, namespace: &str) -> Option<String> {
+    let element = doc.base().get_node(id)?.data.downcast_element()?;
     if element.name.ns.as_str() == namespace
         && let Some(prefix) = element
             .name

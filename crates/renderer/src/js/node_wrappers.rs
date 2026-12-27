@@ -101,17 +101,6 @@ impl NodeWrappers {
         drop(replaced);
     }
 
-    // https://dom.spec.whatwg.org/#concept-node-adopt
-    pub(crate) fn rekey(&self, from: NodeId, to: NodeId) {
-        let replaced = {
-            let mut entries = self.entries.borrow_mut();
-            entries
-                .remove(&from)
-                .and_then(|entry| entries.insert(to, entry))
-        };
-        drop(replaced);
-    }
-
     pub(crate) fn retain(&self, mut keep: impl FnMut(NodeId) -> bool) {
         let released: Vec<Entry> = self
             .entries
@@ -231,31 +220,26 @@ struct HostingTrees<'a> {
 }
 
 impl HostingTrees<'_> {
-    fn base(&self, id: NodeId) -> Option<&layout::BaseDocument> {
-        let parsed = self.documents.get(id.document)?;
-        Some(&parsed.document.base)
+    fn base(&self, id: NodeId) -> Option<layout::DocRef<'_>> {
+        let parsed = self.documents.parsed_of(id)?;
+        Some(parsed.base())
     }
 
     fn node(&self, id: NodeId) -> Option<&layout::Node> {
-        self.base(id)?.get_node(id.node)
+        self.base(id)?.get_node(id)
     }
 
     fn first_child(&self, id: NodeId) -> Option<NodeId> {
-        self.node(id)?
-            .first_child_id()
-            .map(|child| same_document(id, child))
+        self.node(id)?.first_child_id()
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
     fn linked_contents(&self, template: NodeId) -> Option<NodeId> {
-        let parsed = self.documents.get(template.document)?;
-        parsed.document.template_owner(template.node).map_or_else(
-            || {
-                template_contents(&parsed.document.base, template.node)
-                    .map(|contents| same_document(template, contents))
-            },
-            |(document, node)| Some(NodeId { document, node }),
-        )
+        let parsed = self.documents.parsed_of(template)?;
+        parsed
+            .document
+            .template_owner(template)
+            .map_or_else(|| template_contents(parsed.base(), template), Some)
     }
 
     // https://dom.spec.whatwg.org/#concept-documentfragment-host
@@ -264,11 +248,10 @@ impl HostingTrees<'_> {
             return None;
         };
         if let Some(host) = host {
-            return Some(same_document(fragment, host));
+            return Some(host);
         }
-        let parsed = self.documents.get(fragment.document)?;
-        let (document, node) = parsed.document.template_host()?;
-        Some(NodeId { document, node })
+        let parsed = self.documents.parsed_of(fragment)?;
+        parsed.document.template_host()
     }
 
     fn contents(&self, template: NodeId) -> Option<NodeId> {
@@ -284,7 +267,7 @@ impl HostingTrees<'_> {
     fn root(&self, node: NodeId) -> NodeId {
         let mut root = node;
         while let Some(base) = self.base(root) {
-            root = same_document(root, shadow_including_root(base, root.node));
+            root = shadow_including_root(base, root);
             let Some(host) = self.host(root) else {
                 break;
             };
@@ -303,7 +286,7 @@ impl HostingTrees<'_> {
             })
         ) && self
             .documents
-            .get(root.document)
+            .parsed_of(root)
             .is_some_and(|parsed| !parsed.document.is_without_browsing_context())
     }
 
@@ -311,8 +294,7 @@ impl HostingTrees<'_> {
     fn next(&self, root: NodeId, node: NodeId) -> NodeId {
         if let Some(next) = self
             .base(node)
-            .and_then(|base| shadow_root(base, node.node))
-            .map(|shadow| same_document(node, shadow))
+            .and_then(|base| shadow_root(base, node))
             .or_else(|| self.contents(node))
             .or_else(|| self.first_child(node))
         {
@@ -324,7 +306,6 @@ impl HostingTrees<'_> {
                 break;
             };
             let (parent, inside) = if let NodeData::ShadowRoot { host, .. } = tree.data {
-                let host = same_document(current, host);
                 (host, self.contents(host).or_else(|| self.first_child(host)))
             } else if let Some(host) = self.host(current) {
                 (host, self.first_child(host))
@@ -332,8 +313,8 @@ impl HostingTrees<'_> {
                 let next_sibling = self
                     .base(current)
                     .and_then(|base| tree.forward(base.tree(), 1))
-                    .map(|sibling| same_document(current, sibling.id));
-                (same_document(current, parent), next_sibling)
+                    .map(|sibling| sibling.id);
+                (parent, next_sibling)
             } else {
                 break;
             };
@@ -364,12 +345,5 @@ impl HostingTrees<'_> {
                 return None;
             }
         }
-    }
-}
-
-fn same_document(id: NodeId, node: dom::NodeId) -> NodeId {
-    NodeId {
-        document: id.document,
-        node,
     }
 }

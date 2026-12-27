@@ -759,7 +759,8 @@ mod tests {
 
     #[test]
     fn inert_document_selector_queries_allocate_no_element_style_slots() {
-        let mut doc = layout::BaseDocument::new(layout::DocumentConfig::default());
+        let mut standalone = layout::StandaloneDocument::new(layout::DocumentConfig::default());
+        let mut doc = standalone.as_mut();
         let root = doc.root_node().id;
         let (div, span) = {
             let mut mutator = doc.mutate();
@@ -796,7 +797,11 @@ mod tests {
                 .as_slice(),
             &[div, span]
         );
-        assert!(doc.matches_selector(span, "#leaf").expect("valid selector"));
+        assert!(
+            doc.as_ref()
+                .matches_selector(span, "#leaf")
+                .expect("valid selector")
+        );
         assert_eq!(doc.styles().len(), 1);
         assert!(doc.layout().is_empty());
         assert!(doc.fragment_tree().is_empty());
@@ -814,7 +819,8 @@ mod tests {
 
     #[test]
     fn layout_table_fragment_tree_and_fc_cache_lifecycle() {
-        let mut doc = layout::BaseDocument::new(layout::DocumentConfig::default());
+        let mut standalone = layout::StandaloneDocument::new(layout::DocumentConfig::default());
+        let mut doc = standalone.as_mut();
         doc.set_viewport(dom::shell::Viewport::new(
             800,
             600,

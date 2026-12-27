@@ -5,16 +5,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use layout::{BaseDocument, CopyStyleGetters, NodeData};
+use layout::{CopyStyleGetters, NodeData};
 use servo_style::properties::generated::longhands::visibility::computed_value::T as StyloVisibility;
 
 use crate::protocol::{AxNode, AxProperty, AxPropertyValue, AxTreeOptions};
-use layout::Parsed;
 use layout::documents::{ElementReference, ReferenceKey, ReferenceSource};
 use layout::web_dom::forms::{self, collapse_whitespace};
 use layout::web_dom::input::{self, InputType};
 use layout::web_dom::text;
-use layout::web_dom::tree::{BlitzId, NodeId, attr, html_namespace, in_reflection_scope};
+use layout::web_dom::tree::{NodeId, attr, html_namespace, in_reflection_scope};
 
 const MAX_AX_NODES: usize = 16_384;
 
@@ -26,7 +25,7 @@ pub struct BuiltAxTree {
 
 // https://www.w3.org/TR/html-aam-1.0/#accessible-name-and-description-computation
 pub fn build_ax_tree(
-    parsed: &mut Parsed,
+    parsed: &mut crate::documents::ParsedMut<'_>,
     root: NodeId,
     focused: Option<NodeId>,
     base_url: Option<&url::Url>,
@@ -35,11 +34,10 @@ pub fn build_ax_tree(
     let max_nodes = options.max_nodes.map_or(MAX_AX_NODES, |limit| {
         usize::try_from(limit).unwrap_or(usize::MAX)
     });
-    let id_map = index_element_ids(&parsed.document.base, root.node);
-    let label_map = index_for_labels(&parsed.document.base, root.node);
+    let id_map = index_element_ids(parsed.base(), root);
+    let label_map = index_for_labels(parsed.base(), root);
     let mut builder = AxBuilder {
-        parsed,
-        document: root.document,
+        parsed: parsed.reborrow(),
         focused,
         base_url,
         include_ignored: options.include_ignored,
@@ -51,7 +49,7 @@ pub fn build_ax_tree(
         truncated: false,
     };
     let mut roots = Vec::new();
-    builder.visit(root.node, None, Hidden::default(), &mut roots);
+    builder.visit(root, None, Hidden::default(), &mut roots);
     BuiltAxTree {
         nodes: builder.nodes,
         truncated: builder.truncated,
@@ -71,22 +69,21 @@ enum Kind {
 }
 
 struct AxBuilder<'a> {
-    parsed: &'a mut Parsed,
-    document: u32,
+    parsed: crate::documents::ParsedMut<'a>,
     focused: Option<NodeId>,
     base_url: Option<&'a url::Url>,
     include_ignored: bool,
     include_text: bool,
     max_nodes: usize,
-    id_map: HashMap<String, BlitzId>,
-    label_map: HashMap<String, Vec<BlitzId>>,
+    id_map: HashMap<String, NodeId>,
+    label_map: HashMap<String, Vec<NodeId>>,
     nodes: Vec<(NodeId, AxNode)>,
     truncated: bool,
 }
 
 impl AxBuilder<'_> {
-    fn base(&self) -> &BaseDocument {
-        &self.parsed.document.base
+    fn base(&self) -> layout::DocRef<'_> {
+        self.parsed.base()
     }
 
     fn reserve(&mut self) -> bool {
@@ -97,7 +94,7 @@ impl AxBuilder<'_> {
         true
     }
 
-    fn kind(&self, node: BlitzId) -> Option<Kind> {
+    fn kind(&self, node: NodeId) -> Option<Kind> {
         let tree = self.base().get_node(node)?;
         match &tree.data {
             NodeData::Document(_) => Some(Kind::Document),
@@ -119,17 +116,10 @@ impl AxBuilder<'_> {
         }
     }
 
-    fn node_id(&self, node: BlitzId) -> NodeId {
-        NodeId {
-            document: self.document,
-            node,
-        }
-    }
-
     // https://www.w3.org/TR/core-aam-1.2/#tree_exclusion
     fn visit(
         &mut self,
-        node: BlitzId,
+        node: NodeId,
         parent_ax: Option<&str>,
         hidden: Hidden,
         out: &mut Vec<String>,
@@ -148,7 +138,7 @@ impl AxBuilder<'_> {
                 }
                 let ax_id = (self.nodes.len() + 1).to_string();
                 self.nodes.push((
-                    self.node_id(node),
+                    node,
                     AxNode {
                         node_id: ax_id.clone(),
                         ignored: hidden.suppressed,
@@ -182,7 +172,7 @@ impl AxBuilder<'_> {
                 }
                 let ax_id = (self.nodes.len() + 1).to_string();
                 self.nodes.push((
-                    self.node_id(node),
+                    node,
                     AxNode {
                         node_id: ax_id.clone(),
                         ignored,
@@ -206,7 +196,7 @@ impl AxBuilder<'_> {
 
     fn visit_container(
         &mut self,
-        node: BlitzId,
+        node: NodeId,
         parent_ax: Option<&str>,
         hidden: Hidden,
         html: bool,
@@ -233,7 +223,7 @@ impl AxBuilder<'_> {
         } else {
             self.compute_description(node)
         };
-        let value = live_value_impl(self.parsed, node, html, local);
+        let value = live_value_impl(&mut self.parsed, node, html, local);
         let properties = self.compute_properties(node, html, local, role, level);
         let child_hidden = Hidden {
             suppressed,
@@ -248,7 +238,7 @@ impl AxBuilder<'_> {
         }
         let ax_id = (self.nodes.len() + 1).to_string();
         self.nodes.push((
-            self.node_id(node),
+            node,
             AxNode {
                 node_id: ax_id.clone(),
                 ignored,
@@ -271,7 +261,7 @@ impl AxBuilder<'_> {
 
     fn visit_children(
         &mut self,
-        node: BlitzId,
+        node: NodeId,
         parent_ax: Option<&str>,
         hidden: Hidden,
         out: &mut Vec<String>,
@@ -283,7 +273,7 @@ impl AxBuilder<'_> {
     }
 
     // https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_te
-    fn compute_name(&self, node: BlitzId, html: bool, local: &str, role: &str) -> Option<String> {
+    fn compute_name(&self, node: NodeId, html: bool, local: &str, role: &str) -> Option<String> {
         let base = self.base();
         let labels = self.referenced_elements(node, "aria-labelledby");
         if let Some(name) = self.referenced_names(labels, &mut HashSet::new()) {
@@ -322,7 +312,7 @@ impl AxBuilder<'_> {
     }
 
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#attr-associated-elements — the author's content attribute wins over the default from `ElementInternals`.
-    fn referenced_elements(&self, node: BlitzId, attribute: &str) -> Vec<BlitzId> {
+    fn referenced_elements(&self, node: NodeId, attribute: &str) -> Vec<NodeId> {
         let base = self.base();
         let ids = attr(base, node, attribute);
         let source = if ids.is_some() {
@@ -338,8 +328,8 @@ impl AxBuilder<'_> {
         if let Some(ElementReference::Elements(elements)) = reference {
             return elements
                 .iter()
-                .filter(|element| in_reflection_scope(base, self.node_id(node), **element))
-                .map(|element| element.node)
+                .filter(|element| in_reflection_scope(base, node, **element))
+                .copied()
                 .collect();
         }
         ids.unwrap_or_default()
@@ -351,8 +341,8 @@ impl AxBuilder<'_> {
     // https://www.w3.org/TR/accname-1.2/#step-2b
     fn referenced_names(
         &self,
-        elements: Vec<BlitzId>,
-        visited: &mut HashSet<BlitzId>,
+        elements: Vec<NodeId>,
+        visited: &mut HashSet<NodeId>,
     ) -> Option<String> {
         let names: Vec<String> = elements
             .into_iter()
@@ -363,7 +353,7 @@ impl AxBuilder<'_> {
     }
 
     // https://www.w3.org/TR/accname-1.2/#step-2b
-    fn referenced_name(&self, target: BlitzId, visited: &mut HashSet<BlitzId>) -> Option<String> {
+    fn referenced_name(&self, target: NodeId, visited: &mut HashSet<NodeId>) -> Option<String> {
         if !visited.insert(target) {
             return None;
         }
@@ -391,7 +381,7 @@ impl AxBuilder<'_> {
             .filter(|title| !title.is_empty())
     }
 
-    fn compute_description(&self, node: BlitzId) -> Option<String> {
+    fn compute_description(&self, node: NodeId) -> Option<String> {
         let base = self.base();
         let descriptions = self.referenced_elements(node, "aria-describedby");
         if let Some(description) = self.referenced_names(descriptions, &mut HashSet::new()) {
@@ -403,19 +393,19 @@ impl AxBuilder<'_> {
     }
 
     // https://www.w3.org/TR/html-aam-1.0/#accessible-name-and-description-computation
-    fn native_name(&self, node: BlitzId, html: bool, local: &str) -> Option<String> {
+    fn native_name(&self, node: NodeId, html: bool, local: &str) -> Option<String> {
         let base = self.base();
         if !html {
             return None;
         }
         if is_labelable(local) || forms::is_form_associated_custom(base, node) {
-            let target = self.node_id(node);
+            let target = node;
             let mut parts = Vec::new();
             if let Some(id) = attr(base, node, "id")
                 && let Some(labels) = self.label_map.get(id)
             {
                 for &label in labels {
-                    if forms::labeled_control(base, self.document, label) == Some(target) {
+                    if forms::labeled_control(base, label) == Some(target) {
                         let text = self.content_text(label, Some(node), false);
                         if !text.is_empty() {
                             parts.push(text);
@@ -423,7 +413,7 @@ impl AxBuilder<'_> {
                     }
                 }
             }
-            if let Some(label) = enclosing_label_for(base, self.document, node)
+            if let Some(label) = enclosing_label_for(base, node)
                 && let Some(text) = self.label_text(label, node)
             {
                 parts.push(text);
@@ -485,12 +475,12 @@ impl AxBuilder<'_> {
         }
     }
 
-    fn label_text(&self, label: BlitzId, skip: BlitzId) -> Option<String> {
+    fn label_text(&self, label: NodeId, skip: NodeId) -> Option<String> {
         let text = self.content_text(label, Some(skip), false);
         (!text.is_empty()).then_some(text)
     }
 
-    fn fieldset_legend_name(&self, node: BlitzId) -> Option<String> {
+    fn fieldset_legend_name(&self, node: NodeId) -> Option<String> {
         let base = self.base();
         let mut cursor = base
             .get_node(node)
@@ -513,7 +503,7 @@ impl AxBuilder<'_> {
         None
     }
 
-    fn content_text(&self, root: BlitzId, skip: Option<BlitzId>, include_hidden: bool) -> String {
+    fn content_text(&self, root: NodeId, skip: Option<NodeId>, include_hidden: bool) -> String {
         let base = self.base();
         let mut out = String::new();
         let mut stack = vec![(root, true)];
@@ -556,7 +546,7 @@ impl AxBuilder<'_> {
                     if html {
                         match local {
                             "input" => {
-                                let value = input::current_value(self.parsed, current);
+                                let value = input::current_value(self.parsed.as_ref(), current);
                                 if input::input_type(base, current) == Some(InputType::Password) {
                                     out.push_str(&"\u{2022}".repeat(value.chars().count()));
                                 } else {
@@ -571,7 +561,7 @@ impl AxBuilder<'_> {
                                 continue;
                             }
                             "select" => {
-                                out.push_str(&selected_option_text(base, self.document, current));
+                                out.push_str(&selected_option_text(base, current));
                                 out.push(' ');
                                 continue;
                             }
@@ -603,7 +593,7 @@ impl AxBuilder<'_> {
     // https://www.w3.org/TR/core-aam-1.2/#state_prop_def
     fn compute_properties(
         &self,
-        node: BlitzId,
+        node: NodeId,
         html: bool,
         local: &str,
         role: &str,
@@ -616,7 +606,7 @@ impl AxBuilder<'_> {
         {
             push_int(&mut props, "level", level);
         }
-        if self.focused == Some(self.node_id(node)) {
+        if self.focused == Some(node) {
             push_bool(&mut props, "focused", true);
         }
         push_control_properties(base, node, html, local, role, &mut props);
@@ -626,8 +616,8 @@ impl AxBuilder<'_> {
 
     fn push_widget_properties(
         &self,
-        base: &BaseDocument,
-        node: BlitzId,
+        base: layout::DocRef<'_>,
+        node: NodeId,
         html: bool,
         local: &str,
         props: &mut Vec<AxProperty>,
@@ -687,8 +677,8 @@ impl AxBuilder<'_> {
 }
 
 fn push_control_properties(
-    base: &BaseDocument,
-    node: BlitzId,
+    base: layout::DocRef<'_>,
+    node: NodeId,
     html: bool,
     local: &str,
     role: &str,
@@ -738,15 +728,20 @@ fn push_control_properties(
     }
 }
 
-pub fn live_value(parsed: &mut Parsed, node: BlitzId) -> Option<String> {
-    let (html, local) = element_kind(&parsed.document.base, node);
+pub fn live_value(parsed: &mut crate::documents::ParsedMut<'_>, node: NodeId) -> Option<String> {
+    let (html, local) = element_kind(parsed.base(), node);
     live_value_impl(parsed, node, html, local.as_deref().unwrap_or(""))
 }
 
 // https://www.w3.org/TR/wai-aria-1.2/#aria-valuetext
-fn live_value_impl(parsed: &mut Parsed, node: BlitzId, html: bool, local: &str) -> Option<String> {
-    if let Some(value) = semantic_attr(&parsed.document.base, node, "aria-valuetext")
-        .or_else(|| semantic_attr(&parsed.document.base, node, "aria-valuenow"))
+fn live_value_impl(
+    parsed: &mut crate::documents::ParsedMut<'_>,
+    node: NodeId,
+    html: bool,
+    local: &str,
+) -> Option<String> {
+    if let Some(value) = semantic_attr(parsed.base(), node, "aria-valuetext")
+        .or_else(|| semantic_attr(parsed.base(), node, "aria-valuenow"))
     {
         return Some(value.to_owned());
     }
@@ -756,13 +751,13 @@ fn live_value_impl(parsed: &mut Parsed, node: BlitzId, html: bool, local: &str) 
     if local == "select" {
         return Some(forms::select_value(parsed, node));
     }
-    let base = &parsed.document.base;
+    let base = parsed.base();
     match local {
         "input" => {
             let kind = input::input_type(base, node).unwrap_or(InputType::Text);
             match kind {
                 InputType::Password => {
-                    let value = input::current_value(parsed, node);
+                    let value = input::current_value(parsed.as_ref(), node);
                     Some("\u{2022}".repeat(value.chars().count()))
                 }
                 InputType::Hidden
@@ -785,7 +780,7 @@ fn live_value_impl(parsed: &mut Parsed, node: BlitzId, html: bool, local: &str) 
                 | InputType::DatetimeLocal
                 | InputType::Number
                 | InputType::Range
-                | InputType::Color => Some(input::current_value(parsed, node)),
+                | InputType::Color => Some(input::current_value(parsed.as_ref(), node)),
             }
         }
         "textarea" => Some(forms::textarea_api_value(base, node)),
@@ -796,13 +791,7 @@ fn live_value_impl(parsed: &mut Parsed, node: BlitzId, html: bool, local: &str) 
         "progress" | "meter" => attr(base, node, "value").map(str::to_owned),
         _ => {
             if is_editing_host(base, node) {
-                let text = layout::web_dom::text::rendered_text(
-                    base,
-                    NodeId {
-                        document: parsed.id,
-                        node,
-                    },
-                );
+                let text = layout::web_dom::text::rendered_text(base, node);
                 let text = collapse_whitespace(&text);
                 return (!text.is_empty()).then_some(text);
             }
@@ -811,7 +800,8 @@ fn live_value_impl(parsed: &mut Parsed, node: BlitzId, html: bool, local: &str) 
     }
 }
 
-pub fn is_editing_host(base: &BaseDocument, node: BlitzId) -> bool {
+#[must_use]
+pub fn is_editing_host(base: layout::DocRef<'_>, node: NodeId) -> bool {
     let mut cursor = Some(node);
     while let Some(current) = cursor {
         if let Some(raw) = attr(base, current, "contenteditable") {
@@ -830,7 +820,8 @@ pub fn is_editing_host(base: &BaseDocument, node: BlitzId) -> bool {
     false
 }
 
-pub fn node_disabled(base: &BaseDocument, node: BlitzId) -> bool {
+#[must_use]
+pub fn node_disabled(base: layout::DocRef<'_>, node: NodeId) -> bool {
     if aria_true(base, node, "aria-disabled") {
         return true;
     }
@@ -851,7 +842,7 @@ pub fn node_disabled(base: &BaseDocument, node: BlitzId) -> bool {
     forms::is_disabled(base, node)
 }
 
-fn is_pruned(base: &BaseDocument, node: BlitzId) -> bool {
+fn is_pruned(base: layout::DocRef<'_>, node: NodeId) -> bool {
     let Some(element) = base
         .get_node(node)
         .and_then(|tree| tree.data.downcast_element())
@@ -889,12 +880,12 @@ fn is_pruned(base: &BaseDocument, node: BlitzId) -> bool {
     }
 }
 
-fn is_display_none(base: &BaseDocument, node: BlitzId) -> bool {
+fn is_display_none(base: layout::DocRef<'_>, node: NodeId) -> bool {
     base.primary_styles(node)
         .is_some_and(|styles| styles.clone_display().is_none())
 }
 
-fn is_visible(base: &BaseDocument, node: BlitzId) -> bool {
+fn is_visible(base: layout::DocRef<'_>, node: NodeId) -> bool {
     base.primary_styles(node).is_none_or(|styles| {
         matches!(
             styles.get_inherited_box().visibility,
@@ -903,7 +894,7 @@ fn is_visible(base: &BaseDocument, node: BlitzId) -> bool {
     })
 }
 
-fn has_visible_descendant(base: &BaseDocument, node: BlitzId) -> bool {
+fn has_visible_descendant(base: layout::DocRef<'_>, node: NodeId) -> bool {
     for child in flat_children(base, node) {
         if base
             .get_node(child)
@@ -920,12 +911,12 @@ fn has_visible_descendant(base: &BaseDocument, node: BlitzId) -> bool {
     false
 }
 
-fn is_aria_hidden(base: &BaseDocument, node: BlitzId) -> bool {
+fn is_aria_hidden(base: layout::DocRef<'_>, node: NodeId) -> bool {
     aria_true(base, node, "aria-hidden")
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#internal-content-attribute-map — the author's content attribute wins over the default from `ElementInternals`.
-fn semantic_attr<'a>(base: &'a BaseDocument, node: BlitzId, name: &str) -> Option<&'a str> {
+fn semantic_attr<'a>(base: layout::DocRef<'a>, node: NodeId, name: &str) -> Option<&'a str> {
     attr(base, node, name).or_else(|| {
         base.get_node(node)?
             .data
@@ -938,11 +929,11 @@ fn semantic_attr<'a>(base: &'a BaseDocument, node: BlitzId, name: &str) -> Optio
     })
 }
 
-fn aria_true(base: &BaseDocument, node: BlitzId, name: &str) -> bool {
+fn aria_true(base: layout::DocRef<'_>, node: NodeId, name: &str) -> bool {
     semantic_attr(base, node, name).is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
 }
 
-fn aria_tristate(base: &BaseDocument, node: BlitzId, name: &str) -> Option<String> {
+fn aria_tristate(base: layout::DocRef<'_>, node: NodeId, name: &str) -> Option<String> {
     let raw = semantic_attr(base, node, name)?.trim();
     if raw.eq_ignore_ascii_case("true") {
         Some("true".to_owned())
@@ -955,15 +946,15 @@ fn aria_tristate(base: &BaseDocument, node: BlitzId, name: &str) -> Option<Strin
     }
 }
 
-fn flat_children(base: &BaseDocument, node: BlitzId) -> Vec<BlitzId> {
+fn flat_children(base: layout::DocRef<'_>, node: NodeId) -> Vec<NodeId> {
     base.get_node(node)
         .map_or_else(Vec::new, |tree| tree.flat_children(base.tree()).into_vec())
 }
 
 // https://www.w3.org/TR/html-aam-1.0/#html-element-role-mappings
 fn compute_role(
-    base: &BaseDocument,
-    node: BlitzId,
+    base: layout::DocRef<'_>,
+    node: NodeId,
     html: bool,
     local: &str,
 ) -> (&'static str, Option<i64>) {
@@ -1002,8 +993,8 @@ fn compute_role(
 }
 
 fn native_role(
-    base: &BaseDocument,
-    node: BlitzId,
+    base: layout::DocRef<'_>,
+    node: NodeId,
     html: bool,
     local: &str,
     aria_level: Option<i64>,
@@ -1019,8 +1010,8 @@ fn native_role(
 }
 
 fn native_html_role(
-    base: &BaseDocument,
-    node: BlitzId,
+    base: layout::DocRef<'_>,
+    node: NodeId,
     local: &str,
     aria_level: Option<i64>,
 ) -> (&'static str, Option<i64>) {
@@ -1122,7 +1113,7 @@ fn native_html_role(
     }
 }
 
-fn input_role(base: &BaseDocument, node: BlitzId) -> &'static str {
+fn input_role(base: layout::DocRef<'_>, node: NodeId) -> &'static str {
     match input::input_type(base, node).unwrap_or(InputType::Text) {
         InputType::Hidden => "none",
         InputType::Checkbox => "checkbox",
@@ -1243,16 +1234,16 @@ fn concrete_role(token: &str) -> Option<&'static str> {
 }
 
 // https://www.w3.org/TR/wai-aria-1.2/#presentation
-fn presentational_conflict(base: &BaseDocument, node: BlitzId) -> bool {
+fn presentational_conflict(base: layout::DocRef<'_>, node: NodeId) -> bool {
     is_focusable(base, node) || has_global_aria(base, node)
 }
 
-fn is_focusable(base: &BaseDocument, node: BlitzId) -> bool {
+fn is_focusable(base: layout::DocRef<'_>, node: NodeId) -> bool {
     base.get_node(node).is_some_and(layout::Node::is_focussable) || is_editing_host(base, node)
 }
 
 // https://www.w3.org/TR/wai-aria-1.2/#global_states
-fn has_global_aria(base: &BaseDocument, node: BlitzId) -> bool {
+fn has_global_aria(base: layout::DocRef<'_>, node: NodeId) -> bool {
     const GLOBAL: &[&str] = &[
         "aria-atomic",
         "aria-busy",
@@ -1282,7 +1273,7 @@ fn has_global_aria(base: &BaseDocument, node: BlitzId) -> bool {
         .any(|name| semantic_attr(base, node, name).is_some())
 }
 
-fn named(base: &BaseDocument, node: BlitzId) -> bool {
+fn named(base: layout::DocRef<'_>, node: NodeId) -> bool {
     semantic_attr(base, node, "aria-label")
         .is_some_and(|value| !collapse_whitespace(value).is_empty())
         || semantic_attr(base, node, "aria-labelledby")
@@ -1291,7 +1282,7 @@ fn named(base: &BaseDocument, node: BlitzId) -> bool {
 }
 
 // https://html.spec.whatwg.org/multipage/sections.html#sectioning-content
-fn inside_sectioning(base: &BaseDocument, node: BlitzId) -> bool {
+fn inside_sectioning(base: layout::DocRef<'_>, node: NodeId) -> bool {
     let mut cursor = base
         .get_node(node)
         .and_then(|node| node.flat_parent(base.tree()));
@@ -1311,7 +1302,7 @@ fn inside_sectioning(base: &BaseDocument, node: BlitzId) -> bool {
 }
 
 // https://html.spec.whatwg.org/multipage/grouping-content.html#the-li-element
-fn inside_list(base: &BaseDocument, node: BlitzId) -> bool {
+fn inside_list(base: layout::DocRef<'_>, node: NodeId) -> bool {
     let mut cursor = base
         .get_node(node)
         .and_then(|node| node.flat_parent(base.tree()));
@@ -1327,7 +1318,7 @@ fn inside_list(base: &BaseDocument, node: BlitzId) -> bool {
 }
 
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-details-element
-fn first_summary_child(base: &BaseDocument, node: BlitzId) -> bool {
+fn first_summary_child(base: layout::DocRef<'_>, node: NodeId) -> bool {
     let Some(parent) = base
         .get_node(node)
         .and_then(|node| node.flat_parent(base.tree()))
@@ -1343,7 +1334,12 @@ fn first_summary_child(base: &BaseDocument, node: BlitzId) -> bool {
     }) == Some(node)
 }
 
-fn checked_state(base: &BaseDocument, node: BlitzId, html: bool, local: &str) -> Option<String> {
+fn checked_state(
+    base: layout::DocRef<'_>,
+    node: NodeId,
+    html: bool,
+    local: &str,
+) -> Option<String> {
     if let Some(state) = aria_tristate(base, node, "aria-checked") {
         return Some(state);
     }
@@ -1372,7 +1368,7 @@ fn checked_state(base: &BaseDocument, node: BlitzId, html: bool, local: &str) ->
     None
 }
 
-fn selected_state(base: &BaseDocument, node: BlitzId) -> Option<bool> {
+fn selected_state(base: layout::DocRef<'_>, node: NodeId) -> Option<bool> {
     if let Some(raw) = semantic_attr(base, node, "aria-selected") {
         if raw.trim().eq_ignore_ascii_case("true") {
             return Some(true);
@@ -1390,7 +1386,7 @@ fn selected_state(base: &BaseDocument, node: BlitzId) -> Option<bool> {
     None
 }
 
-fn expanded_state(base: &BaseDocument, node: BlitzId, local: &str) -> Option<bool> {
+fn expanded_state(base: layout::DocRef<'_>, node: NodeId, local: &str) -> Option<bool> {
     if let Some(value) = semantic_attr(base, node, "aria-expanded") {
         if value.trim().eq_ignore_ascii_case("true") {
             return Some(true);
@@ -1449,14 +1445,14 @@ fn push_string(props: &mut Vec<AxProperty>, name: &str, value: String) {
     });
 }
 
-fn input_label(base: &BaseDocument, node: BlitzId, default: &str) -> String {
+fn input_label(base: layout::DocRef<'_>, node: NodeId, default: &str) -> String {
     attr(base, node, "value").map_or_else(|| default.to_owned(), collapse_whitespace)
 }
 
 fn first_child_text(
     builder: &AxBuilder<'_>,
-    base: &BaseDocument,
-    node: BlitzId,
+    base: layout::DocRef<'_>,
+    node: NodeId,
     local: &str,
 ) -> Option<String> {
     let child = base
@@ -1467,18 +1463,18 @@ fn first_child_text(
     (!text.is_empty()).then_some(text)
 }
 
-fn selected_option_text(base: &BaseDocument, document: u32, select: BlitzId) -> String {
-    forms::select_options(base, document, select)
+fn selected_option_text(base: layout::DocRef<'_>, select: NodeId) -> String {
+    forms::select_options(base, select)
         .into_iter()
         .find(|option| {
-            base.get_node(option.node)
+            base.get_node(*option)
                 .and_then(|tree| tree.data.downcast_element())
                 .is_some_and(layout::ElementData::selectedness)
         })
-        .map_or_else(String::new, |option| forms::option_text(base, option.node))
+        .map_or_else(String::new, |option| forms::option_text(base, option))
 }
 
-fn element_kind(base: &BaseDocument, node: BlitzId) -> (bool, Option<String>) {
+fn element_kind(base: layout::DocRef<'_>, node: NodeId) -> (bool, Option<String>) {
     base.get_node(node)
         .and_then(|tree| tree.data.downcast_element())
         .map_or((false, None), |element| {
@@ -1489,7 +1485,7 @@ fn element_kind(base: &BaseDocument, node: BlitzId) -> (bool, Option<String>) {
         })
 }
 
-fn is_html_element(base: &BaseDocument, node: BlitzId, local: &str) -> bool {
+fn is_html_element(base: layout::DocRef<'_>, node: NodeId, local: &str) -> bool {
     base.get_node(node)
         .and_then(|tree| tree.data.downcast_element())
         .is_some_and(|element| {
@@ -1497,7 +1493,7 @@ fn is_html_element(base: &BaseDocument, node: BlitzId, local: &str) -> bool {
         })
 }
 
-fn is_html_element_any(base: &BaseDocument, node: BlitzId, locals: &[&str]) -> bool {
+fn is_html_element_any(base: layout::DocRef<'_>, node: NodeId, locals: &[&str]) -> bool {
     base.get_node(node)
         .and_then(|tree| tree.data.downcast_element())
         .is_some_and(|element| {
@@ -1505,7 +1501,7 @@ fn is_html_element_any(base: &BaseDocument, node: BlitzId, locals: &[&str]) -> b
         })
 }
 
-fn contains_node(base: &BaseDocument, root: BlitzId, node: BlitzId) -> bool {
+fn contains_node(base: layout::DocRef<'_>, root: NodeId, node: NodeId) -> bool {
     let mut stack = vec![root];
     while let Some(current) = stack.pop() {
         if current == node {
@@ -1518,15 +1514,14 @@ fn contains_node(base: &BaseDocument, root: BlitzId, node: BlitzId) -> bool {
     false
 }
 
-fn enclosing_label_for(base: &BaseDocument, document: u32, node: BlitzId) -> Option<BlitzId> {
+fn enclosing_label_for(base: layout::DocRef<'_>, node: NodeId) -> Option<NodeId> {
     let mut cursor = base
         .get_node(node)
         .and_then(|node| node.flat_parent(base.tree()));
     while let Some(current) = cursor {
         if is_html_element(base, current, "label")
             && (attr(base, current, "for").is_none()
-                || forms::labeled_control(base, document, current)
-                    == Some(NodeId { document, node }))
+                || forms::labeled_control(base, current) == Some(node))
         {
             return Some(current);
         }
@@ -1569,7 +1564,7 @@ fn name_from_content(role: &str) -> bool {
     )
 }
 
-fn index_element_ids(base: &BaseDocument, root: BlitzId) -> HashMap<String, BlitzId> {
+fn index_element_ids(base: layout::DocRef<'_>, root: NodeId) -> HashMap<String, NodeId> {
     let mut map = HashMap::new();
     let mut stack = vec![root];
     while let Some(current) = stack.pop() {
@@ -1588,8 +1583,8 @@ fn index_element_ids(base: &BaseDocument, root: BlitzId) -> HashMap<String, Blit
     map
 }
 
-fn index_for_labels(base: &BaseDocument, root: BlitzId) -> HashMap<String, Vec<BlitzId>> {
-    let mut map: HashMap<String, Vec<BlitzId>> = HashMap::new();
+fn index_for_labels(base: layout::DocRef<'_>, root: NodeId) -> HashMap<String, Vec<NodeId>> {
+    let mut map: HashMap<String, Vec<NodeId>> = HashMap::new();
     let mut stack = vec![root];
     while let Some(current) = stack.pop() {
         if is_pruned(base, current) {
@@ -1608,7 +1603,7 @@ fn index_for_labels(base: &BaseDocument, root: BlitzId) -> HashMap<String, Vec<B
     map
 }
 
-fn document_title(base: &BaseDocument, root: BlitzId) -> Option<String> {
+fn document_title(base: layout::DocRef<'_>, root: NodeId) -> Option<String> {
     let mut stack = vec![root];
     while let Some(current) = stack.pop() {
         let Some(tree) = base.get_node(current) else {
@@ -1631,7 +1626,7 @@ fn document_title(base: &BaseDocument, root: BlitzId) -> Option<String> {
     None
 }
 
-fn raw_text(base: &BaseDocument, root: BlitzId) -> String {
+fn raw_text(base: layout::DocRef<'_>, root: NodeId) -> String {
     let mut text = String::new();
     let mut stack = vec![root];
     while let Some(current) = stack.pop() {

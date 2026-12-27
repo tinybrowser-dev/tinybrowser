@@ -10,7 +10,7 @@ mod text;
 mod text_decorations;
 
 use anyrender::{PaintScene, Scene};
-use layout::{BaseDocument, NodeId};
+use layout::{DocRef, NodeId};
 use render::BlitzDomPainter;
 
 const FONT_EMBOLDEN_ENABLED: bool = false;
@@ -28,14 +28,14 @@ pub struct PaintViewport {
     pub y_offset: u32,
 }
 
-pub fn paint_scene(scene: &mut impl PaintScene, doc: &mut BaseDocument, viewport: PaintViewport) {
+pub fn paint_scene(scene: &mut impl PaintScene, doc: DocRef<'_>, viewport: PaintViewport) {
     paint_scene_with_sub_documents(scene, doc, viewport, None);
 }
 
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
 pub fn paint_scene_with_sub_documents(
     scene: &mut impl PaintScene,
-    doc: &mut BaseDocument,
+    doc: DocRef<'_>,
     viewport: PaintViewport,
     external_sub_documents: Option<&dyn ExternalSubDocumentProvider>,
 ) {

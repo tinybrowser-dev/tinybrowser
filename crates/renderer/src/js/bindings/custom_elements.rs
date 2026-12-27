@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use layout::node::Attribute;
-use layout::{BaseDocument, CustomElementRegistry, Node, NodeData, is_valid_custom_element_name};
+use layout::{CustomElementRegistry, Node, NodeData, is_valid_custom_element_name};
 use markup5ever::{LocalName, Prefix, QualName};
 use rquickjs::{Array, Ctx, Exception, Function, Object, Persistent, Result, Value};
 
@@ -122,49 +122,45 @@ fn node_of<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<NodeId> {
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld — an isolated world has registries of its own.
-fn global_world(ctx: &Ctx<'_>, document: u32) -> Result<Option<Rc<RefCell<World>>>> {
+// https://dom.spec.whatwg.org/#concept-node-document
+fn global_world(ctx: &Ctx<'_>, node: NodeId) -> Result<Option<Rc<RefCell<World>>>> {
     let world = world(ctx)?;
     if world.borrow().is_isolated() {
         return Ok(Some(world));
     }
-    let registry = world.borrow().registry();
-    let owner = registry
-        .borrow()
-        .owner_world(NodeId::from_raw((document, 0)));
+    let owner = world.borrow().owner_world(node);
     Ok(owner)
 }
 
 fn registry_id(
     ctx: &Ctx<'_>,
-    document: u32,
+    node: NodeId,
     registry: CustomElementRegistry,
 ) -> Result<Option<RegistryId>> {
     let (_, documents) = shared(ctx)?;
     let null = documents
         .borrow()
-        .get(document)
+        .parsed_of(node)
         .is_none_or(|parsed| is_null(&parsed.document, registry));
     if null {
         return Ok(None);
     }
     Ok(match registry {
         CustomElementRegistry::Scoped(id) => Some(RegistryId::Scoped(id)),
-        _ => {
-            global_world(ctx, document)?.map(|world| RegistryId::Global(world.borrow().realm_id()))
-        }
+        _ => global_world(ctx, node)?.map(|world| RegistryId::Global(world.borrow().realm_id())),
     })
 }
 
 fn registry_object<'js>(
     ctx: &Ctx<'js>,
-    document: u32,
+    node: NodeId,
     registry: CustomElementRegistry,
 ) -> Result<Option<Object<'js>>> {
-    let Some(id) = registry_id(ctx, document, registry)? else {
+    let Some(id) = registry_id(ctx, node, registry)? else {
         return Ok(None);
     };
     if let RegistryId::Global(_) = id
-        && let Some(owner) = global_world(ctx, document)?
+        && let Some(owner) = global_world(ctx, node)?
     {
         super::build_realm(ctx, &owner)?;
     }
@@ -189,7 +185,7 @@ pub(super) fn document_registry(ctx: &Ctx<'_>, node: NodeId) -> Result<CustomEle
     let (_, documents) = shared(ctx)?;
     let registry = documents
         .borrow()
-        .get(node.document)
+        .parsed_of(node)
         .map_or(CustomElementRegistry::Null, |parsed| {
             parsed.document.base.custom_element_registry()
         });
@@ -199,16 +195,12 @@ pub(super) fn document_registry(ctx: &Ctx<'_>, node: NodeId) -> Result<CustomEle
 // https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-registry
 pub(super) fn look_up(ctx: &Ctx<'_>, node: NodeId) -> Result<CustomElementRegistry> {
     let (_, documents) = shared(ctx)?;
-    let registry =
-        documents
-            .borrow()
-            .get(node.document)
-            .map_or(CustomElementRegistry::Null, |parsed| {
-                parsed
-                    .document
-                    .base
-                    .look_up_custom_element_registry(node.node)
-            });
+    let registry = documents
+        .borrow()
+        .parsed_of(node)
+        .map_or(CustomElementRegistry::Null, |parsed| {
+            parsed.base().look_up_custom_element_registry(node)
+        });
     Ok(registry)
 }
 
@@ -216,7 +208,7 @@ pub(super) fn look_up(ctx: &Ctx<'_>, node: NodeId) -> Result<CustomElementRegist
 // https://dom.spec.whatwg.org/#dom-documentorshadowroot-customelementregistry
 pub(super) fn registry_value<'js>(ctx: &Ctx<'js>, node: NodeId) -> Result<Value<'js>> {
     let registry = look_up(ctx, node)?;
-    Ok(registry_object(ctx, node.document, registry)?.map_or_else(
+    Ok(registry_object(ctx, node, registry)?.map_or_else(
         || Value::new_null(ctx.clone()),
         rquickjs::Object::into_value,
     ))
@@ -243,7 +235,7 @@ pub(super) fn requested_registry(
     let own = {
         let (_, documents) = shared(ctx)?;
         let documents = documents.borrow();
-        documents.get(document.document).map(|parsed| {
+        documents.parsed_of(document).map(|parsed| {
             let registry = parsed.document.base.custom_element_registry();
             (registry, is_global(&parsed.document, registry))
         })
@@ -251,7 +243,7 @@ pub(super) fn requested_registry(
     match (id, own) {
         (RegistryId::Scoped(id), _) => Ok(CustomElementRegistry::Scoped(id)),
         (RegistryId::Global(_), Some((registry, true)))
-            if registry_id(ctx, document.document, registry)? == Some(id) =>
+            if registry_id(ctx, document, registry)? == Some(id) =>
         {
             Ok(CustomElementRegistry::Global)
         }
@@ -343,15 +335,12 @@ fn is_candidate(node: &Node) -> bool {
 
 // https://dom.spec.whatwg.org/#concept-shadow-including-tree-order
 fn candidates(documents: &DocumentStore, root: NodeId) -> Vec<NodeId> {
-    let Some(parsed) = documents.get(root.document) else {
+    let Some(parsed) = documents.parsed_of(root) else {
         return Vec::new();
     };
-    shadow_including_inclusive_descendants(&parsed.document.base, root.node)
+    shadow_including_inclusive_descendants(parsed.base(), root)
         .filter(|node| is_candidate(node))
-        .map(|node| NodeId {
-            document: root.document,
-            node: node.id,
-        })
+        .map(|node| node.id)
         .collect()
 }
 
@@ -448,17 +437,18 @@ impl Attributes<'_> {
         name: String,
         old: Option<String>,
     ) -> Option<String> {
-        let current = self.documents.get(target.document).and_then(|parsed| {
-            attribute_ns_value(&parsed.document.base, target.node, &namespace, &name)
-        });
+        let current = self
+            .documents
+            .parsed_of(target)
+            .and_then(|parsed| attribute_ns_value(parsed.base(), target, &namespace, &name));
         self.later
             .insert((target, namespace, name), old)
             .unwrap_or(current)
     }
 }
 
-fn is_fieldset(base: &BaseDocument, target: NodeId) -> bool {
-    is_html_element(base, target.node, "fieldset")
+fn is_fieldset(base: layout::DocRef<'_>, target: NodeId) -> bool {
+    is_html_element(base, target, "fieldset")
 }
 
 fn attribute_change(
@@ -468,13 +458,13 @@ fn attribute_change(
     (name, namespace, old): (String, String, Option<String>),
 ) -> Option<Change> {
     let documents = attributes.documents;
-    let base = &documents.get(target.document)?.document.base;
+    let base = documents.parsed_of(target)?.base();
     let new = attributes.value_set(target, namespace.clone(), name.clone(), old.clone());
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#reset-the-form-owner
     let owns_controls = form_associated
         && namespace.is_empty()
         && matches!(name.as_str(), "id" | "form" | "disabled");
-    if !owns_controls && !base.get_node(target.node).is_some_and(is_candidate) {
+    if !owns_controls && !base.get_node(target).is_some_and(is_candidate) {
         return None;
     }
     // https://html.spec.whatwg.org/multipage/form-elements.html#concept-fieldset-disabled
@@ -503,13 +493,13 @@ fn fieldset_of_moved_legend(
 ) -> Option<Vec<NodeId>> {
     let is_legend = |node: &NodeId| {
         documents
-            .get(node.document)
-            .is_some_and(|parsed| is_html_element(&parsed.document.base, node.node, "legend"))
+            .parsed_of(*node)
+            .is_some_and(|parsed| is_html_element(parsed.base(), *node, "legend"))
     };
     let affected = form_associated
         && documents
-            .get(target.document)
-            .is_some_and(|parsed| is_fieldset(&parsed.document.base, target))
+            .parsed_of(target)
+            .is_some_and(|parsed| is_fieldset(parsed.base(), target))
         && removed.iter().chain(added).any(is_legend);
     affected.then(|| candidates(documents, target))
 }
@@ -536,43 +526,21 @@ fn children_change(
     })
 }
 
-fn adopted_change(documents: &DocumentStore, node: NodeId, old_document: NodeId) -> Option<Change> {
+fn adopted_change(
+    documents: &DocumentStore,
+    node: NodeId,
+    old_document: NodeId,
+    new_document: NodeId,
+) -> Option<Change> {
     let elements = candidates(documents, node);
     if elements.is_empty() || !documents.contains_node(old_document) {
         return None;
     }
-    let new_document = NodeId {
-        document: node.document,
-        node: documents.get(node.document)?.document.base.root_node().id,
-    };
     Some(Change::Adopted {
         elements,
         old_document,
         new_document,
     })
-}
-
-fn live_changes(registry: &mut RealmRegistry, mut changes: Vec<JournalEntry>) -> Vec<JournalEntry> {
-    for change in &mut changes {
-        match change {
-            JournalEntry::ChildList {
-                target,
-                added,
-                removed,
-                ..
-            } => {
-                for node in [target].into_iter().chain(added).chain(removed) {
-                    *node = registry.live_node_id(*node);
-                }
-            }
-            JournalEntry::Attributes { target, .. }
-            | JournalEntry::CharacterData { target, .. } => {
-                *target = registry.live_node_id(*target);
-            }
-            JournalEntry::Adopted { node, .. } => *node = registry.live_node_id(*node),
-        }
-    }
-    changes
 }
 
 // https://dom.spec.whatwg.org/#concept-node-insert
@@ -589,18 +557,16 @@ fn note_scoped_documents(
             continue;
         };
         for root in added {
-            let Some(parsed) = documents.get(root.document) else {
+            let Some(parsed) = documents.parsed_of(*root) else {
                 continue;
             };
-            let base = &parsed.document.base;
-            if !is_connected(base, root.node) {
+            let base = parsed.base();
+            if !is_connected(base, *root) {
                 continue;
             }
-            for node in shadow_including_inclusive_descendants(base, root.node) {
-                elements.add_scoped_document(
-                    base.look_up_custom_element_registry(node.id),
-                    root.document,
-                );
+            for node in shadow_including_inclusive_descendants(base, *root) {
+                elements
+                    .add_scoped_document(base.look_up_custom_element_registry(node.id), parsed.id);
             }
         }
     }
@@ -615,7 +581,6 @@ fn take_changes(ctx: &Ctx<'_>) -> Result<Vec<JournalEntry>> {
     if changes.is_empty() {
         return Ok(changes);
     }
-    let changes = live_changes(&mut registry, changes);
     note_scoped_documents(&mut registry.custom_elements, &documents.borrow(), &changes);
     Ok(changes)
 }
@@ -655,9 +620,11 @@ pub(crate) fn collect(ctx: &Ctx<'_>) -> Result<()> {
                     target,
                     (name, namespace, old_value),
                 ),
-                JournalEntry::Adopted { node, old_document } => {
-                    adopted_change(&documents, node, old_document)
-                }
+                JournalEntry::Adopted {
+                    node,
+                    old_document,
+                    new_document,
+                } => adopted_change(&documents, node, old_document, new_document),
                 JournalEntry::CharacterData { .. } => None,
             })
             .collect()
@@ -754,7 +721,7 @@ pub(super) fn create_element<'js>(
             Some(registry) => registry,
             None => look_up(ctx, document)?,
         };
-        if let Some(object) = registry_object(ctx, document.document, used)? {
+        if let Some(object) = registry_object(ctx, document, used)? {
             let element: Value = own_engine(ctx)?.get::<_, Function>("create")?.call((
                 wrap_node(ctx, document)?,
                 name.local.as_str(),
@@ -782,12 +749,8 @@ pub(super) fn create_element<'js>(
 // https://dom.spec.whatwg.org/#concept-element-defined
 fn mark_defined(ctx: &Ctx<'_>, element: NodeId, defined: bool) -> Result<()> {
     let (_, documents) = shared(ctx)?;
-    if let Some(parsed) = documents.borrow_mut().get_mut(element.document) {
-        parsed
-            .document
-            .base
-            .mutate()
-            .set_defined(element.node, defined);
+    if let Some(mut parsed) = documents.borrow_mut().parsed_of_mut(element) {
+        parsed.mutate().set_defined(element, defined);
     }
     Ok(())
 }
@@ -801,17 +764,14 @@ pub(super) fn new_element(
 ) -> Result<NodeId> {
     let (_, documents) = shared(ctx)?;
     let mut documents = documents.borrow_mut();
-    let Some(parsed) = documents.get_mut(document.document) else {
+    let Some(mut parsed) = documents.parsed_of_mut(document) else {
         return Err(Exception::throw_type(ctx, "no document"));
     };
     let registry = registry.unwrap_or_else(|| parsed.document.base.custom_element_registry());
-    let mut mutator = parsed.document.base.mutate();
+    let mut mutator = parsed.mutate();
     let node = mutator.create_element(name, Vec::new());
     mutator.set_custom_element_registry(node, registry);
-    Ok(NodeId {
-        document: document.document,
-        node,
-    })
+    Ok(node)
 }
 
 // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
@@ -838,8 +798,8 @@ fn is_custom_named(ctx: &Ctx<'_>, node: NodeId) -> Result<bool> {
     let (_, documents) = shared(ctx)?;
     let documents = documents.borrow();
     Ok(documents
-        .get(node.document)
-        .and_then(|parsed| parsed.document.base.get_node(node.node))
+        .parsed_of(node)
+        .and_then(|parsed| parsed.base().get_node(node))
         .is_some_and(is_candidate))
 }
 
@@ -854,7 +814,7 @@ pub(crate) fn react_to_parsed(ctx: &Ctx<'_>) -> Result<()> {
 // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
 pub(crate) fn construct_for_token(
     ctx: &Ctx<'_>,
-    document: u32,
+    document: NodeId,
     name: &QualName,
     attributes: &[Attribute],
     registry: CustomElementRegistry,
@@ -869,14 +829,9 @@ pub(crate) fn construct_for_token(
     let defined: bool = engine
         .get::<_, Function>("defines")?
         .call((object.clone(), name.local.as_str()))?;
-    let root = {
-        let (_, documents) = shared(ctx)?;
-        let documents = documents.borrow();
-        document_root(&documents, document)
-    };
-    let Some(root) = root.filter(|_| defined) else {
+    if !defined {
         return Ok(None);
-    };
+    }
     let world = world(ctx)?;
     let stack_is_empty = {
         let world = world.borrow();
@@ -891,7 +846,7 @@ pub(crate) fn construct_for_token(
     let constructed = (|| {
         crate::js::reactions::enter(ctx)?;
         let element = engine.get::<_, Function>("create")?.call((
-            wrap_node(ctx, root)?,
+            wrap_node(ctx, document)?,
             name.local.as_str(),
             nullable(ctx, name.prefix.as_deref())?,
             object,
@@ -914,16 +869,14 @@ pub(crate) fn construct_for_token(
 fn append_attributes(ctx: &Ctx<'_>, element: NodeId, attributes: &[Attribute]) -> Result<()> {
     let (_, documents) = shared(ctx)?;
     let mut documents = documents.borrow_mut();
-    let Some(parsed) = documents.get_mut(element.document) else {
+    let Some(mut parsed) = documents.parsed_of_mut(element) else {
         return Ok(());
     };
     for attribute in attributes {
-        parsed.document.base.mutate().set_attribute_dom(
-            element.node,
-            attribute.name.clone(),
-            attribute.value.clone(),
-        );
-        parsed.document.record(JournalEntry::Attributes {
+        parsed
+            .mutate()
+            .set_attribute_dom(element, attribute.name.clone(), attribute.value.clone());
+        parsed.doc_mut().record(JournalEntry::Attributes {
             target: element,
             name: attribute.name.local.to_string(),
             namespace: attribute.name.ns.to_string(),
@@ -1092,8 +1045,8 @@ fn with_registry(
         let registry = {
             let documents = documents.borrow();
             let Some(data) = documents
-                .get(element.document)
-                .and_then(|parsed| parsed.document.base.get_node(element.node))
+                .parsed_of(element)
+                .and_then(|parsed| parsed.base().get_node(element))
                 .and_then(Node::element_data)
             else {
                 continue;
@@ -1103,7 +1056,7 @@ fn with_registry(
             }
             data.custom_element_registry()
         };
-        if registry_id(ctx, element.document, registry)? == Some(id) {
+        if registry_id(ctx, element, registry)? == Some(id) {
             found.push(element);
         }
     }
@@ -1153,10 +1106,9 @@ fn upgrade_candidates<'js>(
 }
 
 fn document_root(documents: &DocumentStore, document: u32) -> Option<NodeId> {
-    documents.get(document).map(|parsed| NodeId {
-        document,
-        node: parsed.document.base.root_node().id,
-    })
+    documents
+        .parsed_ref(document)
+        .map(|parsed| parsed.base().root_node().id)
 }
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-initialize
@@ -1166,17 +1118,14 @@ fn initialize<'js>(ctx: Ctx<'js>, id: i32, root: Value<'js>) -> Result<Array<'js
     let (registry, documents) = shared(&ctx)?;
     let (is_document, own) = {
         let documents = documents.borrow();
-        let Some(parsed) = documents.get(root.document) else {
+        let Some(parsed) = documents.parsed_of(root) else {
             return Err(Exception::throw_type(&ctx, "stale node"));
         };
-        let base = &parsed.document.base;
-        (
-            base.root_node().id == root.node,
-            base.custom_element_registry(),
-        )
+        let base = parsed.base();
+        (base.root_node().id == root, base.custom_element_registry())
     };
     let scoped = matches!(id, RegistryId::Scoped(_));
-    if !scoped && (is_document || registry_id(&ctx, root.document, own)? != Some(id)) {
+    if !scoped && (is_document || registry_id(&ctx, root, own)? != Some(id)) {
         return Err(throw_dom(
             &ctx,
             "NotSupportedError",
@@ -1186,7 +1135,7 @@ fn initialize<'js>(ctx: Ctx<'js>, id: i32, root: Value<'js>) -> Result<Array<'js
     let descendants = {
         let mut registry = registry.borrow_mut();
         let mut documents = documents.borrow_mut();
-        let Some(parsed) = documents.get_mut(root.document) else {
+        let Some(mut parsed) = documents.parsed_of_mut(root) else {
             return Err(Exception::throw_type(&ctx, "stale node"));
         };
         if is_document && is_null(&parsed.document, own) {
@@ -1195,33 +1144,29 @@ fn initialize<'js>(ctx: Ctx<'js>, id: i32, root: Value<'js>) -> Result<Array<'js
                 .base
                 .set_custom_element_registry(id.registry());
         }
+        let document = parsed.id;
         let mut descendants = Vec::new();
-        let mut pending = vec![root.node];
+        let mut pending = vec![root];
         while let Some(node) = pending.pop() {
-            let found = parsed.document.base.look_up_custom_element_registry(node);
-            let Some(current) = parsed.document.base.get_node(node) else {
+            let found = parsed.base().look_up_custom_element_registry(node);
+            let Some(current) = parsed.base().get_node(node) else {
                 continue;
             };
-            pending.extend(current.children_iter(parsed.document.base.tree()).rev());
+            pending.extend(current.children_iter(parsed.base().tree()).rev());
             let is_element = matches!(current.data, NodeData::Element(_));
             let is_shadow_root = matches!(current.data, NodeData::ShadowRoot { .. });
             if (is_element || is_shadow_root) && is_null(&parsed.document, found) {
                 parsed
-                    .document
-                    .base
                     .mutate()
                     .set_custom_element_registry(node, id.registry());
                 if is_element {
                     registry
                         .custom_elements
-                        .add_scoped_document(id.registry(), root.document);
+                        .add_scoped_document(id.registry(), document);
                 }
             }
             if is_element {
-                descendants.push(NodeId {
-                    document: root.document,
-                    node,
-                });
+                descendants.push(node);
             }
         }
         descendants
@@ -1232,8 +1177,8 @@ fn initialize<'js>(ctx: Ctx<'js>, id: i32, root: Value<'js>) -> Result<Array<'js
             .into_iter()
             .filter(|element| {
                 documents
-                    .get(element.document)
-                    .and_then(|parsed| parsed.document.base.get_node(element.node))
+                    .parsed_of(*element)
+                    .and_then(|parsed| parsed.base().get_node(*element))
                     .is_some_and(is_candidate)
             })
             .collect()
@@ -1243,13 +1188,13 @@ fn initialize<'js>(ctx: Ctx<'js>, id: i32, root: Value<'js>) -> Result<Array<'js
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#html-element-constructors
 fn create_custom_element(ctx: Ctx<'_>, name: String, id: i32) -> Result<Value<'_>> {
-    let document = world(&ctx)?.borrow().main_document_id();
+    let document = world(&ctx)?.borrow().main_document_root();
     let Some(document) = document else {
         return Err(Exception::throw_type(&ctx, "the window has no document"));
     };
     let element = new_element(
         &ctx,
-        NodeId::from_raw((document, 0)),
+        document,
         html_name(None, &name),
         Some(RegistryId::decode(id).registry()),
     )?;
@@ -1314,10 +1259,12 @@ fn accept_constructed<'js>(
     let element = host_node_id(&ctx, &result).ok_or_else(not_an_element)?;
     let (_, documents) = shared(&ctx)?;
     let mut documents = documents.borrow_mut();
-    let Some(parsed) = documents.get_mut(element.document) else {
+    let same_document = documents.owner_document(element) == documents.owner_document(document);
+    let Some(mut parsed) = documents.parsed_of_mut(element) else {
         return Err(not_an_element());
     };
-    let Some(node) = parsed.document.base.get_node_mut(element.node) else {
+    let mut base = parsed.base_mut();
+    let Some(node) = base.get_node_mut(element) else {
         return Err(not_an_element());
     };
     let attached = node.parent.is_some();
@@ -1334,7 +1281,7 @@ fn accept_constructed<'js>(
         Some("the custom element constructor added children")
     } else if attached {
         Some("the custom element constructor inserted the element")
-    } else if element.document != document.document {
+    } else if !same_document {
         Some("the custom element constructor returned an element of another document")
     } else if data.name.local.as_str() != name {
         Some("the custom element constructor returned an element with another local name")
@@ -1357,8 +1304,8 @@ fn attributes<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Array<'js>> {
         let (_, documents) = shared(&ctx)?;
         let documents = documents.borrow();
         documents
-            .get(element.document)
-            .and_then(|parsed| parsed.document.base.get_node(element.node))
+            .parsed_of(element)
+            .and_then(|parsed| parsed.base().get_node(element))
             .and_then(Node::element_data)
             .map_or_default(|data| {
                 data.attrs

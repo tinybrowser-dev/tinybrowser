@@ -130,6 +130,7 @@ impl TextLayout {
         end
     }
 
+    #[must_use]
     pub fn relative_offset(&self, tree: &crate::NodeTree, node: &Node) -> taffy::Point<f32> {
         if self.relative_inlines.is_empty() {
             return taffy::Point::ZERO;

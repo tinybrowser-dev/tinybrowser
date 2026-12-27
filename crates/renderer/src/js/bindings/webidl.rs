@@ -152,9 +152,9 @@ fn assemble_nodes_into_node(
     document: NodeId,
     mut pieces: Vec<Piece>,
 ) -> Result<NodeId> {
-    for piece in &mut pieces {
+    for piece in &pieces {
         if let Piece::Node(id) = piece {
-            *id = adopt_across_documents(ctx, document, *id)?;
+            adopt_across_documents(ctx, document, *id)?;
         }
     }
     if pieces.len() == 1 {
@@ -166,11 +166,8 @@ fn assemble_nodes_into_node(
                 let Some(mut parsed) = world.document_mut(document) else {
                     return Err(Exception::throw_type(ctx, "no document"));
                 };
-                let node = parsed.document.base.mutate().create_text_node(&text);
-                Ok(NodeId {
-                    document: document.document,
-                    node,
-                })
+                let node = parsed.mutate().create_text_node(&text);
+                Ok(node)
             }
             None => Err(Exception::throw_internal(ctx, "empty node list")),
         };
@@ -181,10 +178,7 @@ fn assemble_nodes_into_node(
         let Some(mut parsed) = world.document_mut(document) else {
             return Err(Exception::throw_type(ctx, "no document"));
         };
-        NodeId {
-            document: document.document,
-            node: parsed.document.create_fragment(),
-        }
+        parsed.doc_mut().create_fragment()
     };
     // https://dom.spec.whatwg.org/#convert-nodes-into-a-node
     for piece in pieces {
@@ -196,11 +190,8 @@ fn assemble_nodes_into_node(
                 let Some(mut parsed) = world.document_mut(document) else {
                     return Err(Exception::throw_type(ctx, "no document"));
                 };
-                let node = parsed.document.base.mutate().create_text_node(&text);
-                NodeId {
-                    document: document.document,
-                    node,
-                }
+
+                parsed.mutate().create_text_node(&text)
             }
         };
         insert_converted_node(ctx, fragment, id)?;

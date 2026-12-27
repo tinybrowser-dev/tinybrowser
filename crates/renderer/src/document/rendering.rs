@@ -39,7 +39,7 @@ impl Document {
         let _passes = self.settle_layout();
         let world = self.world.borrow();
         if let Some(mut parsed) = world.main_document_mut() {
-            parsed.document.base.refresh_hover();
+            parsed.base_mut().refresh_hover();
         }
     }
 
@@ -165,7 +165,7 @@ impl Document {
         let Some(parsed) = world.main_document() else {
             return false;
         };
-        let base = &parsed.document.base;
+        let base = parsed.base();
         // https://html.spec.whatwg.org/multipage/dom.html#allows-adding-render-blocking-elements — the spec's body-null test exists to let the parser add elements, so an active parser is the real condition; a script that removes the body after parsing must not re-enter the pre-body phase.
         if parsed.content_type == "text/html"
             && world.doc().parser_active
@@ -187,11 +187,7 @@ impl Document {
         let rendered = |id: layout::NodeId| {
             // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element — a parser-created style sheet link is implicitly potentially render-blocking.
             has_render_blocking_token(base, id)
-                || (is_stylesheet_link(id)
-                    && world.is_parser_inserted(crate::dom::tree::NodeId {
-                        document: parsed.id,
-                        node: id,
-                    }))
+                || (is_stylesheet_link(id) && world.is_parser_inserted(id))
         };
         // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element — a style sheet that is still loading blocks rendering while its link is marked render-blocking.
         if base.pending_critical_resource_nodes().any(rendered) {
@@ -199,14 +195,13 @@ impl Document {
         }
         // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script marked render-blocking blocks until the document executes it.
         let rendered_node =
-            |id: crate::dom::tree::NodeId| id.document == parsed.id && rendered(id.node);
+            |id: crate::dom::tree::NodeId| base.get_node(id).is_some() && rendered(id);
         let state = &world.doc().state;
         // https://html.spec.whatwg.org/multipage/dom.html#unblock-rendering — a script leaves the set when it executes or is disconnected.
         let blocking_script = |id: crate::dom::tree::NodeId| {
             state.render_blocking_scripts.contains(&id)
-                && id.document == parsed.id
                 && base
-                    .get_node(id.node)
+                    .get_node(id)
                     .is_some_and(|node| node.flags.is_in_document())
         };
         if state

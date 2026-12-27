@@ -2,10 +2,10 @@
 // https://w3c.github.io/DOM-Parsing/#xml-serialization
 
 use crate::{CustomElementRegistry, NodeData};
-use dom::NodeId as BlitzId;
+use dom::NodeId;
 use markup5ever::QualName;
 
-use crate::documents::BlitzDocument;
+use crate::documents::BlitzDocRef;
 use crate::dom_string::DomString;
 use crate::web_dom::custom_element_registry::{is_global, is_null};
 use crate::web_dom::tree::{html_namespace, qualified_name, svg_namespace};
@@ -36,7 +36,7 @@ impl HtmlOutput {
 #[derive(Clone, Copy, Default)]
 pub struct SerializedShadowRoots<'a> {
     pub serializable: bool,
-    pub listed: &'a [BlitzId],
+    pub listed: &'a [NodeId],
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#serialises-as-void
@@ -132,33 +132,34 @@ fn push_escaped_html_attribute(output: &mut HtmlOutput, value: &DomString) {
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#get-the-inherited-custom-element-registry
-fn inherited_registry(doc: &BlitzDocument, id: BlitzId) -> CustomElementRegistry {
+fn inherited_registry(doc: BlitzDocRef<'_>, id: NodeId) -> CustomElementRegistry {
     let parent = doc
-        .base
+        .base()
         .get_node(id)
         .and_then(|node| node.parent)
-        .and_then(|parent| doc.base.get_node(parent));
+        .and_then(|parent| doc.base().get_node(parent));
     match parent.map(|parent| (parent.id, &parent.data)) {
         // https://html.spec.whatwg.org/multipage/scripting.html#template-contents — the contents belong to an inert document, whose registry is null.
         Some((_, NodeData::Fragment { host: Some(_) })) => CustomElementRegistry::Null,
-        None | Some((_, NodeData::Fragment { host: None })) => doc.base.custom_element_registry(),
-        Some((parent, _)) => doc.base.look_up_custom_element_registry(parent),
+        None | Some((_, NodeData::Fragment { host: None })) => doc.base().custom_element_registry(),
+        Some((parent, _)) => doc.base().look_up_custom_element_registry(parent),
     }
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
 fn serializes_registry(
-    doc: &BlitzDocument,
-    id: BlitzId,
+    doc: BlitzDocRef<'_>,
+    id: NodeId,
     name: &QualName,
     attributes: &[crate::Attribute],
 ) -> bool {
-    let registry = doc.base.look_up_custom_element_registry(id);
-    if name.ns != html_namespace() || is_global(doc, registry) {
+    let registry = doc.base().look_up_custom_element_registry(id);
+    if name.ns != html_namespace() || is_global(doc.doc, registry) {
         return false;
     }
     let inherited = inherited_registry(doc, id);
-    let is_inherited = registry == inherited || (is_null(doc, registry) && is_null(doc, inherited));
+    let is_inherited =
+        registry == inherited || (is_null(doc.doc, registry) && is_null(doc.doc, inherited));
     !is_inherited
         && !attributes.iter().any(|attribute| {
             attribute.name.ns.as_str().is_empty()
@@ -168,8 +169,8 @@ fn serializes_registry(
 
 // https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
 fn serialize_html_element(
-    doc: &BlitzDocument,
-    id: BlitzId,
+    doc: BlitzDocRef<'_>,
+    id: NodeId,
     name: &QualName,
     attributes: &[crate::Attribute],
     shadow_roots: SerializedShadowRoots<'_>,
@@ -199,12 +200,12 @@ fn serialize_html_element(
 
 // https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
 fn serialize_html_contents(
-    doc: &BlitzDocument,
-    id: BlitzId,
+    doc: BlitzDocRef<'_>,
+    id: NodeId,
     shadow_roots: SerializedShadowRoots<'_>,
     output: &mut HtmlOutput,
 ) {
-    let base = &doc.base;
+    let base = doc.base();
     let container = crate::web_dom::tree::template_contents(base, id).unwrap_or(id);
     if let Some(shadow) = crate::web_dom::tree::shadow_root(base, id) {
         serialize_shadow_root(doc, shadow, shadow_roots, output);
@@ -220,12 +221,13 @@ fn serialize_html_contents(
 
 // https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
 fn serialize_shadow_root(
-    doc: &BlitzDocument,
-    shadow: BlitzId,
+    doc: BlitzDocRef<'_>,
+    shadow: NodeId,
     shadow_roots: SerializedShadowRoots<'_>,
     output: &mut HtmlOutput,
 ) {
-    let Some(NodeData::ShadowRoot { init, .. }) = doc.base.get_node(shadow).map(|node| &node.data)
+    let Some(NodeData::ShadowRoot { init, .. }) =
+        doc.base().get_node(shadow).map(|node| &node.data)
     else {
         return;
     };
@@ -250,10 +252,11 @@ fn serialize_shadow_root(
         output.push_str(" shadowrootclonable=\"\"");
     }
     // https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
-    let document_registry = doc.base.custom_element_registry();
-    let same_registry = (is_null(doc, document_registry)
-        && is_null(doc, init.custom_element_registry))
-        || (is_global(doc, document_registry) && is_global(doc, init.custom_element_registry));
+    let document_registry = doc.base().custom_element_registry();
+    let same_registry = (is_null(doc.doc, document_registry)
+        && is_null(doc.doc, init.custom_element_registry))
+        || (is_global(doc.doc, document_registry)
+            && is_global(doc.doc, init.custom_element_registry));
     if !same_registry {
         output.push_str(" shadowrootcustomelementregistry=\"\"");
     }
@@ -273,13 +276,13 @@ fn serializes_as_raw_text(parent: &QualName, scripting_enabled: bool) -> bool {
 }
 
 fn serialize_html_node(
-    doc: &BlitzDocument,
-    id: BlitzId,
+    doc: BlitzDocRef<'_>,
+    id: NodeId,
     parent: Option<&QualName>,
     shadow_roots: SerializedShadowRoots<'_>,
     output: &mut HtmlOutput,
 ) {
-    let base = &doc.base;
+    let base = doc.base();
     let Some(node) = base.get_node(id) else {
         return;
     };
@@ -332,14 +335,15 @@ fn serialize_html_node(
     }
 }
 
+#[must_use]
 pub fn serialize_html_children(
-    doc: &BlitzDocument,
-    parent: BlitzId,
+    doc: BlitzDocRef<'_>,
+    parent: NodeId,
     shadow_roots: SerializedShadowRoots<'_>,
 ) -> DomString {
     let mut output = HtmlOutput(Vec::new());
     let serializes = doc
-        .base
+        .base()
         .get_node(parent)
         .and_then(|node| node.element_data())
         .is_none_or(|element| !serializes_as_void(&element.name));
@@ -349,9 +353,10 @@ pub fn serialize_html_children(
     output.finish()
 }
 
+#[must_use]
 pub fn serialize_html_outer(
-    doc: &BlitzDocument,
-    id: BlitzId,
+    doc: BlitzDocRef<'_>,
+    id: NodeId,
     name: &QualName,
     attributes: &[crate::Attribute],
 ) -> DomString {
@@ -408,13 +413,13 @@ fn push_escaped_xml_attribute(output: &mut HtmlOutput, value: &DomString) {
 
 // https://w3c.github.io/DOM-Parsing/#xml-serialization
 pub fn serialize_xml_element(
-    doc: &BlitzDocument,
-    id: BlitzId,
+    doc: BlitzDocRef<'_>,
+    id: NodeId,
     name: &QualName,
     attributes: &[crate::Attribute],
     output: &mut HtmlOutput,
 ) {
-    let base = &doc.base;
+    let base = doc.base();
     output.push_str("<");
     output.push_str(&qualified_name(name));
     for attribute in attributes {
@@ -424,7 +429,7 @@ pub fn serialize_xml_element(
         push_escaped_xml_attribute(output, &attribute.value);
         output.push_str("\"");
     }
-    let children: Vec<BlitzId> = base.get_node(id).map_or_default(|node| {
+    let children: Vec<NodeId> = base.get_node(id).map_or_default(|node| {
         if crate::web_dom::tree::is_template_tag(name) {
             crate::web_dom::tree::template_contents(base, id)
                 .and_then(|fragment| {
@@ -449,8 +454,8 @@ pub fn serialize_xml_element(
     output.push_str(">");
 }
 
-pub fn serialize_xml_node(doc: &BlitzDocument, id: BlitzId, output: &mut HtmlOutput) {
-    let base = &doc.base;
+pub fn serialize_xml_node(doc: BlitzDocRef<'_>, id: NodeId, output: &mut HtmlOutput) {
+    let base = doc.base();
     let Some(node) = base.get_node(id) else {
         return;
     };
@@ -517,8 +522,9 @@ pub fn serialize_xml_node(doc: &BlitzDocument, id: BlitzId, output: &mut HtmlOut
     }
 }
 
-pub fn serialize_xml_children(doc: &BlitzDocument, parent: BlitzId) -> DomString {
-    let base = &doc.base;
+#[must_use]
+pub fn serialize_xml_children(doc: BlitzDocRef<'_>, parent: NodeId) -> DomString {
+    let base = doc.base();
     let mut output = HtmlOutput(Vec::new());
     if let Some(node) = base.get_node(parent) {
         for child in node.children_iter(base.tree()) {

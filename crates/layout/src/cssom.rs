@@ -26,8 +26,8 @@ use style_traits::{CssStringWriter, ParsingMode, ToCss};
 
 use dom::NodeId;
 
-use crate::BaseDocument;
 use crate::net::StylesheetLoader;
+use crate::{BaseDocument, DocMut, DocRef};
 
 // https://drafts.csswg.org/cssom/#remove-a-css-style-sheet
 #[expect(
@@ -282,14 +282,14 @@ fn rule_attributes(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Vec<(&'stat
     }
 }
 
-impl BaseDocument {
+impl DocRef<'_> {
     // https://drafts.csswg.org/cssom/#concept-document-or-shadow-root-css-style-sheets
-    pub fn stylesheet_owner_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+    pub fn stylesheet_owner_nodes(self) -> impl Iterator<Item = NodeId> {
         self.stylesheet_owners_in_tree_order().into_iter()
     }
 
-    pub(crate) fn stylesheet_owners_in_tree_order(&self) -> Vec<NodeId> {
-        let mut owners: Vec<NodeId> = self.nodes_to_stylesheet.keys().copied().collect();
+    pub(crate) fn stylesheet_owners_in_tree_order(self) -> Vec<NodeId> {
+        let mut owners: Vec<NodeId> = self.doc.nodes_to_stylesheet.keys().copied().collect();
         owners.sort_by(|left, right| {
             if self.precedes_in_tree_order(*left, *right) {
                 std::cmp::Ordering::Less
@@ -302,8 +302,10 @@ impl BaseDocument {
         owners
     }
 
-    pub fn shadow_stylesheet_owner_nodes(&self, shadow_root: NodeId) -> Vec<NodeId> {
+    #[must_use]
+    pub fn shadow_stylesheet_owner_nodes(self, shadow_root: NodeId) -> Vec<NodeId> {
         let mut owners: Vec<NodeId> = self
+            .doc
             .shadow_nodes_to_stylesheet
             .iter()
             .filter_map(|(owner, (sr, _))| (*sr == shadow_root).then_some(*owner))
@@ -319,7 +321,9 @@ impl BaseDocument {
         });
         owners
     }
+}
 
+impl BaseDocument {
     pub fn node_has_stylesheet(&self, node_id: NodeId) -> bool {
         self.nodes_to_stylesheet.contains_key(&node_id)
             || self.shadow_nodes_to_stylesheet.contains_key(&node_id)
@@ -363,6 +367,199 @@ impl BaseDocument {
             .is_some_and(|sheet| sheet.0.disabled())
     }
 
+    pub fn cssom_rule_count(&self, sheet_id: u64, path: &[usize]) -> Option<usize> {
+        let sheet = self.cssom_sheet(sheet_id)?;
+        let guard = self.guard.read();
+        let list = Self::resolve_rule_list(sheet, &guard, path, |_| {})?;
+        Some(match list {
+            RuleList::Css(rules) => rules.read_with(&guard).0.len(),
+            RuleList::Keyframes(keyframes) => keyframes.read_with(&guard).keyframes.len(),
+        })
+    }
+
+    pub fn cssom_sheet_media_text(&self, sheet_id: u64) -> Option<String> {
+        let record = self.cssom_sheets.get(&sheet_id)?;
+        let guard = self.guard.read();
+        Some(record.sheet.media(&guard)?.to_css_string())
+    }
+
+    pub fn cssom_sheet_disabled(&self, sheet_id: u64) -> Option<bool> {
+        self.cssom_sheets
+            .get(&sheet_id)
+            .map(|record| record.sheet.0.disabled())
+    }
+
+    pub fn cssom_rule_info(&self, sheet_id: u64, path: &[usize]) -> Option<CssRuleInfo> {
+        let sheet = self.cssom_sheet(sheet_id)?;
+        let guard = self.guard.read();
+        let handle = Self::resolve_rule(sheet, &guard, path, |_| {})?;
+        let mut css_text = CssStringWriter::new();
+        let has_style = declaration_target(&handle, &guard).is_some();
+        Some(match handle {
+            RuleHandle::Rule(rule) => {
+                let _ = rule.to_css(&guard, &mut css_text);
+                CssRuleInfo {
+                    interface: css_rule_interface(&rule),
+                    rule_type: rule.rule_type() as u16,
+                    css_text,
+                    has_child_rules: child_rule_list(&rule, &guard).is_some(),
+                    has_style,
+                    attributes: rule_attributes(&rule, &guard),
+                }
+            }
+            RuleHandle::Keyframe(keyframe) => {
+                let keyframe = keyframe.read_with(&guard);
+                let _ = keyframe.to_css(&guard, &mut css_text);
+                CssRuleInfo {
+                    interface: "CSSKeyframeRule",
+                    rule_type: CssRuleType::Keyframe as u16,
+                    css_text,
+                    has_child_rules: false,
+                    has_style,
+                    attributes: vec![("keyText", keyframe.selector.to_css_string())],
+                }
+            }
+        })
+    }
+
+    pub fn cssom_rule_style_css_text(&self, sheet_id: u64, path: &[usize]) -> Option<String> {
+        let guard = self.guard.read();
+        let target = self.rule_declaration_target(sheet_id, path, &guard)?;
+        let mut css = CssStringWriter::new();
+        match target {
+            DeclarationTarget::Block { block, .. } => {
+                let _ = block.read_with(&guard).to_css(&mut css);
+            }
+            DeclarationTarget::FontFace(rule) => {
+                let _ = rule
+                    .read_with(&guard)
+                    .descriptors
+                    .to_css(&mut style_traits::CssWriter::new(&mut css));
+                let trimmed = css.trim_end().len();
+                css.truncate(trimmed);
+            }
+        }
+        Some(css)
+    }
+
+    pub fn cssom_rule_style_property_names(
+        &self,
+        sheet_id: u64,
+        path: &[usize],
+    ) -> Option<Vec<String>> {
+        let guard = self.guard.read();
+        let target = self.rule_declaration_target(sheet_id, path, &guard)?;
+        Some(match target {
+            DeclarationTarget::Block { block, .. } => block
+                .read_with(&guard)
+                .declarations()
+                .iter()
+                .map(|decl| decl.id().name().into_owned())
+                .collect(),
+            DeclarationTarget::FontFace(rule) => {
+                let descriptors = &rule.read_with(&guard).descriptors;
+                (0..descriptors.len())
+                    .filter_map(|i| descriptors.at(i))
+                    .map(|id| id.name().to_string())
+                    .collect()
+            }
+        })
+    }
+
+    pub fn cssom_rule_style_get_property(
+        &self,
+        sheet_id: u64,
+        path: &[usize],
+        property: &str,
+    ) -> Option<(String, bool)> {
+        let guard = self.guard.read();
+        let target = self.rule_declaration_target(sheet_id, path, &guard)?;
+        let mut css = CssStringWriter::new();
+        let important = match target {
+            DeclarationTarget::Block { block, .. } => {
+                let Ok(property_id) = PropertyId::parse_enabled_for_all_content(property) else {
+                    return Some((String::new(), false));
+                };
+                let block = block.read_with(&guard);
+                let _ = block.property_value_to_css(&property_id, &mut css);
+                block.property_priority(&property_id).important()
+            }
+            DeclarationTarget::FontFace(rule) => {
+                let Ok(id) = FontFaceDescriptorId::from_ident(property) else {
+                    return Some((String::new(), false));
+                };
+                let _ = rule.read_with(&guard).descriptors.get(id, &mut css);
+                false
+            }
+        };
+        Some((css, important))
+    }
+
+    // https://drafts.csswg.org/css-animations-1/#dom-csskeyframesrule-findrule
+    pub fn cssom_find_keyframe(
+        &self,
+        sheet_id: u64,
+        path: &[usize],
+        select: &str,
+    ) -> Option<usize> {
+        let sheet = self.cssom_sheet(sheet_id)?;
+        let guard = self.guard.read();
+        let handle = Self::resolve_rule(sheet, &guard, path, |_| {})?;
+        let RuleHandle::Rule(CssRule::Keyframes(keyframes)) = handle else {
+            return None;
+        };
+        keyframes.read_with(&guard).find_rule(&guard, select)
+    }
+
+    fn resolve_rule_list(
+        sheet: &DocumentStyleSheet,
+        guard: &SharedRwLockReadGuard,
+        path: &[usize],
+        mut on_ancestor: impl FnMut(&CssRule),
+    ) -> Option<RuleList> {
+        let mut list = RuleList::Css(sheet.contents(guard).rules.clone());
+        for &index in path {
+            let RuleList::Css(rules) = &list else {
+                return None;
+            };
+            let rules = rules.read_with(guard);
+            let rule = rules.0.get(index)?;
+            let child_list = child_rule_list(rule, guard)?;
+            on_ancestor(rule);
+            list = child_list;
+        }
+        Some(list)
+    }
+
+    fn resolve_rule(
+        sheet: &DocumentStyleSheet,
+        guard: &SharedRwLockReadGuard,
+        path: &[usize],
+        on_ancestor: impl FnMut(&CssRule),
+    ) -> Option<RuleHandle> {
+        let (index, parent_path) = path.split_last()?;
+        let list = Self::resolve_rule_list(sheet, guard, parent_path, on_ancestor)?;
+        Some(match list {
+            RuleList::Css(rules) => RuleHandle::Rule(rules.read_with(guard).0.get(*index)?.clone()),
+            RuleList::Keyframes(keyframes) => {
+                RuleHandle::Keyframe(keyframes.read_with(guard).keyframes.get(*index)?.clone())
+            }
+        })
+    }
+
+    fn rule_declaration_target(
+        &self,
+        sheet_id: u64,
+        path: &[usize],
+        guard: &SharedRwLockReadGuard,
+    ) -> Option<DeclarationTarget> {
+        let sheet = self.cssom_sheet(sheet_id)?;
+        let handle = Self::resolve_rule(sheet, guard, path, |_| {})?;
+        declaration_target(&handle, guard)
+    }
+}
+
+impl DocMut<'_> {
     pub fn set_stylesheet_disabled(&mut self, node_id: NodeId, disabled: bool) -> bool {
         if let Some((shadow_id, sheet)) = self.shadow_nodes_to_stylesheet.get(&node_id) {
             let shadow_id = *shadow_id;
@@ -409,65 +606,21 @@ impl BaseDocument {
         StylesheetLoader::new(0, None)
     }
 
-    fn resolve_rule(
-        sheet: &DocumentStyleSheet,
-        guard: &SharedRwLockReadGuard,
-        path: &[usize],
-        on_ancestor: impl FnMut(&CssRule),
-    ) -> Option<RuleHandle> {
-        let (index, parent_path) = path.split_last()?;
-        let list = Self::resolve_rule_list(sheet, guard, parent_path, on_ancestor)?;
-        Some(match list {
-            RuleList::Css(rules) => RuleHandle::Rule(rules.read_with(guard).0.get(*index)?.clone()),
-            RuleList::Keyframes(keyframes) => {
-                RuleHandle::Keyframe(keyframes.read_with(guard).keyframes.get(*index)?.clone())
-            }
-        })
-    }
-
-    fn resolve_rule_list(
-        sheet: &DocumentStyleSheet,
-        guard: &SharedRwLockReadGuard,
-        path: &[usize],
-        mut on_ancestor: impl FnMut(&CssRule),
-    ) -> Option<RuleList> {
-        let mut list = RuleList::Css(sheet.contents(guard).rules.clone());
-        for &index in path {
-            let RuleList::Css(rules) = &list else {
-                return None;
-            };
-            let rules = rules.read_with(guard);
-            let rule = rules.0.get(index)?;
-            let child_list = child_rule_list(rule, guard)?;
-            on_ancestor(rule);
-            list = child_list;
-        }
-        Some(list)
-    }
-
     fn resolve_rule_list_with_ancestors(
         sheet: &DocumentStyleSheet,
         guard: &SharedRwLockReadGuard,
         path: &[usize],
     ) -> Option<(Vec<CssRule>, RuleList)> {
         let mut ancestors = Vec::with_capacity(path.len());
-        let list =
-            Self::resolve_rule_list(sheet, guard, path, |rule| ancestors.push(rule.clone()))?;
+        let list = BaseDocument::resolve_rule_list(sheet, guard, path, |rule| {
+            ancestors.push(rule.clone());
+        })?;
         Some((ancestors, list))
     }
 
+    #[must_use]
     pub fn stylesheet_rule_count(&self, node_id: NodeId, path: &[usize]) -> Option<usize> {
         self.cssom_rule_count(self.node_cssom_sheet.get(&node_id).copied()?, path)
-    }
-
-    pub fn cssom_rule_count(&self, sheet_id: u64, path: &[usize]) -> Option<usize> {
-        let sheet = self.cssom_sheet(sheet_id)?;
-        let guard = self.guard.read();
-        let list = Self::resolve_rule_list(sheet, &guard, path, |_| {})?;
-        Some(match list {
-            RuleList::Css(rules) => rules.read_with(&guard).0.len(),
-            RuleList::Keyframes(keyframes) => keyframes.read_with(&guard).keyframes.len(),
-        })
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssimportrule-stylesheet
@@ -477,7 +630,7 @@ impl BaseDocument {
         let origin_clean = record.origin_clean;
         let imported = {
             let guard = self.guard.read();
-            let handle = Self::resolve_rule(&sheet, &guard, path, |_| {})?;
+            let handle = BaseDocument::resolve_rule(&sheet, &guard, path, |_| {})?;
             let RuleHandle::Rule(CssRule::Import(import)) = handle else {
                 return None;
             };
@@ -654,6 +807,7 @@ impl BaseDocument {
     }
 
     // https://drafts.csswg.org/cssom/#dom-document-adoptedstylesheets
+    #[must_use]
     pub fn adopted_stylesheets(&self) -> &[DocumentStyleSheet] {
         &self.adopted_stylesheets
     }
@@ -670,15 +824,16 @@ impl BaseDocument {
             }
             sheets.push(record.sheet.clone());
         }
-        let old = std::mem::take(&mut self.adopted_stylesheets);
+        let old = std::mem::take(&mut self.doc.adopted_stylesheets);
         {
-            let guard = self.guard.read();
+            let doc = &mut *self.doc;
+            let guard = doc.guard.read();
             for sheet in &old {
-                self.stylist.remove_stylesheet(sheet.clone(), &guard);
+                doc.stylist.remove_stylesheet(sheet.clone(), &guard);
             }
             // https://drafts.csswg.org/cssom/#extensions-to-the-document-or-shadow-root-interface
             for sheet in &sheets {
-                self.stylist.append_stylesheet(sheet.clone(), &guard);
+                doc.stylist.append_stylesheet(sheet.clone(), &guard);
             }
         }
         self.adopted_stylesheets = sheets;
@@ -711,9 +866,10 @@ impl BaseDocument {
             sheets.push(record.sheet.clone());
         }
         {
-            let slot = self.styles.ensure_shadow_styles(shadow_root);
+            let doc = &mut *self.doc;
+            let slot = doc.styles.ensure_shadow_styles(shadow_root);
             let old = std::mem::take(&mut slot.adopted_stylesheets);
-            let guard = self.guard.read();
+            let guard = doc.guard.read();
             for sheet in &old {
                 slot.author_styles.0.stylesheets.remove_stylesheet(
                     None,
@@ -743,6 +899,7 @@ impl BaseDocument {
         true
     }
 
+    #[must_use]
     pub fn adopted_stylesheet_ids(&self) -> Vec<u64> {
         self.adopted_stylesheets
             .iter()
@@ -753,12 +910,6 @@ impl BaseDocument {
                     .map(|(id, _)| *id)
             })
             .collect()
-    }
-
-    pub fn cssom_sheet_media_text(&self, sheet_id: u64) -> Option<String> {
-        let record = self.cssom_sheets.get(&sheet_id)?;
-        let guard = self.guard.read();
-        Some(record.sheet.media(&guard)?.to_css_string())
     }
 
     // https://drafts.csswg.org/cssom/#dom-medialist-mediatext
@@ -782,12 +933,6 @@ impl BaseDocument {
         true
     }
 
-    pub fn cssom_sheet_disabled(&self, sheet_id: u64) -> Option<bool> {
-        self.cssom_sheets
-            .get(&sheet_id)
-            .map(|record| record.sheet.0.disabled())
-    }
-
     // https://drafts.csswg.org/cssom/#dom-stylesheet-disabled
     pub fn set_cssom_sheet_disabled(&mut self, sheet_id: u64, disabled: bool) -> bool {
         let Some(record) = self.cssom_sheets.get(&sheet_id) else {
@@ -808,41 +953,9 @@ impl BaseDocument {
         <servo_style::properties::LonghandId as servo_style::properties::IndexedId>::COUNT
     }
 
+    #[must_use]
     pub fn stylesheet_rule_info(&self, node_id: NodeId, path: &[usize]) -> Option<CssRuleInfo> {
         self.cssom_rule_info(self.node_cssom_sheet.get(&node_id).copied()?, path)
-    }
-
-    pub fn cssom_rule_info(&self, sheet_id: u64, path: &[usize]) -> Option<CssRuleInfo> {
-        let sheet = self.cssom_sheet(sheet_id)?;
-        let guard = self.guard.read();
-        let handle = Self::resolve_rule(sheet, &guard, path, |_| {})?;
-        let mut css_text = CssStringWriter::new();
-        let has_style = declaration_target(&handle, &guard).is_some();
-        Some(match handle {
-            RuleHandle::Rule(rule) => {
-                let _ = rule.to_css(&guard, &mut css_text);
-                CssRuleInfo {
-                    interface: css_rule_interface(&rule),
-                    rule_type: rule.rule_type() as u16,
-                    css_text,
-                    has_child_rules: child_rule_list(&rule, &guard).is_some(),
-                    has_style,
-                    attributes: rule_attributes(&rule, &guard),
-                }
-            }
-            RuleHandle::Keyframe(keyframe) => {
-                let keyframe = keyframe.read_with(&guard);
-                let _ = keyframe.to_css(&guard, &mut css_text);
-                CssRuleInfo {
-                    interface: "CSSKeyframeRule",
-                    rule_type: CssRuleType::Keyframe as u16,
-                    css_text,
-                    has_child_rules: false,
-                    has_style,
-                    attributes: vec![("keyText", keyframe.selector.to_css_string())],
-                }
-            }
-        })
     }
 
     // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
@@ -854,7 +967,7 @@ impl BaseDocument {
         let record = self.cssom_sheets.get(&sheet_id)?;
         let rule = {
             let guard = self.guard.read();
-            let handle = Self::resolve_rule(&record.sheet, &guard, path, |_| {})?;
+            let handle = BaseDocument::resolve_rule(&record.sheet, &guard, path, |_| {})?;
             let RuleHandle::Rule(CssRule::FontFace(rule)) = handle else {
                 return None;
             };
@@ -964,7 +1077,8 @@ impl BaseDocument {
             }
         };
 
-        let guard = lock.read();
+        let doc = &mut *self.doc;
+        let guard = doc.guard.read();
         let inserted_font_face = if live {
             match &new_rule {
                 CssRule::FontFace(rule) => Some(rule.clone()),
@@ -982,9 +1096,9 @@ impl BaseDocument {
         };
         if live {
             let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-            self.stylist
+            doc.stylist
                 .rule_changed(&sheet, &new_rule, &guard, change_kind, &ancestor_refs);
-            self.has_changes = true;
+            doc.has_changes = true;
         }
         drop(guard);
         self.enqueue_import_requests(loader.into_imports());
@@ -1053,27 +1167,17 @@ impl BaseDocument {
             }
         };
 
-        let guard = lock.read();
+        let doc = &mut *self.doc;
+        let guard = doc.guard.read();
         if live {
             let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-            self.stylist
+            doc.stylist
                 .rule_changed(&sheet, &removed_rule, &guard, change_kind, &ancestor_refs);
-            self.has_changes = true;
+            doc.has_changes = true;
         }
         drop(guard);
         self.dirty_sheet_shadows(sheet_id);
         Ok(())
-    }
-
-    fn rule_declaration_target(
-        &self,
-        sheet_id: u64,
-        path: &[usize],
-        guard: &SharedRwLockReadGuard,
-    ) -> Option<DeclarationTarget> {
-        let sheet = self.cssom_sheet(sheet_id)?;
-        let handle = Self::resolve_rule(sheet, guard, path, |_| {})?;
-        declaration_target(&handle, guard)
     }
 
     fn rule_declaration_target_mut(
@@ -1092,7 +1196,8 @@ impl BaseDocument {
         let sheet = record.sheet.clone();
         let guard = self.guard.read();
         let mut ancestors = Vec::with_capacity(path.len());
-        let handle = Self::resolve_rule(&sheet, &guard, path, |rule| ancestors.push(rule.clone()))?;
+        let handle =
+            BaseDocument::resolve_rule(&sheet, &guard, path, |rule| ancestors.push(rule.clone()))?;
         let target = declaration_target(&handle, &guard)?;
         let (changed_rule, ancestors) = match handle {
             RuleHandle::Rule(rule) => (rule, ancestors),
@@ -1105,6 +1210,7 @@ impl BaseDocument {
         Some((sheet, ancestors, changed_rule, target, live))
     }
 
+    #[must_use]
     pub fn stylesheet_rule_style_css_text(
         &self,
         node_id: NodeId,
@@ -1113,26 +1219,7 @@ impl BaseDocument {
         self.cssom_rule_style_css_text(self.node_cssom_sheet.get(&node_id).copied()?, path)
     }
 
-    pub fn cssom_rule_style_css_text(&self, sheet_id: u64, path: &[usize]) -> Option<String> {
-        let guard = self.guard.read();
-        let target = self.rule_declaration_target(sheet_id, path, &guard)?;
-        let mut css = CssStringWriter::new();
-        match target {
-            DeclarationTarget::Block { block, .. } => {
-                let _ = block.read_with(&guard).to_css(&mut css);
-            }
-            DeclarationTarget::FontFace(rule) => {
-                let _ = rule
-                    .read_with(&guard)
-                    .descriptors
-                    .to_css(&mut style_traits::CssWriter::new(&mut css));
-                let trimmed = css.trim_end().len();
-                css.truncate(trimmed);
-            }
-        }
-        Some(css)
-    }
-
+    #[must_use]
     pub fn stylesheet_rule_style_property_names(
         &self,
         node_id: NodeId,
@@ -1141,30 +1228,7 @@ impl BaseDocument {
         self.cssom_rule_style_property_names(self.node_cssom_sheet.get(&node_id).copied()?, path)
     }
 
-    pub fn cssom_rule_style_property_names(
-        &self,
-        sheet_id: u64,
-        path: &[usize],
-    ) -> Option<Vec<String>> {
-        let guard = self.guard.read();
-        let target = self.rule_declaration_target(sheet_id, path, &guard)?;
-        Some(match target {
-            DeclarationTarget::Block { block, .. } => block
-                .read_with(&guard)
-                .declarations()
-                .iter()
-                .map(|decl| decl.id().name().into_owned())
-                .collect(),
-            DeclarationTarget::FontFace(rule) => {
-                let descriptors = &rule.read_with(&guard).descriptors;
-                (0..descriptors.len())
-                    .filter_map(|i| descriptors.at(i))
-                    .map(|id| id.name().to_string())
-                    .collect()
-            }
-        })
-    }
-
+    #[must_use]
     pub fn stylesheet_rule_style_get_property(
         &self,
         node_id: NodeId,
@@ -1176,35 +1240,6 @@ impl BaseDocument {
             path,
             property,
         )
-    }
-
-    pub fn cssom_rule_style_get_property(
-        &self,
-        sheet_id: u64,
-        path: &[usize],
-        property: &str,
-    ) -> Option<(String, bool)> {
-        let guard = self.guard.read();
-        let target = self.rule_declaration_target(sheet_id, path, &guard)?;
-        let mut css = CssStringWriter::new();
-        let important = match target {
-            DeclarationTarget::Block { block, .. } => {
-                let Ok(property_id) = PropertyId::parse_enabled_for_all_content(property) else {
-                    return Some((String::new(), false));
-                };
-                let block = block.read_with(&guard);
-                let _ = block.property_value_to_css(&property_id, &mut css);
-                block.property_priority(&property_id).important()
-            }
-            DeclarationTarget::FontFace(rule) => {
-                let Ok(id) = FontFaceDescriptorId::from_ident(property) else {
-                    return Some((String::new(), false));
-                };
-                let _ = rule.read_with(&guard).descriptors.get(id, &mut css);
-                false
-            }
-        };
-        Some((css, important))
     }
 
     pub fn stylesheet_rule_style_set_property(
@@ -1292,12 +1327,13 @@ impl BaseDocument {
             }
         };
 
-        let guard = lock.read();
+        let doc = &mut *self.doc;
+        let guard = doc.guard.read();
         if live {
             let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-            self.stylist
+            doc.stylist
                 .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
-            self.has_changes = true;
+            doc.has_changes = true;
         }
         drop(guard);
         self.dirty_sheet_shadows(sheet_id);
@@ -1362,12 +1398,13 @@ impl BaseDocument {
             }
         };
 
-        let guard = lock.read();
+        let doc = &mut *self.doc;
+        let guard = doc.guard.read();
         if live {
             let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-            self.stylist
+            doc.stylist
                 .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
-            self.has_changes = true;
+            doc.has_changes = true;
         }
         drop(guard);
         self.dirty_sheet_shadows(sheet_id);
@@ -1394,9 +1431,10 @@ impl BaseDocument {
         let (ancestors, style_rule) = {
             let guard = lock.read();
             let mut ancestors = Vec::with_capacity(path.len());
-            let handle =
-                Self::resolve_rule(&sheet, &guard, path, |rule| ancestors.push(rule.clone()))
-                    .ok_or(CssomError::NotFound)?;
+            let handle = BaseDocument::resolve_rule(&sheet, &guard, path, |rule| {
+                ancestors.push(rule.clone());
+            })
+            .ok_or(CssomError::NotFound)?;
             let RuleHandle::Rule(CssRule::Style(style_rule)) = handle else {
                 return Err(CssomError::NotSupported);
             };
@@ -1436,18 +1474,19 @@ impl BaseDocument {
             style_rule.write_with(&mut guard).selectors = new_selectors;
         }
 
-        let guard = lock.read();
+        let doc = &mut *self.doc;
+        let guard = doc.guard.read();
         if live {
             let rule = CssRule::Style(style_rule);
             let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-            self.stylist.rule_changed(
+            doc.stylist.rule_changed(
                 &sheet,
                 &rule,
                 &guard,
                 RuleChangeKind::Generic,
                 &ancestor_refs,
             );
-            self.has_changes = true;
+            doc.has_changes = true;
         }
         drop(guard);
         self.dirty_sheet_shadows(id);
@@ -1471,9 +1510,10 @@ impl BaseDocument {
         let (ancestors, rule) = {
             let guard = lock.read();
             let mut ancestors = Vec::with_capacity(path.len());
-            let handle =
-                Self::resolve_rule(&sheet, &guard, path, |rule| ancestors.push(rule.clone()))
-                    .ok_or(CssomError::NotFound)?;
+            let handle = BaseDocument::resolve_rule(&sheet, &guard, path, |rule| {
+                ancestors.push(rule.clone());
+            })
+            .ok_or(CssomError::NotFound)?;
             let RuleHandle::Rule(rule @ CssRule::Keyframes(_)) = handle else {
                 return Err(CssomError::NotSupported);
             };
@@ -1486,37 +1526,22 @@ impl BaseDocument {
             let mut guard = lock.write();
             keyframes.write_with(&mut guard).name = KeyframesName::from_ident(name);
         }
-        let guard = lock.read();
+        let doc = &mut *self.doc;
+        let guard = doc.guard.read();
         if live {
             let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-            self.stylist.rule_changed(
+            doc.stylist.rule_changed(
                 &sheet,
                 &rule,
                 &guard,
                 RuleChangeKind::Generic,
                 &ancestor_refs,
             );
-            self.has_changes = true;
+            doc.has_changes = true;
         }
         drop(guard);
         self.dirty_sheet_shadows(sheet_id);
         Ok(())
-    }
-
-    // https://drafts.csswg.org/css-animations-1/#dom-csskeyframesrule-findrule
-    pub fn cssom_find_keyframe(
-        &self,
-        sheet_id: u64,
-        path: &[usize],
-        select: &str,
-    ) -> Option<usize> {
-        let sheet = self.cssom_sheet(sheet_id)?;
-        let guard = self.guard.read();
-        let handle = Self::resolve_rule(sheet, &guard, path, |_| {})?;
-        let RuleHandle::Rule(CssRule::Keyframes(keyframes)) = handle else {
-            return None;
-        };
-        keyframes.read_with(&guard).find_rule(&guard, select)
     }
 
     /// <https://drafts.csswg.org/css-animations-1/#dom-csskeyframerule-keytext>
@@ -1536,9 +1561,10 @@ impl BaseDocument {
         let (ancestors, changed_rule, keyframe) = {
             let guard = lock.read();
             let mut ancestors = Vec::with_capacity(path.len());
-            let handle =
-                Self::resolve_rule(&sheet, &guard, path, |rule| ancestors.push(rule.clone()))
-                    .ok_or(CssomError::NotFound)?;
+            let handle = BaseDocument::resolve_rule(&sheet, &guard, path, |rule| {
+                ancestors.push(rule.clone());
+            })
+            .ok_or(CssomError::NotFound)?;
             let RuleHandle::Keyframe(keyframe) = handle else {
                 return Err(CssomError::NotSupported);
             };
@@ -1552,17 +1578,18 @@ impl BaseDocument {
             let mut guard = lock.write();
             keyframe.write_with(&mut guard).selector = selectors;
         }
-        let guard = lock.read();
+        let doc = &mut *self.doc;
+        let guard = doc.guard.read();
         if live {
             let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-            self.stylist.rule_changed(
+            doc.stylist.rule_changed(
                 &sheet,
                 &changed_rule,
                 &guard,
                 RuleChangeKind::Generic,
                 &ancestor_refs,
             );
-            self.has_changes = true;
+            doc.has_changes = true;
         }
         drop(guard);
         self.dirty_sheet_shadows(sheet_id);
@@ -1587,9 +1614,10 @@ impl BaseDocument {
         let (ancestors, rule, media) = {
             let guard = lock.read();
             let mut ancestors = Vec::with_capacity(path.len());
-            let handle =
-                Self::resolve_rule(&sheet, &guard, path, |rule| ancestors.push(rule.clone()))
-                    .ok_or(CssomError::NotFound)?;
+            let handle = BaseDocument::resolve_rule(&sheet, &guard, path, |rule| {
+                ancestors.push(rule.clone());
+            })
+            .ok_or(CssomError::NotFound)?;
             let RuleHandle::Rule(rule) = handle else {
                 return Err(CssomError::NotSupported);
             };
@@ -1626,17 +1654,18 @@ impl BaseDocument {
             let mut guard = lock.write();
             *media.write_with(&mut guard) = list;
         }
-        let guard = lock.read();
+        let doc = &mut *self.doc;
+        let guard = doc.guard.read();
         if live {
             let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-            self.stylist.rule_changed(
+            doc.stylist.rule_changed(
                 &sheet,
                 &rule,
                 &guard,
                 RuleChangeKind::Generic,
                 &ancestor_refs,
             );
-            self.has_changes = true;
+            doc.has_changes = true;
         }
         drop(guard);
         self.dirty_sheet_shadows(sheet_id);
@@ -1681,16 +1710,17 @@ impl BaseDocument {
             let mut guard = lock.write();
             *block.write_with(&mut guard) = new_block;
         }
-        let guard = lock.read();
+        let doc = &mut *self.doc;
+        let guard = doc.guard.read();
         if live {
             let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
             let change_kind = match rule_type {
                 CssRuleType::PositionTry => RuleChangeKind::PositionTryDeclarations,
                 _ => RuleChangeKind::StyleRuleDeclarations,
             };
-            self.stylist
+            doc.stylist
                 .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
-            self.has_changes = true;
+            doc.has_changes = true;
         }
         drop(guard);
         self.dirty_sheet_shadows(sheet_id);

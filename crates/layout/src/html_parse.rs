@@ -10,11 +10,23 @@ use html5ever::tokenizer::{Tokenizer, TokenizerOpts};
 use html5ever::tree_builder::{QuirksMode, TreeBuilder, TreeBuilderOpts};
 use html5ever::{ParseOpts, QualName};
 use markup5ever::TokenizerResult;
+use markup5ever::interface::Tracer;
 
 use crate::documents::DocumentStore;
 
-type CustomElementConstructor =
-    Rc<dyn Fn(&QualName, &[Attribute], CustomElementRegistry) -> Option<NodeId>>;
+pub trait ParserClient {
+    // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
+    fn construct_custom_element(
+        &self,
+        document: NodeId,
+        name: &QualName,
+        attributes: &[Attribute],
+        registry: CustomElementRegistry,
+    ) -> Option<NodeId>;
+
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    fn finish_adoption(&self, old_document: u32, adopted: &[NodeId]);
+}
 
 #[derive(Clone)]
 pub struct DocumentHandle {
@@ -28,12 +40,11 @@ pub struct DocumentHandle {
     document_element: Rc<Cell<bool>>,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     current_line: Cell<u64>,
-    // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
-    construct_custom_element: Rc<RefCell<Option<CustomElementConstructor>>>,
+    client: Rc<dyn ParserClient>,
 }
 
 impl DocumentHandle {
-    pub fn new(store: Rc<RefCell<DocumentStore>>, id: u32) -> Self {
+    pub fn new(store: Rc<RefCell<DocumentStore>>, id: u32, client: Rc<dyn ParserClient>) -> Self {
         Self {
             store,
             id,
@@ -41,59 +52,87 @@ impl DocumentHandle {
             inserted: Rc::new(RefCell::new(Vec::new())),
             document_element: Rc::new(Cell::new(false)),
             current_line: Cell::new(1),
-            construct_custom_element: Rc::new(RefCell::new(None)),
+            client,
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
-    pub fn set_custom_element_constructor(
+    // https://dom.spec.whatwg.org/#concept-node-document
+    fn owner_of(&self, node: NodeId) -> u32 {
+        self.store.borrow().owner_document(node).unwrap_or(self.id)
+    }
+
+    fn with_parsed<R>(
         &self,
-        constructor: impl Fn(&QualName, &[Attribute], CustomElementRegistry) -> Option<NodeId> + 'static,
-    ) {
-        *self.construct_custom_element.borrow_mut() = Some(Rc::new(constructor));
-    }
-
-    fn tree_id(&self, node: NodeId) -> crate::web_dom::tree::NodeId {
-        crate::web_dom::tree::NodeId {
-            document: self.id,
-            node,
-        }
-    }
-
-    fn with_parsed(&self, f: impl FnOnce(&mut crate::parsed::Parsed)) {
+        document: u32,
+        f: impl FnOnce(&mut crate::documents::ParsedMut<'_>) -> R,
+    ) -> R {
         let mut store = self.store.borrow_mut();
-        let parsed = store
-            .get_mut(self.id)
+        let mut parsed = store
+            .parsed_mut(document)
             .expect("streaming parser outlived its document");
-        f(parsed);
+        f(&mut parsed)
     }
 
-    fn with_blitz_document(&self, f: impl FnOnce(&mut crate::documents::BlitzDocument)) {
-        self.with_parsed(|parsed| f(&mut parsed.document));
+    fn with_parsed_of(&self, node: NodeId, f: impl FnOnce(&mut crate::documents::ParsedMut<'_>)) {
+        self.with_parsed(self.owner_of(node), f);
+    }
+
+    fn mutate_document<R>(
+        &self,
+        document: u32,
+        f: impl FnOnce(&mut DocumentMutator<'_>) -> R,
+    ) -> R {
+        self.with_parsed(document, |parsed| {
+            let mut base = parsed.base_mut();
+            let mut mutator = base.mutate();
+            f(&mut mutator)
+        })
+    }
+
+    fn read_document<R>(&self, document: u32, f: impl FnOnce(crate::DocRef<'_>) -> R) -> R {
+        let store = self.store.borrow();
+        let parsed = store
+            .parsed_ref(document)
+            .expect("streaming parser outlived its document");
+        f(parsed.base())
     }
 }
 
 impl DocMutator for DocumentHandle {
     fn with_mutator<R>(&self, f: impl FnOnce(&mut DocumentMutator<'_>) -> R) -> R {
-        let mut store = self.store.borrow_mut();
-        let parsed = store
-            .get_mut(self.id)
-            .expect("streaming parser outlived its document");
-        let mut mutator = parsed.document.base.mutate();
-        f(&mut mutator)
+        self.mutate_document(self.id, f)
     }
 
-    fn with_document<R>(&self, f: impl FnOnce(&crate::BaseDocument) -> R) -> R {
-        let store = self.store.borrow();
-        let parsed = store
-            .get(self.id)
-            .expect("streaming parser outlived its document");
-        f(&parsed.document.base)
+    fn with_document<R>(&self, f: impl FnOnce(crate::DocRef<'_>) -> R) -> R {
+        self.read_document(self.id, f)
+    }
+
+    fn with_mutator_of<R>(&self, node: NodeId, f: impl FnOnce(&mut DocumentMutator<'_>) -> R) -> R {
+        self.mutate_document(self.owner_of(node), f)
+    }
+
+    fn with_document_of<R>(&self, node: NodeId, f: impl FnOnce(crate::DocRef<'_>) -> R) -> R {
+        self.read_document(self.owner_of(node), f)
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    fn adopt_into_document_of(&self, parent: NodeId, node: NodeId) {
+        let old_document = self.owner_of(node);
+        if old_document == self.owner_of(parent) {
+            return;
+        }
+        let adopted = crate::web_dom::adoption::adopt_across_store(
+            &mut self.store.borrow_mut(),
+            parent,
+            node,
+        )
+        .expect("the parser only inserts elements, comments and processing instructions");
+        self.client.finish_adoption(old_document, &adopted);
     }
 
     fn with_elem_name(&self, id: NodeId) -> Ref<'_, QualName> {
         let name = self
-            .with_document(|doc| {
+            .with_document_of(id, |doc| {
                 doc.get_node(id)
                     .and_then(|node| node.element_data())
                     .map(|element| element.name.clone())
@@ -108,7 +147,7 @@ impl DocMutator for DocumentHandle {
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
     fn on_node_inserted(&self, node: NodeId) {
         self.inserted.borrow_mut().push(node);
-        let (document_element, script) = self.with_document(|doc| {
+        let (document_element, script) = self.with_document_of(node, |doc| {
             let Some(data) = doc.get_node(node) else {
                 return (false, false);
             };
@@ -117,7 +156,9 @@ impl DocMutator for DocumentHandle {
             };
             let name = element.name.local.as_str();
             (
-                name.eq_ignore_ascii_case("html") && data.parent == Some(doc.root_node().id),
+                name.eq_ignore_ascii_case("html")
+                    && doc.doc_id() == self.id
+                    && data.parent == Some(doc.root_node().id),
                 name.eq_ignore_ascii_case("script"),
             )
         });
@@ -127,56 +168,52 @@ impl DocMutator for DocumentHandle {
         if script {
             // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
             let line = u32::try_from(self.current_line.get()).unwrap_or(u32::MAX);
-            let mut store = self.store.borrow_mut();
-            let parsed = store
-                .get_mut(self.id)
-                .expect("streaming parser outlived its document");
-            parsed.script_lines.insert(node, line);
+            self.with_parsed_of(node, |parsed| {
+                parsed.script_lines.insert(node, line);
+            });
         }
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
     fn construct_custom_element(
         &self,
+        document: NodeId,
         name: &QualName,
         attrs: &[Attribute],
         registry: CustomElementRegistry,
     ) -> Option<NodeId> {
-        let constructor = self.construct_custom_element.borrow().clone()?;
-        constructor(name, attrs, registry)
+        self.client
+            .construct_custom_element(document, name, attrs, registry)
     }
 
     // https://dom.spec.whatwg.org/#queue-a-tree-mutation-record
     fn on_child_added(&self, node: NodeId) {
-        let node = self.tree_id(node);
-        self.with_parsed(|parsed| {
-            parsed.document.journal_parser_insertion(node);
+        self.with_parsed_of(node, |parsed| {
+            parsed.doc_mut().journal_parser_insertion(node);
             // https://dom.spec.whatwg.org/#concept-node-insert
             crate::web_dom::forms::select_descendants_inserted(parsed, &[node]);
-            crate::web_dom::forms::select_descendant_connected(parsed, node.node);
+            crate::web_dom::forms::select_descendant_connected(parsed, node);
         });
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#stack-of-open-elements
     fn on_option_parsed(&self, option: NodeId) {
-        self.with_parsed(|parsed| crate::web_dom::forms::option_children_parsed(parsed, option));
+        self.with_parsed_of(option, |parsed| {
+            crate::web_dom::forms::option_children_parsed(parsed, option);
+        });
     }
 
     // https://dom.spec.whatwg.org/#queue-a-tree-mutation-record
     fn on_child_removing(&self, node: NodeId) {
-        let node = self.tree_id(node);
-        self.with_blitz_document(|document| document.journal_parser_removal(node));
+        self.with_parsed_of(node, |parsed| parsed.doc_mut().journal_parser_removal(node));
     }
 
     // https://dom.spec.whatwg.org/#queue-a-tree-mutation-record
     fn on_children_moved(&self, old_parent: NodeId, new_parent: NodeId, children: &[NodeId]) {
-        let children: Vec<_> = children.iter().map(|&child| self.tree_id(child)).collect();
-        self.with_blitz_document(|document| {
-            document.journal_parser_move(
-                self.tree_id(old_parent),
-                self.tree_id(new_parent),
-                &children,
-            );
+        self.with_parsed_of(old_parent, |parsed| {
+            parsed
+                .doc_mut()
+                .journal_parser_move(old_parent, new_parent, children);
         });
     }
 
@@ -194,6 +231,16 @@ pub enum ParseChunk {
     // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode — the tree builder inserted the document element; the input stream waits here.
     DocumentElement,
     Idle,
+}
+
+struct NodeCollector(RefCell<Vec<NodeId>>);
+
+impl Tracer for NodeCollector {
+    type Handle = NodeId;
+
+    fn trace_handle(&self, node: &NodeId) {
+        self.0.borrow_mut().push(*node);
+    }
 }
 
 pub struct HtmlParser {
@@ -330,6 +377,14 @@ impl HtmlParser {
     #[must_use]
     pub fn network_closed(&self) -> bool {
         self.network_closed
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-stack-of-open-elements
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-list-of-active-formatting-elements
+    pub fn collect_nodes(&self, out: &mut Vec<NodeId>) {
+        let nodes = NodeCollector(RefCell::new(std::mem::take(out)));
+        self.tokenizer.sink.trace_handles(&nodes);
+        *out = nodes.0.into_inner();
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterbody — `eof` reaches the tree builder exactly once.

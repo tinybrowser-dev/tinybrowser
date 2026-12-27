@@ -26,9 +26,9 @@ use style_traits::{CssStringWriter, ParsingMode, ToCss};
 use dom::NodeId;
 use url::Url;
 
-use crate::BaseDocument;
 use crate::layout::replaced::is_replaced_element;
 use crate::local_name;
+use crate::{BaseDocument, DocRef};
 
 fn format_px(px: f32) -> String {
     CSSPixelLength::new(px).to_css_string()
@@ -262,12 +262,15 @@ impl BaseDocument {
         }
         result
     }
+}
 
+impl DocRef<'_> {
     #[expect(
         clippy::too_many_lines,
         reason = "multi-branch CSS layout/paint algorithm"
     )]
-    pub fn resolved_style_value(&self, node_id: NodeId, property_name: &str) -> String {
+    #[must_use]
+    pub fn resolved_style_value(self, node_id: NodeId, property_name: &str) -> String {
         let Some(node) = self.get_node(node_id) else {
             return String::new();
         };
@@ -782,7 +785,7 @@ impl BaseDocument {
                 break;
             }
             let Some(node) = self.get_node(id) else { break };
-            if crate::scrolling::establishes_scrolling_box(&self.nodes, &self.styles, node) {
+            if crate::scrolling::establishes_scrolling_box(self.nodes, &self.styles, node) {
                 let layout = self.layout.final_layout(id);
                 return (
                     (layout.size.width

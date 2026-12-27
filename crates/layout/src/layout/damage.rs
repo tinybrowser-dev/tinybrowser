@@ -6,9 +6,7 @@ use style::StyledNodeExt;
 use crate::document::{ImageKey, PendingImage};
 use crate::node::NodeFlags;
 use crate::stylo_driver::StyleNode;
-use crate::{
-    BaseDocument, StyleTable, node::ImageResourceData, node::Status, util::ImageLayerKind,
-};
+use crate::{DocMut, StyleTable, node::ImageResourceData, node::Status, util::ImageLayerKind};
 use dom::tree::NodeTree;
 use servo_style::matching::StyleChange;
 use servo_style::properties::ComputedValues;
@@ -26,7 +24,7 @@ pub(crate) use style::{
     ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC, ONLY_RELAYOUT, REORDER_CHILDREN,
 };
 
-impl BaseDocument {
+impl DocMut<'_> {
     // https://drafts.csswg.org/css-scoping-1/#flat-tree
     pub(crate) fn propagate_damage_flags(&mut self, node_id: NodeId) -> RestyleDamage {
         let own_damage = if let Some(data) = self
@@ -52,7 +50,7 @@ impl BaseDocument {
 
         // https://drafts.csswg.org/css-scoping-1/#flattening
         let mut damage_from_children = RestyleDamage::empty();
-        let children = self.nodes[node_id].flat_children(&self.nodes).into_vec();
+        let children = self.nodes[node_id].flat_children(self.nodes).into_vec();
         for child in children {
             damage_from_children |= self.propagate_damage_flags(child);
         }
@@ -199,29 +197,40 @@ impl BaseDocument {
     }
 
     pub(crate) fn mark_all_damaged(&mut self) {
-        let ids: Vec<NodeId> = self.nodes.iter().map(|(id, _)| id).collect();
+        let ids: Vec<NodeId> = self
+            .nodes
+            .iter_document(self.doc.doc_id)
+            .map(|(id, _)| id)
+            .collect();
         for id in ids {
             self.insert_damage(id, ALL_DAMAGE);
         }
     }
 
     pub(crate) fn clear_damage_and_dirty_flags(&mut self, node_id: NodeId) {
-        let Some(node) = self.nodes.get_mut(node_id) else {
+        let Some(node) = self.nodes.get(node_id) else {
             return;
         };
         let is_anonymous = node.is_anonymous();
         let is_shadow_root = matches!(node.data, crate::node::NodeData::ShadowRoot { .. });
-        let has_damage = self.styles.damage(node_id).is_some_and(|d| !d.is_empty());
+        let has_damage = self
+            .doc
+            .styles
+            .damage(node_id)
+            .is_some_and(|d| !d.is_empty());
         if !has_damage
-            && !self.styles.has_damaged_descendants(node_id)
+            && !self.doc.styles.has_damaged_descendants(node_id)
             && !is_anonymous
             && !is_shadow_root
         {
             return;
         }
-        let anonymous_blocks = self.layout.take_anonymous_blocks(node_id);
+        let anonymous_blocks = self.doc.layout.take_anonymous_blocks(node_id);
         let first_child = node.first_child;
-        let (before, after) = (self.styles.before(node_id), self.styles.after(node_id));
+        let (before, after) = (
+            self.doc.styles.before(node_id),
+            self.doc.styles.after(node_id),
+        );
         let shadow_root = node.element_data().and_then(dom::ElementData::shadow_root);
 
         for anon_id in &anonymous_blocks {
@@ -266,18 +275,20 @@ pub(crate) fn sort_layout_children_by_order(
     layout_children.sort_by_cached_key(|id| nodes[*id].order(styles));
 }
 
-impl BaseDocument {
+impl DocMut<'_> {
     pub(crate) fn invalidate_inline_contexts(&mut self) {
-        self.has_changes = true;
-        let scale = self.viewport.scale();
+        self.doc.has_changes = true;
+        let scale = self.doc.viewport.scale();
 
-        let font_ctx = &self.font_ctx;
-        let layout_ctx = &mut self.layout_ctx;
+        let doc = &mut *self.doc;
+        let font_ctx = &doc.font_ctx;
+        let layout_ctx = &mut doc.layout_ctx;
 
         let mut anon_nodes = Vec::new();
 
         let mut damaged = Vec::new();
-        for (id, node) in self.nodes.iter() {
+        let doc_id = doc.doc_id;
+        for (id, node) in self.nodes.iter_document(doc_id) {
             if !(node.flags.contains(NodeFlags::IS_IN_DOCUMENT)) {
                 continue;
             }
@@ -286,13 +297,13 @@ impl BaseDocument {
                 continue;
             }
 
-            if self.layout.inline_layout_data(id).is_some() {
+            if doc.layout.inline_layout_data(id).is_some() {
                 if node.is_anonymous() {
                     anon_nodes.push(id);
                 } else {
                     damaged.push((id, ALL_DAMAGE));
                 }
-            } else if let Some(input) = self.layout.text_input_data_mut(id) {
+            } else if let Some(input) = doc.layout.text_input_data_mut(id) {
                 input.set_scale(scale);
                 if !input.is_multiline {
                     let mut font_ctx = font_ctx.lock().unwrap();
@@ -347,10 +358,11 @@ impl BaseDocument {
             ImageLayerKind::Mask => layer_urls(&style.get_svg().mask_image.0),
             ImageLayerKind::Content => content_urls(&style),
         };
+        let doc = &mut *self.doc;
         let elem_images = match kind {
-            ImageLayerKind::Background => self.layout.background_images_mut(node_id),
-            ImageLayerKind::Mask => self.layout.mask_images_mut(node_id),
-            ImageLayerKind::Content => self.layout.content_images_mut(node_id),
+            ImageLayerKind::Background => doc.layout.background_images_mut(node_id),
+            ImageLayerKind::Mask => doc.layout.mask_images_mut(node_id),
+            ImageLayerKind::Content => doc.layout.content_images_mut(node_id),
         };
 
         let len = urls.len();
@@ -365,7 +377,7 @@ impl BaseDocument {
                         continue;
                     }
 
-                    if let Some(cached_image) = self
+                    if let Some(cached_image) = doc
                         .image_cache
                         .get(&**new_url)
                         .and_then(|by_crossorigin| by_crossorigin.get(&None))
@@ -375,7 +387,7 @@ impl BaseDocument {
                             status: Status::Ok,
                             image: cached_image.image.clone(),
                         })
-                    } else if let Some(pending) = self
+                    } else if let Some(pending) = doc
                         .pending_images
                         .get_mut(&**new_url)
                         .and_then(|by_crossorigin| by_crossorigin.get_mut(&None))
@@ -390,17 +402,17 @@ impl BaseDocument {
                             url: (**new_url).clone(),
                             crossorigin: None,
                         };
-                        let style_sheet = self.image_referrers.get(new_url.as_str()).cloned();
+                        let style_sheet = doc.image_referrers.get(new_url.as_str()).cloned();
                         let request = crate::net::stamped_request(
                             (**new_url).clone(),
-                            self.abort_signal.as_ref(),
+                            doc.abort_signal.as_ref(),
                         )
                         .kind(dom::request::RequestKind::Image)
                         .style_sheet(style_sheet);
-                        let request_id = self.next_resource_request_id;
-                        self.next_resource_request_id =
-                            self.next_resource_request_id.wrapping_add(1).max(1);
-                        self.in_flight_resources.insert(
+                        let request_id = doc.next_resource_request_id;
+                        doc.next_resource_request_id =
+                            doc.next_resource_request_id.wrapping_add(1).max(1);
+                        doc.in_flight_resources.insert(
                             request_id,
                             crate::net::PendingResourceKind::Image {
                                 request_url: (**new_url).clone(),
@@ -408,12 +420,12 @@ impl BaseDocument {
                                 key,
                             },
                         );
-                        self.pending_resource_requests
+                        doc.pending_resource_requests
                             .push(crate::net::ResourceRequest {
                                 id: request_id,
                                 request,
                             });
-                        self.pending_images
+                        doc.pending_images
                             .entry((**new_url).clone())
                             .or_default()
                             .insert(

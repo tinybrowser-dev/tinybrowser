@@ -416,10 +416,7 @@ impl Engine {
         let hit = {
             let world = world.borrow();
             let parsed = world.main_document()?;
-            let document = NodeId {
-                document: parsed.id,
-                node: parsed.document.base.root_node().id,
-            };
+            let document = parsed.base().root_node().id;
             drop(parsed);
             crate::js::element_at_point(&world, document, point[0], point[1])?
         };
@@ -436,9 +433,9 @@ impl Engine {
         let world = self.frames.get(&parent)?.world();
         let world = world.borrow();
         let (matrix, layout) = crate::js::with_boxes(&world, container, |base| {
-            let _ = base.get_node(container.node)?;
-            let layout = *base.layout().final_layout(container.node);
-            Some((base.node_client_matrix(container.node)?, layout))
+            let _ = base.get_node(container)?;
+            let layout = *base.layout().final_layout(container);
+            Some((base.node_client_matrix(container)?, layout))
         })
         .flatten()?;
         let left = f64::from(layout.border.left + layout.padding.left);

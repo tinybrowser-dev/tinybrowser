@@ -1,17 +1,16 @@
 // https://dom.spec.whatwg.org/#concept-node-equals
 
 use crate::NodeData;
-use dom::NodeId as BlitzId;
 use markup5ever::QualName;
 
-use crate::documents::{BlitzDocument, DocumentStore};
+use crate::documents::{BlitzDocRef, DocumentStore};
 use crate::dom_string::DomString;
 use crate::web_dom::tree::NodeId;
 
 // https://dom.spec.whatwg.org/#concept-node-equals
 struct EqualView {
     kind: EqualKind,
-    children: Vec<BlitzId>,
+    children: Vec<NodeId>,
 }
 
 enum EqualKind {
@@ -36,10 +35,10 @@ enum EqualKind {
     Other,
 }
 
-fn equal_view(doc: &BlitzDocument, id: BlitzId) -> Option<EqualView> {
+fn equal_view(doc: BlitzDocRef<'_>, id: NodeId) -> Option<EqualView> {
     let (kind, children) = {
-        let node = doc.base.get_node(id)?;
-        let children = node.children_iter(doc.base.tree()).collect();
+        let node = doc.base().get_node(id)?;
+        let children = node.children_iter(doc.nodes).collect();
         let kind = match &node.data {
             NodeData::Document(_) => EqualKind::Document,
             NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => EqualKind::Fragment,
@@ -143,11 +142,13 @@ fn kinds_equal(left: &EqualKind, right: &EqualKind) -> bool {
 #[must_use]
 pub fn nodes_equal(store: &DocumentStore, left: NodeId, right: NodeId) -> bool {
     let left_view = store
-        .get(left.document)
-        .and_then(|parsed| equal_view(&parsed.document, left.node));
+        .owner_document(left)
+        .and_then(|document| store.blitz_ref(document))
+        .and_then(|doc| equal_view(doc, left));
     let right_view = store
-        .get(right.document)
-        .and_then(|parsed| equal_view(&parsed.document, right.node));
+        .owner_document(right)
+        .and_then(|document| store.blitz_ref(document))
+        .and_then(|doc| equal_view(doc, right));
     let (Some(left_view), Some(right_view)) = (left_view, right_view) else {
         return false;
     };
@@ -161,17 +162,5 @@ pub fn nodes_equal(store: &DocumentStore, left: NodeId, right: NodeId) -> bool {
         .children
         .into_iter()
         .zip(right_view.children)
-        .all(|(left_child, right_child)| {
-            nodes_equal(
-                store,
-                NodeId {
-                    document: left.document,
-                    node: left_child,
-                },
-                NodeId {
-                    document: right.document,
-                    node: right_child,
-                },
-            )
-        })
+        .all(|(left_child, right_child)| nodes_equal(store, left_child, right_child))
 }

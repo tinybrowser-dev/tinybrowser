@@ -21,10 +21,7 @@ pub(crate) fn blitz_base_url(url: &url::Url) -> String {
     }
 }
 
-pub(crate) fn resolve_until_settled(
-    base: &mut layout::BaseDocument,
-    animation_seconds: f64,
-) -> u32 {
+pub(crate) fn resolve_until_settled(base: &mut layout::DocMut<'_>, animation_seconds: f64) -> u32 {
     let mut passes = 0;
     for _ in 0..8 {
         base.flush_pending_image_failures();
@@ -32,9 +29,9 @@ pub(crate) fn resolve_until_settled(
         if !base.has_changes() && !first_animation_sample {
             break;
         }
-        base.set_frame_time(
-            base.time_origin() + std::time::Duration::from_secs_f64(animation_seconds.max(0.0)),
-        );
+        let frame_time =
+            base.time_origin() + std::time::Duration::from_secs_f64(animation_seconds.max(0.0));
+        base.set_frame_time(frame_time);
         // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — only a rendering update re-resolves hover, so this never does.
         base.resolve_at_frame_time();
         passes += 1;
@@ -59,7 +56,7 @@ impl ScenePainter {
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
     pub(crate) fn paint_with_sub_documents(
         &mut self,
-        base: &mut layout::BaseDocument,
+        base: &mut layout::DocMut<'_>,
         width: u32,
         height: u32,
         scale: f64,
@@ -71,7 +68,7 @@ impl ScenePainter {
         let visual_zoom = scale / base.viewport().scale_f64();
         paint::paint_scene_with_sub_documents(
             &mut self.painter,
-            base,
+            base.as_ref(),
             paint::PaintViewport {
                 visual_zoom,
                 width,

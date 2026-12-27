@@ -28,8 +28,8 @@ use crate::dom::insertion::{
     replace_all_journaled, replace_all_with_node, replace_parsed, unlink_journaled,
 };
 use crate::dom::tree::{
-    BlitzId, NodeId, Sibling, ancestor_chain, child_ids, is_connected, is_element, is_html_element,
-    root_of, sibling, tree_order,
+    NodeId, Sibling, ancestor_chain, child_ids, is_connected, is_element, is_html_element, root_of,
+    sibling, tree_order,
 };
 
 use crate::documents::JournalEntry;
@@ -250,18 +250,18 @@ impl<'js> node_generated::Node<'js> for JsNode {
 impl<'js> character_data_generated::CharacterData<'js> for JsNode {
     // https://dom.spec.whatwg.org/#dom-characterdata-data
     fn get_data(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        dom_string(ctx, &character_data(ctx, self.handle.get().0)?)
+        dom_string(ctx, &character_data(ctx, self.handle.0)?)
     }
 
     // https://dom.spec.whatwg.org/#dom-characterdata-data
     fn set_data(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
         let data = crate::dom_string::DomString::from_utf16(value.to_utf16()?);
-        set_character_data(ctx, self.handle.get().0, &data)
+        set_character_data(ctx, self.handle.0, &data)
     }
 
     // https://dom.spec.whatwg.org/#dom-characterdata-length
     fn get_length(&self, ctx: &Ctx<'js>) -> Result<usize> {
-        Ok(character_data(ctx, self.handle.get().0)?.len())
+        Ok(character_data(ctx, self.handle.0)?.len())
     }
 
     // https://dom.spec.whatwg.org/#dom-characterdata-substringdata
@@ -271,9 +271,7 @@ impl<'js> character_data_generated::CharacterData<'js> for JsNode {
         offset: u32,
         count: u32,
     ) -> Result<rquickjs::String<'js>> {
-        let units = character_data(&ctx, self.handle.get().0)?
-            .units()
-            .into_owned();
+        let units = character_data(&ctx, self.handle.0)?.units().into_owned();
         let offset = character_data_offset(&ctx, offset, units.len())?;
         let end = offset
             .saturating_add(usize::try_from(count).unwrap_or(usize::MAX))
@@ -283,10 +281,10 @@ impl<'js> character_data_generated::CharacterData<'js> for JsNode {
 
     // https://dom.spec.whatwg.org/#dom-characterdata-appenddata
     fn append_data(&self, ctx: Ctx<'js>, data: rquickjs::String<'js>) -> Result<()> {
-        let length = character_data(&ctx, self.handle.get().0)?.units().len();
+        let length = character_data(&ctx, self.handle.0)?.units().len();
         replace_character_data(
             &ctx,
-            self.handle.get().0,
+            self.handle.0,
             u32::try_from(length).unwrap_or(u32::MAX),
             0,
             &crate::dom_string::DomString::from_utf16(data.to_utf16()?),
@@ -295,11 +293,11 @@ impl<'js> character_data_generated::CharacterData<'js> for JsNode {
 
     // https://dom.spec.whatwg.org/#dom-characterdata-insertdata
     fn insert_data(&self, ctx: Ctx<'js>, offset: u32, data: rquickjs::String<'js>) -> Result<()> {
-        let length = character_data(&ctx, self.handle.get().0)?.units().len();
+        let length = character_data(&ctx, self.handle.0)?.units().len();
         character_data_offset(&ctx, offset, length)?;
         replace_character_data(
             &ctx,
-            self.handle.get().0,
+            self.handle.0,
             offset,
             0,
             &crate::dom_string::DomString::from_utf16(data.to_utf16()?),
@@ -308,11 +306,11 @@ impl<'js> character_data_generated::CharacterData<'js> for JsNode {
 
     // https://dom.spec.whatwg.org/#dom-characterdata-deletedata
     fn delete_data(&self, ctx: Ctx<'js>, offset: u32, count: u32) -> Result<()> {
-        let length = character_data(&ctx, self.handle.get().0)?.units().len();
+        let length = character_data(&ctx, self.handle.0)?.units().len();
         character_data_offset(&ctx, offset, length)?;
         replace_character_data(
             &ctx,
-            self.handle.get().0,
+            self.handle.0,
             offset,
             count,
             &crate::dom_string::DomString::default(),
@@ -327,11 +325,11 @@ impl<'js> character_data_generated::CharacterData<'js> for JsNode {
         count: u32,
         data: rquickjs::String<'js>,
     ) -> Result<()> {
-        let length = character_data(&ctx, self.handle.get().0)?.units().len();
+        let length = character_data(&ctx, self.handle.0)?.units().len();
         character_data_offset(&ctx, offset, length)?;
         replace_character_data(
             &ctx,
-            self.handle.get().0,
+            self.handle.0,
             offset,
             count,
             &crate::dom_string::DomString::from_utf16(data.to_utf16()?),
@@ -342,30 +340,30 @@ impl<'js> character_data_generated::CharacterData<'js> for JsNode {
 impl<'js> text_generated::Text<'js> for JsNode {
     // https://dom.spec.whatwg.org/#dom-text-splittext
     fn split_text(&self, ctx: Ctx<'js>, offset: u32) -> Result<Value<'js>> {
-        split_text_node(&ctx, self.handle.get().0, offset)
+        split_text_node(&ctx, self.handle.0, offset)
     }
 
     // https://dom.spec.whatwg.org/#dom-text-wholetext
     fn get_whole_text(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        dom_string(ctx, &whole_text(ctx, self.handle.get().0)?)
+        dom_string(ctx, &whole_text(ctx, self.handle.0)?)
     }
 }
 
 impl<'js> processing_instruction_generated::ProcessingInstruction<'js> for JsNode {
     // https://dom.spec.whatwg.org/#dom-processinginstruction-target
     fn get_target(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        let target = pi_target(ctx, self.handle.get().0);
+        let target = pi_target(ctx, self.handle.0);
         rquickjs::String::from_str(ctx.clone(), &target)
     }
 
     // https://dom.spec.whatwg.org/#dom-processinginstruction-hasattributes
     fn has_attributes(&self, ctx: Ctx<'js>) -> Result<bool> {
-        Ok(!pi_attributes(&ctx, self.handle.get().0)?.is_empty())
+        Ok(!pi_attributes(&ctx, self.handle.0)?.is_empty())
     }
 
     // https://dom.spec.whatwg.org/#dom-processinginstruction-getattributenames
     fn get_attribute_names(&self, ctx: Ctx<'js>) -> Result<Vec<String>> {
-        Ok(pi_attributes(&ctx, self.handle.get().0)?
+        Ok(pi_attributes(&ctx, self.handle.0)?
             .into_iter()
             .map(|(name, _)| name)
             .collect())
@@ -378,7 +376,7 @@ impl<'js> processing_instruction_generated::ProcessingInstruction<'js> for JsNod
         arg_0: rquickjs::String<'js>,
     ) -> Result<Option<rquickjs::String<'js>>> {
         let name = arg_0.to_string()?;
-        match pi_attributes(&ctx, self.handle.get().0)?
+        match pi_attributes(&ctx, self.handle.0)?
             .into_iter()
             .find(|(attribute, _)| attribute == &name)
         {
@@ -403,7 +401,7 @@ impl<'js> processing_instruction_generated::ProcessingInstruction<'js> for JsNod
             ));
         }
         let value = arg_1.to_string()?;
-        let mut attributes = pi_attributes(&ctx, self.handle.get().0)?;
+        let mut attributes = pi_attributes(&ctx, self.handle.0)?;
         if let Some((_, stored)) = attributes
             .iter_mut()
             .find(|(attribute, _)| attribute == &name)
@@ -412,15 +410,15 @@ impl<'js> processing_instruction_generated::ProcessingInstruction<'js> for JsNod
         } else {
             attributes.push((name, value));
         }
-        set_pi_attributes(&ctx, self.handle.get().0, attributes)
+        set_pi_attributes(&ctx, self.handle.0, attributes)
     }
 
     // https://dom.spec.whatwg.org/#dom-processinginstruction-removeattribute
     fn remove_attribute(&self, ctx: Ctx<'js>, arg_0: rquickjs::String<'js>) -> Result<()> {
         let name = arg_0.to_string()?;
-        let mut attributes = pi_attributes(&ctx, self.handle.get().0)?;
+        let mut attributes = pi_attributes(&ctx, self.handle.0)?;
         attributes.retain(|(attribute, _)| attribute != &name);
-        set_pi_attributes(&ctx, self.handle.get().0, attributes)
+        set_pi_attributes(&ctx, self.handle.0, attributes)
     }
 
     // https://dom.spec.whatwg.org/#dom-processinginstruction-toggleattribute
@@ -438,12 +436,12 @@ impl<'js> processing_instruction_generated::ProcessingInstruction<'js> for JsNod
                 "attribute name is not a valid attribute local name",
             ));
         }
-        let mut attributes = pi_attributes(&ctx, self.handle.get().0)?;
+        let mut attributes = pi_attributes(&ctx, self.handle.0)?;
         let exists = attributes.iter().any(|(attribute, _)| attribute == &name);
         if !exists {
             if arg_1.unwrap_or(true) {
                 attributes.push((name, String::new()));
-                set_pi_attributes(&ctx, self.handle.get().0, attributes)?;
+                set_pi_attributes(&ctx, self.handle.0, attributes)?;
                 return Ok(true);
             }
             return Ok(false);
@@ -453,14 +451,14 @@ impl<'js> processing_instruction_generated::ProcessingInstruction<'js> for JsNod
             return Ok(true);
         }
         attributes.retain(|(attribute, _)| attribute != &name);
-        set_pi_attributes(&ctx, self.handle.get().0, attributes)?;
+        set_pi_attributes(&ctx, self.handle.0, attributes)?;
         Ok(false)
     }
 
     // https://dom.spec.whatwg.org/#dom-processinginstruction-hasattribute
     fn has_attribute(&self, ctx: Ctx<'js>, arg_0: rquickjs::String<'js>) -> Result<bool> {
         let name = arg_0.to_string()?;
-        Ok(pi_attributes(&ctx, self.handle.get().0)?
+        Ok(pi_attributes(&ctx, self.handle.0)?
             .iter()
             .any(|(attribute, _)| attribute == &name))
     }
@@ -469,23 +467,19 @@ impl<'js> processing_instruction_generated::ProcessingInstruction<'js> for JsNod
 impl<'js> document_type_generated::DocumentType<'js> for JsNode {
     // https://dom.spec.whatwg.org/#dom-documenttype-name
     fn get_name(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        let name = doctype_field(ctx, self.handle.get().0, |name, _, _| name.to_owned());
+        let name = doctype_field(ctx, self.handle.0, |name, _, _| name.to_owned());
         rquickjs::String::from_str(ctx.clone(), &name)
     }
 
     // https://dom.spec.whatwg.org/#dom-documenttype-publicid
     fn get_public_id(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        let public_id = doctype_field(ctx, self.handle.get().0, |_, public_id, _| {
-            public_id.to_owned()
-        });
+        let public_id = doctype_field(ctx, self.handle.0, |_, public_id, _| public_id.to_owned());
         rquickjs::String::from_str(ctx.clone(), &public_id)
     }
 
     // https://dom.spec.whatwg.org/#dom-documenttype-systemid
     fn get_system_id(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        let system_id = doctype_field(ctx, self.handle.get().0, |_, _, system_id| {
-            system_id.to_owned()
-        });
+        let system_id = doctype_field(ctx, self.handle.0, |_, _, system_id| system_id.to_owned());
         rquickjs::String::from_str(ctx.clone(), &system_id)
     }
 }
@@ -496,20 +490,20 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         let world_rc = world(ctx)?;
         if let Some(saved) = world_rc
             .borrow()
-            .same_object(self.handle.get().0, SameObject::Children)
+            .same_object(self.handle.0, SameObject::Children)
             && let Some(value) = deref_weak(ctx, saved)?
         {
             return Ok(value);
         }
         let value = live_collection(
             ctx,
-            self.handle.get().0,
+            self.handle.0,
             CollectionKind::ElementChildren,
             Some("HTMLCollection"),
         )?;
         let weak = make_weak(ctx, value.clone())?;
         world_rc.borrow_mut().intern_same_object(
-            self.handle.get().0,
+            self.handle.0,
             SameObject::Children,
             Persistent::save(ctx, weak),
         );
@@ -521,17 +515,13 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         let world = world(ctx)?;
         let found = {
             let parsed = world.borrow();
-            let Some(parsed) = parsed.document(self.handle.get().0) else {
+            let Some(parsed) = parsed.document(self.handle.0) else {
                 return Ok(Value::new_null(ctx.clone()));
             };
-            let base = &parsed.document.base;
-            base.get_node(self.handle.get().0.node).and_then(|node| {
+            let base = parsed.base();
+            base.get_node(self.handle.0).and_then(|node| {
                 node.children_iter(base.tree())
                     .find(|kid| is_element(base, *kid))
-                    .map(|kid| NodeId {
-                        document: parsed.id,
-                        node: kid,
-                    })
             })
         };
         child_value(ctx, found)
@@ -542,18 +532,14 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         let world = world(ctx)?;
         let found = {
             let parsed = world.borrow();
-            let Some(parsed) = parsed.document(self.handle.get().0) else {
+            let Some(parsed) = parsed.document(self.handle.0) else {
                 return Ok(Value::new_null(ctx.clone()));
             };
-            let base = &parsed.document.base;
-            base.get_node(self.handle.get().0.node).and_then(|node| {
+            let base = parsed.base();
+            base.get_node(self.handle.0).and_then(|node| {
                 node.children_iter(base.tree())
                     .rev()
                     .find(|kid| is_element(base, *kid))
-                    .map(|kid| NodeId {
-                        document: parsed.id,
-                        node: kid,
-                    })
             })
         };
         child_value(ctx, found)
@@ -563,11 +549,11 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
     fn get_child_element_count(&self, ctx: &Ctx<'js>) -> Result<usize> {
         let world = world(ctx)?;
         let parsed = world.borrow();
-        let Some(parsed) = parsed.document(self.handle.get().0) else {
+        let Some(parsed) = parsed.document(self.handle.0) else {
             return Ok(0);
         };
-        let base = &parsed.document.base;
-        Ok(base.get_node(self.handle.get().0.node).map_or(0, |node| {
+        let base = parsed.base();
+        Ok(base.get_node(self.handle.0).map_or(0, |node| {
             node.children_iter(base.tree())
                 .filter(|kid| is_element(base, *kid))
                 .count()
@@ -580,10 +566,9 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         ctx: Ctx<'js>,
         nodes: Vec<parent_node_generated::DOMStringOrNode<'js>>,
     ) -> Result<()> {
-        let node = convert_union_nodes_into_node(&ctx, self.handle.get().0, union_nodes(nodes))?;
-        let (node, _) =
-            insertion_tree_nodes(&ctx, self.handle.get().0, NodeReference::Tree(node), None)?;
-        insert_tree_node(&ctx, self.handle.get().0, node, None)
+        let node = convert_union_nodes_into_node(&ctx, self.handle.0, union_nodes(nodes))?;
+        let (node, _) = insertion_tree_nodes(&ctx, self.handle.0, NodeReference::Tree(node), None)?;
+        insert_tree_node(&ctx, self.handle.0, node, None)
     }
 
     // https://dom.spec.whatwg.org/#dom-parentnode-prepend
@@ -593,7 +578,7 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         nodes: Vec<parent_node_generated::DOMStringOrNode<'js>>,
     ) -> Result<()> {
         // https://dom.spec.whatwg.org/#concept-node-adopt
-        let parent = self.handle.get().0;
+        let parent = self.handle.0;
         let node = convert_union_nodes_into_node(&ctx, parent, union_nodes(nodes))?;
         let reference = {
             let world = world(&ctx)?;
@@ -602,14 +587,9 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
                 return Err(Exception::throw_type(&ctx, "no document"));
             };
             parsed
-                .document
-                .base
-                .get_node(parent.node)
+                .base()
+                .get_node(parent)
                 .and_then(layout::Node::first_child_id)
-                .map(|node| NodeId {
-                    document: parent.document,
-                    node,
-                })
         };
         let (node, reference) = insertion_tree_nodes(
             &ctx,
@@ -628,16 +608,15 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
     ) -> Result<()> {
         // https://dom.spec.whatwg.org/#convert-nodes-into-a-node
         // https://github.com/whatwg/dom/issues/1045
-        let parent = self.handle.get().0;
+        let parent = self.handle.0;
         let node = convert_union_nodes_into_node(&ctx, parent, union_nodes(nodes))?;
         let excluded = {
             let world = world(&ctx)?;
             world
                 .borrow()
                 .with_document(parent, |parsed| {
-                    child_ids(&parsed.document.base, parent.document, parent.node)
+                    child_ids(parsed.base(), parent)
                         .into_iter()
-                        .map(|child| child.node)
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default()
@@ -649,8 +628,8 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         let Some(mut parsed) = world.document_mut(parent) else {
             return Err(Exception::throw_type(&ctx, "no document"));
         };
-        let iframes = replace_all_with_node(&mut parsed, parent, node);
-        let added = child_ids(&parsed.document.base, parent.document, parent.node);
+        let iframes = replace_all_with_node(&mut parsed.view_mut(), parent, node);
+        let added = child_ids(parsed.base(), parent);
         drop(parsed);
         drop(world);
         destroy_child_navigables(&ctx, &iframes)?;
@@ -664,7 +643,7 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         node: NodeReference,
         child: Option<NodeReference>,
     ) -> Result<()> {
-        move_before_node(&ctx, self.handle.get().0, node, child)
+        move_before_node(&ctx, self.handle.0, node, child)
     }
 
     // https://dom.spec.whatwg.org/#dom-parentnode-queryselector
@@ -676,23 +655,16 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         let selectors = selectors.to_string()?;
         let selectors = selector_matching_elements(&selectors);
         // https://dom.spec.whatwg.org/#concept-node-adopt
-        let scope = self.handle.get().0;
+        let scope = self.handle.0;
         let world = world(&ctx)?;
         let found = {
             let parsed = world.borrow();
             let Some(parsed) = parsed.document(scope) else {
                 return Ok(Value::new_null(ctx));
             };
-            let list = super::super::cached_selector_list(&parsed.document.base, &selectors)
+            let list = super::super::cached_selector_list(parsed.base(), &selectors)
                 .map_err(|err| select_error(&ctx, &err))?;
-            parsed
-                .document
-                .base
-                .query_selector_in_raw(scope.node, &list)
-                .map(|node| NodeId {
-                    document: parsed.id,
-                    node,
-                })
+            parsed.base().query_selector_in_raw(scope, &list)
         };
         child_value(&ctx, found)
     }
@@ -706,27 +678,20 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         let selectors = selectors.to_string()?;
         let selectors = selector_matching_elements(&selectors);
         // https://dom.spec.whatwg.org/#concept-node-adopt
-        let scope = self.handle.get().0;
+        let scope = self.handle.0;
         let world = world(&ctx)?;
         let ids = {
             let parsed = world.borrow();
             // https://dom.spec.whatwg.org/#dom-parentnode-queryselectorall
             match parsed.document(scope) {
                 Some(parsed) => {
-                    let list =
-                        super::super::cached_selector_list(&parsed.document.base, &selectors)
-                            .map_err(|err| select_error(&ctx, &err))?;
+                    let list = super::super::cached_selector_list(parsed.base(), &selectors)
+                        .map_err(|err| select_error(&ctx, &err))?;
                     parsed
-                        .document
-                        .base
-                        .query_selector_all_in_raw(scope.node, &list)
+                        .base()
+                        .query_selector_all_in_raw(scope, &list)
                         .into_iter()
-                        .map(|node| {
-                            Handle(NodeId {
-                                document: parsed.id,
-                                node,
-                            })
-                        })
+                        .map(Handle)
                         .collect()
                 }
                 None => Vec::new(),
@@ -744,7 +709,7 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
         nodes: Vec<child_node_generated::DOMStringOrNode<'js>>,
     ) -> Result<()> {
         // https://dom.spec.whatwg.org/#dom-childnode-before
-        let target = self.handle.get().0;
+        let target = self.handle.0;
         let nodes = union_nodes(nodes);
         let excluded = argument_node_ids(&nodes);
         let Some(parent) = tree_parent(&ctx, target)? else {
@@ -756,7 +721,7 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
             let Some(parsed) = world.document(target) else {
                 return Err(Exception::throw_type(&ctx, "no document"));
             };
-            sibling_not_in(&parsed.document.base, target.node, false, &excluded)
+            sibling_not_in(parsed.base(), target, false, &excluded)
         };
         let node = convert_union_nodes_into_node(&ctx, target, nodes)?;
         let reference = {
@@ -765,17 +730,13 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
             let Some(parsed) = world.document(parent) else {
                 return Err(Exception::throw_type(&ctx, "no document"));
             };
-            let base = &parsed.document.base;
-            let child = if let Some(previous) = viable_previous {
+            let base = parsed.base();
+
+            if let Some(previous) = viable_previous {
                 sibling(base, previous, Sibling::Next)
             } else {
-                base.get_node(parent.node)
-                    .and_then(layout::Node::first_child_id)
-            };
-            child.map(|node| NodeId {
-                document: parent.document,
-                node,
-            })
+                base.get_node(parent).and_then(layout::Node::first_child_id)
+            }
         };
         let (node, reference) = insertion_tree_nodes(
             &ctx,
@@ -793,7 +754,7 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
         nodes: Vec<child_node_generated::DOMStringOrNode<'js>>,
     ) -> Result<()> {
         // https://dom.spec.whatwg.org/#dom-childnode-after
-        let target = self.handle.get().0;
+        let target = self.handle.0;
         let nodes = union_nodes(nodes);
         let excluded = argument_node_ids(&nodes);
         let Some(parent) = tree_parent(&ctx, target)? else {
@@ -805,13 +766,10 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
             let Some(parsed) = world.document(target) else {
                 return Err(Exception::throw_type(&ctx, "no document"));
             };
-            sibling_not_in(&parsed.document.base, target.node, true, &excluded)
+            sibling_not_in(parsed.base(), target, true, &excluded)
         };
         let node = convert_union_nodes_into_node(&ctx, target, nodes)?;
-        let reference = viable_next.map(|node| NodeId {
-            document: parent.document,
-            node,
-        });
+        let reference = viable_next;
         let (node, reference) = insertion_tree_nodes(
             &ctx,
             parent,
@@ -828,7 +786,7 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
         nodes: Vec<child_node_generated::DOMStringOrNode<'js>>,
     ) -> Result<()> {
         // https://dom.spec.whatwg.org/#dom-childnode-replacewith
-        let target = self.handle.get().0;
+        let target = self.handle.0;
         let nodes = union_nodes(nodes);
         let excluded = argument_node_ids(&nodes);
         let Some(parent) = tree_parent(&ctx, target)? else {
@@ -840,7 +798,7 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
             let Some(parsed) = world.document(target) else {
                 return Err(Exception::throw_type(&ctx, "no document"));
             };
-            sibling_not_in(&parsed.document.base, target.node, true, &excluded)
+            sibling_not_in(parsed.base(), target, true, &excluded)
         };
         let node = convert_union_nodes_into_node(&ctx, target, nodes)?;
         if tree_parent(&ctx, target)?.is_some_and(|current| current == parent) {
@@ -856,15 +814,12 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
             let Some(mut parsed) = world.document_mut(target) else {
                 return Err(Exception::throw_type(&ctx, "no document"));
             };
-            let moved = replace_parsed(&mut parsed, parent, target, replacement);
+            let moved = replace_parsed(&mut parsed.view_mut(), parent, target, replacement);
             drop(parsed);
             drop(world);
             return apply_inserted(&ctx, parent, &moved, true);
         }
-        let reference = viable_next.map(|node| NodeId {
-            document: parent.document,
-            node,
-        });
+        let reference = viable_next;
         let (node, reference) = insertion_tree_nodes(
             &ctx,
             parent,
@@ -878,10 +833,10 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
     fn remove(&self, ctx: Ctx<'js>) -> Result<()> {
         let world_rc = world(&ctx)?;
         let world_ref = world_rc.borrow();
-        let Some(parsed) = world_ref.document_mut(self.handle.get().0) else {
+        let Some(parsed) = world_ref.document_mut(self.handle.0) else {
             return Ok(());
         };
-        if parsed.document.base.root_node().id == self.handle.get().0.node {
+        if parsed.base().root_node().id == self.handle.0 {
             return Err(throw_dom(
                 &ctx,
                 "HierarchyRequestError",
@@ -890,7 +845,7 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
         }
         drop(parsed);
         drop(world_ref);
-        remove_tree_node(&ctx, self.handle.get().0)
+        remove_tree_node(&ctx, self.handle.0)
     }
 }
 
@@ -902,8 +857,8 @@ pub(in crate::js::bindings) fn remove_tree_node(ctx: &Ctx<'_>, node: NodeId) -> 
     let Some(mut parsed) = world.document_mut(node) else {
         return Err(Exception::throw_type(ctx, "no document"));
     };
-    let iframes = iframe_containers_in_subtrees(&parsed, &[node]);
-    unlink_journaled(&mut parsed, node);
+    let iframes = iframe_containers_in_subtrees(parsed.view(), &[node]);
+    unlink_journaled(&mut parsed.view_mut(), node);
     drop(parsed);
     drop(world);
     destroy_child_navigables(ctx, &iframes)?;
@@ -925,21 +880,13 @@ fn notify_node_iterator_pre_remove(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
 impl<'js> slottable_generated::Slottable<'js> for JsNode {
     // https://dom.spec.whatwg.org/#dom-slotable-assignedslot
     fn get_assigned_slot(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         let slot = world_for_node(ctx, id)?
             .borrow()
             .document(id)
-            .and_then(|parsed| {
-                crate::dom::slots::open_assigned_slot(&parsed.document.base, id.node)
-            });
+            .and_then(|parsed| crate::dom::slots::open_assigned_slot(parsed.base(), id));
         match slot {
-            Some(node) => wrap_node(
-                ctx,
-                NodeId {
-                    document: id.document,
-                    node,
-                },
-            ),
+            Some(node) => wrap_node(ctx, node),
             None => Ok(Value::new_null(ctx.clone())),
         }
     }
@@ -948,12 +895,12 @@ impl<'js> slottable_generated::Slottable<'js> for JsNode {
 impl<'js> non_document_type_child_node_generated::NonDocumentTypeChildNode<'js> for JsNode {
     // https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-previouselementsibling
     fn get_previous_element_sibling(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        element_sibling_value(ctx, self.handle.get().0, Sibling::Previous)
+        element_sibling_value(ctx, self.handle.0, Sibling::Previous)
     }
 
     // https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-nextelementsibling
     fn get_next_element_sibling(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        element_sibling_value(ctx, self.handle.get().0, Sibling::Next)
+        element_sibling_value(ctx, self.handle.0, Sibling::Next)
     }
 }
 
@@ -978,7 +925,7 @@ impl<'js> From<child_node_generated::DOMStringOrNode<'js>> for NodeOrString<'js>
 impl JsNode {
     pub(super) fn node_type(&self, ctx: &Ctx<'_>) -> Result<u16> {
         // https://dom.spec.whatwg.org/#dom-node-nodetype
-        with_node_data(ctx, self.handle.get().0, |data| {
+        with_node_data(ctx, self.handle.0, |data| {
             crate::dom::tree::node_type(data)
                 .ok_or_else(|| Exception::throw_type(ctx, "stale node"))
         })?
@@ -987,33 +934,27 @@ impl JsNode {
     // https://dom.spec.whatwg.org/#dom-node-nodename
     // https://dom.spec.whatwg.org/#concept-element-html-uppercased-qualified-name
     pub(super) fn node_name<'js>(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        let case = document_name_case(ctx, self.handle.get().0);
-        let world = world_for_node(ctx, self.handle.get().0)?;
+        let case = document_name_case(ctx, self.handle.0);
+        let world = world_for_node(ctx, self.handle.0)?;
         let borrowed = world.borrow();
-        let Some(parsed) = borrowed.document(self.handle.get().0) else {
+        let Some(parsed) = borrowed.document(self.handle.0) else {
             return Err(Exception::throw_type(ctx, "stale node"));
         };
-        let name =
-            crate::dom::tree::node_name(&parsed.document.base, self.handle.get().0.node, case)
-                .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
+        let name = crate::dom::tree::node_name(parsed.base(), self.handle.0, case)
+            .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
         rquickjs::String::from_str(ctx.clone(), &name)
     }
 
     // https://dom.spec.whatwg.org/#dom-node-firstchild
     pub(super) fn first_child<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         // https://dom.spec.whatwg.org/#concept-node-adopt
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         let world = world(ctx)?;
         let id = world.borrow().document(id).and_then(|parsed| {
             parsed
-                .document
-                .base
-                .get_node(id.node)
+                .base()
+                .get_node(id)
                 .and_then(layout::Node::first_child_id)
-                .map(|node| NodeId {
-                    document: parsed.id,
-                    node,
-                })
         });
         child_value(ctx, id)
     }
@@ -1021,49 +962,33 @@ impl JsNode {
     // https://dom.spec.whatwg.org/#dom-node-lastchild
     pub(super) fn last_child<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         let world = world(ctx)?;
-        let id = world
-            .borrow()
-            .document(self.handle.get().0)
-            .and_then(|parsed| {
-                parsed
-                    .document
-                    .base
-                    .get_node(self.handle.get().0.node)
-                    .and_then(layout::Node::last_child_id)
-                    .map(|node| NodeId {
-                        document: parsed.id,
-                        node,
-                    })
-            });
+        let id = world.borrow().document(self.handle.0).and_then(|parsed| {
+            parsed
+                .base()
+                .get_node(self.handle.0)
+                .and_then(layout::Node::last_child_id)
+        });
         child_value(ctx, id)
     }
 
     // https://dom.spec.whatwg.org/#dom-node-nextsibling
     pub(super) fn next_sibling<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        sibling_value(ctx, self.handle.get().0, Sibling::Next)
+        sibling_value(ctx, self.handle.0, Sibling::Next)
     }
 
     // https://dom.spec.whatwg.org/#dom-node-previoussibling
     pub(super) fn previous_sibling<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        sibling_value(ctx, self.handle.get().0, Sibling::Previous)
+        sibling_value(ctx, self.handle.0, Sibling::Previous)
     }
 
     pub(super) fn parent_node<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         let world = world(ctx)?;
-        let id = world
-            .borrow()
-            .document(self.handle.get().0)
-            .and_then(|parsed| {
-                parsed
-                    .document
-                    .base
-                    .get_node(self.handle.get().0.node)
-                    .and_then(|node| node.parent)
-                    .map(|node| NodeId {
-                        document: parsed.id,
-                        node,
-                    })
-            });
+        let id = world.borrow().document(self.handle.0).and_then(|parsed| {
+            parsed
+                .base()
+                .get_node(self.handle.0)
+                .and_then(|node| node.parent)
+        });
         child_value(ctx, id)
     }
 
@@ -1072,15 +997,15 @@ impl JsNode {
         let world_rc = world(ctx)?;
         if let Some(saved) = world_rc
             .borrow()
-            .same_object(self.handle.get().0, SameObject::ChildNodes)
+            .same_object(self.handle.0, SameObject::ChildNodes)
             && let Some(value) = deref_weak(ctx, saved)?
         {
             return Ok(value);
         }
-        let value = live_collection(ctx, self.handle.get().0, CollectionKind::Children, None)?;
+        let value = live_collection(ctx, self.handle.0, CollectionKind::Children, None)?;
         let weak = make_weak(ctx, value.clone())?;
         world_rc.borrow_mut().intern_same_object(
-            self.handle.get().0,
+            self.handle.0,
             SameObject::ChildNodes,
             Persistent::save(ctx, weak),
         );
@@ -1093,9 +1018,9 @@ impl JsNode {
         ctx: Ctx<'js>,
         node: NodeReference,
     ) -> Result<Value<'js>> {
-        let (node, _) = insertion_tree_nodes(&ctx, self.handle.get().0, node, None)?;
-        let node = adopt_node(&ctx, self.handle.get().0, node)?;
-        let parent = self.handle.get().0;
+        let (node, _) = insertion_tree_nodes(&ctx, self.handle.0, node, None)?;
+        adopt_node(&ctx, self.handle.0, node)?;
+        let parent = self.handle.0;
         insert_tree_node(&ctx, parent, node, None)?;
         wrap_node(&ctx, node)
     }
@@ -1103,14 +1028,11 @@ impl JsNode {
     // https://dom.spec.whatwg.org/#dom-node-ownerdocument
     pub(super) fn owner_document<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         // https://dom.spec.whatwg.org/#concept-node-adopt
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         let world = world(ctx)?;
         let id = world.borrow().document(id).and_then(|parsed| {
-            let root = parsed.document.base.root_node().id;
-            (root != id.node).then_some(NodeId {
-                document: parsed.id,
-                node: root,
-            })
+            let root = parsed.base().root_node().id;
+            (root != id).then_some(root)
         });
         child_value(ctx, id)
     }
@@ -1119,13 +1041,12 @@ impl JsNode {
     pub(super) fn has_child_nodes(&self, ctx: Ctx<'_>) -> Result<bool> {
         let world = world(&ctx)?;
         let parsed = world.borrow();
-        let Some(parsed) = parsed.document(self.handle.get().0) else {
+        let Some(parsed) = parsed.document(self.handle.0) else {
             return Ok(false);
         };
         Ok(parsed
-            .document
-            .base
-            .get_node(self.handle.get().0.node)
+            .base()
+            .get_node(self.handle.0)
             .is_some_and(layout::Node::has_children))
     }
 
@@ -1133,28 +1054,20 @@ impl JsNode {
     pub(super) fn node_value<'js>(&self, ctx: &Ctx<'js>) -> Result<Option<rquickjs::String<'js>>> {
         let world = world(ctx)?;
         let parsed = world.borrow();
-        let Some(parsed) = parsed.document(self.handle.get().0) else {
+        let Some(parsed) = parsed.document(self.handle.0) else {
             return Ok(None);
         };
-        let is_character_data = parsed
-            .document
-            .base
-            .get_node(self.handle.get().0.node)
-            .is_some_and(|node| {
-                matches!(
-                    node.data,
-                    NodeData::Text(_)
-                        | NodeData::Comment { .. }
-                        | NodeData::ProcessingInstruction { .. }
-                        | NodeData::CDataSection { .. }
-                )
-            });
-        if is_character_data {
-            return dom_string(
-                ctx,
-                &parsed.document.character_data(self.handle.get().0.node),
+        let is_character_data = parsed.base().get_node(self.handle.0).is_some_and(|node| {
+            matches!(
+                node.data,
+                NodeData::Text(_)
+                    | NodeData::Comment { .. }
+                    | NodeData::ProcessingInstruction { .. }
+                    | NodeData::CDataSection { .. }
             )
-            .map(Some);
+        });
+        if is_character_data {
+            return dom_string(ctx, &parsed.doc().character_data(self.handle.0)).map(Some);
         }
         Ok(None)
     }
@@ -1169,14 +1082,13 @@ impl JsNode {
         let skip = world(ctx).is_ok_and(|world| {
             world
                 .borrow()
-                .document(self.handle.get().0)
+                .document(self.handle.0)
                 .is_some_and(|parsed| {
-                    parsed.document.is_fragment(self.handle.get().0.node)
-                        || parsed.document.base.root_node().id == self.handle.get().0.node
+                    parsed.doc().is_fragment(self.handle.0)
+                        || parsed.base().root_node().id == self.handle.0
                         || parsed
-                            .document
-                            .base
-                            .get_node(self.handle.get().0.node)
+                            .base()
+                            .get_node(self.handle.0)
                             .is_some_and(|node| matches!(node.data, NodeData::Doctype { .. }))
                 })
         });
@@ -1187,7 +1099,7 @@ impl JsNode {
             Some(value) => crate::dom_string::DomString::from_utf16(value.to_utf16()?),
             None => crate::dom_string::DomString::default(),
         };
-        set_character_data(ctx, self.handle.get().0, &value)
+        set_character_data(ctx, self.handle.0, &value)
     }
 
     // https://dom.spec.whatwg.org/#dom-node-textcontent
@@ -1197,13 +1109,12 @@ impl JsNode {
     ) -> Result<Option<rquickjs::String<'js>>> {
         let world = world(ctx)?;
         let parsed = world.borrow();
-        let Some(parsed) = parsed.document(self.handle.get().0) else {
+        let Some(parsed) = parsed.document(self.handle.0) else {
             return Ok(None);
         };
         let kind = parsed
-            .document
-            .base
-            .get_node(self.handle.get().0.node)
+            .base()
+            .get_node(self.handle.0)
             .map(|node| match &node.data {
                 NodeData::Element(_) | NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => {
                     0u8
@@ -1216,16 +1127,10 @@ impl JsNode {
             });
         match kind {
             Some(0) => {
-                let text = parsed
-                    .document
-                    .descendant_dom_text(self.handle.get().0.node);
+                let text = parsed.doc().descendant_dom_text(self.handle.0);
                 dom_string(ctx, &text).map(Some)
             }
-            Some(1) => dom_string(
-                ctx,
-                &parsed.document.character_data(self.handle.get().0.node),
-            )
-            .map(Some),
+            Some(1) => dom_string(ctx, &parsed.doc().character_data(self.handle.0)).map(Some),
             _ => Ok(None),
         }
     }
@@ -1243,38 +1148,33 @@ impl JsNode {
         let world_rc = world(ctx)?;
         let character_data = {
             let world = world_rc.borrow();
-            let Some(parsed) = world.document(self.handle.get().0) else {
+            let Some(parsed) = world.document(self.handle.0) else {
                 return Ok(());
             };
-            parsed
-                .document
-                .base
-                .get_node(self.handle.get().0.node)
-                .is_some_and(|node| {
-                    matches!(
-                        node.data,
-                        NodeData::Text(_)
-                            | NodeData::Comment { .. }
-                            | NodeData::ProcessingInstruction { .. }
-                            | NodeData::CDataSection { .. }
-                    )
-                })
+            parsed.base().get_node(self.handle.0).is_some_and(|node| {
+                matches!(
+                    node.data,
+                    NodeData::Text(_)
+                        | NodeData::Comment { .. }
+                        | NodeData::ProcessingInstruction { .. }
+                        | NodeData::CDataSection { .. }
+                )
+            })
         };
         if character_data {
-            return set_character_data(ctx, self.handle.get().0, &text);
+            return set_character_data(ctx, self.handle.0, &text);
         }
         let world = world_rc.borrow();
-        let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+        let Some(mut parsed) = world.document_mut(self.handle.0) else {
             return Ok(());
         };
         // https://dom.spec.whatwg.org/#dom-node-textcontent
-        if parsed.document.base.root_node().id == self.handle.get().0.node {
+        if parsed.base().root_node().id == self.handle.0 {
             return Ok(());
         }
         if parsed
-            .document
-            .base
-            .get_node(self.handle.get().0.node)
+            .base()
+            .get_node(self.handle.0)
             .is_some_and(|node| matches!(node.data, NodeData::Doctype { .. }))
         {
             return Ok(());
@@ -1282,24 +1182,17 @@ impl JsNode {
         let added = if text.is_empty() {
             Vec::new()
         } else {
-            let node = parsed.document.create_text(&text);
-            vec![NodeId {
-                document: parsed.id,
-                node,
-            }]
+            let node = parsed.doc_mut().create_text(&text);
+            vec![node]
         };
-        let iframes = replace_all_journaled(&mut parsed, self.handle.get().0, added);
-        let is_script = crate::dom::tree::is_html_element(
-            &parsed.document.base,
-            self.handle.get().0.node,
-            "script",
-        );
+        let iframes = replace_all_journaled(&mut parsed.view_mut(), self.handle.0, added);
+        let is_script = crate::dom::tree::is_html_element(parsed.base(), self.handle.0, "script");
         drop(parsed);
         drop(world);
         destroy_child_navigables(ctx, &iframes)?;
         // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model
         if is_script {
-            prepare_classic_script(ctx, self.handle.get().0)?;
+            prepare_classic_script(ctx, self.handle.0)?;
         }
         schedule_mutation_delivery(ctx)
     }
@@ -1308,16 +1201,16 @@ impl JsNode {
     pub(super) fn matches(&self, ctx: Ctx<'_>, selectors: WebIdlString) -> Result<bool> {
         let world = world(&ctx)?;
         let parsed = world.borrow();
-        let Some(parsed) = parsed.document(self.handle.get().0) else {
+        let Some(parsed) = parsed.document(self.handle.0) else {
             return Ok(false);
         };
         let selectors = selector_matching_elements(&selectors.0);
-        let list = super::super::cached_selector_list(&parsed.document.base, &selectors)
+        let list = super::super::cached_selector_list(parsed.base(), &selectors)
             .map_err(|err| select_error(&ctx, &err))?;
-        let base = &parsed.document.base;
-        Ok(base
-            .get_node(self.handle.get().0.node)
-            .is_some_and(|node| node.matches_selector_raw(base.tree(), base.guard(), &list)))
+        let base = parsed.base();
+        Ok(base.get_node(self.handle.0).is_some_and(|node| {
+            node.matches_selector_raw(base.tree(), base.guard(), base.quirks_mode(), &list)
+        }))
     }
 
     // https://dom.spec.whatwg.org/#dom-element-closest
@@ -1329,20 +1222,17 @@ impl JsNode {
         let world = world(&ctx)?;
         let found = {
             let parsed = world.borrow();
-            let Some(parsed) = parsed.document(self.handle.get().0) else {
+            let Some(parsed) = parsed.document(self.handle.0) else {
                 return Ok(Value::new_null(ctx));
             };
             let selectors = selector_matching_elements(&selectors.0);
-            let list = super::super::cached_selector_list(&parsed.document.base, &selectors)
+            let list = super::super::cached_selector_list(parsed.base(), &selectors)
                 .map_err(|err| select_error(&ctx, &err))?;
-            let node = self.handle.get().0.node;
-            let base = &parsed.document.base;
-            base.get_node(node)
-                .and_then(|node| node.closest_raw(base.tree(), base.guard(), &list))
-                .map(|node| NodeId {
-                    document: parsed.id,
-                    node,
-                })
+            let node = self.handle.0;
+            let base = parsed.base();
+            base.get_node(node).and_then(|node| {
+                node.closest_raw(base.tree(), base.guard(), base.quirks_mode(), &list)
+            })
         };
         child_value(&ctx, found)
     }
@@ -1355,32 +1245,26 @@ impl JsNode {
     ) -> Result<Value<'js>> {
         live_collection(
             &ctx,
-            self.handle.get().0,
+            self.handle.0,
             CollectionKind::ElementsByClass(names.0),
             Some("HTMLCollection"),
         )
     }
 
     // https://dom.spec.whatwg.org/#dom-node-normalize
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Node.normalize steps in spec order; splitting them is a refactor, not a lint fix"
-    )]
     pub(super) fn normalize(&self, ctx: Ctx<'_>) -> Result<()> {
         let world = world(&ctx)?;
         let world = world.borrow();
-        let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+        let Some(mut parsed) = world.document_mut(self.handle.0) else {
             return Ok(());
         };
-        let document = parsed.id;
-        let mut containers: Vec<BlitzId> = vec![self.handle.get().0.node];
-        let mut stack = vec![self.handle.get().0.node];
+        let mut containers: Vec<NodeId> = vec![self.handle.0];
+        let mut stack = vec![self.handle.0];
         while let Some(id) = stack.pop() {
-            if let Some(node) = parsed.document.base.get_node(id) {
-                for kid in node.children_iter(parsed.document.base.tree()) {
+            if let Some(node) = parsed.base().get_node(id) {
+                for kid in node.children_iter(parsed.base().tree()) {
                     if parsed
-                        .document
-                        .base
+                        .base()
                         .get_node(kid)
                         .is_some_and(|candidate| candidate.data.downcast_element().is_some())
                     {
@@ -1391,26 +1275,23 @@ impl JsNode {
             }
         }
         for container in containers {
-            let kids: Vec<BlitzId> = parsed
-                .document
-                .base
+            let kids: Vec<NodeId> = parsed
+                .base()
                 .get_node(container)
-                .map_or_default(|node| node.children_iter(parsed.document.base.tree()).collect());
+                .map_or_default(|node| node.children_iter(parsed.base().tree()).collect());
             // https://dom.spec.whatwg.org/#dom-node-normalize
-            let mut merged: Option<BlitzId> = None;
+            let mut merged: Option<NodeId> = None;
             for kid in kids {
-                let content =
-                    parsed
-                        .document
-                        .base
-                        .get_node(kid)
-                        .and_then(|node| match &node.data {
-                            NodeData::Text(data) => Some(data.content.clone()),
-                            _ => None,
-                        });
+                let content = parsed
+                    .base()
+                    .get_node(kid)
+                    .and_then(|node| match &node.data {
+                        NodeData::Text(data) => Some(data.content.clone()),
+                        _ => None,
+                    });
                 // https://dom.spec.whatwg.org/#dom-node-normalize
                 if matches!(
-                    parsed.document.base.get_node(kid).map(|node| &node.data),
+                    parsed.base().get_node(kid).map(|node| &node.data),
                     Some(NodeData::CDataSection { .. })
                 ) {
                     merged = None;
@@ -1421,19 +1302,12 @@ impl JsNode {
                     continue;
                 };
                 if content.is_empty() {
-                    unlink_journaled(
-                        &mut parsed,
-                        NodeId {
-                            document,
-                            node: kid,
-                        },
-                    );
+                    unlink_journaled(&mut parsed.view_mut(), kid);
                     continue;
                 }
                 if let Some(previous) = merged {
                     let previous_content = parsed
-                        .document
-                        .base
+                        .base()
                         .get_node(previous)
                         .and_then(|node| match &node.data {
                             NodeData::Text(data) => Some(data.content.clone()),
@@ -1444,44 +1318,31 @@ impl JsNode {
                     // https://dom.spec.whatwg.org/#dom-node-normalize
                     let length = u32::try_from(joined.units().len()).unwrap_or(u32::MAX);
                     joined.push_dom(&content);
-                    let target = NodeId {
-                        document,
-                        node: previous,
-                    };
-                    let dying = NodeId {
-                        document,
-                        node: kid,
-                    };
-                    if !parsed.document.side.ranges.is_empty() {
-                        let base = &parsed.document.base;
+                    let target = previous;
+                    let dying = kid;
+                    if !parsed.document.ranges.borrow().is_empty() {
+                        let base = parsed.base();
                         let index = base
                             .get_node(container)
                             .and_then(|node| node.index_of_child(base.tree(), kid))
                             .and_then(|index| u32::try_from(index).ok());
                         if let Some(index) = index {
                             crate::dom::range::adjust_for_normalize(
-                                &mut parsed.document.side.ranges,
+                                &mut parsed.document.ranges.borrow_mut(),
                                 target,
                                 dying,
-                                NodeId {
-                                    document,
-                                    node: container,
-                                },
+                                container,
                                 index,
                                 length,
                             );
                         }
                     }
-                    parsed
-                        .document
-                        .base
-                        .mutate()
-                        .set_node_text_dom(previous, joined);
-                    parsed.document.record(JournalEntry::CharacterData {
+                    parsed.mutate().set_node_text_dom(previous, joined);
+                    parsed.doc_mut().record(JournalEntry::CharacterData {
                         target,
                         old_value: previous_content,
                     });
-                    unlink_journaled(&mut parsed, dying);
+                    unlink_journaled(&mut parsed.view_mut(), dying);
                 } else {
                     merged = Some(kid);
                 }
@@ -1498,7 +1359,7 @@ impl JsNode {
         ctx: Ctx<'_>,
         other: NodeReference,
     ) -> Result<u16> {
-        compare_node_position(&ctx, NodeReference::Tree(self.handle.get().0), other)
+        compare_node_position(&ctx, NodeReference::Tree(self.handle.0), other)
     }
 
     // https://dom.spec.whatwg.org/#dom-node-parentelement
@@ -1506,26 +1367,21 @@ impl JsNode {
         let world_rc = world(ctx)?;
         let parent = {
             let parsed = world_rc.borrow();
-            let Some(parsed) = parsed.document(self.handle.get().0) else {
+            let Some(parsed) = parsed.document(self.handle.0) else {
                 return Ok(Value::new_null(ctx.clone()));
             };
             parsed
-                .document
-                .base
-                .get_node(self.handle.get().0.node)
+                .base()
+                .get_node(self.handle.0)
                 .and_then(|node| node.parent)
-                .filter(|parent| is_element(&parsed.document.base, *parent))
-                .map(|parent| NodeId {
-                    document: parsed.id,
-                    node: parent,
-                })
+                .filter(|parent| is_element(parsed.base(), *parent))
         };
         child_value(ctx, parent)
     }
 
     // https://dom.spec.whatwg.org/#dom-node-issamenode
     pub(super) fn is_same_node(&self, other: Option<NodeReference>) -> bool {
-        other == Some(NodeReference::Tree(self.handle.get().0))
+        other == Some(NodeReference::Tree(self.handle.0))
     }
 
     // https://dom.spec.whatwg.org/#dom-node-isequalnode
@@ -1535,11 +1391,7 @@ impl JsNode {
         };
         let world = world(&ctx)?;
         let world = world.borrow();
-        Ok(equality::nodes_equal(
-            &world.store(),
-            self.handle.get().0,
-            other,
-        ))
+        Ok(equality::nodes_equal(&world.store(), self.handle.0, other))
     }
 
     // https://dom.spec.whatwg.org/#dom-node-contains
@@ -1547,18 +1399,15 @@ impl JsNode {
         let Some(NodeReference::Tree(other)) = other else {
             return Ok(false);
         };
-        if other.document != self.handle.get().0.document {
-            return Ok(false);
-        }
         let world = world(&ctx)?;
         let parsed = world.borrow();
-        let Some(parsed) = parsed.document(self.handle.get().0) else {
+        let Some(parsed) = parsed.document(self.handle.0) else {
             return Ok(false);
         };
-        let base = &parsed.document.base;
-        let mut cursor = Some(other.node);
+        let base = parsed.base();
+        let mut cursor = Some(other);
         while let Some(id) = cursor {
-            if id == self.handle.get().0.node {
+            if id == self.handle.0 {
                 return Ok(true);
             }
             cursor = base.get_node(id).and_then(|node| node.parent);
@@ -1574,26 +1423,23 @@ impl JsNode {
     ) -> Result<Value<'js>> {
         // https://dom.spec.whatwg.org/#dom-node-getrootnode
         let world = world(&ctx)?;
-        let mut root = self.handle.get().0;
+        let mut root = self.handle.0;
         {
             let parsed = world.borrow();
-            let Some(parsed) = parsed.document(self.handle.get().0) else {
+            let Some(parsed) = parsed.document(self.handle.0) else {
                 return Ok(Value::new_null(ctx));
             };
-            let base = &parsed.document.base;
+            let base = parsed.base();
             loop {
                 let parent = if options.composed {
-                    crate::dom::tree::shadow_including_parent(base, root.node)
+                    crate::dom::tree::shadow_including_parent(base, root)
                 } else {
-                    base.get_node(root.node).and_then(|node| node.parent)
+                    base.get_node(root).and_then(|node| node.parent)
                 };
                 let Some(parent) = parent else {
                     break;
                 };
-                root = NodeId {
-                    document: root.document,
-                    node: parent,
-                };
+                root = parent;
             }
         }
         wrap_node(&ctx, root)
@@ -1603,13 +1449,10 @@ impl JsNode {
     pub(super) fn is_connected(&self, ctx: &Ctx<'_>) -> Result<bool> {
         let world = world(ctx)?;
         let parsed = world.borrow();
-        let Some(parsed) = parsed.document(self.handle.get().0) else {
+        let Some(parsed) = parsed.document(self.handle.0) else {
             return Ok(false);
         };
-        Ok(is_connected(
-            &parsed.document.base,
-            self.handle.get().0.node,
-        ))
+        Ok(is_connected(parsed.base(), self.handle.0))
     }
 
     // https://dom.spec.whatwg.org/#dom-node-clonenode
@@ -1618,15 +1461,15 @@ impl JsNode {
         let world_rc = world(&ctx)?;
         let is_document = {
             let world = world_rc.borrow();
-            let Some(parsed) = world.document(self.handle.get().0) else {
+            let Some(parsed) = world.document(self.handle.0) else {
                 return Err(Exception::throw_type(&ctx, "no document"));
             };
-            self.handle.get().0.node == parsed.document.base.root_node().id
+            self.handle.0 == parsed.base().root_node().id
         };
         if is_document {
-            return clone_document(&ctx, self.handle.get().0, depth);
+            return clone_document(&ctx, self.handle.0, depth);
         }
-        if node_is_shadow_root(&ctx, self.handle.get().0)? {
+        if node_is_shadow_root(&ctx, self.handle.0)? {
             // https://dom.spec.whatwg.org/#dom-node-clonenode
             return Err(throw_dom(
                 &ctx,
@@ -1638,51 +1481,42 @@ impl JsNode {
             let snapshot = world_rc
                 .borrow()
                 .store()
-                .get(self.handle.get().0.document)
+                .parsed_of(self.handle.0)
                 .and_then(|parsed| {
                     crate::dom::adoption::import_snapshot(
-                        &parsed.document,
-                        self.handle.get().0,
+                        parsed.doc(),
+                        self.handle.0,
                         depth,
                         ShadowRoots::Clonable,
                     )
                 })
                 .ok_or_else(|| Exception::throw_type(&ctx, "stale node"))?;
-            let owner = world_for_node(&ctx, self.handle.get().0)?;
+            let owner = world_for_node(&ctx, self.handle.0)?;
             let world = owner.borrow();
-            let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+            let Some(mut parsed) = world.document_mut(self.handle.0) else {
                 return Err(Exception::throw_type(&ctx, "no document"));
             };
-            let clone = materialize_import(
-                &mut parsed.document,
-                self.handle.get().0.document,
-                &snapshot,
-                Registries::Copy,
-            )
-            .map_err(|err| throw_dom_error(&ctx, err))?;
+            let clone = materialize_import(&mut parsed.doc_mut(), &snapshot, Registries::Copy)
+                .map_err(|err| throw_dom_error(&ctx, err))?;
             // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:cloning-steps
-            parsed
-                .document
-                .copy_script_started(self.handle.get().0.node, clone.node);
+            parsed.doc_mut().copy_script_started(self.handle.0, clone);
             drop(parsed);
             drop(world);
             // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#nonce-attributes — clears nonce content attribute on browsing-context connection regardless of CSP header, matching Chromium and WPT
-            copy_nonce_subtree(&owner, self.handle.get().0, clone);
+            copy_nonce_subtree(&owner, self.handle.0, clone);
             schedule_mutation_delivery(&ctx)?;
             clone
         } else {
             let world = world_rc.borrow();
-            let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+            let Some(mut parsed) = world.document_mut(self.handle.0) else {
                 return Err(Exception::throw_type(&ctx, "no document"));
             };
-            let store = parsed.id;
-            let clone =
-                clone_within_document(&mut parsed.document, store, self.handle.get().0, depth)
-                    .map_err(|err| throw_dom_error(&ctx, err))?;
+            let clone = clone_within_document(&mut parsed.doc_mut(), self.handle.0, depth)
+                .map_err(|err| throw_dom_error(&ctx, err))?;
             drop(parsed);
             drop(world);
             // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#nonce-attributes — clears nonce content attribute on browsing-context connection regardless of CSP header, matching Chromium and WPT
-            copy_nonce_subtree(&world_rc, self.handle.get().0, clone);
+            copy_nonce_subtree(&world_rc, self.handle.0, clone);
             clone
         };
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
@@ -1699,9 +1533,9 @@ impl JsNode {
         node: NodeReference,
         child: Option<NodeReference>,
     ) -> Result<Value<'js>> {
-        let (node, child) = insertion_tree_nodes(&ctx, self.handle.get().0, node, child)?;
-        let node = adopt_node(&ctx, self.handle.get().0, node)?;
-        insert_tree_node(&ctx, self.handle.get().0, node, child)?;
+        let (node, child) = insertion_tree_nodes(&ctx, self.handle.0, node, child)?;
+        adopt_node(&ctx, self.handle.0, node)?;
+        insert_tree_node(&ctx, self.handle.0, node, child)?;
         wrap_node(&ctx, node)
     }
 
@@ -1716,16 +1550,11 @@ impl JsNode {
             .ok_or_else(|| throw_dom(&ctx, "NotFoundError", "attributes have no parent"))?;
         let world_rc = world(&ctx)?;
         let world_ref = world_rc.borrow();
-        let Some(parsed) = world_ref.document_mut(self.handle.get().0) else {
+        let Some(parsed) = world_ref.document_mut(self.handle.0) else {
             return Err(Exception::throw_type(&ctx, "no document"));
         };
-        let parented = parsed
-            .document
-            .base
-            .get_node(child.node)
-            .and_then(|node| node.parent)
-            == Some(self.handle.get().0.node)
-            && child.document == self.handle.get().0.document;
+        let parented =
+            parsed.base().get_node(child).and_then(|node| node.parent) == Some(self.handle.0);
         if !parented {
             return Err(throw_dom(
                 &ctx,
@@ -1746,7 +1575,7 @@ impl JsNode {
         node: NodeReference,
         child: NodeReference,
     ) -> Result<Value<'js>> {
-        let child = replace_tree_node(&ctx, self.handle.get().0, node, child)?;
+        let child = replace_tree_node(&ctx, self.handle.0, node, child)?;
         wrap_node(&ctx, child)
     }
 
@@ -1762,12 +1591,12 @@ impl JsNode {
             .filter(|value| !value.is_empty());
         let world = world(&ctx)?;
         let parsed = world.borrow();
-        let Some(parsed) = parsed.document(self.handle.get().0) else {
+        let Some(parsed) = parsed.document(self.handle.0) else {
             return Ok(Value::new_null(ctx));
         };
         match crate::dom::namespaces::locate_namespace(
-            &parsed.document,
-            self.handle.get().0,
+            parsed.doc(),
+            self.handle.0,
             prefix.as_deref(),
         ) {
             Some(namespace) => string_value(&ctx, &namespace),
@@ -1790,14 +1619,10 @@ impl JsNode {
         };
         let world = world(&ctx)?;
         let parsed = world.borrow();
-        let Some(parsed) = parsed.document(self.handle.get().0) else {
+        let Some(parsed) = parsed.document(self.handle.0) else {
             return Ok(Value::new_null(ctx));
         };
-        match crate::dom::namespaces::locate_prefix(
-            &parsed.document,
-            self.handle.get().0,
-            &namespace,
-        ) {
+        match crate::dom::namespaces::locate_prefix(parsed.doc(), self.handle.0, &namespace) {
             Some(prefix) => string_value(&ctx, &prefix),
             None => Ok(Value::new_null(ctx)),
         }
@@ -1815,11 +1640,10 @@ impl JsNode {
             .filter(|value| !value.is_empty());
         let world = world(&ctx)?;
         let parsed = world.borrow();
-        let Some(parsed) = parsed.document(self.handle.get().0) else {
+        let Some(parsed) = parsed.document(self.handle.0) else {
             return Ok(false);
         };
-        let found =
-            crate::dom::namespaces::locate_namespace(&parsed.document, self.handle.get().0, None);
+        let found = crate::dom::namespaces::locate_namespace(parsed.doc(), self.handle.0, None);
         Ok(found.as_deref() == namespace.as_deref())
     }
 }
@@ -1837,7 +1661,7 @@ pub(super) fn insertion_excluding(
     parent: NodeId,
     node: NodeReference,
     child: Option<NodeReference>,
-    exclude: Option<BlitzId>,
+    exclude: Option<NodeId>,
 ) -> Result<(NodeId, Option<NodeId>)> {
     insertion_excluding_children(ctx, parent, node, child, exclude.as_slice())
 }
@@ -1847,7 +1671,7 @@ pub(super) fn insertion_excluding_children(
     parent: NodeId,
     node: NodeReference,
     child: Option<NodeReference>,
-    excluded: &[BlitzId],
+    excluded: &[NodeId],
 ) -> Result<(NodeId, Option<NodeId>)> {
     // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insert-validity
     // https://dom.spec.whatwg.org/#concept-node-replace
@@ -1867,16 +1691,16 @@ pub(super) fn insertion_excluding_children(
         let parsed = owner
             .document(parent)
             .ok_or_else(|| Exception::throw_type(ctx, "stale parent"))?;
-        let base = &parsed.document.base;
+        let base = parsed.base();
         // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insert-validity
-        let parent_is_document = base.root_node().id == parent.node;
-        let parent_is_fragment = base.get_node(parent.node).is_some_and(|node| {
+        let parent_is_document = base.root_node().id == parent;
+        let parent_is_fragment = base.get_node(parent).is_some_and(|node| {
             matches!(
                 node.data,
                 NodeData::Fragment { .. } | NodeData::ShadowRoot { .. }
             )
         });
-        if !parent_is_document && !is_element(base, parent.node) && !parent_is_fragment {
+        if !parent_is_document && !is_element(base, parent) && !parent_is_fragment {
             return Err(throw_dom(
                 ctx,
                 "HierarchyRequestError",
@@ -1894,11 +1718,8 @@ pub(super) fn insertion_excluding_children(
         let parsed = owner
             .document(parent)
             .ok_or_else(|| Exception::throw_type(ctx, "stale parent"))?;
-        let base = &parsed.document.base;
-        if node.document == parent.document {
-            ensure_no_cycle(base, parent.node, node.node)
-                .map_err(|error| throw_dom_error(ctx, error))?;
-        }
+        let base = parsed.base();
+        ensure_no_cycle(base, parent, node).map_err(|error| throw_dom_error(ctx, error))?;
         if let Some(reference) = reference {
             ensure_parented(base, parent, reference)
                 .map_err(|error| throw_dom_error(ctx, error))?;
@@ -1909,14 +1730,14 @@ pub(super) fn insertion_excluding_children(
             .document(node)
             .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
         // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insert-validity
-        if node_parsed.document.base.root_node().id == node.node {
+        if node_parsed.base().root_node().id == node {
             return Err(throw_dom(
                 ctx,
                 "HierarchyRequestError",
                 "a document cannot be inserted",
             ));
         }
-        classify_inserted(&node_parsed.document, node.node)
+        classify_inserted(node_parsed.doc(), node)
     };
     // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insertion-validity
     if matches!(inserted, InsertedNode::Other) {
@@ -1941,7 +1762,7 @@ pub(super) fn insertion_excluding_children(
         let parsed = owner
             .document(parent)
             .ok_or_else(|| Exception::throw_type(ctx, "stale parent"))?;
-        ensure_document_content_model(&parsed.document, parent, reference, excluded, &inserted)
+        ensure_document_content_model(parsed.doc(), parent, reference, excluded, &inserted)
             .map_err(|error| throw_dom_error(ctx, error))?;
     }
     Ok((node, reference))
@@ -1975,16 +1796,12 @@ pub(in crate::js::bindings) fn compare_node_position(
     let (Some(node1), Some(node2)) = (node1, node2) else {
         return Ok(disconnected);
     };
-    if node1.document != node2.document {
-        return Ok(disconnected);
-    }
     let owner = world_for_node(ctx, node1)?;
     let owner = owner.borrow();
     let parsed = owner
         .document(node1)
         .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
-    let base = &parsed.document.base;
-    let document = parsed.id;
+    let base = parsed.base();
     if let (
         NodeReference::Attribute {
             scope: scope1,
@@ -2000,7 +1817,7 @@ pub(in crate::js::bindings) fn compare_node_position(
         let a = attr_state(ctx, scope1, attr1)?;
         let b = attr_state(ctx, scope2, attr2)?;
         if let Some(element) = base
-            .get_node(node1.node)
+            .get_node(node1)
             .and_then(|candidate| candidate.data.downcast_element())
         {
             for attribute in element.attrs.iter() {
@@ -2017,13 +1834,13 @@ pub(in crate::js::bindings) fn compare_node_position(
             }
         }
     }
-    if root_of(base, node1.node) != root_of(base, node2.node) {
+    if root_of(base, node1) != root_of(base, node2) {
         return Ok(disconnected);
     }
     let attr1 = matches!(other, NodeReference::Attribute { .. });
     let attr2 = matches!(this, NodeReference::Attribute { .. });
-    let node1_ancestor = ancestor_chain(base, document, node2.node).contains(&node1);
-    let node2_ancestor = ancestor_chain(base, document, node1.node).contains(&node2);
+    let node1_ancestor = ancestor_chain(base, node2).contains(&node1);
+    let node2_ancestor = ancestor_chain(base, node1).contains(&node2);
     if (node1_ancestor && !attr1) || (node1 == node2 && attr2) {
         return Ok(CONTAINS | PRECEDING);
     }
@@ -2031,7 +1848,7 @@ pub(in crate::js::bindings) fn compare_node_position(
         return Ok(CONTAINED_BY | FOLLOWING);
     }
     Ok(
-        if tree_order(base, document, node1.node, node2.node) == std::cmp::Ordering::Less {
+        if tree_order(base, node1, node2) == std::cmp::Ordering::Less {
             PRECEDING
         } else {
             FOLLOWING
@@ -2046,7 +1863,7 @@ pub(super) fn tree_is_fragment(ctx: &Ctx<'_>, node: NodeId) -> bool {
             world
                 .borrow()
                 .document(node)
-                .map(|parsed| parsed.document.is_fragment(node.node))
+                .map(|parsed| parsed.doc().is_fragment(node))
         })
         .unwrap_or(false)
 }
@@ -2057,7 +1874,7 @@ pub(super) fn tree_children(ctx: &Ctx<'_>, node: NodeId) -> Result<Vec<NodeId>> 
     let Some(parsed) = world.document(node) else {
         return Ok(Vec::new());
     };
-    Ok(child_ids(&parsed.document.base, parsed.id, node.node))
+    Ok(child_ids(parsed.base(), node))
 }
 
 // https://dom.spec.whatwg.org/#concept-node-adopt
@@ -2065,13 +1882,10 @@ pub(in crate::js::bindings) fn adopt_node(
     ctx: &Ctx<'_>,
     parent: NodeId,
     node: NodeId,
-) -> Result<NodeId> {
-    if node.document == parent.document {
-        return Ok(node);
-    }
+) -> Result<()> {
     // https://dom.spec.whatwg.org/#concept-node-insert
     if tree_is_fragment(ctx, node) {
-        return Ok(node);
+        return Ok(());
     }
     adopt_across_documents(ctx, parent, node)
 }
@@ -2082,20 +1896,24 @@ pub(super) fn adopt_foreign_fragment_children(
     parent: NodeId,
     node: NodeId,
 ) -> Result<Option<Vec<NodeId>>> {
-    if node.document == parent.document || !tree_is_fragment(ctx, node) {
+    let same_document = {
+        let world = world(ctx)?;
+        let world = world.borrow();
+        world.owner_document(node) == world.owner_document(parent)
+    };
+    if same_document || !tree_is_fragment(ctx, node) {
         return Ok(None);
     }
     let children = tree_children(ctx, node)?;
-    let mut adopted = Vec::with_capacity(children.len());
-    for child in children {
-        adopted.push(adopt_across_documents(ctx, parent, child)?);
+    for child in &children {
+        adopt_across_documents(ctx, parent, *child)?;
     }
-    Ok(Some(adopted))
+    Ok(Some(children))
 }
 
 // https://dom.spec.whatwg.org/#concept-node-replace
 pub(super) fn replace_target(ctx: &Ctx<'_>, parent: NodeId, node: NodeId) -> Result<Replacement> {
-    let node = adopt_node(ctx, parent, node)?;
+    adopt_node(ctx, parent, node)?;
     if let Some(adopted) = adopt_foreign_fragment_children(ctx, parent, node)? {
         return Ok(Replacement::Adopted(adopted));
     }
@@ -2104,10 +1922,10 @@ pub(super) fn replace_target(ctx: &Ctx<'_>, parent: NodeId, node: NodeId) -> Res
     let Some(parsed) = owner.document(parent) else {
         return Err(Exception::throw_type(ctx, "no document"));
     };
-    Ok(if parsed.document.is_fragment(node.node) {
+    Ok(if parsed.doc().is_fragment(node) {
         Replacement::FragmentContents {
             fragment: node,
-            children: fragment_children(&parsed.document, node),
+            children: fragment_children(parsed.doc(), node),
         }
     } else {
         Replacement::Node(node)
@@ -2130,22 +1948,19 @@ pub(super) fn move_before_node(
         Some(NodeReference::Attribute { .. }) => MoveTarget::Unparented,
         Some(NodeReference::Tree(child)) if child == node => {
             let world = world(ctx)?;
-            let next = world.borrow().with_document(node, |parsed| {
-                sibling(&parsed.document.base, node.node, Sibling::Next).map(|next| NodeId {
-                    document: node.document,
-                    node: next,
-                })
-            });
+            let next = world
+                .borrow()
+                .with_document(node, |parsed| sibling(parsed.base(), node, Sibling::Next));
             next.flatten().map_or(MoveTarget::End, MoveTarget::Before)
         }
         Some(NodeReference::Tree(child)) => MoveTarget::Before(child),
     };
     ensure_can_move(
-        &world(ctx)?
+        world(ctx)?
             .borrow()
             .document(parent)
             .ok_or_else(|| Exception::throw_type(ctx, "stale parent"))?
-            .document,
+            .doc(),
         parent,
         node,
         &target,
@@ -2158,16 +1973,14 @@ pub(super) fn move_before_node(
         let Some(mut parsed) = world.document_mut(parent) else {
             return Err(Exception::throw_type(ctx, "stale parent"));
         };
-        move_parsed(&mut parsed, parent, node, &target);
+        move_parsed(&mut parsed.view_mut(), parent, node, &target);
     }
     // https://dom.spec.whatwg.org/#move
     note_picture_move(ctx, node, old_parent, parent)?;
     reposition_moved_frame(ctx, node)?;
     let connected = world(ctx)?
         .borrow()
-        .with_document(node, |parsed| {
-            is_connected(&parsed.document.base, node.node)
-        })
+        .with_document(node, |parsed| is_connected(parsed.base(), node))
         .unwrap_or(false);
     if connected {
         // https://dom.spec.whatwg.org/#move
@@ -2193,21 +2006,21 @@ fn note_picture_move(
         let Some(parsed) = world.document(moved) else {
             return Ok(());
         };
-        let base = &parsed.document.base;
-        let is_picture = |id: NodeId| is_html_element(base, id.node, "picture");
-        if is_html_element(base, moved.node, "img") {
+        let base = parsed.base();
+        let is_picture = |id: NodeId| is_html_element(base, id, "picture");
+        if is_html_element(base, moved, "img") {
             if old_parent.is_some_and(is_picture) || is_picture(new_parent) {
                 updates.push(moved);
             }
-        } else if is_html_element(base, moved.node, "source") {
+        } else if is_html_element(base, moved, "source") {
             for picture in [old_parent, Some(new_parent)].into_iter().flatten() {
                 if !is_picture(picture) {
                     continue;
                 }
                 updates.extend(
-                    child_ids(base, moved.document, picture.node)
+                    child_ids(base, picture)
                         .into_iter()
-                        .filter(|child| is_html_element(base, child.node, "img")),
+                        .filter(|child| is_html_element(base, *child, "img")),
                 );
             }
         }
@@ -2215,7 +2028,7 @@ fn note_picture_move(
     let world = world_rc.borrow();
     for element in updates {
         if let Some(mut parsed) = world.document_mut(element) {
-            parsed.document.base.restart_image(element.node);
+            parsed.base_mut().restart_image(element);
         }
     }
     Ok(())
@@ -2264,7 +2077,7 @@ pub(in crate::js::bindings) fn replace_tree_node(
     child: NodeReference,
 ) -> Result<NodeId> {
     // https://dom.spec.whatwg.org/#concept-node-adopt
-    let exclude = child.tree().map(|id| id.node);
+    let exclude = child.tree();
     let (node, _) = insertion_excluding(ctx, parent, node, Some(child), exclude)?;
     let Some(child) = child.tree() else {
         return Err(throw_dom(ctx, "NotFoundError", "attributes have no parent"));
@@ -2277,7 +2090,7 @@ pub(in crate::js::bindings) fn replace_tree_node(
         let Some(mut parsed) = world.document_mut(parent) else {
             return Err(Exception::throw_type(ctx, "no document"));
         };
-        replace_parsed(&mut parsed, parent, child, replacement)
+        replace_parsed(&mut parsed.view_mut(), parent, child, replacement)
     };
     fixup_focus_after_removal(ctx, child)?;
     apply_inserted(ctx, parent, &moved, true)?;
@@ -2290,7 +2103,7 @@ pub(in crate::js::bindings) fn apply_inserted(
     moved: &[NodeId],
     deliver: bool,
 ) -> Result<()> {
-    fixup_controls_on_insert(ctx, parent.document, moved)?;
+    fixup_controls_on_insert(ctx, parent, moved)?;
     // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:html-element-insertion-steps
     // https://dom.spec.whatwg.org/#concept-node-insert
     run_html_insertion_steps(ctx, parent, moved)?;
@@ -2315,7 +2128,7 @@ pub(super) fn insert_tree_node_inner(
                 return Err(Exception::throw_type(ctx, "no document"));
             };
             for child in &moved {
-                insert_parsed(&mut parsed, parent, *child, reference);
+                insert_parsed(&mut parsed.view_mut(), parent, *child, reference);
             }
         }
         return apply_inserted(ctx, parent, &moved, deliver);
@@ -2326,8 +2139,8 @@ pub(super) fn insert_tree_node_inner(
         let Some(parsed) = world.document(node) else {
             return Err(Exception::throw_type(ctx, "no document"));
         };
-        if parsed.document.is_fragment(node.node) {
-            fragment_children(&parsed.document, node)
+        if parsed.doc().is_fragment(node) {
+            fragment_children(parsed.doc(), node)
         } else {
             vec![node]
         }
@@ -2337,7 +2150,7 @@ pub(super) fn insert_tree_node_inner(
         let Some(mut parsed) = world.document_mut(parent) else {
             return Err(Exception::throw_type(ctx, "no document"));
         };
-        insert_parsed(&mut parsed, parent, node, reference);
+        insert_parsed(&mut parsed.view_mut(), parent, node, reference);
     }
     apply_inserted(ctx, parent, &moved, deliver)
 }
@@ -2354,8 +2167,8 @@ fn note_inserted_creators(ctx: &Ctx<'_>, inserted: &[NodeId]) {
             let Some(parsed) = world.document(*root) else {
                 continue;
             };
-            let base = &parsed.document.base;
-            let mut stack = vec![root.node];
+            let base = parsed.base();
+            let mut stack = vec![*root];
             while let Some(id) = stack.pop() {
                 let Some(node) = base.get_node(id) else {
                     continue;
@@ -2366,10 +2179,7 @@ fn note_inserted_creators(ctx: &Ctx<'_>, inserted: &[NodeId]) {
                         && matches!(element.name.local.as_str(), "img" | "script")
                 });
                 if is_url_element {
-                    targets.push(NodeId {
-                        document: parsed.id,
-                        node: id,
-                    });
+                    targets.push(id);
                 }
             }
         }
@@ -2404,7 +2214,7 @@ pub(super) fn perform_select_update(ctx: &Ctx<'_>, connected: NodeId) -> Result<
     let owner = world_for_node(ctx, connected)?;
     let world = owner.borrow();
     if let Some(mut parsed) = world.document_mut(connected) {
-        crate::dom::forms::select_descendant_connected(&mut parsed, connected.node);
+        crate::dom::forms::select_descendant_connected(&mut parsed.view_mut(), connected);
     }
     Ok(())
 }
@@ -2418,9 +2228,9 @@ pub(super) fn run_html_insertion_steps(
     parent: NodeId,
     inserted: &[NodeId],
 ) -> Result<()> {
-    let connected = world(ctx)?.borrow().with_document(parent, |parsed| {
-        is_connected(&parsed.document.base, parent.node)
-    });
+    let connected = world(ctx)?
+        .borrow()
+        .with_document(parent, |parsed| is_connected(parsed.base(), parent));
     if !connected.unwrap_or(false) {
         return Ok(());
     }
@@ -2433,8 +2243,8 @@ pub(super) fn run_html_insertion_steps(
         let Some(parsed) = world.document(parent) else {
             return Ok(());
         };
-        let base = &parsed.document.base;
-        if is_html_element(base, parent.node, "script") {
+        let base = parsed.base();
+        if is_html_element(base, parent, "script") {
             steps.push(InsertionStep::Script(parent));
         }
         for root in inserted {
@@ -2467,10 +2277,13 @@ pub(super) fn run_html_insertion_steps(
 pub(super) fn document_value<'js>(
     ctx: &Ctx<'js>,
     id: NodeId,
-    find: impl FnOnce(&crate::Parsed) -> Option<NodeId>,
+    find: impl FnOnce(crate::documents::ParsedRef<'_>) -> Option<NodeId>,
 ) -> Result<Value<'js>> {
     let world = world(ctx)?;
-    let found = world.borrow().document(id).and_then(|parsed| find(&parsed));
+    let found = world
+        .borrow()
+        .document(id)
+        .and_then(|parsed| find(parsed.view()));
     child_value(ctx, found)
 }
 
@@ -2490,9 +2303,8 @@ pub(super) fn pi_target(ctx: &Ctx<'_>, id: NodeId) -> String {
         .document(id)
         .and_then(|parsed| {
             parsed
-                .document
-                .base
-                .get_node(id.node)
+                .base()
+                .get_node(id)
                 .and_then(|node| match &node.data {
                     NodeData::ProcessingInstruction { target, .. } => Some(target.clone()),
                     _ => None,
@@ -2509,9 +2321,8 @@ pub(super) fn pi_attributes(ctx: &Ctx<'_>, id: NodeId) -> Result<Vec<(String, St
         .document(id)
         .and_then(|parsed| {
             parsed
-                .document
-                .base
-                .get_node(id.node)
+                .base()
+                .get_node(id)
                 .and_then(|node| match &node.data {
                     NodeData::ProcessingInstruction { attributes, .. } => Some(attributes.clone()),
                     _ => None,
@@ -2533,9 +2344,8 @@ pub(super) fn doctype_field(
         .document(id)
         .and_then(|parsed| {
             parsed
-                .document
-                .base
-                .get_node(id.node)
+                .base()
+                .get_node(id)
                 .and_then(|node| match &node.data {
                     NodeData::Doctype {
                         name,
@@ -2560,21 +2370,12 @@ pub(in crate::js::bindings) fn split_text_node<'js>(
     let (parent, next, index) = world(ctx)?
         .borrow()
         .with_document(id, |parsed| {
-            let base = &parsed.document.base;
-            let parent = base
-                .get_node(id.node)
-                .and_then(|node| node.parent)
-                .map(|node| NodeId {
-                    document: id.document,
-                    node,
-                });
-            let next = sibling(base, id.node, Sibling::Next).map(|node| NodeId {
-                document: id.document,
-                node,
-            });
+            let base = parsed.base();
+            let parent = base.get_node(id).and_then(|node| node.parent);
+            let next = sibling(base, id, Sibling::Next);
             let index = parent.and_then(|parent| {
-                base.get_node(parent.node)
-                    .and_then(|node| node.index_of_child(base.tree(), id.node))
+                base.get_node(parent)
+                    .and_then(|node| node.index_of_child(base.tree(), id))
                     .and_then(|index| u32::try_from(index).ok())
             });
             (parent, next, index)
@@ -2587,11 +2388,8 @@ pub(in crate::js::bindings) fn split_text_node<'js>(
             return Err(Exception::throw_type(ctx, "stale node"));
         };
         // https://dom.spec.whatwg.org/#create-a-text-node
-        let blitz = parsed.document.create_text(&new_data);
-        NodeId {
-            document: parsed.id,
-            node: blitz,
-        }
+
+        parsed.doc_mut().create_text(&new_data)
     };
     if let Some(parent) = parent {
         // https://dom.spec.whatwg.org/#concept-text-split
@@ -2601,9 +2399,9 @@ pub(in crate::js::bindings) fn split_text_node<'js>(
             let Some(mut parsed) = world.document_mut(id) else {
                 return Err(Exception::throw_type(ctx, "stale node"));
             };
-            crate::dom::insertion::place_journaled(&mut parsed, parent, new_id, next);
+            crate::dom::insertion::place_journaled(&mut parsed.view_mut(), parent, new_id, next);
             crate::dom::range::adjust_for_split(
-                &mut parsed.document.side.ranges,
+                &mut parsed.document.ranges.borrow_mut(),
                 id,
                 new_id,
                 parent,
@@ -2612,7 +2410,12 @@ pub(in crate::js::bindings) fn split_text_node<'js>(
             );
             let mut kept = units.clone();
             kept.drain(offset..);
-            truncate_split_text(&mut parsed, id, &kept, DomString::from_utf16(units));
+            truncate_split_text(
+                &mut parsed.view_mut(),
+                id,
+                &kept,
+                DomString::from_utf16(units),
+            );
         }
         apply_inserted(ctx, parent, &[new_id], true)?;
     } else {
@@ -2626,7 +2429,7 @@ pub(in crate::js::bindings) fn split_text_node<'js>(
             let offset_units = u32::try_from(offset).unwrap_or(u32::MAX);
             let count = u32::try_from(units.len().saturating_sub(offset)).unwrap_or(u32::MAX);
             crate::dom::range::adjust_for_replace_data(
-                &mut parsed.document.side.ranges,
+                &mut parsed.document.ranges.borrow_mut(),
                 id,
                 offset_units,
                 count,
@@ -2634,33 +2437,36 @@ pub(in crate::js::bindings) fn split_text_node<'js>(
             );
             let mut kept = units.clone();
             kept.drain(offset..);
-            truncate_split_text(&mut parsed, id, &kept, DomString::from_utf16(units));
+            truncate_split_text(
+                &mut parsed.view_mut(),
+                id,
+                &kept,
+                DomString::from_utf16(units),
+            );
         }
         schedule_mutation_delivery(ctx)?;
     }
     wrap_node(ctx, new_id)
 }
 
-fn truncate_split_text(parsed: &mut crate::Parsed, id: NodeId, kept: &[u16], old_value: DomString) {
-    let wrote = match parsed
-        .document
-        .base
-        .get_node(id.node)
-        .map(|node| &node.data)
-    {
+fn truncate_split_text(
+    parsed: &mut crate::documents::ParsedMut<'_>,
+    id: NodeId,
+    kept: &[u16],
+    old_value: DomString,
+) {
+    let wrote = match parsed.base().get_node(id).map(|node| &node.data) {
         Some(NodeData::Text(_)) => {
             parsed
-                .document
-                .base
                 .mutate()
-                .set_node_text(id.node, &String::from_utf16_lossy(kept));
+                .set_node_text(id, &String::from_utf16_lossy(kept));
             true
         }
         Some(NodeData::CDataSection { .. }) => {
-            let base = &mut parsed.document.base;
-            base.snapshot_node_state_only(id.node);
+            let base = &mut parsed.base_mut();
+            base.snapshot_node_state_only(id);
             if let Some(NodeData::CDataSection { contents }) =
-                base.get_node_mut(id.node).map(|node| &mut node.data)
+                base.get_node_mut(id).map(|node| &mut node.data)
             {
                 contents.clear();
                 contents.push_str(&String::from_utf16_lossy(kept));
@@ -2670,7 +2476,7 @@ fn truncate_split_text(parsed: &mut crate::Parsed, id: NodeId, kept: &[u16], old
         _ => false,
     };
     if wrote {
-        parsed.document.record(JournalEntry::CharacterData {
+        parsed.doc_mut().record(JournalEntry::CharacterData {
             target: id,
             old_value,
         });
@@ -2684,26 +2490,26 @@ pub(super) fn whole_text(ctx: &Ctx<'_>, id: NodeId) -> Result<DomString> {
         .borrow()
         .with_document(id, |parsed| {
             let mut prefix = Vec::new();
-            let mut cursor = sibling(&parsed.document.base, id.node, Sibling::Previous);
+            let mut cursor = sibling(parsed.base(), id, Sibling::Previous);
             while let Some(current) = cursor {
-                if !is_text_node(&parsed.document.base, current) {
+                if !is_text_node(parsed.base(), current) {
                     break;
                 }
                 prefix.push(current);
-                cursor = sibling(&parsed.document.base, current, Sibling::Previous);
+                cursor = sibling(parsed.base(), current, Sibling::Previous);
             }
             let mut combined = DomString::default();
             for node in prefix.into_iter().rev() {
-                append_text_data(&parsed.document, node, &mut combined);
+                append_text_data(parsed.doc(), node, &mut combined);
             }
-            append_text_data(&parsed.document, id.node, &mut combined);
-            let mut cursor = sibling(&parsed.document.base, id.node, Sibling::Next);
+            append_text_data(parsed.doc(), id, &mut combined);
+            let mut cursor = sibling(parsed.base(), id, Sibling::Next);
             while let Some(current) = cursor {
-                if !is_text_node(&parsed.document.base, current) {
+                if !is_text_node(parsed.base(), current) {
                     break;
                 }
-                append_text_data(&parsed.document, current, &mut combined);
-                cursor = sibling(&parsed.document.base, current, Sibling::Next);
+                append_text_data(parsed.doc(), current, &mut combined);
+                cursor = sibling(parsed.base(), current, Sibling::Next);
             }
             combined
         })
@@ -2711,7 +2517,7 @@ pub(super) fn whole_text(ctx: &Ctx<'_>, id: NodeId) -> Result<DomString> {
 }
 
 // https://dom.spec.whatwg.org/#contiguous-text-nodes
-pub(super) fn is_text_node(base: &layout::BaseDocument, id: BlitzId) -> bool {
+pub(super) fn is_text_node(base: layout::DocRef<'_>, id: NodeId) -> bool {
     matches!(
         base.get_node(id).map(|node| &node.data),
         Some(NodeData::Text(_) | NodeData::CDataSection { .. })
@@ -2720,12 +2526,12 @@ pub(super) fn is_text_node(base: &layout::BaseDocument, id: BlitzId) -> bool {
 
 // https://dom.spec.whatwg.org/#dom-text-wholetext
 pub(super) fn append_text_data(
-    doc: &crate::documents::BlitzDocument,
-    id: BlitzId,
+    doc: crate::documents::BlitzDocRef<'_>,
+    id: NodeId,
     out: &mut DomString,
 ) {
     if matches!(
-        doc.base.get_node(id).map(|node| &node.data),
+        doc.base().get_node(id).map(|node| &node.data),
         Some(NodeData::Text(_) | NodeData::CDataSection { .. })
     ) {
         out.push_dom(&doc.character_data(id));

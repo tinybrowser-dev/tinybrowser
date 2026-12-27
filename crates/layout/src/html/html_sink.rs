@@ -35,9 +35,27 @@ impl HtmlParserProvider for HtmlProvider {
 pub trait DocMutator {
     fn with_mutator<R>(&self, f: impl FnOnce(&mut DocumentMutator<'_>) -> R) -> R;
 
-    fn with_document<R>(&self, f: impl FnOnce(&crate::BaseDocument) -> R) -> R {
-        self.with_mutator(|mutr| f(mutr.doc))
+    fn with_document<R>(&self, f: impl FnOnce(crate::DocRef<'_>) -> R) -> R {
+        self.with_mutator(|mutr| f(mutr.doc.as_ref()))
     }
+
+    // https://dom.spec.whatwg.org/#concept-node-document — a script can adopt an open element, so its document is not always the document of the parser.
+    fn with_mutator_of<R>(
+        &self,
+        _node: NodeId,
+        f: impl FnOnce(&mut DocumentMutator<'_>) -> R,
+    ) -> R {
+        self.with_mutator(f)
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-document
+    fn with_document_of<R>(&self, _node: NodeId, f: impl FnOnce(crate::DocRef<'_>) -> R) -> R {
+        self.with_document(f)
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-insert
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    fn adopt_into_document_of(&self, _parent: NodeId, _node: NodeId) {}
 
     // https://github.com/servo/html5ever/blob/main/markup5ever/interface/tree_builder.rs — `TreeSink::elem_name` returns a borrow tied to `&self`, so a handle whose names live behind a `RefCell` stages the name and lends it for the call.
     fn with_elem_name(&self, id: NodeId) -> Ref<'_, QualName>;
@@ -48,6 +66,7 @@ pub trait DocMutator {
     // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
     fn construct_custom_element(
         &self,
+        _document: NodeId,
         _name: &QualName,
         _attrs: &[Attribute],
         _registry: CustomElementRegistry,
@@ -86,8 +105,8 @@ impl DocMutator for BorrowedMutator<'_, '_> {
         f(&mut self.mutator.borrow_mut())
     }
 
-    fn with_document<R>(&self, f: impl FnOnce(&crate::BaseDocument) -> R) -> R {
-        f(self.mutator.borrow().doc)
+    fn with_document<R>(&self, f: impl FnOnce(crate::DocRef<'_>) -> R) -> R {
+        f(self.mutator.borrow().doc.as_ref())
     }
 
     fn with_elem_name(&self, id: NodeId) -> Ref<'_, QualName> {
@@ -165,7 +184,9 @@ impl<H: DocMutator> DocumentHtmlParser<H> {
             None => *node,
             Some(fallback) => self
                 .document_mutator
-                .with_document(|doc| doc.get_node(*node).and_then(|node| node.parent))
+                .with_document_of(*node, |doc| {
+                    doc.get_node(*node).and_then(|node| node.parent)
+                })
                 .unwrap_or(*fallback),
         }
     }
@@ -184,22 +205,32 @@ impl<H: DocMutator> DocumentHtmlParser<H> {
         if keeps_null {
             return CustomElementRegistry::KeptNull;
         }
-        self.document_mutator.with_document(|doc| {
-            if let Some(registry) = self.fragment_registry
-                && intended_parent == doc.root_node().id
-            {
-                return registry.inherited();
-            }
-            doc.look_up_custom_element_registry(intended_parent)
-                .inherited()
-        })
+        self.document_mutator
+            .with_document_of(intended_parent, |doc| {
+                if let Some(registry) = self.fragment_registry
+                    && intended_parent == doc.root_node().id
+                {
+                    return registry.inherited();
+                }
+                doc.look_up_custom_element_registry(intended_parent)
+                    .inherited()
+            })
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#insert-an-element-at-the-adjusted-insertion-location
-    fn can_insert(&self, mutr: &DocumentMutator<'_>, parent: NodeId, child: NodeId) -> bool {
-        let Some(node) = mutr.doc.get_node(child) else {
+    fn can_insert(&self, parent: NodeId, child: NodeId) -> bool {
+        self.document_mutator
+            .with_document_of(parent, |doc| self.can_insert_in(doc, parent, child))
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#insert-an-element-at-the-adjusted-insertion-location
+    fn can_insert_in(&self, doc: crate::DocRef<'_>, parent: NodeId, child: NodeId) -> bool {
+        let Some(node) = doc.tree().get(child) else {
             return false;
         };
+        if matches!(node.data, NodeData::Document(_)) {
+            return false;
+        }
         let Some(element) = node.data.downcast_element() else {
             return true;
         };
@@ -208,10 +239,9 @@ impl<H: DocMutator> DocumentHtmlParser<H> {
         }
         // https://html.spec.whatwg.org/multipage/parsing.html#parsing-html-fragments — the root of a fragment goes into a document of its own; here it is a temporary child of the live one.
         if self.fragment_registry.is_none()
-            && parent == mutr.doc.root_node().id
-            && mutr.child_ids(parent).iter().any(|&id| {
-                mutr.doc
-                    .get_node(id)
+            && parent == doc.root_node().id
+            && doc.root_node().children_iter(doc.tree()).any(|id| {
+                doc.get_node(id)
                     .is_some_and(|node| node.data.downcast_element().is_some())
             })
         {
@@ -229,7 +259,7 @@ impl<H: DocMutator> DocumentHtmlParser<H> {
             if id == child {
                 return false;
             }
-            ancestor = mutr.doc.get_node(id).and_then(|node| match &node.data {
+            ancestor = doc.get_node(id).and_then(|node| match &node.data {
                 NodeData::ShadowRoot { host, .. } => Some(*host),
                 NodeData::Fragment { host } => *host,
                 _ => node.parent,
@@ -426,24 +456,29 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
         _flags: ElementFlags,
         intended_parent: (&Self::Handle, Option<&Self::Handle>),
     ) -> Self::Handle {
-        let registry =
-            self.registry_for_token(&name, &attrs, self.intended_parent(intended_parent));
+        // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token — the element belongs to the node document of its intended parent.
+        let intended_parent = self.intended_parent(intended_parent);
+        let registry = self.registry_for_token(&name, &attrs, intended_parent);
         let attrs: Vec<_> = attrs.into_iter().map(html5ever_to_blitz_attr).collect();
         let constructed = if self.fragment_registry.is_none()
             && name.ns == ns!(html)
             && is_valid_custom_element_name(&name.local)
         {
+            let document = self
+                .document_mutator
+                .with_document_of(intended_parent, |doc| doc.root_node().id);
             self.document_mutator
-                .construct_custom_element(&name, &attrs, registry)
+                .construct_custom_element(document, &name, &attrs, registry)
         } else {
             None
         };
         let element = constructed.unwrap_or_else(|| {
-            self.document_mutator.with_mutator(|mutr| {
-                let element = mutr.create_element(name, attrs);
-                mutr.set_custom_element_registry(element, registry);
-                element
-            })
+            self.document_mutator
+                .with_mutator_of(intended_parent, |mutr| {
+                    let element = mutr.create_element(name, attrs);
+                    mutr.set_custom_element_registry(element, registry);
+                    element
+                })
         });
         // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
         self.document_mutator.on_node_inserted(element);
@@ -467,33 +502,31 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
 
     fn append(&self, parent_id: &Self::Handle, child: NodeOrText<Self::Handle>) {
         // https://html.spec.whatwg.org/multipage/semantics.html#the-style-element — the `_parsing` mutations defer `<style>` recording to `pop`, so streaming text chunks do not reparse partial CSS.
-        let inserted = self.document_mutator.with_mutator(|mutr| {
-            let document = mutr.doc.root_node().id;
-            match child {
-                NodeOrText::AppendNode(id) => {
-                    if id == document || !self.can_insert(mutr, *parent_id, id) {
+        let inserted = match child {
+            NodeOrText::AppendNode(id) => {
+                if !self.can_insert(*parent_id, id) {
+                    return;
+                }
+                self.document_mutator.adopt_into_document_of(*parent_id, id);
+                self.document_mutator.with_mutator_of(*parent_id, |mutr| {
+                    mutr.append_children_parsing(*parent_id, &[id]);
+                });
+                Some(id)
+            }
+            NodeOrText::AppendText(text) => {
+                self.document_mutator.with_mutator_of(*parent_id, |mutr| {
+                    let extended = mutr
+                        .last_child_id(*parent_id)
+                        .is_some_and(|id| mutr.append_text_to_node_parsing(id, &text).is_ok());
+                    if extended {
                         return None;
                     }
+                    let id = mutr.create_text_node(&text);
                     mutr.append_children_parsing(*parent_id, &[id]);
                     Some(id)
-                }
-                NodeOrText::AppendText(text) => {
-                    let last_child_id = mutr.last_child_id(*parent_id);
-                    let has_appended = if let Some(id) = last_child_id {
-                        mutr.append_text_to_node_parsing(id, &text).is_ok()
-                    } else {
-                        false
-                    };
-                    if has_appended {
-                        None
-                    } else {
-                        let new_child_id = mutr.create_text_node(&text);
-                        mutr.append_children_parsing(*parent_id, &[new_child_id]);
-                        Some(new_child_id)
-                    }
-                }
+                })
             }
-        });
+        };
         if let Some(id) = inserted {
             // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
             self.document_mutator.on_node_inserted(id);
@@ -504,34 +537,35 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
     // https://github.com/servo/html5ever/blob/main/rcdom/lib.rs#L338
     fn append_before_sibling(&self, sibling_id: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
         // https://html.spec.whatwg.org/multipage/semantics.html#the-style-element — the `_parsing` mutations defer `<style>` recording to `pop`, so streaming text chunks do not reparse partial CSS.
-        let inserted = self.document_mutator.with_mutator(|mutr| {
-            let document = mutr.doc.root_node().id;
-            match new_node {
-                NodeOrText::AppendNode(id) => {
-                    let parent = mutr.parent_id(*sibling_id)?;
-                    if id == document || !self.can_insert(mutr, parent, id) {
+        let inserted = match new_node {
+            NodeOrText::AppendNode(id) => {
+                let parent = self.document_mutator.with_document_of(*sibling_id, |doc| {
+                    doc.get_node(*sibling_id).and_then(|node| node.parent)
+                });
+                if !parent.is_some_and(|parent| self.can_insert(parent, id)) {
+                    return;
+                }
+                self.document_mutator
+                    .adopt_into_document_of(*sibling_id, id);
+                self.document_mutator.with_mutator_of(*sibling_id, |mutr| {
+                    mutr.insert_nodes_before_parsing(*sibling_id, &[id]);
+                });
+                Some(id)
+            }
+            NodeOrText::AppendText(text) => {
+                self.document_mutator.with_mutator_of(*sibling_id, |mutr| {
+                    let extended = mutr
+                        .previous_sibling_id(*sibling_id)
+                        .is_some_and(|id| mutr.append_text_to_node_parsing(id, &text).is_ok());
+                    if extended {
                         return None;
                     }
+                    let id = mutr.create_text_node(&text);
                     mutr.insert_nodes_before_parsing(*sibling_id, &[id]);
                     Some(id)
-                }
-                NodeOrText::AppendText(text) => {
-                    let previous_sibling_id = mutr.previous_sibling_id(*sibling_id);
-                    let has_appended = if let Some(id) = previous_sibling_id {
-                        mutr.append_text_to_node_parsing(id, &text).is_ok()
-                    } else {
-                        false
-                    };
-                    if has_appended {
-                        None
-                    } else {
-                        let new_child_id = mutr.create_text_node(&text);
-                        mutr.insert_nodes_before_parsing(*sibling_id, &[new_child_id]);
-                        Some(new_child_id)
-                    }
-                }
+                })
             }
-        });
+        };
         if let Some(id) = inserted {
             // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
             self.document_mutator.on_node_inserted(id);
@@ -545,7 +579,7 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
         prev_element: &Self::Handle,
         child: NodeOrText<Self::Handle>,
     ) {
-        if self.document_mutator.with_document(|doc| {
+        if self.document_mutator.with_document_of(*element, |doc| {
             doc.get_node(*element)
                 .is_some_and(|node| node.parent.is_some())
         }) {
@@ -578,7 +612,7 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
 
     // https://html.spec.whatwg.org/multipage/semantics.html#the-style-element — "Update a style block" when the `<style>` element is popped off the stack of open elements (also at EOF, when html5ever drains that stack).
     fn pop(&self, elem: &Self::Handle) {
-        let (is_style, is_option) = self.document_mutator.with_document(|doc| {
+        let (is_style, is_option) = self.document_mutator.with_document_of(*elem, |doc| {
             doc.get_node(*elem)
                 .filter(|node| node.flags.is_in_document())
                 .and_then(|node| node.data.downcast_element())
@@ -591,7 +625,7 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
         });
         if is_style {
             self.document_mutator
-                .with_mutator(|mutr| mutr.record_style_node(*elem));
+                .with_mutator_of(*elem, |mutr| mutr.record_style_node(*elem));
         }
         if is_option {
             self.document_mutator.on_option_parsed(*elem);
@@ -605,13 +639,13 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
 
     fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
         self.document_mutator
-            .with_mutator(|mutr| mutr.template_contents(*target))
+            .with_mutator_of(*target, |mutr| mutr.template_contents(*target))
     }
 
     // https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots
-    fn allow_declarative_shadow_roots(&self, _intended_parent: &Self::Handle) -> bool {
+    fn allow_declarative_shadow_roots(&self, intended_parent: &Self::Handle) -> bool {
         self.document_mutator
-            .with_document(super::super::document::BaseDocument::allow_declarative_shadow_roots)
+            .with_document_of(*intended_parent, |doc| doc.allow_declarative_shadow_roots())
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inhead — a "template" start tag with a shadowrootmode.
@@ -630,7 +664,7 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
         let custom_element_registry = if value("shadowrootcustomelementregistry").is_some() {
             CustomElementRegistry::KeptNull
         } else {
-            self.document_mutator.with_document(|doc| {
+            self.document_mutator.with_document_of(*host, |doc| {
                 // https://html.spec.whatwg.org/multipage/scripting.html#template-contents — the contents belong to an inert document, whose registry is null.
                 if doc.is_in_template_contents(*host) {
                     CustomElementRegistry::Null
@@ -650,7 +684,10 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
             custom_element_registry,
         };
         self.document_mutator
-            .with_mutator(|mutr| mutr.attach_declarative_shadow_root(*host, *template, init))
+            .adopt_into_document_of(*host, *template);
+        self.document_mutator.with_mutator_of(*host, |mutr| {
+            mutr.attach_declarative_shadow_root(*host, *template, init)
+        })
     }
 
     fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
@@ -667,7 +704,7 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<html5ever::Attribute>) {
         let attrs = attrs.into_iter().map(html5ever_to_blitz_attr).collect();
         self.document_mutator
-            .with_mutator(|mutr| mutr.add_attrs_if_missing(*target, attrs));
+            .with_mutator_of(*target, |mutr| mutr.add_attrs_if_missing(*target, attrs));
         // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes — an implicitly created `<html>`/`<body>` gains its attributes after insertion.
         self.document_mutator.on_node_inserted(*target);
     }
@@ -675,15 +712,31 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
     fn remove_from_parent(&self, target: &Self::Handle) {
         self.document_mutator.on_child_removing(*target);
         self.document_mutator
-            .with_mutator(|mutr| mutr.remove_node(*target));
+            .with_mutator_of(*target, |mutr| mutr.remove_node(*target));
     }
 
     fn reparent_children(&self, old_parent_id: &Self::Handle, new_parent_id: &Self::Handle) {
-        let children = self.document_mutator.with_mutator(|mutr| {
-            let children = mutr.child_ids(*old_parent_id);
-            mutr.reparent_children(*old_parent_id, *new_parent_id);
-            children
-        });
+        let (children, same_document) =
+            self.document_mutator
+                .with_document_of(*old_parent_id, |doc| {
+                    let children: Vec<NodeId> = doc
+                        .get_node(*old_parent_id)
+                        .map_or_default(|node| node.children_iter(doc.tree()).collect());
+                    (children, doc.get_node(*new_parent_id).is_some())
+                });
+        // https://dom.spec.whatwg.org/#concept-node-insert
+        if !same_document {
+            for child in children {
+                self.document_mutator
+                    .adopt_into_document_of(*new_parent_id, child);
+                self.append(new_parent_id, NodeOrText::AppendNode(child));
+            }
+            return;
+        }
+        self.document_mutator
+            .with_mutator_of(*old_parent_id, |mutr| {
+                mutr.reparent_children(*old_parent_id, *new_parent_id);
+            });
         self.document_mutator
             .on_children_moved(*old_parent_id, *new_parent_id, &children);
     }

@@ -40,9 +40,8 @@ impl ElementCanvas {
         let is_canvas = owner
             .with_document(node, |parsed| {
                 parsed
-                    .document
-                    .base
-                    .get_node(node.node)
+                    .base()
+                    .get_node(node)
                     .is_some_and(|node| is_html_tag(Some(&node.data), "canvas"))
             })
             .unwrap_or(false);

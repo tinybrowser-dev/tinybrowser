@@ -4,14 +4,14 @@ use crate::LayoutNodeExt;
 use std::ops::Range;
 
 use crate::node::TextLayout;
-use crate::{BaseDocument, CopyStyleGetters, Node, NodeData};
+use crate::{CopyStyleGetters, DocRef, Node, NodeData};
 use parley::{Affinity, BreakReason, Cluster, Cursor};
 use servo_style::computed_values::direction::T as Direction;
 use servo_style::values::computed::UserSelect;
 
 use crate::web_dom::grapheme::cluster_at;
 use crate::web_dom::range::BoundaryPoint;
-use crate::web_dom::tree::{BlitzId, NodeId, attr, root_of};
+use crate::web_dom::tree::{NodeId, attr, root_of};
 use dom::number::f64_to_f32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +104,7 @@ impl SelectionUnit {
 
 pub struct PointRequest {
     pub target: NodeId,
-    pub within: Option<BlitzId>,
+    pub within: Option<NodeId>,
     pub x: f32,
     pub y: f32,
     pub unit: SelectionUnit,
@@ -112,7 +112,7 @@ pub struct PointRequest {
 
 // https://drafts.csswg.org/css-ui-4/#content-selection — Chromium starts no selection on a button
 #[must_use]
-pub fn is_selectable(base: &BaseDocument, id: BlitzId) -> bool {
+pub fn is_selectable(base: DocRef<'_>, id: NodeId) -> bool {
     let mut current = base.get_node(id);
     while let Some(node) = current {
         if let Some(element) = node.element_data() {
@@ -137,18 +137,15 @@ pub fn is_selectable(base: &BaseDocument, id: BlitzId) -> bool {
 // https://w3c.github.io/selection-api/#user-interactions
 #[must_use]
 pub fn unit_at_point(
-    base: &BaseDocument,
+    base: DocRef<'_>,
     request: &PointRequest,
 ) -> Option<(BoundaryPoint, BoundaryPoint)> {
-    let target = request.target.node;
+    let target = request.target;
     if !is_selectable(base, target) {
         return None;
     }
     let start = BoundaryPoint {
-        node: NodeId {
-            document: request.target.document,
-            node: request.within.unwrap_or(target),
-        },
+        node: request.within.unwrap_or(target),
         offset: 0,
     };
     let scope = Scope::of(base, start);
@@ -157,7 +154,7 @@ pub fn unit_at_point(
         request.x + f64_to_f32(scroll.x),
         request.y + f64_to_f32(scroll.y),
     );
-    let mut container = start.node.node;
+    let mut container = start.node;
     let nearest = loop {
         if let Some(found) = scope.nearest(container, x, y) {
             break found;
@@ -217,7 +214,7 @@ pub struct FocusMove<'a> {
 
 // https://w3c.github.io/selection-api/#dom-selection-modify
 #[must_use]
-pub fn move_focus(base: &BaseDocument, request: &FocusMove<'_>) -> Option<CaretMemory> {
+pub fn move_focus(base: DocRef<'_>, request: &FocusMove<'_>) -> Option<CaretMemory> {
     let scope = Scope::of(base, request.focus);
     let memory = request
         .memory
@@ -270,7 +267,7 @@ pub fn move_focus(base: &BaseDocument, request: &FocusMove<'_>) -> Option<CaretM
 // https://w3c.github.io/selection-api/#dom-selection-modify
 #[must_use]
 pub fn moves_forward(
-    base: &BaseDocument,
+    base: DocRef<'_>,
     focus: BoundaryPoint,
     direction: MoveDirection,
     granularity: Granularity,
@@ -291,9 +288,9 @@ enum LeafKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Leaf {
-    node: BlitzId,
+    node: NodeId,
     kind: LeafKind,
-    root: Option<BlitzId>,
+    root: Option<NodeId>,
     range: Range<usize>,
 }
 
@@ -379,10 +376,10 @@ struct Placement {
     x: f32,
     top: f32,
     bottom: f32,
-    line: Option<(BlitzId, usize)>,
+    line: Option<(NodeId, usize)>,
 }
 
-pub(crate) fn containing_root(base: &BaseDocument, node: BlitzId) -> Option<BlitzId> {
+pub(crate) fn containing_root(base: DocRef<'_>, node: NodeId) -> Option<NodeId> {
     let parent = base.layout().layout_parent(node)?;
     Some(
         base.get_node(parent)?
@@ -392,31 +389,29 @@ pub(crate) fn containing_root(base: &BaseDocument, node: BlitzId) -> Option<Blit
 }
 
 struct Scope<'a> {
-    base: &'a BaseDocument,
-    document: u32,
-    tree_root: BlitzId,
-    host: Option<BlitzId>,
+    base: DocRef<'a>,
+    tree_root: NodeId,
+    host: Option<NodeId>,
 }
 
 impl<'a> Scope<'a> {
-    fn of(base: &'a BaseDocument, focus: BoundaryPoint) -> Self {
+    fn of(base: DocRef<'a>, focus: BoundaryPoint) -> Self {
         Self {
             base,
-            document: focus.node.document,
-            tree_root: root_of(base, focus.node.node),
-            host: editing_host(base, focus.node.node),
+            tree_root: root_of(base, focus.node),
+            host: editing_host(base, focus.node),
         }
     }
 
-    fn node(&self, id: BlitzId) -> Option<&'a Node> {
+    fn node(&self, id: NodeId) -> Option<&'a Node> {
         self.base.get_node(id)
     }
 
-    fn text_layout(&self, root: BlitzId) -> Option<&'a TextLayout> {
-        self.base.layout().inline_layout_data(root)
+    fn text_layout(&self, root: NodeId) -> Option<&'a TextLayout> {
+        self.base.doc.layout().inline_layout_data(root)
     }
 
-    fn layout_range(&self, root: BlitzId, node: BlitzId) -> Option<Range<usize>> {
+    fn layout_range(&self, root: NodeId, node: NodeId) -> Option<Range<usize>> {
         let range = self
             .text_layout(root)?
             .offset_map
@@ -424,7 +419,7 @@ impl<'a> Scope<'a> {
         Some(range.start..range.end)
     }
 
-    fn leaf(&self, id: BlitzId) -> Option<Leaf> {
+    fn leaf(&self, id: NodeId) -> Option<Leaf> {
         let node = self.node(id)?;
         match &node.data {
             NodeData::Text(_) | NodeData::CDataSection { .. } => {
@@ -472,7 +467,7 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn object_range(&self, root: BlitzId, id: BlitzId) -> Option<Range<usize>> {
+    fn object_range(&self, root: NodeId, id: NodeId) -> Option<Range<usize>> {
         if let Some(range) = self.layout_range(root, id) {
             return Some(range);
         }
@@ -511,11 +506,11 @@ impl<'a> Scope<'a> {
         )
     }
 
-    fn is_opaque(&self, id: BlitzId) -> bool {
+    fn is_opaque(&self, id: NodeId) -> bool {
         self.node(id).is_none_or(|node| self.is_object(node))
     }
 
-    fn leaves_from(&self, id: BlitzId, forward: bool) -> Leaves<'_, 'a> {
+    fn leaves_from(&self, id: NodeId, forward: bool) -> Leaves<'_, 'a> {
         let mut path = Vec::new();
         let mut current = id;
         while Some(current) != self.host
@@ -540,14 +535,14 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn leaves_within(&self, id: BlitzId, forward: bool) -> Leaves<'_, 'a> {
+    fn leaves_within(&self, id: NodeId, forward: bool) -> Leaves<'_, 'a> {
         Leaves {
             descend: true,
             ..self.leaves_from(id, forward)
         }
     }
 
-    fn children(&self, id: BlitzId) -> crate::FlatChildren<'a> {
+    fn children(&self, id: NodeId) -> crate::FlatChildren<'a> {
         self.node(id).map_or_else(
             || crate::FlatChildren::Owned(Vec::new().into_iter()),
             |node| node.flat_children(self.base.tree()),
@@ -574,7 +569,7 @@ impl<'a> Scope<'a> {
 
     // https://dom.spec.whatwg.org/#concept-range-bp
     fn locate(&self, point: BoundaryPoint) -> Option<Caret> {
-        let id = point.node.node;
+        let id = point.node;
         let node = self.node(id)?;
         if let Some(leaf) = self.leaf(id)
             && leaf.kind == LeafKind::Text
@@ -637,7 +632,7 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn child_index(&self, id: BlitzId) -> Option<usize> {
+    fn child_index(&self, id: NodeId) -> Option<usize> {
         let parent = self.node(id)?.parent?;
         self.node(parent)?.index_of_child(self.base.tree(), id)
     }
@@ -649,10 +644,7 @@ impl<'a> Scope<'a> {
         if caret.leaf.kind != LeafKind::Text {
             let index = self.child_index(id)? + usize::from(caret.is_past_object());
             return Some(BoundaryPoint {
-                node: NodeId {
-                    document: self.document,
-                    node: node.parent?,
-                },
+                node: node.parent?,
                 offset: u32::try_from(index).ok()?,
             });
         }
@@ -689,10 +681,7 @@ impl<'a> Scope<'a> {
             Affinity::Downstream => content.floor_char_boundary(low.saturating_sub(1)),
         };
         Some(BoundaryPoint {
-            node: NodeId {
-                document: self.document,
-                node: id,
-            },
+            node: id,
             offset: u32::try_from(content[..source].encode_utf16().count()).ok()?,
         })
     }
@@ -1000,7 +989,7 @@ impl<'a> Scope<'a> {
         current
     }
 
-    fn origin(&self, root: BlitzId) -> Option<(f32, f32)> {
+    fn origin(&self, root: NodeId) -> Option<(f32, f32)> {
         let node = self.node(root)?;
         let layout = self.base.layout().final_layout(root);
         let position = node.absolute_position(self.base.tree(), self.base.layout(), 0.0, 0.0);
@@ -1013,7 +1002,7 @@ impl<'a> Scope<'a> {
         ))
     }
 
-    fn line_extent(&self, root: BlitzId, line: usize) -> Option<(f32, f32)> {
+    fn line_extent(&self, root: NodeId, line: usize) -> Option<(f32, f32)> {
         let layout = self.text_layout(root)?;
         let (_, y) = self.origin(root)?;
         let scale = layout.layout.scale();
@@ -1102,7 +1091,7 @@ impl<'a> Scope<'a> {
         None
     }
 
-    fn leaves_on(&self, near: &Leaf, root: BlitzId, line: &Range<usize>) -> Vec<Leaf> {
+    fn leaves_on(&self, near: &Leaf, root: NodeId, line: &Range<usize>) -> Vec<Leaf> {
         let on_line = |leaf: &Leaf| {
             leaf.root == Some(root) && leaf.range.start <= line.end && leaf.range.end >= line.start
         };
@@ -1127,7 +1116,7 @@ impl<'a> Scope<'a> {
         found
     }
 
-    fn is_laid_out_within(&self, id: BlitzId, root: BlitzId) -> bool {
+    fn is_laid_out_within(&self, id: NodeId, root: NodeId) -> bool {
         let mut current = self.base.layout().layout_parent(id);
         while let Some(ancestor) = current {
             if ancestor == root {
@@ -1138,7 +1127,7 @@ impl<'a> Scope<'a> {
         false
     }
 
-    fn nearest(&self, container: BlitzId, x: f32, y: f32) -> Option<Nearest> {
+    fn nearest(&self, container: NodeId, x: f32, y: f32) -> Option<Nearest> {
         let gap = |at: f32, low: f32, high: f32| (low - at).max(at - high).max(0.0);
         let mut best: Option<Nearest> = None;
         let mut offer = |leaf: &Leaf, line: usize, distance: (f32, f32)| {
@@ -1227,7 +1216,7 @@ impl<'a> Scope<'a> {
         Some(leaf.map_or(caret, |leaf| Caret::text(leaf, index, Affinity::Downstream)))
     }
 
-    fn place_on_line(&self, near: &Leaf, root: BlitzId, line: usize, x: f32) -> Option<Caret> {
+    fn place_on_line(&self, near: &Leaf, root: NodeId, line: usize, x: f32) -> Option<Caret> {
         let layout = self.text_layout(root)?;
         let scale = layout.layout.scale();
         let metrics = *layout.layout.get(line)?.metrics();
@@ -1267,7 +1256,7 @@ impl<'a> Scope<'a> {
         })
     }
 
-    fn hard_line(&self, caret: &Caret) -> Option<(BlitzId, Range<usize>)> {
+    fn hard_line(&self, caret: &Caret) -> Option<(NodeId, Range<usize>)> {
         let root = caret.leaf.root?;
         let layout = self.text_layout(root)?;
         let mut first = line_of(layout, caret);
@@ -1433,8 +1422,8 @@ fn inline_offset(layout: &TextLayout, caret: &Caret, line: usize) -> Option<f32>
 
 struct Leaves<'s, 'a> {
     scope: &'s Scope<'a>,
-    path: Vec<(BlitzId, usize)>,
-    current: BlitzId,
+    path: Vec<(NodeId, usize)>,
+    current: NodeId,
     forward: bool,
     descend: bool,
 }
@@ -1556,7 +1545,7 @@ pub(crate) fn byte_offset(text: &str, utf16_offset: u32) -> usize {
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#editing-host
-fn editing_host(base: &BaseDocument, id: BlitzId) -> Option<BlitzId> {
+fn editing_host(base: DocRef<'_>, id: NodeId) -> Option<NodeId> {
     let mut host = None;
     let mut current = Some(id);
     while let Some(ancestor) = current {

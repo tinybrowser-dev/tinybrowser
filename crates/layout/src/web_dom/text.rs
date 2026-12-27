@@ -1,6 +1,6 @@
 // https://html.spec.whatwg.org/multipage/dom.html#rendered-text-collection-steps
 
-use crate::{BaseDocument, CopyStyleGetters, NodeData};
+use crate::{CopyStyleGetters, DocRef, NodeData};
 use markup5ever::{LocalName, QualName};
 use servo_style::computed_values::float::T as Float;
 use servo_style::computed_values::position::T as Position;
@@ -10,7 +10,7 @@ use servo_style::values::computed::TextTransform;
 use servo_style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 use crate::dom_string::DomString;
-use crate::web_dom::tree::{BlitzId, NodeId, html_namespace};
+use crate::web_dom::tree::{NodeId, html_namespace};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WhiteSpace {
@@ -43,7 +43,7 @@ enum Transform {
     Capitalize,
 }
 
-fn is_flex(base: &BaseDocument, node: BlitzId) -> bool {
+fn is_flex(base: DocRef<'_>, node: NodeId) -> bool {
     base.primary_styles(node).is_some_and(|styles| {
         matches!(
             styles.clone_display().inside(),
@@ -53,7 +53,8 @@ fn is_flex(base: &BaseDocument, node: BlitzId) -> bool {
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#the-hidden-attribute
-pub fn not_rendered(base: &BaseDocument, node: BlitzId) -> bool {
+#[must_use]
+pub fn not_rendered(base: DocRef<'_>, node: NodeId) -> bool {
     let display_none = base
         .primary_styles(node)
         .is_some_and(|styles| styles.clone_display().is_none());
@@ -73,7 +74,7 @@ enum TableBox {
     ColumnGroup,
 }
 
-fn table_box_of(base: &BaseDocument, node: BlitzId) -> Option<TableBox> {
+fn table_box_of(base: DocRef<'_>, node: NodeId) -> Option<TableBox> {
     let styles = base.primary_styles(node)?;
     let display = styles.clone_display();
     Some(match display.inside() {
@@ -96,7 +97,8 @@ fn table_box_of(base: &BaseDocument, node: BlitzId) -> Option<TableBox> {
     })
 }
 
-pub fn html_hidden(base: &BaseDocument, node: BlitzId) -> bool {
+#[must_use]
+pub fn html_hidden(base: DocRef<'_>, node: NodeId) -> bool {
     let Some(tree) = base.get_node(node) else {
         return false;
     };
@@ -110,7 +112,7 @@ pub fn html_hidden(base: &BaseDocument, node: BlitzId) -> bool {
         .is_some_and(|value| !value.eq_ignore_ascii_case("until-found"))
 }
 
-fn is_html_tag(base: &BaseDocument, node: BlitzId, tags: &[&str]) -> bool {
+fn is_html_tag(base: DocRef<'_>, node: NodeId, tags: &[&str]) -> bool {
     base.get_node(node).is_some_and(|tree| {
         tree.data.downcast_element().is_some_and(|element| {
             element.name.ns == crate::web_dom::tree::html_namespace()
@@ -119,7 +121,7 @@ fn is_html_tag(base: &BaseDocument, node: BlitzId, tags: &[&str]) -> bool {
     })
 }
 
-fn white_space_of(base: &BaseDocument, node: BlitzId, inherited: WhiteSpace) -> WhiteSpace {
+fn white_space_of(base: DocRef<'_>, node: NodeId, inherited: WhiteSpace) -> WhiteSpace {
     if let Some(styles) = base.primary_styles(node) {
         return match styles.get_inherited_text().white_space_collapse {
             WhiteSpaceCollapse::Collapse => WhiteSpace::Normal,
@@ -135,7 +137,7 @@ fn white_space_of(base: &BaseDocument, node: BlitzId, inherited: WhiteSpace) -> 
     inherited
 }
 
-fn level_of(base: &BaseDocument, node: BlitzId) -> Level {
+fn level_of(base: DocRef<'_>, node: NodeId) -> Level {
     let Some(tree) = base.get_node(node) else {
         return Level::Hidden;
     };
@@ -249,7 +251,7 @@ fn default_tag_level(html: bool, local: &str) -> Level {
     }
 }
 
-fn subtree_skipped(base: &BaseDocument, node: BlitzId) -> bool {
+fn subtree_skipped(base: DocRef<'_>, node: NodeId) -> bool {
     is_html_tag(
         base,
         node,
@@ -260,7 +262,7 @@ fn subtree_skipped(base: &BaseDocument, node: BlitzId) -> bool {
     )
 }
 
-fn visibility_of(base: &BaseDocument, node: BlitzId, inherited: Visibility) -> Visibility {
+fn visibility_of(base: DocRef<'_>, node: NodeId, inherited: Visibility) -> Visibility {
     if let Some(styles) = base.primary_styles(node) {
         return match styles.get_inherited_box().visibility {
             StyloVisibility::Visible => Visibility::Visible,
@@ -270,7 +272,7 @@ fn visibility_of(base: &BaseDocument, node: BlitzId, inherited: Visibility) -> V
     inherited
 }
 
-fn turkish_lang(base: &BaseDocument, node: BlitzId) -> bool {
+fn turkish_lang(base: DocRef<'_>, node: NodeId) -> bool {
     let mut cursor = Some(node);
     while let Some(current) = cursor {
         if let Some(lang) = crate::web_dom::tree::attr(base, current, "lang") {
@@ -282,7 +284,7 @@ fn turkish_lang(base: &BaseDocument, node: BlitzId) -> bool {
     false
 }
 
-fn transform_of(base: &BaseDocument, node: BlitzId, inherited: Transform) -> Transform {
+fn transform_of(base: DocRef<'_>, node: NodeId, inherited: Transform) -> Transform {
     if let Some(styles) = base.primary_styles(node) {
         let tt = styles.clone_text_transform();
         if tt.intersects(TextTransform::UPPERCASE) {
@@ -402,7 +404,7 @@ fn process_text(text: &str, mode: WhiteSpace) -> String {
     reason = "independent whitespace and break flags of the rendered-text walk; folding them into a state machine is a refactor"
 )]
 struct Collector<'a> {
-    base: &'a BaseDocument,
+    base: DocRef<'a>,
     out: String,
     pending_space: bool,
     force_space: bool,
@@ -542,7 +544,7 @@ impl Collector<'_> {
 
 fn collect_children(
     collector: &mut Collector<'_>,
-    node: BlitzId,
+    node: NodeId,
     mode: WhiteSpace,
     visibility: Visibility,
     transform: Transform,
@@ -563,7 +565,7 @@ fn collect_children(
 )]
 fn collect_node(
     collector: &mut Collector<'_>,
-    node: BlitzId,
+    node: NodeId,
     inherited_mode: WhiteSpace,
     inherited_visibility: Visibility,
     inherited_transform: Transform,
@@ -728,7 +730,7 @@ fn collect_node(
     }
 }
 
-fn is_optgroup_ancestor(base: &BaseDocument, node: BlitzId) -> bool {
+fn is_optgroup_ancestor(base: DocRef<'_>, node: NodeId) -> bool {
     let mut cursor = base.get_node(node).and_then(|tree| tree.parent);
     while let Some(parent) = cursor {
         if is_html_tag(base, parent, &["optgroup"]) {
@@ -744,7 +746,7 @@ fn is_optgroup_ancestor(base: &BaseDocument, node: BlitzId) -> bool {
 
 fn collect_table(
     collector: &mut Collector<'_>,
-    node: BlitzId,
+    node: NodeId,
     mode: WhiteSpace,
     visibility: Visibility,
     transform: Transform,
@@ -758,7 +760,7 @@ fn collect_table(
     let Some(table) = base.get_node(node) else {
         return;
     };
-    let mut stack: Vec<(BlitzId, bool, Visibility, WhiteSpace, Transform)> = table
+    let mut stack: Vec<(NodeId, bool, Visibility, WhiteSpace, Transform)> = table
         .children_iter(base.tree())
         .rev()
         .map(|child| (child, true, visibility, mode, transform))
@@ -856,7 +858,7 @@ fn collect_table(
 
 fn collect_row(
     collector: &mut Collector<'_>,
-    row: BlitzId,
+    row: NodeId,
     mode: WhiteSpace,
     visibility: Visibility,
     transform: Transform,
@@ -906,7 +908,7 @@ fn collect_row(
 
 fn collect_select(
     collector: &mut Collector<'_>,
-    node: BlitzId,
+    node: NodeId,
     mode: WhiteSpace,
     visibility: Visibility,
     transform: Transform,
@@ -954,7 +956,7 @@ fn collect_select(
 
 fn collect_details(
     collector: &mut Collector<'_>,
-    node: BlitzId,
+    node: NodeId,
     mode: WhiteSpace,
     visibility: Visibility,
     transform: Transform,
@@ -984,8 +986,9 @@ fn collect_details(
     collector.ensure_breaks(1);
 }
 
-pub fn rendered_text(base: &BaseDocument, id: NodeId) -> String {
-    let Some(tree) = base.get_node(id.node) else {
+#[must_use]
+pub fn rendered_text(base: DocRef<'_>, id: NodeId) -> String {
+    let Some(tree) = base.get_node(id) else {
         return String::new();
     };
     let is_html_element = tree
@@ -995,13 +998,13 @@ pub fn rendered_text(base: &BaseDocument, id: NodeId) -> String {
     if !is_html_element {
         return String::new();
     }
-    if subtree_skipped(base, id.node) || is_html_tag(base, id.node, &["noscript"]) {
+    if subtree_skipped(base, id) || is_html_tag(base, id, &["noscript"]) {
         return String::new();
     }
-    if !being_rendered(base, id.node) {
-        return text_content(base, id.node);
+    if !being_rendered(base, id) {
+        return text_content(base, id);
     }
-    if is_html_tag(base, id.node, &["br"]) {
+    if is_html_tag(base, id, &["br"]) {
         return String::new();
     }
     let mut collector = Collector {
@@ -1016,13 +1019,13 @@ pub fn rendered_text(base: &BaseDocument, id: NodeId) -> String {
         trailing_atomic: false,
     };
     let parent_flex = base
-        .get_node(id.node)
+        .get_node(id)
         .and_then(|tree| tree.parent)
         .is_some_and(|parent| is_flex(base, parent));
-    let (top_mode, top_visibility, top_transform) = initial_styles(base, id.node);
+    let (top_mode, top_visibility, top_transform) = initial_styles(base, id);
     collect_node(
         &mut collector,
-        id.node,
+        id,
         top_mode,
         top_visibility,
         top_transform,
@@ -1043,7 +1046,7 @@ pub fn rendered_text(base: &BaseDocument, id: NodeId) -> String {
     out
 }
 
-fn initial_styles(base: &BaseDocument, node: BlitzId) -> (WhiteSpace, Visibility, Transform) {
+fn initial_styles(base: DocRef<'_>, node: NodeId) -> (WhiteSpace, Visibility, Transform) {
     if base.primary_styles(node).is_some() {
         return (
             white_space_of(base, node, WhiteSpace::Normal),
@@ -1068,7 +1071,7 @@ fn initial_styles(base: &BaseDocument, node: BlitzId) -> (WhiteSpace, Visibility
     (mode, visibility, transform)
 }
 
-fn being_rendered(base: &BaseDocument, node: BlitzId) -> bool {
+fn being_rendered(base: DocRef<'_>, node: NodeId) -> bool {
     let mut cursor = Some(node);
     let mut root = node;
     while let Some(current) = cursor {
@@ -1132,7 +1135,7 @@ fn being_rendered(base: &BaseDocument, node: BlitzId) -> bool {
         .is_some_and(|tree| matches!(tree.data, NodeData::Document(_)))
 }
 
-fn text_content(base: &BaseDocument, id: BlitzId) -> String {
+fn text_content(base: DocRef<'_>, id: NodeId) -> String {
     let mut text = String::new();
     let mut stack = base
         .get_node(id)
@@ -1152,7 +1155,7 @@ fn text_content(base: &BaseDocument, id: BlitzId) -> String {
     text
 }
 pub fn rendered_text_fragment(
-    parsed: &mut crate::parsed::Parsed,
+    parsed: &mut crate::documents::ParsedMut<'_>,
     value: &str,
     pad_empty: bool,
 ) -> Vec<NodeId> {
@@ -1161,37 +1164,29 @@ pub fn rendered_text_fragment(
         if !pad_empty {
             return Vec::new();
         }
-        let node = parsed.document.create_text(&DomString::default());
-        return vec![NodeId {
-            document: parsed.id,
-            node,
-        }];
+        let node = parsed.doc_mut().create_text(&DomString::default());
+        return vec![node];
     }
     let mut added = Vec::new();
     for (index, part) in normalized.split('\n').enumerate() {
         if index > 0 {
-            let br = parsed.document.base.mutate().create_element(
+            let br = parsed.base_mut().mutate().create_element(
                 QualName::new(None, html_namespace(), LocalName::from("br")),
                 Vec::new(),
             );
-            added.push(NodeId {
-                document: parsed.id,
-                node: br,
-            });
+            added.push(br);
         }
         if !part.is_empty() {
-            let node = parsed.document.create_text(&DomString::from(part));
-            added.push(NodeId {
-                document: parsed.id,
-                node,
-            });
+            let node = parsed.doc_mut().create_text(&DomString::from(part));
+            added.push(node);
         }
     }
     added
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#the-innertext-idl-attribute
-pub fn is_mergeable_text_node(base: &crate::BaseDocument, id: BlitzId) -> bool {
+#[must_use]
+pub fn is_mergeable_text_node(base: crate::DocRef<'_>, id: NodeId) -> bool {
     matches!(
         base.get_node(id).map(|node| &node.data),
         Some(NodeData::Text(_))
@@ -1199,7 +1194,8 @@ pub fn is_mergeable_text_node(base: &crate::BaseDocument, id: BlitzId) -> bool {
 }
 
 // https://dom.spec.whatwg.org/#concept-child-text-content
-pub fn child_text_content(base: &crate::BaseDocument, id: BlitzId) -> String {
+#[must_use]
+pub fn child_text_content(base: crate::DocRef<'_>, id: NodeId) -> String {
     let mut text = String::new();
     let Some(target) = base.get_node(id) else {
         return text;

@@ -3,7 +3,7 @@
 use rquickjs::{Ctx, Result};
 
 use super::element::content_attr;
-use crate::dom::tree::{self, BlitzId, NodeId};
+use crate::dom::tree::{self, NodeId};
 use crate::dom_string::DomString;
 use crate::js::bindings::{
     focus_node, focusable_area_of, is_focusable, remove_attribute_sync, set_attribute_sync,
@@ -138,23 +138,21 @@ fn is_connected(ctx: &Ctx<'_>, id: NodeId) -> Result<bool> {
     let borrowed = owner.borrow();
     Ok(borrowed
         .document(id)
-        .is_some_and(|parsed| tree::is_connected(&parsed.document.base, id.node)))
+        .is_some_and(|parsed| tree::is_connected(parsed.base(), id)))
 }
 
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#show-a-modal-dialog
 fn is_fully_active(ctx: &Ctx<'_>, id: NodeId) -> Result<bool> {
     let owner = world_for_node(ctx, id)?;
     let borrowed = owner.borrow();
-    Ok(borrowed
-        .main_document()
-        .is_some_and(|parsed| parsed.id == id.document))
+    Ok(borrowed.is_main_document_node(id))
 }
 
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element:previously-focused-element
 fn capture_previously_focused(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
     let owner = world_for_node(ctx, id)?;
     let world = owner.borrow();
-    let focused = world.active_element(id.document);
+    let focused = world.active_element_in_document_of(id);
     world
         .doc_mut()
         .state
@@ -166,7 +164,7 @@ fn capture_previously_focused(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element:close-the-dialog
 fn focus_is_inside(ctx: &Ctx<'_>, id: NodeId) -> Result<bool> {
     let owner = world_for_node(ctx, id)?;
-    let focused = owner.borrow().active_element(id.document);
+    let focused = owner.borrow().active_element_in_document_of(id);
     let Some(focused) = focused else {
         return Ok(false);
     };
@@ -174,7 +172,7 @@ fn focus_is_inside(ctx: &Ctx<'_>, id: NodeId) -> Result<bool> {
     let Some(parsed) = borrowed.document(id) else {
         return Ok(false);
     };
-    Ok(tree::ancestor_chain(&parsed.document.base, id.document, focused.node).contains(&id))
+    Ok(tree::ancestor_chain(parsed.base(), focused).contains(&id))
 }
 
 fn queue_toggle(
@@ -237,7 +235,7 @@ fn first_focusable_descendant(ctx: &Ctx<'_>, id: NodeId) -> Result<Option<NodeId
 fn descendants_with(
     ctx: &Ctx<'_>,
     id: NodeId,
-    predicate: impl Fn(&layout::BaseDocument, BlitzId) -> bool,
+    predicate: impl Fn(layout::DocRef<'_>, NodeId) -> bool,
 ) -> Result<Vec<NodeId>> {
     let owner = world_for_node(ctx, id)?;
     let mut found = Vec::new();
@@ -245,17 +243,14 @@ fn descendants_with(
     let Some(parsed) = borrowed.document(id) else {
         return Ok(found);
     };
-    let base = &parsed.document.base;
-    let Some(root) = base.get_node(id.node) else {
+    let base = parsed.base();
+    let Some(root) = base.get_node(id) else {
         return Ok(found);
     };
-    let mut stack: Vec<BlitzId> = root.children_iter(base.tree()).rev().collect();
+    let mut stack: Vec<NodeId> = root.children_iter(base.tree()).rev().collect();
     while let Some(node) = stack.pop() {
         if predicate(base, node) {
-            found.push(NodeId {
-                document: id.document,
-                node,
-            });
+            found.push(node);
         }
         if let Some(tree) = base.get_node(node) {
             stack.extend(tree.children_iter(base.tree()).rev());

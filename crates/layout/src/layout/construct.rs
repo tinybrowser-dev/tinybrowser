@@ -21,7 +21,7 @@ use thin_vec::ThinVec;
 use crate::stylo_driver::StyleNode;
 
 use crate::{
-    BaseDocument, ElementData, Node, NodeData,
+    DocMut, DocRef, ElementData, Node, NodeData,
     layout::damage::{
         CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC, sort_layout_children_by_order,
     },
@@ -68,21 +68,21 @@ pub(crate) struct LayoutChildren {
 }
 
 impl LayoutChildren {
-    fn push(&mut self, child_id: NodeId, doc: &mut BaseDocument) {
+    fn push(&mut self, child_id: NodeId, doc: &mut DocMut<'_>) {
         self.maybe_push_anon_block(doc);
         self.children.push(child_id);
     }
 
-    fn extend(&mut self, slice: &[NodeId], doc: &mut BaseDocument) {
+    fn extend(&mut self, slice: &[NodeId], doc: &mut DocMut<'_>) {
         self.maybe_push_anon_block(doc);
         self.children.extend_from_slice(slice);
     }
 
-    fn maybe_push_anon_block(&mut self, doc: &mut BaseDocument) {
-        fn block_is_only_whitespace(doc: &BaseDocument, node_id: NodeId) -> bool {
+    fn maybe_push_anon_block(&mut self, doc: &mut DocMut<'_>) {
+        fn block_is_only_whitespace(doc: DocRef<'_>, node_id: NodeId) -> bool {
             for child_id in doc.nodes.children(node_id) {
                 let child = &doc.nodes[child_id];
-                if !child.is_collapsible_whitespace_node(&doc.nodes, &doc.styles) {
+                if !child.is_collapsible_whitespace_node(doc.nodes, &doc.styles) {
                     return false;
                 }
             }
@@ -91,7 +91,7 @@ impl LayoutChildren {
         }
 
         if let Some(anon_id) = self.anonymous_block_id
-            && block_is_only_whitespace(doc, anon_id)
+            && block_is_only_whitespace(doc.as_ref(), anon_id)
         {
             if let Some(pos) = self.children.iter().rposition(|id| *id == anon_id) {
                 self.children.remove(pos);
@@ -103,12 +103,7 @@ impl LayoutChildren {
         self.anonymous_block_id = None;
     }
 
-    fn push_wrapped(
-        &mut self,
-        container_node_id: NodeId,
-        child_id: NodeId,
-        doc: &mut BaseDocument,
-    ) {
+    fn push_wrapped(&mut self, container_node_id: NodeId, child_id: NodeId, doc: &mut DocMut<'_>) {
         if self.anonymous_block_id.is_none() {
             self.create_anonymous_block(container_node_id, doc);
         }
@@ -117,7 +112,7 @@ impl LayoutChildren {
             .push(child_id);
     }
 
-    fn create_anonymous_block(&mut self, container_node_id: NodeId, doc: &mut BaseDocument) {
+    fn create_anonymous_block(&mut self, container_node_id: NodeId, doc: &mut DocMut<'_>) {
         let node_id = create_anonymous_block_node(doc, container_node_id, container_node_id);
         self.children.push(node_id);
         self.anonymous_block_id = Some(node_id);
@@ -126,7 +121,7 @@ impl LayoutChildren {
 }
 
 pub(crate) fn create_anonymous_block_node(
-    doc: &mut BaseDocument,
+    doc: &mut DocMut<'_>,
     container_node_id: NodeId,
     style_parent_id: NodeId,
 ) -> NodeId {
@@ -141,14 +136,15 @@ pub(crate) fn create_anonymous_block_node(
         crate::node::AnonymousBlockData::new(ElementData::new(NAME, Vec::new())),
     )));
 
-    let parent_style = doc
+    let base = &mut *doc.doc;
+    let parent_style = base
         .styles
         .primary_styles(style_parent_id)
-        .or_else(|| doc.styles.primary_styles(container_node_id))
+        .or_else(|| base.styles.primary_styles(container_node_id))
         .unwrap();
-    let read_guard = doc.guard.read();
+    let read_guard = base.guard.read();
     let guards = StylesheetGuards::same(&read_guard);
-    let style = doc.stylist.style_for_anonymous::<StyleNode>(
+    let style = base.stylist.style_for_anonymous::<StyleNode>(
         &guards,
         &PseudoElement::ServoAnonymousBox,
         &parent_style,
@@ -158,11 +154,13 @@ pub(crate) fn create_anonymous_block_node(
         ..Default::default()
     };
     drop(parent_style);
+    drop(read_guard);
 
     stylo_element_data.styles.primary = Some(style);
     stylo_element_data.set_restyled();
 
-    *doc.styles
+    *base
+        .styles
         .ensure(node_id)
         .stylo_element_data
         .ensure_init_mut() = stylo_element_data;
@@ -213,7 +211,7 @@ fn text_item_needs_wrap(child: &Node, _display_outside: DisplayOutside, open: bo
         || (open && child.data.is_element_with_tag_name(&local_name!("br")))
 }
 
-fn clear_stale_layout_box(doc: &mut BaseDocument, node_id: NodeId) {
+fn clear_stale_layout_box(doc: &mut DocMut<'_>, node_id: NodeId) {
     doc.layout.take_layout_children(node_id);
     let old_anon = doc.layout.take_anonymous_blocks(node_id);
     for anon_id in old_anon {
@@ -221,7 +219,7 @@ fn clear_stale_layout_box(doc: &mut BaseDocument, node_id: NodeId) {
     }
 }
 
-fn discard_layout_box(doc: &mut BaseDocument, node_id: NodeId) {
+fn discard_layout_box(doc: &mut DocMut<'_>, node_id: NodeId) {
     clear_stale_layout_box(doc, node_id);
     doc.nodes[node_id].flags.reset_construction_flags();
     doc.layout.set_layout_parent(node_id, None);
@@ -236,7 +234,7 @@ fn discard_layout_box(doc: &mut BaseDocument, node_id: NodeId) {
 }
 
 fn push_hoisted_child(
-    doc: &mut BaseDocument,
+    doc: &mut DocMut<'_>,
     child_id: NodeId,
     out: &mut LayoutChildren,
     wrap: Option<WrapContext>,
@@ -251,7 +249,7 @@ fn push_hoisted_child(
         return;
     }
     if let Some(wrap_ctx) = wrap {
-        let display_outside = if child.is_or_contains_block(&doc.nodes, &doc.styles) {
+        let display_outside = if child.is_or_contains_block(doc.nodes, &doc.styles) {
             DisplayOutside::Block
         } else {
             child_display.outside()
@@ -265,7 +263,7 @@ fn push_hoisted_child(
 }
 
 fn push_hoisted_children_and_pseudos(
-    doc: &mut BaseDocument,
+    doc: &mut DocMut<'_>,
     container_node_id: NodeId,
     out: &mut LayoutChildren,
     wrap: Option<WrapContext>,
@@ -274,12 +272,12 @@ fn push_hoisted_children_and_pseudos(
         push_hoisted_child(doc, before, out, wrap);
     }
     let children = doc.nodes[container_node_id]
-        .flat_children(&doc.nodes)
+        .flat_children(doc.nodes)
         .into_vec();
     for child_id in children {
         let child = &doc.nodes[child_id];
         if child.data.kind() == NodeKind::Comment
-            || child.is_collapsible_whitespace_node(&doc.nodes, &doc.styles)
+            || child.is_collapsible_whitespace_node(doc.nodes, &doc.styles)
         {
             continue;
         }
@@ -337,7 +335,7 @@ impl Default for FlowClassification {
     reason = "explicit loop branch control flow"
 )]
 fn classify_flow_children(
-    doc: &BaseDocument,
+    doc: DocRef<'_>,
     container_node_id: NodeId,
     classification: &mut FlowClassification,
 ) {
@@ -347,7 +345,7 @@ fn classify_flow_children(
         .before(container_node_id)
         .into_iter()
         .chain(doc.styles.after(container_node_id));
-    let flat_children = node.flat_children(&doc.nodes);
+    let flat_children = node.flat_children(doc.nodes);
     let child_ids = flat_children.chain(pseudo_ids);
     for child_id in child_ids {
         let child = &doc.nodes[child_id];
@@ -370,7 +368,7 @@ fn classify_flow_children(
             let position = style.map_or(PositionProperty::Static, |s| s.clone_position());
             let float = style.map_or(Float::None, |s| s.clone_float());
 
-            if child.is_collapsible_whitespace_node(&doc.nodes, &doc.styles) {
+            if child.is_collapsible_whitespace_node(doc.nodes, &doc.styles) {
                 continue;
             }
 
@@ -396,7 +394,7 @@ fn classify_flow_children(
                 DisplayOutside::Inline | DisplayOutside::InternalRuby => {
                     classification.all_block = false;
 
-                    if child.is_or_contains_block(&doc.nodes, &doc.styles) {
+                    if child.is_or_contains_block(doc.nodes, &doc.styles) {
                         classification.all_inline = false;
                     } else {
                         classification.has_inline_level = true;
@@ -408,7 +406,7 @@ fn classify_flow_children(
 }
 
 pub(crate) fn collect_layout_children(
-    doc: &mut BaseDocument,
+    doc: &mut DocMut<'_>,
     container_node_id: NodeId,
     out: &mut LayoutChildren,
 ) {
@@ -420,7 +418,7 @@ pub(crate) fn collect_layout_children(
     reason = "multi-branch CSS layout/paint algorithm"
 )]
 fn collect_layout_children_with_wrap(
-    doc: &mut BaseDocument,
+    doc: &mut DocMut<'_>,
     container_node_id: NodeId,
     out: &mut LayoutChildren,
     wrap: Option<WrapContext>,
@@ -461,7 +459,7 @@ fn collect_layout_children_with_wrap(
 
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element
         if el.represents_object_image() {
-            doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
+            doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut DocMut<'_>| {
                 if id != container_node_id {
                     discard_layout_box(doc, id);
                 }
@@ -475,9 +473,9 @@ fn collect_layout_children_with_wrap(
             let outer_html = doc
                 .get_node(container_node_id)
                 .unwrap()
-                .svg_source(&doc.nodes, &doc.styles);
+                .svg_source(doc.nodes, &doc.styles);
 
-            doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
+            doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut DocMut<'_>| {
                 doc.styles
                     .remove_damage(id, CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
             });
@@ -510,13 +508,13 @@ fn collect_layout_children_with_wrap(
 
     {
         let node = &doc.nodes[container_node_id];
-        if node.flat_children(&doc.nodes).is_empty()
+        if node.flat_children(doc.nodes).is_empty()
             && doc.styles.before(container_node_id).is_none()
             && doc.styles.after(container_node_id).is_none()
-            && option_shown_text(&doc.nodes, container_node_id)
+            && option_shown_text(doc.nodes, container_node_id)
                 .as_deref()
                 .is_none_or(str::is_empty)
-            && drop_down_select_shown_text(&doc.nodes, container_node_id).is_none()
+            && drop_down_select_shown_text(doc.nodes, container_node_id).is_none()
         {
             return;
         }
@@ -544,7 +542,7 @@ fn collect_layout_children_with_wrap(
         DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes => {
             let container = &doc.nodes[container_node_id];
             let has_text_node_or_contents = container
-                .flat_children(&doc.nodes)
+                .flat_children(doc.nodes)
                 .chain(doc.styles.before(container_node_id))
                 .chain(doc.styles.after(container_node_id))
                 .map(|child_id| &doc.nodes[child_id])
@@ -567,13 +565,13 @@ fn collect_layout_children_with_wrap(
             } else {
                 push_non_whitespace_children_and_pseudos(
                     &mut out.children,
-                    &doc.nodes,
+                    doc.nodes,
                     &doc.styles,
                     &doc.nodes[container_node_id],
                 );
             }
 
-            sort_layout_children_by_order(&doc.nodes, &doc.styles, &mut out.children);
+            sort_layout_children_by_order(doc.nodes, &doc.styles, &mut out.children);
         }
 
         DisplayInside::Table => {
@@ -599,11 +597,11 @@ fn collect_layout_children_with_wrap(
 
         _ => {
             let mut classification = FlowClassification::default();
-            classify_flow_children(doc, container_node_id, &mut classification);
+            classify_flow_children(doc.as_ref(), container_node_id, &mut classification);
 
             // https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
-            if drop_down_select_shown_text(&doc.nodes, container_node_id).is_some()
-                || option_shown_text(&doc.nodes, container_node_id).is_some()
+            if drop_down_select_shown_text(doc.nodes, container_node_id).is_some()
+                || option_shown_text(doc.nodes, container_node_id).is_some()
             {
                 classification.all_inline = true;
                 classification.all_block = false;
@@ -650,14 +648,14 @@ fn collect_layout_children_with_wrap(
             if classification.all_block && !classification.has_contents {
                 return push_non_whitespace_children_and_pseudos(
                     &mut out.children,
-                    &doc.nodes,
+                    doc.nodes,
                     &doc.styles,
                     &doc.nodes[container_node_id],
                 );
             } else if classification.all_inline && !classification.has_contents {
                 return push_children_and_pseudos(
                     &mut out.children,
-                    &doc.nodes,
+                    doc.nodes,
                     &doc.styles,
                     &doc.nodes[container_node_id],
                 );
@@ -697,7 +695,7 @@ fn pe_content_text(style: &servo_style::properties::ComputedValues) -> Option<St
     clippy::too_many_lines,
     reason = "flushes ::before and ::after pseudo-element boxes"
 )]
-fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
+fn flush_pseudo_elements(doc: &mut DocMut<'_>, node_id: NodeId) {
     let (before_style, after_style, before_node_id, after_node_id) = {
         let before_node_id = doc.styles.before(node_id);
         let after_node_id = doc.styles.after(node_id);
@@ -792,9 +790,10 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                 (None, None) => {}
             }
 
-            doc.styles
+            let base = &mut *doc.doc;
+            base.styles
                 .set_out_of_flow(pe_node_id, crate::node::style_is_out_of_flow(&pe_style));
-            let mut node_styles = doc
+            let mut node_styles = base
                 .styles
                 .stylo_data_mut(pe_node_id)
                 .and_then(style::StyloData::get_mut);
@@ -808,13 +807,13 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
             ) {
                 *primary_styles = Some(pe_style);
                 node_styles.set_restyled();
-                doc.pending_style_image_nodes.push(pe_node_id);
+                base.pending_style_image_nodes.push(pe_node_id);
             }
         }
     }
 }
 
-fn contents_holds_only_inlines(doc: &BaseDocument, node_id: NodeId) -> bool {
+fn contents_holds_only_inlines(doc: DocRef<'_>, node_id: NodeId) -> bool {
     let mut classification = FlowClassification::default();
     classify_flow_children(doc, node_id, &mut classification);
     classification.all_inline && classification.has_inline_level
@@ -827,14 +826,14 @@ enum ChildFlow {
 }
 
 fn iter_flat_children_and_pseudos_mut(
-    doc: &mut BaseDocument,
+    doc: &mut DocMut<'_>,
     node_id: NodeId,
-    mut cb: impl FnMut(NodeId, &mut BaseDocument),
+    mut cb: impl FnMut(NodeId, &mut DocMut<'_>),
 ) {
     if let Some(before_id) = doc.styles.before(node_id) {
         cb(before_id, doc);
     }
-    let children = doc.nodes[node_id].flat_children(&doc.nodes).into_vec();
+    let children = doc.nodes[node_id].flat_children(doc.nodes).into_vec();
     for child_id in children {
         cb(child_id, doc);
     }
@@ -844,7 +843,7 @@ fn iter_flat_children_and_pseudos_mut(
 }
 
 fn collect_complex_layout_children(
-    doc: &mut BaseDocument,
+    doc: &mut DocMut<'_>,
     container_node_id: NodeId,
     out: &mut LayoutChildren,
     child_flow: ChildFlow,
@@ -853,7 +852,7 @@ fn collect_complex_layout_children(
     iter_flat_children_and_pseudos_mut(doc, container_node_id, |child_id, doc| {
         let child_node_kind = doc.nodes[child_id].data.kind();
 
-        let contains_block = doc.nodes[child_id].is_or_contains_block(&doc.nodes, &doc.styles);
+        let contains_block = doc.nodes[child_id].is_or_contains_block(doc.nodes, &doc.styles);
         let child_display = &doc.nodes[child_id]
             .display_style(&doc.styles)
             .unwrap_or(Display::inline());
@@ -871,7 +870,8 @@ fn collect_complex_layout_children(
         {
         } else if display_inside == DisplayInside::Contents {
             clear_stale_layout_box(doc, child_id);
-            if child_flow == ChildFlow::Block && contents_holds_only_inlines(doc, child_id) {
+            if child_flow == ChildFlow::Block && contents_holds_only_inlines(doc.as_ref(), child_id)
+            {
                 out.push_wrapped(container_node_id, child_id, doc);
             } else {
                 let wrap = Some(WrapContext {
@@ -895,7 +895,7 @@ fn collect_complex_layout_children(
 }
 
 fn create_text_editor(
-    doc: &mut BaseDocument,
+    doc: &mut DocMut<'_>,
     input_element_id: NodeId,
     is_multiline: bool,
     is_password: bool,
@@ -926,7 +926,7 @@ fn create_text_editor(
         .map(|state| state.value().to_string());
     let initial_text = match dirty_value {
         Some(value) => value,
-        None if is_multiline => doc.nodes[input_element_id].text_content(&doc.nodes),
+        None if is_multiline => doc.nodes[input_element_id].text_content(doc.nodes),
         None => doc.nodes[input_element_id]
             .attr(local_name!("value"))
             .unwrap_or("")
@@ -940,9 +940,10 @@ fn create_text_editor(
             .set_text_input_data(input_element_id, text_input_data);
     }
 
-    let text_input_data = doc.layout.text_input_data_mut(input_element_id).unwrap();
+    let base = &mut *doc.doc;
+    let text_input_data = base.layout.text_input_data_mut(input_element_id).unwrap();
 
-    text_input_data.set_scale(doc.viewport.scale());
+    text_input_data.set_scale(base.viewport.scale());
     text_input_data.set_wrap_width(None);
     let editor = &mut text_input_data.editor;
 
@@ -969,16 +970,16 @@ fn create_text_editor(
     editor.set_base_direction(base_direction);
 
     editor
-        .driver(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx)
+        .driver(&mut base.font_ctx.lock().unwrap(), &mut base.layout_ctx)
         .set_masked(is_password);
 
     if !is_multiline {
-        editor.refresh_layout(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx);
+        editor.refresh_layout(&mut base.font_ctx.lock().unwrap(), &mut base.layout_ctx);
     }
 }
 
 #[expect(clippy::mut_mut, reason = "explicit mutable reference reborrow")]
-fn create_checkbox_input(doc: &mut BaseDocument, input_element_id: NodeId) {
+fn create_checkbox_input(doc: &mut DocMut<'_>, input_element_id: NodeId) {
     let node = &mut doc.nodes[input_element_id];
 
     let element = &mut node.data.downcast_element_mut().unwrap();
@@ -994,7 +995,7 @@ fn create_checkbox_input(doc: &mut BaseDocument, input_element_id: NodeId) {
     reason = "multi-branch CSS layout/paint algorithm"
 )]
 pub(crate) fn find_inline_layout_embedded_boxes(
-    doc: &mut BaseDocument,
+    doc: &mut DocMut<'_>,
     inline_context_root_node_id: NodeId,
     layout_children: &mut ThinVec<NodeId>,
 ) {
@@ -1014,8 +1015,8 @@ pub(crate) fn find_inline_layout_embedded_boxes(
         clippy::match_same_arms,
         reason = "CSS layout/paint geometry and multi-branch spec rules"
     )]
-    fn flush_inline_pseudos_recursive(doc: &mut BaseDocument, node_id: NodeId) {
-        let children = doc.nodes[node_id].flat_children(&doc.nodes).into_vec();
+    fn flush_inline_pseudos_recursive(doc: &mut DocMut<'_>, node_id: NodeId) {
+        let children = doc.nodes[node_id].flat_children(doc.nodes).into_vec();
         for child_id in children {
             flush_pseudo_elements(doc, child_id);
             let display = doc.nodes[child_id]
@@ -1037,7 +1038,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
         reason = "local helper item scoped near its CSS calculation"
     )]
     fn find_inline_layout_embedded_boxes_recursive(
-        doc: &mut BaseDocument,
+        doc: &mut DocMut<'_>,
         parent_id: NodeId,
         node_id: NodeId,
         layout_children: &mut ThinVec<NodeId>,

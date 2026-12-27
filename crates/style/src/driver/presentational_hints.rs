@@ -148,6 +148,7 @@ fn presentational_hints<'a, S: std::hash::BuildHasher>(
     fallback_hints.and_then(|map| map.get(&node.id))
 }
 
+#[must_use]
 pub fn compute_for_missing_ancestors(
     node_id: NodeId,
     tree: &NodeTree,

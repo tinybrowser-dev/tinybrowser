@@ -5,19 +5,17 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dom::NodeId as BlitzNodeId;
 use net::ReferrerPolicy;
 use rquickjs::{Constructor, Object, Persistent, Value, class::Trace, function::Function};
 use rustc_hash::FxHashMap;
 use url::Url;
 
-use crate::documents::DocumentStore;
 use crate::documents::JournalEntry;
-use crate::dom::tree::{
-    BlitzId, NodeId, attr, is_child_navigable_container, is_connected, is_html_tag,
-};
+use crate::documents::{DocumentStore, ParsedRef};
+use crate::dom::tree::{NodeId, attr, is_child_navigable_container, is_connected, is_html_tag};
 use crate::dom_string::DomString;
 use crate::js::bindings::ReflectedReference;
+use crate::js::document_guard::{DocumentRef, DocumentRefMut};
 
 use crate::js::FrameRuntime;
 use crate::js::canvas::{Canvas2D, CanvasId, Gradient, Pattern, SourceImage};
@@ -58,7 +56,6 @@ pub(crate) struct RealmRegistry {
     // https://github.com/whatwg/dom/issues/977
     creation_realms: HashMap<NodeId, Weak<RefCell<World>>>,
     // https://dom.spec.whatwg.org/#concept-node-adopt
-    adopted_ids: HashMap<NodeId, NodeId>,
     next_remote: u64,
     canvases: HashMap<CanvasId, CanvasSlot>,
     canvas_nodes: HashMap<NodeId, CanvasId>,
@@ -101,13 +98,6 @@ impl<K: Eq + Hash> WrapperCache<K> {
         self.entries.insert(key, value);
     }
 
-    // https://dom.spec.whatwg.org/#concept-node-adopt
-    pub(crate) fn rekey(&mut self, from: &K, to: K) {
-        if let Some(value) = self.entries.remove(from) {
-            self.entries.insert(to, value);
-        }
-    }
-
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
         self.entries.retain(|key, _| keep(key));
     }
@@ -137,29 +127,6 @@ pub(crate) enum SameObject {
     Embeds,
     Canvas2d,
     CanvasBitmap,
-}
-
-impl SameObject {
-    pub(crate) const ALL: [SameObject; 18] = [
-        SameObject::ClassList,
-        SameObject::Blocking,
-        SameObject::Sandbox,
-        SameObject::RelList,
-        SameObject::Sizes,
-        SameObject::HtmlFor,
-        SameObject::Attributes,
-        SameObject::Style,
-        SameObject::Dataset,
-        SameObject::ChildNodes,
-        SameObject::Children,
-        SameObject::Scripts,
-        SameObject::Links,
-        SameObject::Images,
-        SameObject::Forms,
-        SameObject::Embeds,
-        SameObject::Canvas2d,
-        SameObject::CanvasBitmap,
-    ];
 }
 
 pub(crate) const MAX_CANVAS_BYTES: usize = 64 * 1024 * 1024;
@@ -320,9 +287,8 @@ impl RealmRegistry {
                     && world
                         .with_document(node, |parsed| {
                             parsed
-                                .document
-                                .base
-                                .get_node(node.node)
+                                .base()
+                                .get_node(node)
                                 .is_some_and(|node| is_html_tag(Some(&node.data), "canvas"))
                         })
                         .unwrap_or(false)
@@ -464,11 +430,11 @@ impl RealmRegistry {
 
     pub(crate) fn document_canvas_snapshots(
         &self,
-        doc_id: u32,
-    ) -> Vec<(crate::dom::tree::BlitzId, u32, u32, Vec<u8>)> {
+        base: layout::DocRef<'_>,
+    ) -> Vec<(crate::dom::tree::NodeId, u32, u32, Vec<u8>)> {
         let mut snapshots = Vec::new();
         for (&node, &canvas_id) in &self.canvas_nodes {
-            if node.document_id() != doc_id {
+            if base.get_node(node).is_none() {
                 continue;
             }
             let Some(canvas) = self
@@ -482,7 +448,7 @@ impl RealmRegistry {
                 continue;
             }
             if let Some(pixels) = canvas.read_pixels(0, 0, canvas.width, canvas.height) {
-                snapshots.push((node.node, canvas.width, canvas.height, pixels));
+                snapshots.push((node, canvas.width, canvas.height, pixels));
             }
         }
         snapshots
@@ -583,29 +549,27 @@ impl RealmRegistry {
         self.released_realms = false;
     }
 
-    pub(crate) fn owner_world(&self, id: NodeId) -> Option<Rc<RefCell<World>>> {
-        self.documents
-            .get(&id.document_id())
-            .and_then(Weak::upgrade)
+    pub(crate) fn document_world(&self, document: u32) -> Option<Rc<RefCell<World>>> {
+        self.documents.get(&document).and_then(Weak::upgrade)
     }
 
-    pub(crate) fn forget_document(&mut self, id: u32) {
-        self.attributes.forget_document(id);
+    pub(crate) fn forget_document(&mut self, id: u32, documents: &DocumentStore) {
+        self.attributes
+            .forget_document(|node| documents.contains_node(node));
         self.custom_elements.forget_document(id);
         self.documents.remove(&id);
         self.same_object
-            .retain(|(node, _)| node.document_id() != id);
-        self.canvas_nodes.retain(|node, _| node.document_id() != id);
+            .retain(|(node, _)| documents.contains_node(*node));
+        self.canvas_nodes
+            .retain(|node, _| documents.contains_node(*node));
         self.canvases.retain(|_, slot| match slot.owner {
-            CanvasOwner::Element(node) => node.document_id() != id,
+            CanvasOwner::Element(node) => documents.contains_node(node),
             CanvasOwner::Offscreen { document, .. } => document != Some(id),
         });
         self.frame_documents
-            .retain(|_, document| document.document_id() != id);
+            .retain(|_, document| documents.contains_node(*document));
         self.creation_realms
-            .retain(|node, _| node.document_id() != id);
-        self.adopted_ids
-            .retain(|from, to| from.document_id() != id && to.document_id() != id);
+            .retain(|node, _| documents.contains_node(*node));
     }
 
     pub(crate) fn prune_dead_wrappers(
@@ -634,8 +598,6 @@ impl RealmRegistry {
             CanvasOwner::Element(node) => documents.contains_node(node),
             CanvasOwner::Offscreen { .. } => true,
         });
-        self.adopted_ids
-            .retain(|_, to| documents.contains_node(*to));
         true
     }
 
@@ -705,8 +667,6 @@ impl RealmRegistry {
             CanvasOwner::Element(node) => documents.contains_node(node),
             CanvasOwner::Offscreen { .. } => true,
         });
-        self.adopted_ids
-            .retain(|_, to| documents.contains_node(*to));
     }
 
     pub(crate) fn same_object(
@@ -726,28 +686,6 @@ impl RealmRegistry {
         self.same_object.insert((id, member), value);
     }
 
-    // https://dom.spec.whatwg.org/#concept-node-adopt
-    pub(crate) fn rekey_wrapper(&mut self, from: NodeId, to: NodeId) {
-        if from != to {
-            self.adopted_ids.insert(from, to);
-        }
-        self.reactions.rekey(from, to);
-        for member in SameObject::ALL {
-            self.same_object.rekey(&(from, member), (to, member));
-        }
-        if let Some(world) = self.creation_realms.remove(&from) {
-            self.creation_realms.insert(to, world);
-        }
-        if let Some(canvas_id) = self.canvas_nodes.remove(&from) {
-            self.canvas_nodes.insert(to, canvas_id);
-            if let Some(slot) = self.canvases.get_mut(&canvas_id)
-                && let CanvasOwner::Element(node) = &mut slot.owner
-            {
-                *node = to;
-            }
-        }
-    }
-
     pub(crate) fn stamp_creation_realm(&mut self, id: NodeId, world: &Rc<RefCell<World>>) {
         self.creation_realms
             .entry(id)
@@ -756,25 +694,6 @@ impl RealmRegistry {
 
     pub(crate) fn creation_realm(&self, id: NodeId) -> Option<Rc<RefCell<World>>> {
         self.creation_realms.get(&id).and_then(Weak::upgrade)
-    }
-
-    pub(crate) fn live_node_id(&mut self, mut id: NodeId) -> NodeId {
-        let mut path = Vec::new();
-        let mut cyclic = false;
-        while let Some(&next) = self.adopted_ids.get(&id) {
-            if path.contains(&id) {
-                cyclic = true;
-                break;
-            }
-            path.push(id);
-            id = next;
-        }
-        if !cyclic {
-            for stale in path {
-                self.adopted_ids.insert(stale, id);
-            }
-        }
-        id
     }
 
     pub(crate) fn frame_document(&self, container: NodeId) -> Option<NodeId> {
@@ -799,7 +718,6 @@ impl RealmRegistry {
         self.same_object.clear();
         self.frame_documents.clear();
         self.creation_realms.clear();
-        self.adopted_ids.clear();
         self.canvases.clear();
         self.canvas_nodes.clear();
         self.bitmaps.clear();
@@ -1194,25 +1112,16 @@ impl RealmCaches {
         self.selection_range.clear();
     }
 
-    pub(crate) fn forget_document(&mut self, document: u32) {
-        self.element_reference_cache
-            .retain(|reference, _| reference.document != document);
-        self.document_named
-            .retain(|(node, _), _| node.document != document);
+    pub(crate) fn forget_document(&mut self, document: u32, keep: impl Fn(NodeId) -> bool) {
+        self.prune_dead_nodes(keep);
         self.implementations.remove(&document);
-        self.form_named_lists
-            .retain(|(node, _), _| node.document != document);
         self.selection_range.remove(&document);
     }
 
     // https://dom.spec.whatwg.org/#garbage-collection
     pub(crate) fn prune_dead_nodes(&mut self, keep: impl Fn(NodeId) -> bool) {
-        self.element_reference_cache.retain(|reference, _| {
-            keep(NodeId {
-                document: reference.document,
-                node: reference.key.element,
-            })
-        });
+        self.element_reference_cache
+            .retain(|reference, _| keep(reference.key.element));
         self.document_named.retain(|(node, _), _| keep(*node));
         self.form_named_lists.retain(|(node, _), _| keep(*node));
     }
@@ -1476,17 +1385,16 @@ impl EventTargetState {
         });
     }
 
-    fn forget_document(&mut self, document: u32) {
-        self.handlers
-            .retain(|key, _| key.node.is_none_or(|node| node.document_id() != document));
+    fn forget_document(&mut self, keep: impl Fn(NodeId) -> bool) {
+        self.handlers.retain(|key, _| key.node.is_none_or(&keep));
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
-    fn clear_document(&mut self, document: u32, erase_window: bool) {
+    fn clear_document(&mut self, in_document: impl Fn(NodeId) -> bool, erase_window: bool) {
         self.listeners.retain(|key, list| {
             let erase = match key {
-                EventTargetKey::Node(node) => node.document_id() == document,
-                EventTargetKey::Attribute { scope, .. } => scope.document_id() == document,
+                EventTargetKey::Node(node) => in_document(*node),
+                EventTargetKey::Attribute { scope, .. } => in_document(*scope),
                 EventTargetKey::Window => erase_window,
                 EventTargetKey::Standalone(_) => false,
             };
@@ -1500,7 +1408,7 @@ impl EventTargetState {
         });
         self.handlers.retain(|key, _| match key.node {
             None => !erase_window,
-            Some(node) => node.document_id() != document,
+            Some(node) => !in_document(node),
         });
     }
 
@@ -1763,7 +1671,7 @@ pub(crate) struct DocumentState {
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — keyed by document so `document.open()` on an inert document cannot disturb the main parser.
     pub(crate) html_parsers: HashMap<u32, crate::html_parse::HtmlParser>,
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script the tokenizer paused on before the realm existed or before document_start scripts ran.
-    pub(crate) pending_parser_script: Option<(u32, BlitzNodeId, bool)>,
+    pub(crate) pending_parser_script: Option<(u32, NodeId, bool)>,
     // https://html.spec.whatwg.org/multipage/parsing.html#script-nesting-level
     pub(crate) script_nesting_level: usize,
     // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
@@ -1793,10 +1701,7 @@ pub(crate) struct DocumentState {
 }
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#blocking-attributes
-pub(crate) fn has_render_blocking_token(
-    base: &layout::BaseDocument,
-    element: layout::NodeId,
-) -> bool {
+pub(crate) fn has_render_blocking_token(base: layout::DocRef<'_>, element: layout::NodeId) -> bool {
     crate::dom::tree::attr(base, element, "blocking").is_some_and(|tokens| {
         tokens
             .split_ascii_whitespace()
@@ -1898,42 +1803,40 @@ impl DocumentState {
         self.parser_end_pending.clear();
     }
 
-    fn forget_document(&mut self, document: u32) {
-        self.blocked_bases.retain(|node| node.document != document);
-        self.base_href_seen
-            .retain(|node, _| node.document != document);
-        self.base_results
-            .retain(|node, _| node.document != document);
-        self.nonce_slots.retain(|node, _| node.document != document);
-        self.creator_stacks
-            .retain(|node, _| node.document != document);
-        self.reported_handlers
-            .retain(|(node, _), _| node.document != document);
-        self.controls.retain(|node, _| node.document != document);
-        self.remote_ids.retain(|node, _| node.document != document);
-        self.remote_nodes
-            .retain(|_, node| node.document != document);
-        self.dialog_return_values
-            .retain(|node, _| node.document != document);
-        self.dialog_previously_focused
-            .retain(|node, _| node.document != document);
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    fn transfer_node(&mut self, target: &mut Self, node: NodeId) {
+        if let Some(nonce) = self.nonce_slots.remove(&node) {
+            target.nonce_slots.insert(node, nonce);
+        }
+        if let Some(control) = self.controls.remove(&node) {
+            target.controls.insert(node, control);
+        }
+        if let Some(value) = self.dialog_return_values.remove(&node) {
+            target.dialog_return_values.insert(node, value);
+        }
+        if let Some(focused) = self.dialog_previously_focused.remove(&node) {
+            target.dialog_previously_focused.insert(node, focused);
+        }
+        // https://html.spec.whatwg.org/multipage/scripting.html#script-force-async
+        if self.script_force_async_cleared.remove(&node) {
+            target.script_force_async_cleared.insert(node);
+        }
+        // https://html.spec.whatwg.org/multipage/scripting.html#parser-document
+        if self.parser_inserted.remove(&node) {
+            target.parser_inserted.insert(node);
+        }
+    }
+
+    fn forget_document(&mut self, document: u32, keep: impl Fn(NodeId) -> bool) {
+        self.prune_dead_nodes(&keep);
+        self.remote_ids.retain(|node, _| keep(*node));
+        self.remote_nodes.retain(|_, node| keep(*node));
+        self.in_order_scripts.retain(|node| keep(*node));
         self.ignore_destructive_writes.remove(&document);
-        self.classic_script_results
-            .retain(|node, _| node.document != document);
-        self.in_order_scripts
-            .retain(|node| node.document != document);
-        self.form_past_names
-            .borrow_mut()
-            .retain(|node, _| node.document != document);
     }
 
     // https://dom.spec.whatwg.org/#garbage-collection
-    fn collect_roots(
-        &self,
-        documents: &DocumentStore,
-        out: &mut Vec<NodeId>,
-        edges: &mut Vec<(NodeId, NodeId)>,
-    ) {
+    fn collect_roots(&self, out: &mut Vec<NodeId>, edges: &mut Vec<(NodeId, NodeId)>) {
         for (_, node) in self.pending_stylesheets.keys() {
             if let Some(node) = node {
                 out.push(*node);
@@ -1956,16 +1859,11 @@ impl DocumentState {
                 edges.push((form, *control));
             }
         }
-        for &doc_id in self.html_parsers.keys() {
-            if let Some(parsed) = documents.get(doc_id) {
-                out.push(NodeId {
-                    document: doc_id,
-                    node: parsed.document.base.root_node().id,
-                });
-            }
+        for parser in self.html_parsers.values() {
+            parser.collect_nodes(out);
         }
-        if let Some((document, node, _)) = self.pending_parser_script {
-            out.push(NodeId { document, node });
+        if let Some((_, node, _)) = self.pending_parser_script {
+            out.push(node);
         }
         if let Some(script) = self.pending_blocking_script {
             out.push(script);
@@ -2236,13 +2134,18 @@ impl World {
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-script — a document without a browsing context never has scripting enabled.
+    pub(crate) fn scripting_enabled_for(&self, node: NodeId) -> bool {
+        self.owner_document(node)
+            .is_some_and(|document| self.scripting_enabled_in(document))
+    }
+
     pub(crate) fn scripting_enabled_in(&self, document: u32) -> bool {
         !self.scripting_disabled()
             && self
                 .runtime
                 .documents
                 .borrow()
-                .get(document)
+                .parsed_ref(document)
                 .is_some_and(|parsed| parsed.document.base.scripting_enabled())
     }
 
@@ -2495,7 +2398,7 @@ impl World {
             }
             WindowObject::Reused => {
                 if let Some(replaced) = replaced {
-                    self.win.borrow_mut().events.clear_document(replaced, false);
+                    self.clear_document_events(replaced, false);
                 }
             }
         }
@@ -2526,19 +2429,33 @@ impl World {
                 return;
             };
             doc.owned.remove(&old);
-            doc.input_files.retain(|node, _| node.document_id() != old);
-            doc.input_file_list
-                .retain(|node, _| node.document_id() != old);
-            doc.state.forget_document(old);
             let old_blob_scope =
                 std::mem::replace(&mut doc.blob_scope, self.runtime.next_blob_scope());
             (old, old_blob_scope)
         };
-        self.handles.caches.forget_document(old);
         self.runtime.services.unload_object_urls(old_blob_scope);
-        self.runtime.documents.borrow_mut().remove(old);
-        self.runtime.registry.borrow_mut().forget_document(old);
-        self.wrappers.retain(|node| node.document_id() != old);
+        self.remove_document(old);
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+    fn remove_document(&mut self, document: u32) {
+        let removed = self.runtime.documents.borrow_mut().remove(document);
+        drop(removed);
+        let documents = Rc::clone(&self.runtime.documents);
+        let documents = documents.borrow();
+        let keep = |node| documents.contains_node(node);
+        {
+            let mut doc = self.doc.borrow_mut();
+            doc.input_files.retain(|node, _| keep(*node));
+            doc.input_file_list.retain(|node, _| keep(*node));
+            doc.state.forget_document(document, keep);
+        }
+        self.handles.caches.forget_document(document, keep);
+        self.runtime
+            .registry
+            .borrow_mut()
+            .forget_document(document, &documents);
+        self.wrappers.retain(keep);
     }
 
     pub(crate) fn forget_owned_documents(&mut self) {
@@ -2550,18 +2467,12 @@ impl World {
             self.runtime.services.unload_object_urls(old_blob_scope);
             let ids: Vec<u32> = self.doc.borrow_mut().owned.drain().collect();
             for id in ids {
-                {
-                    let mut doc = self.doc.borrow_mut();
-                    doc.input_files.retain(|node, _| node.document_id() != id);
-                    doc.input_file_list
-                        .retain(|node, _| node.document_id() != id);
-                    doc.state.forget_document(id);
-                }
-                self.handles.caches.forget_document(id);
-                self.runtime.documents.borrow_mut().remove(id);
-                self.runtime.registry.borrow_mut().forget_document(id);
-                self.wrappers.retain(|node| node.document_id() != id);
-                self.win.borrow_mut().events.forget_document(id);
+                self.remove_document(id);
+                let documents = self.runtime.documents.borrow();
+                self.win
+                    .borrow_mut()
+                    .events
+                    .forget_document(|node| documents.contains_node(node));
             }
             self.doc.borrow_mut().document = None;
         }
@@ -2583,17 +2494,14 @@ impl World {
         if seen_docs.insert(Rc::as_ptr(&self.doc) as usize) {
             let doc = self.doc.borrow();
             if let Some(doc_id) = doc.document
-                && let Some(parsed) = documents.get(doc_id)
+                && let Some(parsed) = documents.parsed_ref(doc_id)
             {
-                out.push(NodeId {
-                    document: doc_id,
-                    node: parsed.document.base.root_node().id,
-                });
+                out.push(parsed.base().root_node().id);
             }
             for &(_, container) in &doc.pending_frames {
                 out.push(container);
             }
-            doc.state.collect_roots(documents, out, edges);
+            doc.state.collect_roots(out, edges);
         }
         if seen_wins.insert(Rc::as_ptr(&self.win) as usize) {
             let win = self.win.borrow();
@@ -2677,16 +2585,6 @@ impl World {
                 }
             }
         }
-        {
-            let mut registry = self.runtime.registry.borrow_mut();
-            for id in &mut roots {
-                *id = registry.live_node_id(*id);
-            }
-            for (src, dst) in &mut edges {
-                *src = registry.live_node_id(*src);
-                *dst = registry.live_node_id(*dst);
-            }
-        }
         let swept = self
             .runtime
             .documents
@@ -2754,43 +2652,49 @@ impl World {
         self.runtime.registry.borrow().canvas_generation()
     }
 
+    // https://dom.spec.whatwg.org/#concept-node-document
+    pub(crate) fn owner_document(&self, id: NodeId) -> Option<u32> {
+        self.runtime.documents.borrow().owner_document(id)
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-document
+    pub(crate) fn is_main_document_node(&self, id: NodeId) -> bool {
+        let document = self.main_document_id();
+        document.is_some() && self.owner_document(id) == document
+    }
+
     pub(crate) fn owner_world(&self, id: NodeId) -> Option<Rc<RefCell<World>>> {
-        self.runtime.registry.borrow().owner_world(id)
+        let document = self.owner_document(id)?;
+        self.runtime.registry.borrow().document_world(document)
     }
 
-    pub(crate) fn main_document(&self) -> Option<Ref<'_, Parsed>> {
+    pub(crate) fn main_document(&self) -> Option<DocumentRef<'_>> {
         let id = self.doc.borrow().document?;
-        Ref::filter_map(self.runtime.documents.borrow(), |store| store.get(id)).ok()
+        DocumentRef::borrow(&self.runtime.documents, id)
     }
 
-    pub(crate) fn main_document_mut(&self) -> Option<RefMut<'_, Parsed>> {
+    pub(crate) fn main_document_mut(&self) -> Option<DocumentRefMut<'_>> {
         let id = self.doc.borrow().document?;
-        RefMut::filter_map(self.runtime.documents.borrow_mut(), |store| {
-            store.get_mut(id)
-        })
-        .ok()
+        DocumentRefMut::borrow_mut(&self.runtime.documents, id)
     }
 
     pub(crate) fn implementation(&self, id: NodeId) -> Option<Persistent<Value<'static>>> {
         self.handles
             .caches
             .implementations
-            .get(&id.document_id())
+            .get(&self.owner_document(id)?)
             .cloned()
     }
 
     pub(crate) fn intern_implementation(&mut self, id: NodeId, value: Persistent<Value<'static>>) {
-        self.handles
-            .caches
-            .implementations
-            .insert(id.document_id(), value);
+        let Some(document) = self.owner_document(id) else {
+            return;
+        };
+        self.handles.caches.implementations.insert(document, value);
     }
 
-    pub(crate) fn document(&self, id: NodeId) -> Option<Ref<'_, Parsed>> {
-        Ref::filter_map(self.runtime.documents.borrow(), |store| {
-            store.get(id.document_id())
-        })
-        .ok()
+    pub(crate) fn document(&self, id: NodeId) -> Option<DocumentRef<'_>> {
+        DocumentRef::borrow_owner(&self.runtime.documents, id)
     }
 
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cors-settings-attributes
@@ -2799,11 +2703,11 @@ impl World {
         let Some(parsed) = self.document(element) else {
             return SubresourceOptions::default();
         };
-        let base = &parsed.document.base;
+        let base = parsed.base();
         SubresourceOptions {
-            crossorigin: crate::dom::tree::attr(base, element.node, "crossorigin")
+            crossorigin: crate::dom::tree::attr(base, element, "crossorigin")
                 .map(dom::request::CorsSetting::parse),
-            referrer_policy: crate::dom::tree::attr(base, element.node, "referrerpolicy")
+            referrer_policy: crate::dom::tree::attr(base, element, "referrerpolicy")
                 .and_then(dom::request::ReferrerPolicy::parse),
         }
     }
@@ -2812,7 +2716,7 @@ impl World {
     pub(crate) fn element_nonce(&self, element: NodeId) -> String {
         let slot = self.doc.borrow().state.nonce_slots.get(&element).cloned();
         self.document(element).map_or_else(String::new, |parsed| {
-            crate::csp::element_nonce(&parsed.document.base, element.node, slot.as_deref()).0
+            crate::csp::element_nonce(parsed.base(), element, slot.as_deref()).0
         })
     }
 
@@ -2862,55 +2766,52 @@ impl World {
     }
 
     pub(crate) fn owns_node(&self, id: NodeId) -> bool {
-        self.doc.borrow().owned.contains(&id.document)
+        self.owner_document(id)
+            .is_some_and(|document| self.doc.borrow().owned.contains(&document))
     }
 
     pub(crate) fn with_document<R>(
         &self,
         id: NodeId,
-        reader: impl FnOnce(&Parsed) -> R,
+        reader: impl FnOnce(ParsedRef<'_>) -> R,
     ) -> Option<R> {
         let store = self.runtime.documents.borrow();
-        store.get(id.document_id()).map(reader)
+        store.parsed_of(id).map(reader)
     }
 
-    pub(crate) fn with_main_document<R>(&self, reader: impl FnOnce(&Parsed) -> R) -> Option<R> {
+    pub(crate) fn with_main_document<R>(
+        &self,
+        reader: impl FnOnce(ParsedRef<'_>) -> R,
+    ) -> Option<R> {
         let id = self.doc.borrow().document?;
         let store = self.runtime.documents.borrow();
-        store.get(id).map(reader)
+        store.parsed_ref(id).map(reader)
     }
 
-    pub(crate) fn document_mut(&self, id: NodeId) -> Option<RefMut<'_, Parsed>> {
-        RefMut::filter_map(self.runtime.documents.borrow_mut(), |store| {
-            store.get_mut(id.document_id())
-        })
-        .ok()
+    pub(crate) fn document_mut(&self, id: NodeId) -> Option<DocumentRefMut<'_>> {
+        DocumentRefMut::borrow_owner_mut(&self.runtime.documents, id)
     }
 
-    pub(crate) fn document_mut_by_id(&self, document: u32) -> Option<RefMut<'_, Parsed>> {
-        RefMut::filter_map(self.runtime.documents.borrow_mut(), |store| {
-            store.get_mut(document)
-        })
-        .ok()
+    pub(crate) fn document_by_id(&self, document: u32) -> Option<DocumentRef<'_>> {
+        DocumentRef::borrow(&self.runtime.documents, document)
     }
 
-    // https://dom.spec.whatwg.org/#concept-range
-    pub(crate) fn try_free_range(&self, document: u32, slot: usize) {
-        let Ok(mut documents) = self.runtime.documents.try_borrow_mut() else {
-            return;
-        };
-        if let Some(parsed) = documents.get_mut(document) {
-            parsed.document.side.ranges.free(slot);
-        }
+    pub(crate) fn document_mut_by_id(&self, document: u32) -> Option<DocumentRefMut<'_>> {
+        DocumentRefMut::borrow_mut(&self.runtime.documents, document)
     }
 
     pub(crate) fn add_document(&mut self, mut parsed: Parsed) -> NodeId {
+        let mut documents = self.runtime.documents.borrow_mut();
         parsed.document.mark_without_browsing_context();
-        parsed.document.drop_rendering_state();
-        let node = parsed.document.base.root_node().id;
-        let document = self.runtime.documents.borrow_mut().insert(parsed);
+        documents
+            .view_mut(&mut parsed)
+            .doc_mut()
+            .drop_rendering_state();
+        let node = parsed.document.base.root_node_id();
+        let document = documents.insert(parsed);
+        drop(documents);
         self.doc.borrow_mut().owned.insert(document);
-        NodeId { document, node }
+        node
     }
 
     pub(crate) fn frame_document(&self, container: NodeId) -> Option<NodeId> {
@@ -3141,7 +3042,7 @@ impl World {
             owner
                 .borrow()
                 .main_document()
-                .is_some_and(|parsed| is_connected(&parsed.document.base, container.node))
+                .is_some_and(|parsed| is_connected(parsed.base(), container))
         })
     }
 
@@ -3255,9 +3156,8 @@ impl World {
         };
         let eligible = self
             .with_document(container, |parsed| {
-                let base = &parsed.document.base;
-                is_child_navigable_container(base, container.node)
-                    && is_connected(base, container.node)
+                let base = parsed.base();
+                is_child_navigable_container(base, container) && is_connected(base, container)
             })
             .unwrap_or(false);
         if !eligible || self.runtime.shared.lock().tree.len() >= MAX_FRAMES {
@@ -3265,7 +3165,7 @@ impl World {
         }
         let name = self
             .with_document(container, |parsed| {
-                attr(&parsed.document.base, container.node, "name")
+                attr(parsed.base(), container, "name")
                     .unwrap_or("")
                     .to_owned()
             })
@@ -3290,19 +3190,16 @@ impl World {
     // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigable
     pub(crate) fn frame_sort_before(&self, container: NodeId) -> Option<FrameId> {
         self.with_document(container, |parsed| {
-            let base = &parsed.document.base;
+            let base = parsed.base();
             let mut stack = vec![base.root_node().id];
             let mut seen = false;
             while let Some(id) = stack.pop() {
-                if id == container.node {
+                if id == container {
                     seen = true;
                 } else if seen
                     && is_child_navigable_container(base, id)
                     && is_connected(base, id)
-                    && let Some(frame) = self.frame_for_container(NodeId {
-                        document: container.document,
-                        node: id,
-                    })
+                    && let Some(frame) = self.frame_for_container(id)
                 {
                     return Some(frame);
                 }
@@ -3508,19 +3405,15 @@ impl World {
 
     fn iframe_containers_before(&self, before: Option<NodeId>) -> Vec<NodeId> {
         self.with_main_document(|parsed| {
-            let base = &parsed.document.base;
-            let document = parsed.id;
-            let stop = before
-                .filter(|node| node.document == document)
-                .map(|node| node.node);
+            let base = parsed.base();
             let mut containers = Vec::new();
             let mut stack = vec![base.root_node().id];
             while let Some(id) = stack.pop() {
-                if stop == Some(id) {
+                if before == Some(id) {
                     break;
                 }
                 if is_child_navigable_container(base, id) && is_connected(base, id) {
-                    containers.push(NodeId { document, node: id });
+                    containers.push(id);
                 }
                 if let Some(node) = base.get_node(id) {
                     stack.extend(node.children_iter(base.tree()).rev());
@@ -3611,7 +3504,7 @@ impl World {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-position-data
     pub(crate) fn scroll_position_data(&self) -> Option<crate::protocol::ScrollPositionData> {
         self.main_document()
-            .map(|parsed| crate::scroll_position::capture(&parsed))
+            .map(|parsed| crate::scroll_position::capture(parsed.view()))
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state — a position still being restored is not the user's, so the entry keeps the saved one.
@@ -3650,7 +3543,7 @@ impl World {
                 .decode_utf8_lossy()
                 .into_owned()
         });
-        parsed.document.base.set_url_target(target.as_deref());
+        parsed.base_mut().set_url_target(target.as_deref());
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-fragid
@@ -3663,10 +3556,9 @@ impl World {
             return;
         };
         parsed
-            .document
-            .base
+            .base_mut()
             .resolve_if_needed(self.runtime.animation_seconds());
-        parsed.document.base.scroll_to_fragment(fragment);
+        parsed.base_mut().scroll_to_fragment(fragment);
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin-effective-domain
@@ -3824,11 +3716,8 @@ impl World {
     }
 
     pub(crate) fn main_document_root(&self) -> Option<NodeId> {
-        let document = self.doc.borrow().document?;
-        self.main_document().map(|parsed| NodeId {
-            document,
-            node: parsed.document.base.root_node().id,
-        })
+        self.main_document()
+            .map(|parsed| parsed.base().root_node().id)
     }
 
     // https://dom.spec.whatwg.org/#dom-document-url
@@ -3846,7 +3735,7 @@ impl World {
     // https://w3c.github.io/webappsec-csp/#is-base-allowed-for-document
     pub(crate) fn apply_base_element(&mut self, id: NodeId) -> Option<Url> {
         let href = self.document(id).and_then(|parsed| {
-            crate::dom::tree::attr(&parsed.document.base, id.node, "href").map(str::to_owned)
+            crate::dom::tree::attr(parsed.base(), id, "href").map(str::to_owned)
         });
         {
             let mut doc = self.doc.borrow_mut();
@@ -3913,7 +3802,7 @@ impl World {
         let Some(parsed) = self.document(id) else {
             return fallback;
         };
-        let Some(href) = self.frozen_base_href(&parsed) else {
+        let Some(href) = self.frozen_base_href(parsed.view()) else {
             return fallback;
         };
         // https://html.spec.whatwg.org/multipage/semantics.html#the-base-element
@@ -3942,7 +3831,7 @@ impl World {
         let Some(parsed) = self.main_document() else {
             return fallback;
         };
-        let Some(href) = self.frozen_base_href(&parsed) else {
+        let Some(href) = self.frozen_base_href(parsed.view()) else {
             return fallback;
         };
         fallback
@@ -3954,8 +3843,11 @@ impl World {
 
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
     // https://w3c.github.io/webappsec-csp/#is-base-allowed-for-document
-    pub(crate) fn frozen_base_href(&self, parsed: &Parsed) -> Option<String> {
-        let base = &parsed.document.base;
+    pub(crate) fn frozen_base_href(
+        &self,
+        parsed: crate::documents::ParsedRef<'_>,
+    ) -> Option<String> {
+        let base = parsed.base();
         let doc = self.doc.borrow();
         let mut stack = vec![base.root_node().id];
         while let Some(current) = stack.pop() {
@@ -3967,10 +3859,7 @@ impl World {
                     && element.name.local.as_str() == "base"
             }) && let Some(value) = crate::dom::tree::attr(base, current, "href")
             {
-                let id = NodeId {
-                    document: parsed.id,
-                    node: current,
-                };
+                let id = current;
                 if doc.state.blocked_bases.contains(&id) {
                     return None;
                 }
@@ -4091,10 +3980,10 @@ impl World {
     // https://html.spec.whatwg.org/multipage/dom.html#block-rendering
     pub(crate) fn block_rendering_on_script(&self, script: NodeId) {
         let blocks = self.document(script).is_some_and(|parsed| {
-            let base = &parsed.document.base;
+            let base = parsed.base();
             parsed.content_type == "text/html"
                 && base.find_body_node().is_none()
-                && has_render_blocking_token(base, script.node)
+                && has_render_blocking_token(base, script)
         });
         if blocks {
             self.doc_mut().state.render_blocking_scripts.insert(script);
@@ -4144,11 +4033,10 @@ impl World {
     // https://w3c.github.io/selection-api/#dfn-schedule-a-selectionchange-event
     pub(crate) fn queue_selectionchange_events(&self) {
         for parsed in self.runtime.documents.borrow_mut().values_mut() {
-            let document = parsed.id;
             for node in parsed.document.take_selectionchange_targets() {
                 self.task_sink.push(
                     crate::task_queue::TaskSource::UserInteraction,
-                    crate::task_queue::RealmTask::SelectionChange(NodeId { document, node }),
+                    crate::task_queue::RealmTask::SelectionChange(node),
                 );
             }
         }
@@ -4345,10 +4233,19 @@ impl World {
     pub(crate) fn clear_document_event_targets(&self, document: u32) {
         // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps — the relevant global object's listeners are erased only when this document is its associated Document.
         let erase_window = self.doc.borrow().document == Some(document);
-        self.win
-            .borrow_mut()
-            .events
-            .clear_document(document, erase_window);
+        self.clear_document_events(document, erase_window);
+    }
+
+    fn clear_document_events(&self, document: u32, erase_window: bool) {
+        let documents = self.runtime.documents.borrow();
+        self.win.borrow_mut().events.clear_document(
+            |node| {
+                documents
+                    .owner_document(node)
+                    .is_none_or(|owner| owner == document)
+            },
+            erase_window,
+        );
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
@@ -4368,15 +4265,15 @@ impl World {
     // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh
     pub(crate) fn meta_refresh(&self, id: NodeId) -> Option<String> {
         let parsed = self.document(id)?;
-        let base = &parsed.document.base;
-        if !crate::dom::tree::is_connected(base, id.node) {
+        let base = parsed.base();
+        if !crate::dom::tree::is_connected(base, id) {
             return None;
         }
-        let equiv = crate::dom::tree::attr(base, id.node, "http-equiv")?;
+        let equiv = crate::dom::tree::attr(base, id, "http-equiv")?;
         if !equiv.eq_ignore_ascii_case("refresh") {
             return None;
         }
-        crate::dom::tree::attr(base, id.node, "content")
+        crate::dom::tree::attr(base, id, "content")
             .filter(|content| !content.is_empty())
             .map(str::to_owned)
     }
@@ -4396,7 +4293,7 @@ impl World {
         }
         let content = self
             .document(id)
-            .and_then(|parsed| crate::csp::meta_policy(&parsed.document.base, id.node));
+            .and_then(|parsed| crate::csp::meta_policy(parsed.base(), id));
         if let Some(content) = content {
             let mut doc = self.doc.borrow_mut();
             if doc.state.applied_csp_metas.insert(id) {
@@ -4408,12 +4305,12 @@ impl World {
     // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
     pub(crate) fn apply_meta_referrer(&mut self, id: NodeId) {
         let policy = self.document(id).and_then(|parsed| {
-            let base = &parsed.document.base;
-            let name = crate::dom::tree::attr(base, id.node, "name").unwrap_or_default();
+            let base = parsed.base();
+            let name = crate::dom::tree::attr(base, id, "name").unwrap_or_default();
             if !name.eq_ignore_ascii_case("referrer") {
                 return None;
             }
-            let content = crate::dom::tree::attr(base, id.node, "content").unwrap_or_default();
+            let content = crate::dom::tree::attr(base, id, "content").unwrap_or_default();
             net::ReferrerPolicy::from_meta(content)
         });
         if let Some(policy) = policy {
@@ -4446,7 +4343,7 @@ impl World {
             .contains(&id)
     }
 
-    pub(crate) fn clear_parser_inserted(&mut self, id: NodeId) {
+    pub(crate) fn clear_parser_inserted(&self, id: NodeId) {
         self.doc.borrow_mut().state.parser_inserted.remove(&id);
     }
 
@@ -4462,13 +4359,23 @@ impl World {
         self.doc.borrow().input_files.get(&id).cloned()
     }
 
-    pub(crate) fn rekey_input_files(&mut self, from: NodeId, to: NodeId) {
-        let mut doc = self.doc.borrow_mut();
-        if let Some(files) = doc.input_files.remove(&from) {
-            doc.input_files.insert(to, files);
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    pub(crate) fn transfer_node_state(&self, target: &Self, node: NodeId) {
+        let mut from = self.doc.borrow_mut();
+        let mut to = target.doc.borrow_mut();
+        if let Some(files) = from.input_files.remove(&node) {
+            to.input_files.insert(node, files);
         }
-        if let Some(list) = doc.input_file_list.remove(&from) {
-            doc.input_file_list.insert(to, list);
+        if let Some(list) = from.input_file_list.remove(&node) {
+            to.input_file_list.insert(node, list);
+        }
+        from.state.transfer_node(&mut to.state, node);
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#the-constraint-validation-api
+    pub(crate) fn clear_edit_position(&self, node: NodeId) {
+        if let Some(control) = self.doc.borrow_mut().state.controls.get_mut(&node) {
+            control.clear_edit_position();
         }
     }
 
@@ -4508,13 +4415,13 @@ impl World {
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
     pub(crate) fn image_request(&self, id: NodeId) -> Option<layout::ImageRequestState> {
         let parsed = self.document(id)?;
-        parsed.document.base.image_request(id.node).cloned()
+        parsed.document.base.image_request(id).cloned()
     }
 
     pub(crate) fn image_size(&self, id: NodeId) -> Option<(u32, u32)> {
         let parsed = self.document(id)?;
-        let _ = parsed.document.base.get_node(id.node)?;
-        match parsed.document.base.layout().image_data(id.node)? {
+        let _ = parsed.base().get_node(id)?;
+        match parsed.document.base.layout().image_data(id)? {
             layout::node::ImageData::Raster(raster) => Some((raster.width, raster.height)),
             layout::node::ImageData::Svg(svg) => Some(crate::render::svg_natural_size(svg)),
             layout::node::ImageData::None => None,
@@ -4763,43 +4670,26 @@ impl World {
     // https://dom.spec.whatwg.org/#slotable-assigned
     pub(crate) fn assigned_slot(&self, id: NodeId) -> Option<NodeId> {
         self.document(id).and_then(|parsed| {
-            let base = &parsed.document.base;
-            base.get_node(id.node)
+            let base = parsed.base();
+            base.get_node(id)
                 .and_then(|node| node.assigned_slot_id(base.tree()))
-                .map(|node| NodeId {
-                    document: id.document,
-                    node,
-                })
         })
     }
 
     pub(crate) fn node_parent(&self, id: NodeId) -> Option<NodeId> {
-        self.document(id).and_then(|parsed| {
-            parsed
-                .document
-                .base
-                .get_node(id.node)
-                .and_then(|node| node.parent)
-                .map(|parent| NodeId {
-                    document: id.document,
-                    node: parent,
-                })
-        })
+        self.document(id)
+            .and_then(|parsed| parsed.base().get_node(id).and_then(|node| node.parent))
     }
 
     pub(crate) fn node_is_document(&self, id: NodeId) -> bool {
         self.document(id)
-            .is_some_and(|parsed| parsed.document.base.root_node().id == id.node)
+            .is_some_and(|parsed| parsed.base().root_node().id == id)
     }
 
     // https://dom.spec.whatwg.org/#concept-shadow-root
     pub(crate) fn shadow_root_host(&self, id: NodeId) -> Option<NodeId> {
-        self.document(id).and_then(|parsed| {
-            crate::dom::tree::shadow_root_host(&parsed.document.base, id.node).map(|host| NodeId {
-                document: id.document,
-                node: host,
-            })
-        })
+        self.document(id)
+            .and_then(|parsed| crate::dom::tree::shadow_root_host(parsed.base(), id))
     }
 
     pub(crate) fn forget_realm_registrations(&mut self) {
@@ -4859,13 +4749,16 @@ impl World {
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
+    pub(crate) fn active_element_in_document_of(&self, node: NodeId) -> Option<NodeId> {
+        self.active_element(self.owner_document(node)?)
+    }
+
     pub(crate) fn active_element(&self, document: u32) -> Option<NodeId> {
         self.runtime
             .documents
             .borrow()
-            .get(document)
+            .parsed_ref(document)
             .and_then(|parsed| parsed.document.active_element())
-            .map(|node| NodeId { document, node })
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
@@ -4873,8 +4766,8 @@ impl World {
         self.runtime
             .documents
             .borrow()
-            .get(id.document)
-            .map_or_default(|parsed| parsed.document.text_selection(id.node))
+            .parsed_of(id)
+            .map_or_default(|parsed| parsed.document.text_selection(id))
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
@@ -4885,9 +4778,9 @@ impl World {
         end: u32,
         direction: crate::documents::SelectionDirection,
     ) {
-        if let Some(parsed) = self.runtime.documents.borrow_mut().get_mut(id.document) {
+        if let Some(mut parsed) = self.runtime.documents.borrow_mut().parsed_of_mut(id) {
             parsed.document.set_text_selection(
-                id.node,
+                id,
                 crate::documents::TextSelection {
                     start,
                     end,
@@ -4915,7 +4808,8 @@ impl World {
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-defaultview
     pub(crate) fn is_main_document(&self, node: NodeId) -> bool {
-        self.doc.borrow().document == Some(node.document_id())
+        self.owner_document(node)
+            .is_some_and(|document| self.doc.borrow().document == Some(document))
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-map
@@ -5028,10 +4922,10 @@ impl World {
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     // https://drafts.csswg.org/selectors-4/#the-focus-pseudo
     pub(crate) fn set_active_element(&mut self, document: u32, node: Option<NodeId>) {
-        if let Some(parsed) = self.runtime.documents.borrow_mut().get_mut(document) {
-            parsed
-                .document
-                .set_active_element(node.filter(|id| id.document == document).map(|id| id.node));
+        let mut documents = self.runtime.documents.borrow_mut();
+        let node = node.filter(|id| documents.owner_document(*id) == Some(document));
+        if let Some(mut parsed) = documents.parsed_mut(document) {
+            parsed.doc_mut().set_active_element(node);
         }
     }
 
@@ -5108,8 +5002,7 @@ fn clamp_time(millis: f64, resolution_micros: u32) -> f64 {
 
 // https://dom.spec.whatwg.org/#concept-mo-queue
 pub(super) fn match_observation(
-    base: &layout::BaseDocument,
-    document: u32,
+    base: layout::DocRef<'_>,
     observer: &ObserverState,
     entry: &JournalEntry,
 ) -> Option<(usize, u64, RecordData)> {
@@ -5119,9 +5012,6 @@ pub(super) fn match_observation(
         JournalEntry::CharacterData { target, .. } => (*target, 2_u8),
         JournalEntry::Adopted { .. } => return None,
     };
-    if target.document != document {
-        return None;
-    }
     let mut first_registration = None;
     let mut want_attribute_old_value = false;
     let mut want_character_data_old_value = false;
@@ -5216,8 +5106,7 @@ fn record(
 }
 
 pub(super) fn observes_region(
-    base: &layout::BaseDocument,
-    document: u32,
+    base: layout::DocRef<'_>,
     observer: &ObserverState,
     entry: &JournalEntry,
 ) -> bool {
@@ -5227,24 +5116,18 @@ pub(super) fn observes_region(
         | JournalEntry::CharacterData { target, .. } => *target,
         JournalEntry::Adopted { .. } => return false,
     };
-    if target.document != document {
-        return false;
-    }
     inclusive_ancestors(base, target)
         .any(|ancestor| observer.registered_on(ancestor).next().is_some())
 }
 
 // https://dom.spec.whatwg.org/#concept-tree-inclusive-ancestor
 pub(super) fn inclusive_ancestors(
-    base: &layout::BaseDocument,
+    base: layout::DocRef<'_>,
     node: NodeId,
 ) -> impl Iterator<Item = NodeId> {
-    std::iter::successors(Some(node), |current| {
-        let parent = base.get_node(current.node)?.parent?;
-        Some(NodeId {
-            document: current.document,
-            node: parent,
-        })
+    std::iter::successors(Some(node), move |current| {
+        let parent = base.get_node(*current)?.parent?;
+        Some(parent)
     })
 }
 
@@ -5325,6 +5208,27 @@ impl AttributeRegistry {
             .copied()
     }
 
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    pub(crate) fn adopt(&mut self, base: layout::DocRef<'_>, element: NodeId) {
+        if self.attached.is_empty() {
+            return;
+        }
+        let Some(data) = base
+            .get_node(element)
+            .and_then(|node| node.data.downcast_element())
+        else {
+            return;
+        };
+        let document = base.root_node().id;
+        for attribute in data.attrs() {
+            if let Some(id) = self.attached(element, &attribute.name.ns, &attribute.name.local)
+                && let Some(state) = self.state_mut(id)
+            {
+                state.document = document;
+            }
+        }
+    }
+
     pub(crate) fn detach(&mut self, element: NodeId, namespace: &str, local: &str) {
         if let Some(id) = self
             .attached
@@ -5347,7 +5251,7 @@ impl AttributeRegistry {
     pub(crate) fn attach(
         &mut self,
         id: u64,
-        base: &mut layout::BaseDocument,
+        base: &mut layout::DocMut<'_>,
         element: NodeId,
         value: String,
     ) -> Result<Option<u64>, AttrAttachError> {
@@ -5361,7 +5265,7 @@ impl AttributeRegistry {
         if previous == Some(id) {
             return Ok(previous);
         }
-        let Some(node) = base.get_node(element.node) else {
+        let Some(node) = base.get_node(element) else {
             return Err(AttrAttachError::Stale);
         };
         if node.data.downcast_element().is_none() {
@@ -5372,12 +5276,9 @@ impl AttributeRegistry {
             markup5ever::Namespace::from(state.namespace.clone()),
             markup5ever::LocalName::from(state.local.clone()),
         );
-        base.mutate().set_attribute(element.node, name, &value);
+        base.mutate().set_attribute(element, name, &value);
         state.owner = Some(element);
-        state.document = NodeId {
-            document: element.document,
-            node: base.root_node().id,
-        };
+        state.document = base.root_node().id;
         state.value = value;
         if let Some(previous) = previous
             && let Some(state) = self.state_mut(previous)
@@ -5388,11 +5289,9 @@ impl AttributeRegistry {
         Ok(previous)
     }
 
-    fn forget_document(&mut self, document: u32) {
-        self.entries
-            .retain(|_, entry| entry.state.document.document_id() != document);
-        self.attached
-            .retain(|(element, _, _), _| element.document_id() != document);
+    fn forget_document(&mut self, keep: impl Fn(NodeId) -> bool) {
+        self.entries.retain(|_, entry| keep(entry.state.document));
+        self.attached.retain(|(element, _, _), _| keep(*element));
     }
 
     fn clear(&mut self) {
@@ -5411,7 +5310,7 @@ impl AttributeRegistry {
     }
 }
 
-pub(crate) fn is_focusable_in(base: &layout::BaseDocument, node: BlitzId) -> bool {
+pub(crate) fn is_focusable_in(base: layout::DocRef<'_>, node: NodeId) -> bool {
     crate::js::bindings::focus::is_focusable_in(base, node)
 }
 

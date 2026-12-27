@@ -10,6 +10,7 @@ mod canvas;
 mod compression;
 mod crypto;
 pub(crate) mod deferred;
+pub(crate) mod document_guard;
 mod encoding;
 mod events;
 mod extension;
@@ -32,6 +33,7 @@ mod observers;
 mod reactions;
 
 pub(crate) use bindings::ResourceTiming;
+pub(crate) use bindings::finish_adoption;
 pub(crate) use bindings::selector_matching_elements;
 pub(crate) use bindings::{HandlerUpdate, install_parsed_handlers};
 pub(crate) use bindings::{
@@ -1348,8 +1350,8 @@ impl JsRealm {
                     let world = self.world.borrow();
                     world.document(node).map_or_else(String::new, |parsed| {
                         crate::dom::tree::node_name(
-                            &parsed.document.base,
-                            node.node,
+                            parsed.base(),
+                            node,
                             crate::dom::tree::NameCase::for_content_type(parsed.content_type),
                         )
                         .unwrap_or_default()
@@ -3177,10 +3179,7 @@ impl JsRealm {
         };
         let blocked = net::csp::blocks(&violations);
         if blocked {
-            let target = world.with_main_document(|parsed| crate::dom::tree::NodeId {
-                document: parsed.id,
-                node: parsed.document.base.root_node().id,
-            });
+            let target = world.with_main_document(|parsed| parsed.base().root_node().id);
             world
                 .outbox
                 .borrow_mut()
@@ -4180,11 +4179,11 @@ pub(crate) fn parser_script_mode(world: &World, id: crate::dom::tree::NodeId) ->
     let Some(parsed) = world.document(id) else {
         return ParserScriptMode::Blocking;
     };
-    let base = &parsed.document.base;
+    let base = parsed.base();
     // https://html.spec.whatwg.org/multipage/scripting.html#attr-script-async — async wins over defer.
-    if crate::dom::tree::attr(base, id.node, "async").is_some() {
+    if crate::dom::tree::attr(base, id, "async").is_some() {
         ParserScriptMode::AsSoonAsPossible
-    } else if crate::dom::tree::attr(base, id.node, "defer").is_some() {
+    } else if crate::dom::tree::attr(base, id, "defer").is_some() {
         ParserScriptMode::Deferred
     } else {
         ParserScriptMode::Blocking
@@ -4196,9 +4195,9 @@ pub(crate) fn dynamic_script_run_mode(
     world: &World,
     id: crate::dom::tree::NodeId,
 ) -> crate::js::world::ScriptRunMode {
-    let has_async = world.document(id).is_some_and(|parsed| {
-        crate::dom::tree::attr(&parsed.document.base, id.node, "async").is_some()
-    });
+    let has_async = world
+        .document(id)
+        .is_some_and(|parsed| crate::dom::tree::attr(parsed.base(), id, "async").is_some());
     if has_async || world.script_force_async(id) {
         crate::js::world::ScriptRunMode::WhenReady
     } else {
@@ -4218,8 +4217,8 @@ pub(crate) fn parser_run_mode(mode: ParserScriptMode) -> crate::js::world::Scrip
 
 pub(crate) fn script_at(world: &World, id: crate::dom::tree::NodeId) -> Option<Script> {
     let parsed = world.document(id)?;
-    let base = &parsed.document.base;
-    let node = base.get_node(id.node)?;
+    let base = parsed.base();
+    let node = base.get_node(id)?;
     let element = node.data.downcast_element()?;
     let name = &element.name;
     if name.ns != crate::dom::tree::html_namespace()
@@ -4227,7 +4226,7 @@ pub(crate) fn script_at(world: &World, id: crate::dom::tree::NodeId) -> Option<S
     {
         return None;
     }
-    let source = match crate::dom::tree::attr(base, id.node, "src") {
+    let source = match crate::dom::tree::attr(base, id, "src") {
         Some(src) if !src.trim().is_empty() => {
             // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
             let blob = url::Url::parse(src)
@@ -4237,13 +4236,13 @@ pub(crate) fn script_at(world: &World, id: crate::dom::tree::NodeId) -> Option<S
             ScriptElementSource::Src(src.to_owned(), blob)
         }
         _ => ScriptElementSource::Inline {
-            source: crate::dom::text::child_text_content(base, id.node),
-            line: parsed.script_lines.get(&id.node).copied().unwrap_or(0),
+            source: crate::dom::text::child_text_content(base, id),
+            line: parsed.script_lines.get(&id).copied().unwrap_or(0),
         },
     };
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
-    let typ = crate::dom::tree::attr(base, id.node, "type");
-    let language = crate::dom::tree::attr(base, id.node, "language");
+    let typ = crate::dom::tree::attr(base, id, "type");
+    let language = crate::dom::tree::attr(base, id, "language");
     let type_string = match (typ, language) {
         (Some(""), _) | (None, Some("") | None) => "text/javascript".to_owned(),
         (Some(typ), _) => typ.to_owned(),
@@ -4843,10 +4842,7 @@ fn csp_eval_violations(
     if !violations.is_empty() {
         let target = world
             .borrow()
-            .with_main_document(|parsed| crate::dom::tree::NodeId {
-                document: parsed.id,
-                node: parsed.document.base.root_node().id,
-            });
+            .with_main_document(|parsed| parsed.base().root_node().id);
         if let Some(target) = target {
             bindings::fire_csp_violations(ctx, target, &violations)?;
         }

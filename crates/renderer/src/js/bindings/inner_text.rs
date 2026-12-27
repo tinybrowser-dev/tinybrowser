@@ -10,8 +10,7 @@ pub(crate) fn rendered_text(ctx: &Ctx<'_>, id: NodeId) -> Result<String> {
     };
     // https://html.spec.whatwg.org/multipage/dom.html#the-innertext-idl-attribute
     parsed
-        .document
-        .base
+        .base_mut()
         .resolve_if_needed(owner.runtime.animation_seconds());
-    Ok(crate::dom::text::rendered_text(&parsed.document.base, id))
+    Ok(crate::dom::text::rendered_text(parsed.base(), id))
 }

@@ -1,8 +1,8 @@
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::dom::tree::NodeId;
-use crate::html_parse::{DocumentHandle, HtmlParser, ParseChunk};
+use crate::html_parse::{DocumentHandle, HtmlParser, ParseChunk, ParserClient};
 use crate::js::Script;
 use crate::js::ScriptElementSource;
 use crate::js::world::World;
@@ -63,24 +63,38 @@ impl Drop for ParserGuard<'_> {
     }
 }
 
-// https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
-fn attach_custom_element_constructor(
-    world: &Rc<RefCell<World>>,
-    document: u32,
-    handle: &DocumentHandle,
-) {
-    let weak = Rc::downgrade(world);
-    handle.set_custom_element_constructor(move |name, attributes, registry| {
-        let context = weak.upgrade()?.borrow().realm_context.clone()?;
+struct WorldParserClient(Weak<RefCell<World>>);
+
+impl ParserClient for WorldParserClient {
+    // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
+    fn construct_custom_element(
+        &self,
+        document: NodeId,
+        name: &markup5ever::QualName,
+        attributes: &[layout::Attribute],
+        registry: layout::CustomElementRegistry,
+    ) -> Option<NodeId> {
+        let context = self.0.upgrade()?.borrow().realm_context.clone()?;
         context.with(|ctx| {
             custom_elements::construct_for_token(&ctx, document, name, attributes, registry)
                 .unwrap_or_else(|error| {
                     host::report_callback_error(&ctx, &error);
                     None
                 })
-                .map(|element| element.node)
         })
-    });
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    fn finish_adoption(&self, old_document: u32, adopted: &[NodeId]) {
+        let Some(world) = self.0.upgrade() else {
+            return;
+        };
+        let registry = world.borrow().registry();
+        let source = registry.borrow().document_world(old_document);
+        if let Some(source) = source {
+            crate::js::finish_adoption(&source, adopted);
+        }
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
@@ -88,8 +102,8 @@ pub(crate) fn start(world: &Rc<RefCell<World>>, document: u32) {
     let store = Rc::clone(&world.borrow().runtime.documents);
     // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
     let scripting_enabled = world.borrow().scripting_enabled_in(document);
-    let handle = DocumentHandle::new(store, document);
-    attach_custom_element_constructor(world, document, &handle);
+    let client = Rc::new(WorldParserClient(Rc::downgrade(world)));
+    let handle = DocumentHandle::new(store, document, client);
     let parser = HtmlParser::new(handle, scripting_enabled);
     world
         .borrow()
@@ -104,8 +118,8 @@ fn start_script_created(world: &Rc<RefCell<World>>, document: u32) {
     let store = Rc::clone(&world.borrow().runtime.documents);
     // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
     let scripting_enabled = world.borrow().scripting_enabled_in(document);
-    let handle = DocumentHandle::new(store, document);
-    attach_custom_element_constructor(world, document, &handle);
+    let client = Rc::new(WorldParserClient(Rc::downgrade(world)));
+    let handle = DocumentHandle::new(store, document, client);
     let parser = HtmlParser::script_created(handle, scripting_enabled);
     world
         .borrow()
@@ -302,16 +316,10 @@ fn update_url_for_open(world: &Rc<RefCell<World>>, entry: &Rc<RefCell<World>>) {
 fn clear_children(world: &Rc<RefCell<World>>, document: u32) {
     let store = Rc::clone(&world.borrow().runtime.documents);
     let mut store = store.borrow_mut();
-    let Some(parsed) = store.get_mut(document) else {
+    let Some(mut parsed) = store.parsed_mut(document) else {
         return;
     };
-    let root = parsed.document.base.root_node().id;
-    let mut mutator = parsed.document.base.mutate();
-    for child in mutator.child_ids(root) {
-        mutator.remove_and_drop_node(child);
-    }
-    drop(mutator);
-    parsed.document.side = crate::documents::SideTables::default();
+    crate::dom::insertion::clear_reopened_document(&mut parsed);
     // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode
     parsed.quirks_mode = markup5ever::interface::QuirksMode::NoQuirks;
 }
@@ -441,6 +449,11 @@ fn drive_input(world: &Rc<RefCell<World>>, document: u32, feed: Feed, stops: Par
                 parser: Some(parser),
             };
             let parser = guard.parser.as_ref().expect("parser present");
+            if !has_nodes(&world.borrow(), parser) {
+                drop(guard);
+                finish(world, document);
+                return Drive::Finished;
+            }
             if parser.script_pending() {
                 (parser.feed_script(), false)
             } else if feed == Feed::ScriptOnly {
@@ -489,7 +502,7 @@ fn deliver_parser_mutations(world: &Rc<RefCell<World>>, document: u32) {
     let context = {
         let world_ref = world.borrow();
         let recorded = world_ref
-            .document(NodeId::from_raw((document, 0)))
+            .document_by_id(document)
             .is_some_and(|parsed| !parsed.document.side.journal.is_empty())
             || world_ref.runtime.documents.borrow().has_slot_signals();
         if !recorded || world_ref.doc().state.script_nesting_level > 0 {
@@ -513,10 +526,7 @@ fn awaits_script(world: &Rc<RefCell<World>>, document: u32) -> bool {
             .is_some_and(|(pending, _, _)| pending == document)
 }
 
-fn take_pending_parser_script(
-    world: &Rc<RefCell<World>>,
-    document: u32,
-) -> Option<(dom::NodeId, bool)> {
+fn take_pending_parser_script(world: &Rc<RefCell<World>>, document: u32) -> Option<(NodeId, bool)> {
     let world_ref = world.borrow();
     let mut doc = world_ref.doc_mut();
     match doc.state.pending_parser_script {
@@ -535,7 +545,7 @@ fn inline_module_blocked(world: &Rc<RefCell<World>>, node: NodeId, source: &str)
     let slot = doc.state.nonce_slots.get(&node).map(String::as_str);
     let (nonce, nonceable) = world_ref.document(node).map_or_else(
         || (String::new(), false),
-        |parsed| crate::csp::element_nonce(&parsed.document.base, node.node, slot),
+        |parsed| crate::csp::element_nonce(parsed.base(), node, slot),
     );
     net::csp::blocks(&doc.policy.csp.check_inline(
         &doc.document_url,
@@ -560,9 +570,9 @@ fn prepare_inline_classic_script(
     if nesting_level <= 1 && super::script_blocking_stylesheet_pending(world) {
         let world_ref = world.borrow();
         if let Some(mut parsed) = world_ref.document_mut(node) {
-            parsed.document.mark_script_started(node.node);
+            parsed.document.mark_script_started(node);
         }
-        world_ref.doc_mut().state.pending_parser_script = Some((document, node.node, true));
+        world_ref.doc_mut().state.pending_parser_script = Some((document, node, true));
         return false;
     }
     let realm_context = match World::realm(world) {
@@ -588,14 +598,13 @@ fn prepare_inline_classic_script(
 fn prepare(
     world: &Rc<RefCell<World>>,
     document: u32,
-    node: dom::NodeId,
+    node: NodeId,
     already_started_by_parser: bool,
 ) -> bool {
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#the-document-object — inert documents never run scripts.
     if world.borrow().main_document_id() != Some(document) {
         return true;
     }
-    let node = NodeId { document, node };
     let kind = {
         let world_ref = world.borrow();
         if world_ref.scripting_disabled() {
@@ -603,6 +612,19 @@ fn prepare(
         }
         crate::js::script_at(&world_ref, node)
     };
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — "If parser document is non-null, and parser document is not equal to el's preparation-time document, then return."
+    {
+        let world_ref = world.borrow();
+        if world_ref.owner_document(node) != Some(document) {
+            if let Some(mut parsed) = world_ref.document_mut(node) {
+                parsed.document.mark_script_started(node);
+            }
+            if let Some(owner) = world_ref.owner_world(node) {
+                owner.borrow().clear_parser_inserted(node);
+            }
+            return true;
+        }
+    }
     // https://html.spec.whatwg.org/multipage/scripting.html#parser-inserted
     world.borrow_mut().mark_parser_inserted(node);
     let Some(script) = kind else {
@@ -683,7 +705,7 @@ fn prepare_import_map(world: &Rc<RefCell<World>>, node: NodeId, source: &str) {
         let slot = doc.state.nonce_slots.get(&node).map(String::as_str);
         let (nonce, nonceable) = world_ref.document(node).map_or_else(
             || (String::new(), false),
-            |parsed| crate::csp::element_nonce(&parsed.document.base, node.node, slot),
+            |parsed| crate::csp::element_nonce(parsed.base(), node, slot),
         );
         let mut violations = doc.policy.csp.check_inline(
             &doc.document_url,
@@ -696,7 +718,7 @@ fn prepare_import_map(world: &Rc<RefCell<World>>, node: NodeId, source: &str) {
             },
         );
         for violation in &mut violations {
-            violation.element = Some(node.to_raw());
+            violation.element = Some(node.as_u64());
         }
         let base = doc
             .base_url
@@ -751,7 +773,28 @@ pub(crate) fn drain_inserted(world: &Rc<RefCell<World>>, document: u32) {
             .get_mut(&document)
             .map_or_default(|parser| parser.take_inserted_nodes())
     };
-    process_inserted(world, document, nodes);
+    process_inserted_by_owner(world, document, nodes);
+}
+
+// https://dom.spec.whatwg.org/#concept-node-document — a node that the parser put under an adopted element is handled by the window of its own document.
+fn process_inserted_by_owner(world: &Rc<RefCell<World>>, document: u32, nodes: Vec<NodeId>) {
+    if nodes.is_empty() {
+        return;
+    }
+    let (own, moved): (Vec<NodeId>, Vec<NodeId>) = {
+        let world_ref = world.borrow();
+        nodes
+            .into_iter()
+            .partition(|node| world_ref.owner_document(*node) == Some(document))
+    };
+    mark_parser_inserted_nodes(world, &own);
+    process_inserted(world, own);
+    for node in moved {
+        let owner = world.borrow().owner_world(node);
+        if let Some(owner) = owner {
+            process_inserted(&owner, vec![node]);
+        }
+    }
 }
 
 enum InsertedKind {
@@ -766,11 +809,10 @@ struct InsertedNode {
     id: NodeId,
     handler: bool,
     kind: InsertedKind,
-    parser_blocking: bool,
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#parser-inserted
-fn parser_blocking(base: &layout::BaseDocument, node: dom::NodeId) -> bool {
+fn parser_blocking(base: layout::DocRef<'_>, node: NodeId) -> bool {
     // https://html.spec.whatwg.org/multipage/semantics.html#contributes-a-script-blocking-style-sheet
     if !crate::dom::tree::is_connected(base, node) {
         return false;
@@ -786,25 +828,22 @@ fn parser_blocking(base: &layout::BaseDocument, node: dom::NodeId) -> bool {
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
-fn collect_inserted(
-    world: &Rc<RefCell<World>>,
-    document: u32,
-    nodes: Vec<dom::NodeId>,
-) -> Vec<InsertedNode> {
+fn collect_inserted(world: &Rc<RefCell<World>>, nodes: Vec<NodeId>) -> Vec<InsertedNode> {
     let world_ref = world.borrow();
-    let Some(parsed) = world_ref.document(NodeId::from_raw((document, 0))) else {
-        return Vec::new();
-    };
-    let base = &parsed.document.base;
+    let store = world_ref.store();
     let mut inserted = Vec::new();
     for node in nodes {
+        let Some(parsed) = store.parsed_of(node) else {
+            continue;
+        };
+        let base = parsed.base();
         let Some(tree) = base.get_node(node) else {
             continue;
         };
         let Some(element) = tree.data.downcast_element() else {
             continue;
         };
-        let id = NodeId { document, node };
+        let id = node;
         let handler = element.attrs.iter().any(|attribute| {
             attribute.name.ns == markup5ever::ns!()
                 && crate::dom::tree::is_handler_attribute_name(attribute.name.local.as_ref())
@@ -822,29 +861,38 @@ fn collect_inserted(
         } else {
             InsertedKind::Other
         };
-        inserted.push(InsertedNode {
-            id,
-            handler,
-            kind,
-            parser_blocking: parser_blocking(base, node),
-        });
+        inserted.push(InsertedNode { id, handler, kind });
     }
     inserted
 }
 
+// https://html.spec.whatwg.org/multipage/semantics.html#the-link-element — a style sheet is implicitly potentially render-blocking only if the parser of its node document created it.
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script never runs if its parser document is not its node document.
+fn mark_parser_inserted_nodes(world: &Rc<RefCell<World>>, nodes: &[NodeId]) {
+    let blocking: Vec<NodeId> = {
+        let world_ref = world.borrow();
+        nodes
+            .iter()
+            .copied()
+            .filter(|node| {
+                world_ref
+                    .document(*node)
+                    .is_some_and(|parsed| parser_blocking(parsed.base(), *node))
+            })
+            .collect()
+    };
+    let mut world_ref = world.borrow_mut();
+    for node in blocking {
+        world_ref.mark_parser_inserted(node);
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
-fn process_inserted(world: &Rc<RefCell<World>>, document: u32, nodes: Vec<dom::NodeId>) {
+fn process_inserted(world: &Rc<RefCell<World>>, nodes: Vec<NodeId>) {
     if nodes.is_empty() {
         return;
     }
-    let inserted = collect_inserted(world, document, nodes);
-    // https://html.spec.whatwg.org/multipage/parsing.html#parser-inserted — a parser-created style sheet link or style element is implicitly potentially render-blocking.
-    {
-        let mut world_ref = world.borrow_mut();
-        for node in inserted.iter().filter(|node| node.parser_blocking) {
-            world_ref.mark_parser_inserted(node.id);
-        }
-    }
+    let inserted = collect_inserted(world, nodes);
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes — an inserted body element sets its handlers also on a window that a script already gave some.
     let context = if inserted.iter().any(|node| node.handler)
         && !world.borrow().scripting_disabled()
@@ -873,16 +921,16 @@ fn process_inserted(world: &Rc<RefCell<World>>, document: u32, nodes: Vec<dom::N
         });
     }
     // https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
-    let inputs: Vec<dom::NodeId> = inserted
+    let inputs: Vec<NodeId> = inserted
         .iter()
         .filter(|node| matches!(node.kind, InsertedKind::Input))
-        .map(|node| node.id.node)
+        .map(|node| node.id)
         .collect();
     if !inputs.is_empty() {
         let world_ref = world.borrow();
-        if let Some(mut parsed) = world_ref.document_mut_by_id(document) {
-            for input in inputs {
-                crate::dom::input::sync_sanitized_value(&mut parsed.document, input);
+        for input in inputs {
+            if let Some(mut parsed) = world_ref.document_mut(input) {
+                crate::dom::input::sync_sanitized_value(&mut parsed.doc_mut(), input);
             }
         }
     }
@@ -922,6 +970,14 @@ pub(crate) fn abort(world: &Rc<RefCell<World>>, document: u32) {
     doc.state.html_parsers.remove(&document);
 }
 
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document — a script can move an open element into a document that is then destroyed with its nodes.
+fn has_nodes(world: &World, parser: &HtmlParser) -> bool {
+    let mut nodes = Vec::new();
+    parser.collect_nodes(&mut nodes);
+    let store = world.store();
+    nodes.into_iter().all(|node| store.contains_node(node))
+}
+
 // https://html.spec.whatwg.org/multipage/parsing.html#the-end
 fn finish(world: &Rc<RefCell<World>>, document: u32) {
     let inserted = {
@@ -930,7 +986,9 @@ fn finish(world: &Rc<RefCell<World>>, document: u32) {
         let Some(parser) = doc.state.html_parsers.remove(&document) else {
             return;
         };
-        parser.finish();
+        if has_nodes(&world_ref, &parser) {
+            parser.finish();
+        }
         let inserted = parser.take_inserted_nodes();
         if doc.document == Some(document) {
             doc.state.parser_end_pending.insert(document);
@@ -938,5 +996,5 @@ fn finish(world: &Rc<RefCell<World>>, document: u32) {
         }
         inserted
     };
-    process_inserted(world, document, inserted);
+    process_inserted_by_owner(world, document, inserted);
 }

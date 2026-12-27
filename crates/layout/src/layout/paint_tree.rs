@@ -8,7 +8,7 @@ use style::StyledNodeExt;
 use thin_vec::ThinVec;
 
 use crate::layout::damage::ALL_DAMAGE;
-use crate::{BaseDocument, LayoutTable, Node, StyleTable};
+use crate::{DocMut, LayoutTable, Node, StyleTable};
 use dom::tree::NodeTree;
 use servo_style::properties::generated::longhands::position::computed_value::T as Position;
 use servo_style::selector_parser::RestyleDamage;
@@ -20,12 +20,14 @@ use taffy::{Point, Rect};
     clippy::cast_possible_truncation,
     reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
 )]
+#[must_use]
 pub fn hoisted_child_position(
     tree: &NodeTree,
     styles: &StyleTable,
     layout: &LayoutTable,
     sc_root_id: NodeId,
     child_id: NodeId,
+    viewport_scroll: crate::Point<f64>,
 ) -> Point<f32> {
     let child = &tree[child_id];
     let mut position = Point::ZERO;
@@ -37,7 +39,6 @@ pub fn hoisted_child_position(
         && cb.is_root_element(tree)
     {
         let scroll_offset = layout.scroll_offset(cb_id);
-        let viewport_scroll = tree.viewport_scroll();
         position.x += scroll_offset.x as f32 + viewport_scroll.x as f32;
         position.y += scroll_offset.y as f32 + viewport_scroll.y as f32;
     }
@@ -56,6 +57,13 @@ pub fn hoisted_child_position(
         current = layout.containing_block(id);
     }
     position
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HoistFrame {
+    pub stacking_context: NodeId,
+    pub viewport_scroll: crate::Point<f64>,
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -79,20 +87,26 @@ impl HoistedPaintChild {
         tree: &NodeTree,
         styles: &StyleTable,
         layout: &LayoutTable,
-        sc_root_id: NodeId,
+        frame: HoistFrame,
     ) -> Point<f32> {
-        let generation = tree.geometry_generation();
         let (stamp, cached) = self.position.get();
-        if stamp == generation {
+        if stamp == frame.generation {
             return cached;
         }
-        let position = hoisted_child_position(tree, styles, layout, sc_root_id, self.node_id);
-        self.position.set((generation, position));
+        let position = hoisted_child_position(
+            tree,
+            styles,
+            layout,
+            frame.stacking_context,
+            self.node_id,
+            frame.viewport_scroll,
+        );
+        self.position.set((frame.generation, position));
         position
     }
 
-    pub fn position_is_cached(&self, tree: &NodeTree) -> bool {
-        self.position.get().0 == tree.geometry_generation()
+    pub fn position_is_cached(&self, generation: u64) -> bool {
+        self.position.get().0 == generation
     }
 }
 
@@ -123,12 +137,11 @@ impl StackingContext {
         tree: &NodeTree,
         styles: &StyleTable,
         layout: &LayoutTable,
-        sc_root_id: NodeId,
+        frame: HoistFrame,
         scale: f64,
     ) -> Rect<f32> {
-        let generation = tree.geometry_generation();
         let (stamp, cached) = self.hoisted_content_bbox.get();
-        if stamp == generation {
+        if stamp == frame.generation {
             return cached;
         }
 
@@ -136,7 +149,7 @@ impl StackingContext {
             if !tree.contains_key(child.node_id) {
                 return None;
             }
-            let position = child.position(tree, styles, layout, sc_root_id);
+            let position = child.position(tree, styles, layout, frame);
             let location = layout.final_layout(child.node_id).location;
             let mut overflow = *layout.scrollable_overflow(child.node_id);
             if let Some(transform) = layout.transform(child.node_id) {
@@ -160,7 +173,7 @@ impl StackingContext {
             area.right = area.right.max(pos.right);
             area.bottom = area.bottom.max(pos.bottom);
         }
-        self.hoisted_content_bbox.set((generation, area));
+        self.hoisted_content_bbox.set((frame.generation, area));
         area
     }
 
@@ -194,7 +207,7 @@ impl StackingContext {
     }
 }
 
-impl BaseDocument {
+impl DocMut<'_> {
     pub(crate) fn build_paint_tree(&mut self, root_id: NodeId) {
         self.build_paint_tree_impl(root_id, None);
     }

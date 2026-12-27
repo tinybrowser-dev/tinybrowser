@@ -1,12 +1,6 @@
-#[cfg(target_pointer_width = "32")]
 use std::collections::HashMap;
 use std::iter::FusedIterator;
 use std::ops::{Index, IndexMut};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use markup5ever::interface::QuirksMode;
-use std::sync::Arc;
-use url::Url;
 
 use crate::node_id::NodeId;
 use slotmap::{Key as _, KeyData, SlotMap};
@@ -59,87 +53,43 @@ impl StyloTokens {
     }
 }
 
-pub struct NodeTree {
+pub struct NodeStore {
     map: SlotMap<NodeKey, Node>,
+    // https://dom.spec.whatwg.org/#concept-node-document
+    by_document: HashMap<u32, Vec<NodeId>>,
     #[cfg(target_pointer_width = "32")]
     stylo_tokens: StyloTokens,
-    geometry_generation: AtomicU64,
-    viewport_scroll: crate::Point<f64>,
-    // https://drafts.csswg.org/css-cascade/#cascading-origins
-    quirks_mode: QuirksMode,
-    quirks_locked: bool,
-    // https://html.spec.whatwg.org/multipage/rendering.html#the-background-attribute
-    base_url: Option<Arc<Url>>,
 }
 
-impl NodeTree {
+pub type NodeTree = NodeStore;
+
+impl NodeStore {
     #[must_use]
     pub fn new() -> Self {
         Self {
             map: SlotMap::with_key(),
+            by_document: HashMap::new(),
             #[cfg(target_pointer_width = "32")]
             stylo_tokens: StyloTokens::default(),
-            geometry_generation: AtomicU64::new(1),
-            viewport_scroll: crate::Point::ZERO,
-            quirks_mode: QuirksMode::NoQuirks,
-            quirks_locked: false,
-            base_url: None,
         }
     }
 
-    pub fn quirks_mode(&self) -> QuirksMode {
-        self.quirks_mode
-    }
-
-    pub fn resolve_relative(&self, raw: &str) -> Option<Url> {
-        self.base_url.as_ref()?.join(raw).ok()
-    }
-
-    pub fn set_base_url(&mut self, url: Arc<Url>) {
-        self.base_url = Some(url);
-    }
-
-    pub fn set_quirks_mode(&mut self, mode: QuirksMode) {
-        self.quirks_mode = mode;
-    }
-
-    pub fn quirks_locked(&self) -> bool {
-        self.quirks_locked
-    }
-
-    pub fn lock_quirks_mode(&mut self) {
-        self.quirks_locked = true;
-    }
-
-    pub fn viewport_scroll(&self) -> crate::Point<f64> {
-        self.viewport_scroll
-    }
-
-    pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
-        self.viewport_scroll = scroll;
-        self.bump_geometry_generation();
-    }
-
-    pub fn geometry_generation(&self) -> u64 {
-        self.geometry_generation.load(Ordering::Relaxed)
-    }
-
-    pub fn bump_geometry_generation(&self) {
-        self.geometry_generation.fetch_add(1, Ordering::Relaxed);
-    }
-
+    #[must_use]
     pub fn len(&self) -> usize {
         self.map.len()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
 
+    #[must_use]
     pub fn contains_key(&self, id: NodeId) -> bool {
         self.map.contains_key(to_key(id))
     }
 
+    #[must_use]
     pub fn get(&self, id: NodeId) -> Option<&Node> {
         self.map.get(to_key(id))
     }
@@ -148,26 +98,87 @@ impl NodeTree {
         self.map.get_mut(to_key(id))
     }
 
+    #[must_use]
+    pub fn owner_document(&self, id: NodeId) -> Option<u32> {
+        self.get(id).map(|node| node.owner_document)
+    }
+
     pub fn insert_with_key(&mut self, f: impl FnOnce(NodeId) -> Node) -> NodeId {
         let id = to_id(self.map.insert_with_key(|key| f(to_id(key))));
         #[cfg(target_pointer_width = "32")]
         {
             let token = self.stylo_tokens.intern(id);
-            self.map
-                .get_mut(to_key(id))
-                .expect("the node just inserted")
-                .stylo_token = token;
+            self[id].stylo_token = token;
         }
+        self.enter_document(id);
         id
     }
 
     pub fn remove(&mut self, id: NodeId) -> Option<Node> {
+        if !self.contains_key(id) {
+            return None;
+        }
+        self.leave_document(id);
         let node = self.map.remove(to_key(id))?;
         #[cfg(target_pointer_width = "32")]
         self.stylo_tokens.release(node.stylo_token);
         Some(node)
     }
 
+    // https://dom.spec.whatwg.org/#concept-node-document
+    pub fn set_owner_document(&mut self, id: NodeId, owner_document: u32) {
+        self.leave_document(id);
+        self[id].owner_document = owner_document;
+        self.enter_document(id);
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-document
+    fn enter_document(&mut self, id: NodeId) {
+        let node = self
+            .map
+            .get_mut(to_key(id))
+            .expect("a node enters a document while it exists");
+        let members = self.by_document.entry(node.owner_document).or_default();
+        node.document_index =
+            u32::try_from(members.len()).expect("SlotMap holds fewer than 2^32 nodes");
+        members.push(id);
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-document
+    fn leave_document(&mut self, id: NodeId) {
+        let node = &self[id];
+        let owner_document = node.owner_document;
+        let index = node.document_index;
+        let members = self
+            .by_document
+            .get_mut(&owner_document)
+            .expect("a node is listed under its document");
+        members.swap_remove(index as usize);
+        let moved = members.get(index as usize).copied();
+        if members.is_empty() {
+            self.by_document.remove(&owner_document);
+        }
+        if let Some(moved) = moved {
+            self[moved].document_index = index;
+        }
+    }
+
+    pub fn remove_document_nodes(&mut self, owner_document: u32) -> usize {
+        let members = self.by_document.remove(&owner_document).unwrap_or_default();
+        let count = members.len();
+        for id in members {
+            let node = self.map.remove(to_key(id));
+            #[cfg(target_pointer_width = "32")]
+            if let Some(node) = node {
+                self.stylo_tokens.release(node.stylo_token);
+            }
+            #[cfg(not(target_pointer_width = "32"))]
+            drop(node);
+        }
+        count
+    }
+
+    #[must_use]
     pub fn node_for_opaque_id(&self, opaque: OpaqueNodeId) -> Option<NodeId> {
         #[cfg(target_pointer_width = "64")]
         {
@@ -187,14 +198,35 @@ impl NodeTree {
         self.map.iter_mut().map(|(key, node)| (to_id(key), node))
     }
 
+    #[must_use]
+    pub fn document_nodes(&self, owner_document: u32) -> &[NodeId] {
+        self.by_document
+            .get(&owner_document)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn iter_document(&self, owner_document: u32) -> impl Iterator<Item = (NodeId, &Node)> {
+        self.document_nodes(owner_document)
+            .iter()
+            .map(|&id| (id, &self[id]))
+    }
+
+    #[must_use]
+    pub fn document_node_count(&self, owner_document: u32) -> usize {
+        self.document_nodes(owner_document).len()
+    }
+
+    #[must_use]
     pub fn children(&self, parent_id: NodeId) -> ChildIter<'_> {
         self[parent_id].children_iter(self)
     }
 
+    #[must_use]
     pub fn child_count(&self, parent_id: NodeId) -> usize {
         self[parent_id].child_count(self)
     }
 
+    #[must_use]
     pub fn child_at(&self, parent_id: NodeId, index: usize) -> Option<NodeId> {
         self[parent_id].child_at(self, index)
     }

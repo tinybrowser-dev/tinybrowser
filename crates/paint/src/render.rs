@@ -25,7 +25,7 @@ use layout::node::{
     ListItemLayout, ListItemLayoutPosition, Marker, NodeData, RasterImageData, TextInputData,
 };
 use layout::{
-    BaseDocument, ElementData, Fragment, FragmentId, HighlightColors, Highlights, Node, NodeId,
+    DocRef, ElementData, Fragment, FragmentId, HighlightColors, Highlights, Node, NodeId,
     local_name,
 };
 
@@ -101,7 +101,7 @@ impl<'a> PhysicalTracks<'a> {
 }
 
 pub struct BlitzDomPainter<'dom, 'a> {
-    pub(crate) dom: &'dom BaseDocument,
+    pub(crate) dom: DocRef<'dom>,
     pub(crate) scale: f64,
     pub(crate) visual_zoom: f64,
     pub(crate) width: u32,
@@ -119,7 +119,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
 
 impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     pub fn new(
-        dom: &'dom BaseDocument,
+        dom: DocRef<'dom>,
         visual_zoom: f64,
         width: u32,
         height: u32,
@@ -127,7 +127,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         initial_y: f64,
     ) -> Self {
         let scale = dom.viewport().scale_f64();
-        let highlights = match dom.highlights() {
+        let highlights = match dom.doc.highlights() {
             Some(highlights) => Cow::Borrowed(highlights),
             None => Cow::Owned(Highlights::default()),
         };
@@ -318,7 +318,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         transform: Affine,
         root: bool,
     ) {
-        let node = &self.dom.as_ref().tree()[node_id];
+        let node = &self.dom.tree()[node_id];
         let Some(styles) = self.dom.as_ref().primary_styles(node_id) else {
             return;
         };
@@ -395,7 +395,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     ) {
         let frag = self.dom.as_ref().fragment_tree().get(frag_id);
         let node_id = frag.node_id;
-        let node = &self.dom.as_ref().tree()[node_id];
+        let node = &self.dom.tree()[node_id];
         if !matches!(
             node.data,
             NodeData::Element(_) | NodeData::AnonymousBlock(_)
@@ -1357,7 +1357,7 @@ fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
 }
 
 // https://drafts.csswg.org/css-backgrounds-3/#body-background
-fn canvas_background_node(dom: &BaseDocument, root_id: Option<NodeId>) -> Option<&Node> {
+fn canvas_background_node(dom: DocRef<'_>, root_id: Option<NodeId>) -> Option<&Node> {
     let root = dom.get_node(root_id?)?;
     let node = if root_has_background(dom, root.id) {
         root
@@ -1372,7 +1372,7 @@ fn canvas_background_node(dom: &BaseDocument, root_id: Option<NodeId>) -> Option
 }
 
 // https://drafts.csswg.org/css-backgrounds-3/#body-background
-fn root_has_background(dom: &BaseDocument, node_id: NodeId) -> bool {
+fn root_has_background(dom: DocRef<'_>, node_id: NodeId) -> bool {
     let Some(style) = dom.primary_styles(node_id) else {
         return false;
     };

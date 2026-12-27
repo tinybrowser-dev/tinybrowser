@@ -260,7 +260,7 @@ pub(crate) fn deliver_mutations(ctx: Ctx<'_>) -> Result<()> {
     }
     // https://html.spec.whatwg.org/multipage/scripting.html#shadow-tree-slots
     for slot in signaled {
-        let realm = registry.borrow_mut().live_node_id(slot);
+        let realm = slot;
         crate::js::events::fire_trusted(
             &ctx,
             crate::js::world::EventTargetKey::Node(realm),

@@ -60,8 +60,9 @@ use servo_style::{
 };
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use style::{DocumentUrlExt, StyledNodeExt, from_style_quirks_mode, to_style_quirks_mode};
@@ -103,7 +104,12 @@ pub struct BaseDocument {
     pub(crate) pending_image_settlements: Vec<ImageSettlement>,
     pub(crate) redraw_requested: bool,
 
-    pub(crate) nodes: NodeTree,
+    pub(crate) doc_id: u32,
+    pub(crate) quirks_mode: dom::QuirksMode,
+    pub(crate) quirks_locked: bool,
+    pub(crate) geometry_generation: AtomicU64,
+    pub(crate) viewport_scroll: crate::Point<f64>,
+    pub(crate) is_html_document: bool,
     pub(crate) styles: StyleTable,
     pub(crate) layout: crate::LayoutTable,
     pub(crate) fragment_tree: crate::FragmentTree,
@@ -178,6 +184,361 @@ pub struct BaseDocument {
     pub html_parser_provider: Arc<dyn HtmlParserProvider>,
     pub(crate) abort_signal: Option<AbortSignal>,
     pub(crate) scratch: DocumentScratch,
+}
+
+#[derive(Clone, Copy)]
+pub struct DocRef<'a> {
+    pub nodes: &'a NodeTree,
+    pub doc: &'a BaseDocument,
+}
+
+pub struct DocMut<'a> {
+    pub nodes: &'a mut NodeTree,
+    pub doc: &'a mut BaseDocument,
+}
+
+pub struct StandaloneDocument {
+    pub nodes: NodeTree,
+    pub base: BaseDocument,
+}
+
+impl Deref for DocRef<'_> {
+    type Target = BaseDocument;
+
+    #[inline]
+    fn deref(&self) -> &BaseDocument {
+        self.doc
+    }
+}
+
+impl Deref for DocMut<'_> {
+    type Target = BaseDocument;
+
+    #[inline]
+    fn deref(&self) -> &BaseDocument {
+        self.doc
+    }
+}
+
+impl DerefMut for DocMut<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut BaseDocument {
+        self.doc
+    }
+}
+
+impl<'a> DocRef<'a> {
+    #[inline]
+    #[must_use]
+    pub fn new(nodes: &'a NodeTree, doc: &'a BaseDocument) -> Self {
+        Self { nodes, doc }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn tree(self) -> &'a NodeTree {
+        self.nodes
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get_node(self, node_id: NodeId) -> Option<&'a Node> {
+        self.nodes
+            .get(node_id)
+            .filter(|node| node.owner_document() == self.doc.doc_id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn root_node(self) -> &'a Node {
+        &self.nodes[self.doc.root_node_id]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn try_root_element(self) -> Option<&'a Node> {
+        self.root_node().first_element_child(self.nodes)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn root_element(self) -> &'a Node {
+        self.try_root_element().unwrap()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn node_count(self) -> usize {
+        self.nodes.document_node_count(self.doc.doc_id)
+    }
+
+    #[inline]
+    pub fn iter_nodes(self) -> impl Iterator<Item = (NodeId, &'a Node)> {
+        self.nodes.iter_document(self.doc.doc_id)
+    }
+}
+
+impl<'a> DocMut<'a> {
+    #[inline]
+    pub fn new(nodes: &'a mut NodeTree, doc: &'a mut BaseDocument) -> Self {
+        Self { nodes, doc }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_ref(&self) -> DocRef<'_> {
+        DocRef {
+            nodes: self.nodes,
+            doc: self.doc,
+        }
+    }
+
+    #[inline]
+    pub fn reborrow(&mut self) -> DocMut<'_> {
+        DocMut {
+            nodes: self.nodes,
+            doc: self.doc,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn tree(&self) -> &NodeTree {
+        self.nodes
+    }
+
+    #[inline]
+    pub fn tree_mut(&mut self) -> &mut NodeTree {
+        self.nodes
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get_node(&self, node_id: NodeId) -> Option<&Node> {
+        self.as_ref().get_node(node_id)
+    }
+
+    #[inline]
+    pub fn get_node_mut(&mut self, node_id: NodeId) -> Option<&mut Node> {
+        let doc_id = self.doc.doc_id;
+        self.nodes
+            .get_mut(node_id)
+            .filter(|node| node.owner_document() == doc_id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn root_node(&self) -> &Node {
+        self.as_ref().root_node()
+    }
+
+    #[inline]
+    pub fn root_node_mut(&mut self) -> &mut Node {
+        &mut self.nodes[self.doc.root_node_id]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn try_root_element(&self) -> Option<&Node> {
+        self.as_ref().try_root_element()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn root_element(&self) -> &Node {
+        self.as_ref().root_element()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.as_ref().node_count()
+    }
+
+    #[inline]
+    pub fn iter_nodes(&self) -> impl Iterator<Item = (NodeId, &Node)> {
+        self.nodes.iter_document(self.doc.doc_id)
+    }
+
+    #[inline]
+    pub fn mark_ancestors_dirty(&self, id: NodeId) {
+        self.as_ref().mark_ancestors_dirty(id);
+    }
+
+    #[inline]
+    pub fn mark_damaged(&self, id: NodeId) {
+        self.as_ref().mark_damaged(id);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
+        self.as_ref().get_element_by_id(id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get_fragment_target(&self, fragment: &str) -> Option<NodeId> {
+        self.as_ref().get_fragment_target(fragment)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn find_element_by_tag_name(&self, tag: &LocalName) -> Option<&Node> {
+        self.as_ref().find_element_by_tag_name(tag)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn find_body_node(&self) -> Option<&Node> {
+        self.as_ref().find_body_node()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn find_head_node(&self) -> Option<&Node> {
+        self.as_ref().find_head_node()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn find_title_node(&self) -> Option<&Node> {
+        self.as_ref().find_title_node()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
+        self.as_ref().hit(x, y)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn element_from_point(&self, x: f32, y: f32) -> Option<NodeId> {
+        self.as_ref().element_from_point(x, y)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn elements_from_point(&self, x: f32, y: f32) -> Vec<NodeId> {
+        self.as_ref().elements_from_point(x, y)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn offset_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
+        self.as_ref().offset_rect(node_id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_in_template_contents(&self, node_id: NodeId) -> bool {
+        self.as_ref().is_in_template_contents(node_id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn look_up_custom_element_registry(&self, node_id: NodeId) -> CustomElementRegistry {
+        self.as_ref().look_up_custom_element_registry(node_id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn containing_shadow_root(&self, node_id: NodeId) -> Option<NodeId> {
+        self.as_ref().containing_shadow_root(node_id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn precedes_in_tree_order(&self, a: NodeId, b: NodeId) -> bool {
+        self.as_ref().precedes_in_tree_order(a, b)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_inclusive_descendant(&self, node_id: NodeId, ancestor: NodeId) -> bool {
+        self.as_ref().is_inclusive_descendant(node_id, ancestor)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn nearest_non_anonymous_ancestor(&self, node_id: NodeId) -> Option<NodeId> {
+        self.as_ref().nearest_non_anonymous_ancestor(node_id)
+    }
+
+    #[inline]
+    pub fn mark_live_nodes(&self, roots: &[NodeId], live: &mut HashSet<NodeId>) -> bool {
+        self.as_ref().mark_live_nodes(roots, live)
+    }
+
+    #[inline]
+    pub fn query_selector(
+        &self,
+        selector: &str,
+    ) -> Result<Option<NodeId>, style_traits::ParseError> {
+        self.as_ref().query_selector(selector)
+    }
+
+    #[inline]
+    pub fn query_selector_all(
+        &self,
+        selector: &str,
+    ) -> Result<SmallVec<[NodeId; 32]>, style_traits::ParseError> {
+        self.as_ref().query_selector_all(selector)
+    }
+
+    #[inline]
+    pub(crate) fn lazy_image_in_viewport(&self, node_id: NodeId) -> bool {
+        self.as_ref().lazy_image_in_viewport(node_id)
+    }
+
+    #[inline]
+    pub(crate) fn find_url_target(&self, fragment: &str) -> Option<NodeId> {
+        self.as_ref().find_url_target(fragment)
+    }
+
+    #[inline]
+    pub(crate) fn compute_has_canvas(&self) -> bool {
+        self.as_ref().compute_has_canvas()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn node_chain(&self, node_id: NodeId) -> Vec<NodeId> {
+        self.as_ref().node_chain(node_id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn favicon_url(&self) -> Option<String> {
+        self.as_ref().favicon_url()
+    }
+}
+
+impl StandaloneDocument {
+    #[must_use]
+    pub fn new(config: DocumentConfig) -> Self {
+        let mut nodes = NodeTree::new();
+        let base = BaseDocument::new_in(&mut nodes, 0, config);
+        Self { nodes, base }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_ref(&self) -> DocRef<'_> {
+        DocRef {
+            nodes: &self.nodes,
+            doc: &self.base,
+        }
+    }
+
+    #[inline]
+    pub fn as_mut(&mut self) -> DocMut<'_> {
+        DocMut {
+            nodes: &mut self.nodes,
+            doc: &mut self.base,
+        }
+    }
 }
 
 pub(crate) struct PendingImage {
@@ -281,12 +642,6 @@ impl BaseDocument {
         self.image_requests.get(&node)
     }
 
-    // https://html.spec.whatwg.org/multipage/images.html#relevant-mutations
-    pub fn restart_image(&mut self, node: NodeId) {
-        self.mutate()
-            .load_image(node, crate::mutator::ImageMutation::Src);
-    }
-
     pub(crate) fn take_pending(
         &mut self,
         key: &ImageKey,
@@ -362,6 +717,14 @@ impl BaseDocument {
                 },
             );
         }
+    }
+}
+
+impl DocMut<'_> {
+    // https://html.spec.whatwg.org/multipage/images.html#relevant-mutations
+    pub fn restart_image(&mut self, node: NodeId) {
+        self.mutate()
+            .load_image(node, crate::mutator::ImageMutation::Src);
     }
 
     pub fn deliver_resource(
@@ -551,17 +914,19 @@ impl BaseDocument {
         };
         self.load_resource(response);
     }
+}
 
+impl DocRef<'_> {
     // https://html.spec.whatwg.org/multipage/images.html#lazy-loading
-    pub(crate) fn lazy_image_in_viewport(&self, node_id: NodeId) -> bool {
-        let Some(node) = self.nodes.get(node_id) else {
+    pub(crate) fn lazy_image_in_viewport(self, node_id: NodeId) -> bool {
+        let Some(node) = self.get_node(node_id) else {
             return false;
         };
-        if matches!(node.taffy_display(&self.styles), taffy::Display::None) {
+        if matches!(node.taffy_display(&self.doc.styles), taffy::Display::None) {
             return false;
         }
-        let position = node.absolute_position(&self.nodes, &self.layout, 0.0, 0.0);
-        let size = self.layout.final_layout(node_id).size;
+        let position = node.absolute_position(self.nodes, &self.doc.layout, 0.0, 0.0);
+        let size = self.doc.layout.final_layout(node_id).size;
         let rect = self.transformed_below(
             node_id,
             None,
@@ -598,7 +963,7 @@ impl BaseDocument {
         clippy::too_many_lines,
         reason = "CSS layout/paint geometry and multi-branch spec rules"
     )]
-    pub fn new(config: DocumentConfig) -> Self {
+    pub fn new_in(nodes: &mut NodeTree, doc_id: u32, config: DocumentConfig) -> Self {
         init_stylo_prefs();
 
         static ID_GENERATOR: AtomicUsize = AtomicUsize::new(1);
@@ -634,11 +999,6 @@ impl BaseDocument {
         let quirks_locked = config.quirks_mode.is_some();
         let stylist = Stylist::new(device, quirks_mode);
         let snapshots = SnapshotMap::new();
-        let mut nodes = NodeTree::new();
-        nodes.set_quirks_mode(from_style_quirks_mode(quirks_mode));
-        if quirks_locked {
-            nodes.lock_quirks_mode();
-        }
         let guard = SharedRwLock::new();
         let nodes_to_id = HashMap::new();
 
@@ -646,7 +1006,6 @@ impl BaseDocument {
             .base_url
             .and_then(|url| DocumentUrl::from_str(&url).ok())
             .unwrap_or_default();
-        nodes.set_base_url(base_url.shared());
 
         let html_parser_provider = config
             .html_parser_provider
@@ -654,6 +1013,12 @@ impl BaseDocument {
 
         let mut doc = Self {
             id,
+            doc_id,
+            quirks_mode: from_style_quirks_mode(quirks_mode),
+            quirks_locked,
+            geometry_generation: AtomicU64::new(1),
+            viewport_scroll: crate::Point::ZERO,
+            is_html_document: true,
             resource_loading_enabled: config.resource_loading_enabled,
             next_resource_request_id: 1,
             pending_resource_requests: Vec::new(),
@@ -663,7 +1028,6 @@ impl BaseDocument {
             redraw_requested: false,
 
             guard,
-            nodes,
             styles: StyleTable::new(),
             layout: crate::LayoutTable::new(),
             fragment_tree: crate::FragmentTree::empty(),
@@ -744,8 +1108,13 @@ impl BaseDocument {
             scratch: DocumentScratch::default(),
         };
 
-        doc.root_node_id = doc.create_node(NodeData::Document(Box::default()));
-        doc.root_node_mut().flags.insert(NodeFlags::IS_IN_DOCUMENT);
+        let root_id = nodes.insert_with_key(|id| {
+            let mut node = Node::new_in(id, doc_id, NodeData::Document(Box::default()));
+            node.flags.insert(NodeFlags::IS_IN_DOCUMENT);
+            node
+        });
+        doc.root_node_id = root_id;
+        doc.has_changes = true;
 
         for sheet in config.ua_stylesheets {
             doc.add_user_agent_stylesheet(sheet);
@@ -754,6 +1123,34 @@ impl BaseDocument {
         doc.init_root_style();
 
         doc
+    }
+
+    #[must_use]
+    pub fn hover_refresh_pending(&self) -> bool {
+        self.hover_refresh_pending && self.last_client_pointer_position.is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn doc_id(&self) -> u32 {
+        self.doc_id
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn root_node_id(&self) -> NodeId {
+        self.root_node_id
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn geometry_generation(&self) -> u64 {
+        self.geometry_generation.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn bump_geometry_generation(&self) {
+        self.geometry_generation.fetch_add(1, Ordering::Relaxed);
     }
 
     fn init_root_style(&mut self) {
@@ -782,19 +1179,24 @@ impl BaseDocument {
     pub fn fragment_tree(&self) -> &crate::FragmentTree {
         &self.fragment_tree
     }
+}
 
+impl DocMut<'_> {
     pub(crate) fn rebuild_fragment_tree(&mut self) {
         let root_element_id = self.try_root_element().map(|root| root.id);
-        self.fragment_tree = crate::FragmentTree::build(
-            &self.nodes,
-            &self.styles,
-            &self.layout,
+        self.doc.fragment_tree = crate::FragmentTree::build(
+            self.nodes,
+            &self.doc.styles,
+            &self.doc.layout,
             root_element_id,
-            self.viewport.scale_f64(),
-            self.viewport_scroll(),
+            self.doc.viewport.scale_f64(),
+            self.doc.viewport_scroll,
+            self.doc.geometry_generation(),
         );
     }
+}
 
+impl BaseDocument {
     pub fn primary_styles(&self, id: NodeId) -> Option<crate::node::StyleDataRef<'_>> {
         self.styles.primary_styles(id)
     }
@@ -810,17 +1212,21 @@ impl BaseDocument {
     pub fn after(&self, id: NodeId) -> Option<NodeId> {
         self.styles.after(id)
     }
+}
 
-    pub fn mark_ancestors_dirty(&self, id: NodeId) {
-        self.styles.mark_ancestors_dirty(&self.nodes, id);
+impl DocRef<'_> {
+    pub fn mark_ancestors_dirty(self, id: NodeId) {
+        self.doc.styles.mark_ancestors_dirty(self.nodes, id);
     }
 
-    pub fn mark_damaged(&self, id: NodeId) {
-        self.styles.mark_damaged(&self.nodes, id);
+    pub fn mark_damaged(self, id: NodeId) {
+        self.doc.styles.mark_damaged(self.nodes, id);
     }
+}
 
+impl DocMut<'_> {
     pub fn set_restyle_hint(&mut self, id: NodeId, hint: RestyleHint) {
-        self.styles.set_restyle_hint(&self.nodes, id, hint);
+        self.doc.styles.set_restyle_hint(self.nodes, id, hint);
     }
 
     pub fn insert_damage(
@@ -828,11 +1234,11 @@ impl BaseDocument {
         id: NodeId,
         damage: servo_style::selector_parser::RestyleDamage,
     ) {
-        self.styles.insert_damage(&self.nodes, id, damage);
+        self.doc.styles.insert_damage(self.nodes, id, damage);
     }
 
     pub fn clear_image_data(&mut self, id: NodeId) {
-        let mut had_image = self.layout.clear_image_data(id);
+        let mut had_image = self.doc.layout.clear_image_data(id);
         if let Some(el) = self.nodes.get_mut(id).and_then(Node::element_data_mut)
             && matches!(el.special_data, SpecialElementData::ObjectImage)
         {
@@ -840,18 +1246,19 @@ impl BaseDocument {
             had_image = true;
         }
         if had_image {
-            self.layout.clear_layout_cache(id);
+            self.doc.layout.clear_layout_cache(id);
             self.insert_damage(id, ALL_DAMAGE);
         }
     }
+}
 
+impl BaseDocument {
     pub fn set_html_parser_provider(&mut self, html_parser_provider: Arc<dyn HtmlParserProvider>) {
         self.html_parser_provider = html_parser_provider;
     }
 
     pub fn set_base_url(&mut self, url: &str) {
         let parsed = DocumentUrl::from(Url::parse(url).unwrap());
-        self.nodes.set_base_url(parsed.shared());
         self.url_extra_data = parsed.url_extra_data();
         self.url = parsed;
     }
@@ -866,10 +1273,6 @@ impl BaseDocument {
 
     pub fn stylist(&self) -> &Stylist {
         &self.stylist
-    }
-
-    pub fn tree(&self) -> &NodeTree {
-        &self.nodes
     }
 
     pub fn id(&self) -> usize {
@@ -889,8 +1292,19 @@ impl BaseDocument {
         }
     }
 
-    pub fn favicon_url(&self) -> Option<String> {
-        self.tree().iter().find_map(|(_, node)| {
+    pub fn has_focus(&self) -> bool {
+        self.window_focused
+    }
+
+    pub fn get_focussed_node_id(&self) -> Option<NodeId> {
+        self.focus_node_id
+    }
+}
+
+impl<'a> DocRef<'a> {
+    #[must_use]
+    pub fn favicon_url(self) -> Option<String> {
+        self.iter_nodes().find_map(|(_, node)| {
             let data = &node.data;
             if !data.is_element_with_tag_name(&local_name!("link")) {
                 return None;
@@ -907,27 +1321,8 @@ impl BaseDocument {
         })
     }
 
-    pub fn get_node(&self, node_id: NodeId) -> Option<&Node> {
-        self.nodes.get(node_id)
-    }
-
-    pub fn get_node_mut(&mut self, node_id: NodeId) -> Option<&mut Node> {
-        self.nodes.get_mut(node_id)
-    }
-
-    pub fn has_focus(&self) -> bool {
-        self.window_focused
-    }
-
-    pub fn get_focussed_node_id(&self) -> Option<NodeId> {
-        self.focus_node_id
-    }
-
-    pub fn mutate(&mut self) -> DocumentMutator<'_> {
-        DocumentMutator::new(self)
-    }
-
-    pub fn label_bound_input_element(&self, label_node_id: NodeId) -> Option<&Node> {
+    #[must_use]
+    pub fn label_bound_input_element(self, label_node_id: NodeId) -> Option<&'a Node> {
         let label_element = self.nodes[label_node_id].element_data()?;
         if let Some(target_element_dom_id) = label_element.attr(local_name!("for")) {
             TreeTraverser::new(self).find_map(|id| {
@@ -955,7 +1350,9 @@ impl BaseDocument {
             })
         }
     }
+}
 
+impl BaseDocument {
     pub fn toggle_checkbox(el: &mut ElementData) -> bool {
         let Some(is_checked) = el.checkbox_input_checked() else {
             return false;
@@ -966,6 +1363,12 @@ impl BaseDocument {
 
         checked
     }
+}
+
+impl DocMut<'_> {
+    pub fn mutate(&mut self) -> DocumentMutator<'_> {
+        DocumentMutator::new(self.reborrow())
+    }
 
     #[expect(
         clippy::needless_pass_by_value,
@@ -974,7 +1377,7 @@ impl BaseDocument {
     pub fn toggle_radio(&mut self, radio_set_name: String, target_radio_id: NodeId) {
         let radio_ids: Vec<NodeId> = self
             .nodes
-            .iter()
+            .iter_document(self.doc.doc_id)
             .filter_map(|(i, node)| {
                 let el = node.data.downcast_element()?;
                 (el.attr(local_name!("name")) == Some(&radio_set_name)
@@ -1019,9 +1422,11 @@ impl BaseDocument {
 
         self.request_redraw();
     }
+}
 
+impl BaseDocument {
     pub fn quirks_mode(&self) -> QuirksMode {
-        to_style_quirks_mode(self.nodes.quirks_mode())
+        to_style_quirks_mode(self.quirks_mode)
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
@@ -1038,8 +1443,39 @@ impl BaseDocument {
         self.allow_declarative_shadow_roots
     }
 
+    // https://dom.spec.whatwg.org/#document-custom-element-registry
+    pub fn custom_element_registry(&self) -> CustomElementRegistry {
+        self.custom_element_registry
+    }
+
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-initialize
+    pub fn set_custom_element_registry(&mut self, registry: CustomElementRegistry) {
+        self.custom_element_registry = registry;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode>
+    pub fn set_quirks_mode(&mut self, mode: QuirksMode) {
+        if self.quirks_locked {
+            return;
+        }
+        self.quirks_mode = from_style_quirks_mode(mode);
+        self.stylist.set_quirks_mode(mode);
+    }
+
+    // https://drafts.csswg.org/selectors-4/#attribute-case
+    pub fn is_html_document(&self) -> bool {
+        self.is_html_document
+    }
+
+    pub fn viewport_scroll(&self) -> crate::Point<f64> {
+        self.viewport_scroll
+    }
+}
+
+impl DocRef<'_> {
     // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
-    pub fn is_in_template_contents(&self, node_id: NodeId) -> bool {
+    #[must_use]
+    pub fn is_in_template_contents(self, node_id: NodeId) -> bool {
         let mut current = self.get_node(node_id);
         while let Some(node) = current {
             let next = match &node.data {
@@ -1052,36 +1488,20 @@ impl BaseDocument {
         false
     }
 
-    // https://dom.spec.whatwg.org/#document-custom-element-registry
-    pub fn custom_element_registry(&self) -> CustomElementRegistry {
-        self.custom_element_registry
-    }
-
-    // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-initialize
-    pub fn set_custom_element_registry(&mut self, registry: CustomElementRegistry) {
-        self.custom_element_registry = registry;
-    }
-
     // https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-registry
-    pub fn look_up_custom_element_registry(&self, node_id: NodeId) -> CustomElementRegistry {
+    #[must_use]
+    pub fn look_up_custom_element_registry(self, node_id: NodeId) -> CustomElementRegistry {
         match self.get_node(node_id).map(|node| &node.data) {
             Some(NodeData::Element(element)) => element.custom_element_registry(),
             Some(NodeData::AnonymousBlock(anon)) => anon.element.custom_element_registry(),
             Some(NodeData::ShadowRoot { init, .. }) => init.custom_element_registry,
-            Some(NodeData::Document(_)) => self.custom_element_registry,
+            Some(NodeData::Document(_)) => self.doc.custom_element_registry,
             _ => CustomElementRegistry::Null,
         }
     }
+}
 
-    /// <https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode>
-    pub fn set_quirks_mode(&mut self, mode: QuirksMode) {
-        if self.nodes.quirks_locked() {
-            return;
-        }
-        self.nodes.set_quirks_mode(from_style_quirks_mode(mode));
-        self.stylist.set_quirks_mode(mode);
-    }
-
+impl DocMut<'_> {
     pub fn set_style_property(&mut self, node_id: NodeId, name: &str, value: &str) {
         self.set_style_property_with_importance(node_id, name, value, false);
     }
@@ -1096,57 +1516,61 @@ impl BaseDocument {
     ) {
         let quirks = self.quirks_mode();
         let url_extra_data = self.url_extra_data.clone();
-        let did_change = self.styles.set_style_property_with_importance(
+        let did_change = self.doc.styles.set_style_property_with_importance(
             node_id,
             name,
             value,
             important,
-            &self.guard,
+            &self.doc.guard,
             (&url_extra_data, quirks),
         );
         if did_change {
             self.set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
-            self.has_changes = true;
+            self.doc.has_changes = true;
         }
     }
 
     pub fn remove_style_property(&mut self, node_id: NodeId, name: &str) {
         let quirks = self.quirks_mode();
-        let did_change = self.styles.remove_style_property(
+        let did_change = self.doc.styles.remove_style_property(
             node_id,
             name,
-            &self.guard,
-            self.url_extra_data.clone(),
+            &self.doc.guard,
+            self.doc.url_extra_data.clone(),
             quirks,
         );
         if did_change {
             self.set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
-            self.has_changes = true;
+            self.doc.has_changes = true;
         }
     }
+}
 
+impl<'a> DocRef<'a> {
     // https://drafts.csswg.org/cssom/#css-declaration-blocks
     fn inline_style_block(
-        &self,
+        self,
         node_id: NodeId,
-    ) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
+    ) -> Option<&'a ServoArc<Locked<PropertyDeclarationBlock>>> {
         self.get_node(node_id)?;
-        self.styles.style_attribute(node_id)
+        self.doc.styles.style_attribute(node_id)
     }
 
     // https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block
-    pub fn inline_style_css_text(&self, node_id: NodeId) -> Option<String> {
+    #[must_use]
+    pub fn inline_style_css_text(self, node_id: NodeId) -> Option<String> {
         let block = self.inline_style_block(node_id)?;
-        let guard = self.guard.read();
+        let guard = self.doc.guard.read();
         let mut css = String::new();
         block.read_with(&guard).to_css(&mut css).ok()?;
         Some(css)
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-length
-    pub fn inline_style_property_names(&self, node_id: NodeId) -> Option<Vec<String>> {
+    #[must_use]
+    pub fn inline_style_property_names(self, node_id: NodeId) -> Option<Vec<String>> {
         let block = self.inline_style_block(node_id)?;
-        let guard = self.guard.read();
+        let guard = self.doc.guard.read();
         Some(
             block
                 .read_with(&guard)
@@ -1158,13 +1582,14 @@ impl BaseDocument {
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-getpropertyvalue
+    #[must_use]
     pub fn inline_style_get_property(
-        &self,
+        self,
         node_id: NodeId,
         property: &str,
     ) -> Option<(String, bool)> {
         let block = self.inline_style_block(node_id)?;
-        let guard = self.guard.read();
+        let guard = self.doc.guard.read();
         let block = block.read_with(&guard);
         let Ok(property_id) = PropertyId::parse_enabled_for_all_content(property) else {
             return Some((String::new(), false));
@@ -1173,7 +1598,9 @@ impl BaseDocument {
         let _ = block.property_value_to_css(&property_id, &mut css);
         Some((css, block.property_priority(&property_id).important()))
     }
+}
 
+impl DocMut<'_> {
     // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext
     /// <https://drafts.csswg.org/css-syntax/#parse-a-list-of-declarations>).
     pub fn set_inline_style_css_text(&mut self, node_id: NodeId, css: &str) {
@@ -1194,24 +1621,9 @@ impl BaseDocument {
         self.has_changes = true;
     }
 
-    pub fn root_node(&self) -> &Node {
-        &self.nodes[self.root_node_id]
-    }
-
-    pub fn root_node_mut(&mut self) -> &mut Node {
-        &mut self.nodes[self.root_node_id]
-    }
-
-    // https://drafts.csswg.org/selectors-4/#attribute-case
-    pub fn is_html_document(&self) -> bool {
-        match &self.root_node().data {
-            crate::node::NodeData::Document(document) => document.is_html_document,
-            _ => true,
-        }
-    }
-
     // https://drafts.csswg.org/selectors-4/#attribute-case
     pub fn set_is_html_document(&mut self, is_html: bool) {
+        self.doc.is_html_document = is_html;
         if let crate::node::NodeData::Document(document) = &mut self.root_node_mut().data {
             document.is_html_document = is_html;
         }
@@ -1245,7 +1657,7 @@ impl BaseDocument {
         let body_id = self
             .try_root_element()
             .and_then(|html| {
-                html.children_iter(&self.nodes)
+                html.children_iter(self.nodes)
                     .filter_map(|id| self.get_node(id))
                     .find(|node| node.data.is_element_with_tag_name(&local_name!("body")))
             })
@@ -1255,18 +1667,13 @@ impl BaseDocument {
         }
     }
 
-    pub fn try_root_element(&self) -> Option<&Node> {
-        self.root_node().first_element_child(&self.nodes)
-    }
-
-    pub fn root_element(&self) -> &Node {
-        self.try_root_element().unwrap()
-    }
-
     pub fn create_node(&mut self, node_data: NodeData) -> NodeId {
-        let id = self.nodes.insert_with_key(|id| Node::new(id, node_data));
+        let doc_id = self.doc.doc_id;
+        let id = self
+            .nodes
+            .insert_with_key(|id| Node::new_in(id, doc_id, node_data));
 
-        self.has_changes = true;
+        self.doc.has_changes = true;
         id
     }
 
@@ -1396,10 +1803,6 @@ impl BaseDocument {
         self.remove_node_from_tree(anon_id);
     }
 
-    pub fn node_count(&self) -> usize {
-        self.nodes.len()
-    }
-
     // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
     pub fn drop_rendering_state(&mut self) {
         let mut anon_blocks = Vec::new();
@@ -1425,7 +1828,9 @@ impl BaseDocument {
         self.layout.clear();
         self.fragment_tree.clear();
         self.init_root_style();
-        for (_, node) in self.nodes.iter_mut() {
+        let doc_id = self.doc.doc_id;
+        for id in self.nodes.document_nodes(doc_id).to_vec() {
+            let node = &mut self.nodes[id];
             node.flags.reset_construction_flags();
             if let Some(el) = node.element_data_mut()
                 && matches!(el.special_data, SpecialElementData::ObjectImage)
@@ -1466,23 +1871,25 @@ impl BaseDocument {
         self.has_active_animations = false;
         self.has_changes = true;
     }
+}
 
+impl DocRef<'_> {
     // https://dom.spec.whatwg.org/#garbage-collection
     #[expect(
         clippy::match_same_arms,
         reason = "explicit CSS variant arms kept parallel for readability"
     )]
-    pub fn mark_live_nodes(&self, roots: &[NodeId], live: &mut HashSet<NodeId>) -> bool {
+    pub fn mark_live_nodes(self, roots: &[NodeId], live: &mut HashSet<NodeId>) -> bool {
         let mut added = false;
         let mut stack = Vec::new();
         for &root in roots {
-            if !self.nodes.contains_key(root) || live.contains(&root) {
+            if self.get_node(root).is_none() || live.contains(&root) {
                 continue;
             }
             let mut top = root;
             let mut climbed = 0usize;
             while climbed < self.nodes.len() {
-                let Some(node) = self.nodes.get(top) else {
+                let Some(node) = self.get_node(top) else {
                     break;
                 };
                 let next = match node.data {
@@ -1493,7 +1900,7 @@ impl BaseDocument {
                 let Some(parent) = next else {
                     break;
                 };
-                if !self.nodes.contains_key(parent) {
+                if self.get_node(parent).is_none() {
                     break;
                 }
                 top = parent;
@@ -1510,24 +1917,24 @@ impl BaseDocument {
             }
         }
         while let Some(id) = stack.pop() {
-            if !self.nodes.contains_key(id) || !live.insert(id) {
+            if self.get_node(id).is_none() || !live.insert(id) {
                 continue;
             }
             added = true;
             let node = &self.nodes[id];
-            if let Some(before) = self.styles.before(id) {
+            if let Some(before) = self.doc.styles.before(id) {
                 stack.push(before);
             }
-            if let Some(after) = self.styles.after(id) {
+            if let Some(after) = self.doc.styles.after(id) {
                 stack.push(after);
             }
-            stack.extend(self.layout.anonymous_blocks(id).iter().copied());
+            stack.extend(self.doc.layout.anonymous_blocks(id).iter().copied());
             match &node.data {
                 NodeData::AnonymousBlock(anon) => {
                     stack.extend(anon.children.iter().copied());
                 }
                 NodeData::Element(el) => {
-                    stack.extend(node.children_iter(&self.nodes));
+                    stack.extend(node.children_iter(self.nodes));
                     if let Some(shadow_root) = el.shadow_root() {
                         stack.push(shadow_root);
                     }
@@ -1539,23 +1946,27 @@ impl BaseDocument {
                     }
                 }
                 _ => {
-                    stack.extend(node.children_iter(&self.nodes));
+                    stack.extend(node.children_iter(self.nodes));
                 }
             }
         }
         added
     }
+}
 
+impl DocMut<'_> {
     // https://dom.spec.whatwg.org/#garbage-collection
     pub fn sweep_unreachable(&mut self, live: &HashSet<NodeId>) -> usize {
-        if !live.contains(&self.root_node_id) {
+        if !live.contains(&self.doc.root_node_id) {
             self.drop_rendering_state();
-            self.nodes.detach_all_children(self.root_node_id);
+            self.nodes.detach_all_children(self.doc.root_node_id);
         }
+        let doc_id = self.doc.doc_id;
+        let root_node_id = self.doc.root_node_id;
         let dead: Vec<NodeId> = self
             .nodes
-            .iter()
-            .filter_map(|(id, _)| (id != self.root_node_id && !live.contains(&id)).then_some(id))
+            .iter_document(doc_id)
+            .filter_map(|(id, _)| (id != root_node_id && !live.contains(&id)).then_some(id))
             .collect();
         if dead.is_empty() {
             return 0;
@@ -1567,53 +1978,124 @@ impl BaseDocument {
         dead.len()
     }
 
-    fn prune_dead_node_tables(&mut self) {
-        let nodes = &self.nodes;
-        self.nodes_to_id.retain(|_, ids| {
-            ids.retain(|id| nodes.contains_key(*id));
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    pub(crate) fn release_node_rendering(&mut self, node_id: NodeId) {
+        self.clear_interaction_state_for_removed_node(node_id);
+        let pseudos = [self.styles.before(node_id), self.styles.after(node_id)];
+        for pseudo in pseudos.into_iter().flatten() {
+            self.drop_node_ignoring_parent(pseudo);
+        }
+        for anonymous in self.layout.take_anonymous_blocks(node_id) {
+            self.deallocate_anonymous_block(anonymous);
+        }
+        let opaque = self.nodes[node_id].opaque();
+        self.snapshots.remove(&opaque);
+        self.styles.remove(node_id);
+        self.layout.remove(node_id);
+    }
+
+    pub(crate) fn prune_dead_node_tables(&mut self) {
+        let doc_id = self.doc.doc_id;
+        let nodes = &*self.nodes;
+        let live = |id: NodeId| nodes.owner_document(id) == Some(doc_id);
+        let doc = &mut *self.doc;
+        doc.nodes_to_id.retain(|_, ids| {
+            ids.retain(|id| live(*id));
             !ids.is_empty()
         });
-        self.shadow_roots.retain(|id| nodes.contains_key(*id));
-        self.nodes_to_stylesheet
-            .retain(|id, _| nodes.contains_key(*id));
-        self.shadow_nodes_to_stylesheet
-            .retain(|id, (shadow_root, _)| {
-                nodes.contains_key(*id) && nodes.contains_key(*shadow_root)
-            });
-        self.node_cssom_sheet
-            .retain(|id, _| nodes.contains_key(*id));
-        self.controls_to_form
-            .retain(|control, form| nodes.contains_key(*control) && nodes.contains_key(*form));
-        self.pi_stylesheet_requests
-            .retain(|id, _| nodes.contains_key(*id));
-        self.image_requests.retain(|id, _| nodes.contains_key(*id));
-        self.object_elements.retain(|id, _| nodes.contains_key(*id));
-        self.pending_style_image_nodes
-            .retain(|id| nodes.contains_key(*id));
-        self.deferred_construction_nodes
-            .retain(|task| nodes.contains_key(task.node_id));
-        self.pending_critical_resources
-            .retain(|_, id| nodes.contains_key(*id));
-        for by_cors in self.pending_images.values_mut() {
+        doc.shadow_roots.retain(|id| live(*id));
+        doc.nodes_to_stylesheet.retain(|id, _| live(*id));
+        doc.shadow_nodes_to_stylesheet
+            .retain(|id, (shadow_root, _)| live(*id) && live(*shadow_root));
+        doc.node_cssom_sheet.retain(|id, _| live(*id));
+        doc.controls_to_form
+            .retain(|control, form| live(*control) && live(*form));
+        doc.pi_stylesheet_requests.retain(|id, _| live(*id));
+        doc.image_requests.retain(|id, _| live(*id));
+        doc.object_elements.retain(|id, _| live(*id));
+        doc.pending_style_image_nodes.retain(|id| live(*id));
+        doc.deferred_construction_nodes
+            .retain(|task| live(task.node_id));
+        doc.pending_critical_resources.retain(|_, id| live(*id));
+        for by_cors in doc.pending_images.values_mut() {
             for pending in by_cors.values_mut() {
-                pending.waiters.retain(|(id, _)| nodes.contains_key(*id));
+                pending.waiters.retain(|(id, _)| live(*id));
             }
         }
-        if self.url_target.is_some_and(|id| !nodes.contains_key(id)) {
+        if doc.url_target.is_some_and(|id| !live(id)) {
+            doc.url_target = None;
+        }
+        doc.active_scroll_nodes.retain(|target| match target {
+            ScrollTarget::Viewport => true,
+            ScrollTarget::Node(id) => live(*id),
+        });
+        doc.pending_scrolls.retain(|target| match target {
+            crate::scrolling::ScrollEventTarget::Viewport => true,
+            crate::scrolling::ScrollEventTarget::Element(id) => live(*id),
+        });
+        doc.pending_scrollends.retain(|target| match target {
+            crate::scrolling::ScrollEventTarget::Viewport => true,
+            crate::scrolling::ScrollEventTarget::Element(id) => live(*id),
+        });
+    }
+}
+
+impl BaseDocument {
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    pub(crate) fn adopt_style_attribute(&mut self, node_id: NodeId, attrs: &dom::Attributes) {
+        let quirks_mode = self.quirks_mode();
+        self.styles.flush_style_attribute(
+            node_id,
+            attrs,
+            &self.guard,
+            &self.url_extra_data,
+            quirks_mode,
+        );
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    pub(crate) fn adopt_shadow_root(&mut self, shadow_root: NodeId) {
+        self.styles.ensure_shadow_styles(shadow_root);
+        self.shadow_roots.push(shadow_root);
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    pub(crate) fn forget_nodes(&mut self, ids: &[NodeId]) {
+        for id in ids {
+            self.nodes_to_stylesheet.remove(id);
+            self.shadow_nodes_to_stylesheet.remove(id);
+            self.node_cssom_sheet.remove(id);
+            self.controls_to_form.remove(id);
+            self.pi_stylesheet_requests.remove(id);
+            self.image_requests.remove(id);
+            self.object_elements.remove(id);
+        }
+        let gone: HashSet<NodeId> = ids.iter().copied().collect();
+        self.shadow_roots.retain(|id| !gone.contains(id));
+        self.pending_style_image_nodes
+            .retain(|id| !gone.contains(id));
+        self.deferred_construction_nodes
+            .retain(|task| !gone.contains(&task.node_id));
+        self.pending_critical_resources
+            .retain(|_, id| !gone.contains(id));
+        for by_cors in self.pending_images.values_mut() {
+            for pending in by_cors.values_mut() {
+                pending.waiters.retain(|(id, _)| !gone.contains(id));
+            }
+        }
+        if self.url_target.is_some_and(|id| gone.contains(&id)) {
             self.url_target = None;
         }
         self.active_scroll_nodes.retain(|target| match target {
             ScrollTarget::Viewport => true,
-            ScrollTarget::Node(id) => nodes.contains_key(*id),
+            ScrollTarget::Node(id) => !gone.contains(id),
         });
-        self.pending_scrolls.retain(|target| match target {
-            crate::scrolling::ScrollEventTarget::Viewport => true,
-            crate::scrolling::ScrollEventTarget::Element(id) => nodes.contains_key(*id),
-        });
-        self.pending_scrollends.retain(|target| match target {
-            crate::scrolling::ScrollEventTarget::Viewport => true,
-            crate::scrolling::ScrollEventTarget::Element(id) => nodes.contains_key(*id),
-        });
+        for queue in [&mut self.pending_scrolls, &mut self.pending_scrollends] {
+            queue.retain(|target| match target {
+                crate::scrolling::ScrollEventTarget::Viewport => true,
+                crate::scrolling::ScrollEventTarget::Element(id) => !gone.contains(id),
+            });
+        }
     }
 
     pub fn has_changes(&self) -> bool {
@@ -1623,7 +2105,9 @@ impl BaseDocument {
     pub fn clear_changes(&mut self) {
         self.has_changes = false;
     }
+}
 
+impl DocMut<'_> {
     pub fn create_text_node(&mut self, text: &str) -> NodeId {
         let content = text.to_string();
         let data = NodeData::Text(TextNodeData::new(content));
@@ -1639,7 +2123,7 @@ impl BaseDocument {
             ServoArc::new(self.guard().wrap(block.clone()))
         });
 
-        let children: Vec<NodeId> = node.children_iter(&self.nodes).collect();
+        let children: Vec<NodeId> = node.children_iter(self.nodes).collect();
 
         let new_node_id = self.create_node(data);
         if let Some(block) = cloned_style_attr {
@@ -1672,10 +2156,10 @@ impl BaseDocument {
             *host = None;
         }
 
-        let new_children: Vec<NodeId> = children
-            .into_iter()
-            .map(|child_id| self.deep_clone_node(child_id))
-            .collect();
+        let mut new_children = Vec::with_capacity(children.len());
+        for child in children {
+            new_children.push(self.deep_clone_node(child));
+        }
         if self.nodes[new_node_id].is_anonymous() {
             for &child_id in &new_children {
                 self.nodes[child_id].parent = Some(new_node_id);
@@ -1709,17 +2193,17 @@ impl BaseDocument {
             return;
         }
         let children: Vec<NodeId> = self.nodes.children(shadow).collect();
-        let new_children: Vec<NodeId> = children
-            .into_iter()
-            .map(|child| self.deep_clone_node(child))
-            .collect();
+        let mut new_children = Vec::with_capacity(children.len());
+        for child in children {
+            new_children.push(self.deep_clone_node(child));
+        }
         let mut mutator = self.mutate();
         let new_shadow = mutator.attach_shadow_root(copy, init);
         mutator.append_children(new_shadow, &new_children);
     }
 
     pub(crate) fn remove_and_drop_pe(&mut self, node_id: NodeId) -> Option<Node> {
-        fn remove_pe_ignoring_parent(doc: &mut BaseDocument, node_id: NodeId) -> Option<Node> {
+        fn remove_pe_ignoring_parent(doc: &mut DocMut<'_>, node_id: NodeId) -> Option<Node> {
             let anon_blocks = doc.layout.take_anonymous_blocks(node_id);
             let mut node = doc.remove_node_from_tree(node_id);
             if let Some(node) = &mut node {
@@ -1750,19 +2234,25 @@ impl BaseDocument {
         let _ = self.nodes.unlink_child(node_id);
         remove_pe_ignoring_parent(self, node_id)
     }
+}
 
+impl BaseDocument {
     pub fn resolve_url(&self, raw: &str) -> Option<url::Url> {
         self.url.resolve_relative(raw)
     }
+}
 
-    pub fn print_tree(&self) {
-        crate::util::walk_tree(&self.nodes, 0, self.root_node());
+impl DocRef<'_> {
+    pub fn print_tree(self) {
+        crate::util::walk_tree(self.nodes, 0, self.root_node());
     }
 
-    pub fn print_subtree(&self, node_id: NodeId) {
-        crate::util::walk_tree(&self.nodes, 0, &self.nodes[node_id]);
+    pub fn print_subtree(self, node_id: NodeId) {
+        crate::util::walk_tree(self.nodes, 0, &self.nodes[node_id]);
     }
+}
 
+impl DocMut<'_> {
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
     /// <https://www.w3.org/TR/xml-stylesheet/>).
     pub fn fetch_stylesheet(&mut self, owner: NodeId, url: url::Url, critical: bool) -> usize {
@@ -1798,11 +2288,13 @@ impl BaseDocument {
     }
 
     pub fn process_style_element(&mut self, target_id: NodeId) {
-        let css = self.nodes[target_id].text_content(&self.nodes);
+        let css = self.nodes[target_id].text_content(self.nodes);
         let sheet = self.make_stylesheet(&css, Origin::Author);
         self.add_stylesheet_for_node(sheet, target_id);
     }
+}
 
+impl BaseDocument {
     pub fn remove_user_agent_stylesheet(&mut self, sheet: &UserAgentStylesheet) {
         if self.useragent_stylesheets().any(|s| *s == sheet.0) {
             self.stylist
@@ -1812,12 +2304,6 @@ impl BaseDocument {
 
     pub fn url(&self) -> &url::Url {
         &self.url
-    }
-
-    pub fn author_stylesheets(&self) -> impl Iterator<Item = &DocumentStyleSheet> {
-        self.stylesheet_owners_in_tree_order()
-            .into_iter()
-            .filter_map(|owner| self.nodes_to_stylesheet.get(&owner))
     }
 
     pub fn useragent_stylesheets(&self) -> impl Iterator<Item = &DocumentStyleSheet> {
@@ -1862,12 +2348,6 @@ impl BaseDocument {
         self.enqueue_import_requests(loader.into_imports());
 
         DocumentStyleSheet(ServoArc::new(data))
-    }
-
-    pub fn upsert_stylesheet_for_node(&mut self, node_id: NodeId) {
-        let raw_styles = self.nodes[node_id].text_content(&self.nodes);
-        let sheet = self.make_stylesheet(raw_styles, Origin::Author);
-        self.add_stylesheet_for_node(sheet, node_id);
     }
 
     // https://drafts.csswg.org/cssom/#concept-css-style-sheet
@@ -1931,8 +2411,16 @@ impl BaseDocument {
             record.live = false;
         }
     }
+}
 
-    pub(crate) fn containing_shadow_root(&self, node_id: NodeId) -> Option<NodeId> {
+impl<'a> DocRef<'a> {
+    pub fn author_stylesheets(self) -> impl Iterator<Item = &'a DocumentStyleSheet> {
+        self.stylesheet_owners_in_tree_order()
+            .into_iter()
+            .filter_map(move |owner| self.doc.nodes_to_stylesheet.get(&owner))
+    }
+
+    pub(crate) fn containing_shadow_root(self, node_id: NodeId) -> Option<NodeId> {
         let mut current = self.nodes.get(node_id)?.parent;
         while let Some(id) = current {
             let node = self.nodes.get(id)?;
@@ -1942,6 +2430,14 @@ impl BaseDocument {
             current = node.parent;
         }
         None
+    }
+}
+
+impl DocMut<'_> {
+    pub fn upsert_stylesheet_for_node(&mut self, node_id: NodeId) {
+        let raw_styles = self.nodes[node_id].text_content(self.nodes);
+        let sheet = self.make_stylesheet(raw_styles, Origin::Author);
+        self.add_stylesheet_for_node(sheet, node_id);
     }
 
     pub(crate) fn mark_shadow_tree_dirty(&mut self, shadow_id: NodeId) {
@@ -1955,7 +2451,7 @@ impl BaseDocument {
         let light_children: Vec<NodeId> = self
             .nodes
             .get(host)
-            .map_or_default(|node| node.children_iter(&self.nodes).collect());
+            .map_or_default(|node| node.children_iter(self.nodes).collect());
         if self.nodes.contains_key(host) {
             self.set_restyle_hint(
                 host,
@@ -1975,9 +2471,12 @@ impl BaseDocument {
         }
         self.has_changes = true;
     }
+}
 
+impl DocRef<'_> {
     // https://dom.spec.whatwg.org/#concept-tree-order
-    pub fn precedes_in_tree_order(&self, earlier: NodeId, later: NodeId) -> bool {
+    #[must_use]
+    pub fn precedes_in_tree_order(self, earlier: NodeId, later: NodeId) -> bool {
         if earlier == later {
             return false;
         }
@@ -2011,10 +2510,10 @@ impl BaseDocument {
         let Some(parent_node) = self.get_node(parent) else {
             return false;
         };
-        let Some(earlier_index) = parent_node.index_of_child(&self.nodes, earlier_child) else {
+        let Some(earlier_index) = parent_node.index_of_child(self.nodes, earlier_child) else {
             return false;
         };
-        let Some(later_index) = parent_node.index_of_child(&self.nodes, later_child) else {
+        let Some(later_index) = parent_node.index_of_child(self.nodes, later_child) else {
             return false;
         };
         earlier_index < later_index
@@ -2035,6 +2534,19 @@ impl BaseDocument {
         chain
     }
 
+    pub(crate) fn is_inclusive_descendant(self, node: NodeId, ancestor: NodeId) -> bool {
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if id == ancestor {
+                return true;
+            }
+            current = self.nodes[id].parent;
+        }
+        false
+    }
+}
+
+impl DocMut<'_> {
     pub fn add_stylesheet_for_node(&mut self, stylesheet: DocumentStyleSheet, node_id: NodeId) {
         if let Some(media) = self.nodes[node_id].element_data().and_then(|element| {
             element
@@ -2081,8 +2593,8 @@ impl BaseDocument {
                 self.nodes.get(shadow_id).map(|node| &node.data),
                 Some(NodeData::ShadowRoot { .. })
             ) {
-                let slot = self.styles.ensure_shadow_styles(shadow_id);
-                let guard = self.guard.read();
+                let slot = self.doc.styles.ensure_shadow_styles(shadow_id);
+                let guard = self.doc.guard.read();
                 if let Some((_, old_sheet)) = old {
                     slot.author_styles.0.stylesheets.remove_stylesheet(
                         None,
@@ -2120,7 +2632,9 @@ impl BaseDocument {
         self.stylesheet_generation += 1;
 
         if let Some(old) = old {
-            self.stylist.remove_stylesheet(old, &self.guard.read());
+            self.doc
+                .stylist
+                .remove_stylesheet(old, &self.doc.guard.read());
         }
 
         self.font_faces
@@ -2141,19 +2655,21 @@ impl BaseDocument {
     fn insert_stylesheet_in_tree_order(&mut self, node_id: NodeId, stylesheet: DocumentStyleSheet) {
         use servo_style::stylesheets::StylesheetInDocument;
 
-        let guard = self.guard.read();
+        let guard = self.doc.guard.read();
         let origin = stylesheet.contents(&guard).origin;
         // https://drafts.csswg.org/css-cascade-5/#cascade-sort
+        let view = DocRef::new(self.nodes, self.doc);
         let insertion_point = self
+            .doc
             .nodes_to_stylesheet
             .iter()
             .filter(|(owner, sheet)| {
                 **owner != node_id
                     && sheet.contents(&guard).origin == origin
-                    && self.precedes_in_tree_order(node_id, **owner)
+                    && view.precedes_in_tree_order(node_id, **owner)
             })
             .min_by(|(left, _), (right, _)| {
-                if self.precedes_in_tree_order(**left, **right) {
+                if view.precedes_in_tree_order(**left, **right) {
                     std::cmp::Ordering::Less
                 } else {
                     std::cmp::Ordering::Greater
@@ -2162,23 +2678,27 @@ impl BaseDocument {
             .map(|(_, sheet)| sheet.clone());
 
         if let Some(insertion_point) = insertion_point {
-            self.stylist
+            self.doc
+                .stylist
                 .insert_stylesheet_before(stylesheet, insertion_point, &guard);
         } else if let Some(first_adopted) = self
+            .doc
             .adopted_stylesheets
             .iter()
             .find(|sheet| sheet.contents(&guard).origin == origin)
         {
             // https://drafts.csswg.org/cssom/#extensions-to-the-document-or-shadow-root-interface
-            self.stylist
+            self.doc
+                .stylist
                 .insert_stylesheet_before(stylesheet, first_adopted.clone(), &guard);
         } else {
-            self.stylist.append_stylesheet(stylesheet, &guard);
+            self.doc.stylist.append_stylesheet(stylesheet, &guard);
         }
     }
 
     pub fn reorder_stylesheets_in_subtree(&mut self, root: NodeId) {
         let mut owners: Vec<NodeId> = self
+            .doc
             .nodes_to_stylesheet
             .keys()
             .copied()
@@ -2194,24 +2714,14 @@ impl BaseDocument {
             }
         });
         for owner in owners {
-            let Some(stylesheet) = self.nodes_to_stylesheet.get(&owner).cloned() else {
+            let Some(stylesheet) = self.doc.nodes_to_stylesheet.get(&owner).cloned() else {
                 continue;
             };
-            self.stylist
-                .remove_stylesheet(stylesheet.clone(), &self.guard.read());
+            self.doc
+                .stylist
+                .remove_stylesheet(stylesheet.clone(), &self.doc.guard.read());
             self.insert_stylesheet_in_tree_order(owner, stylesheet);
         }
-    }
-
-    fn is_inclusive_descendant(&self, node: NodeId, ancestor: NodeId) -> bool {
-        let mut current = Some(node);
-        while let Some(id) = current {
-            if id == ancestor {
-                return true;
-            }
-            current = self.nodes[id].parent;
-        }
-        false
     }
 
     pub fn flush_pending_image_failures(&mut self) {
@@ -2232,7 +2742,9 @@ impl BaseDocument {
             }
         }
     }
+}
 
+impl BaseDocument {
     pub fn has_pending_critical_resources(&self) -> bool {
         !self.pending_critical_resources.is_empty()
     }
@@ -2391,7 +2903,9 @@ impl BaseDocument {
             descriptors,
         );
     }
+}
 
+impl DocMut<'_> {
     // https://drafts.csswg.org/css-fonts-4/#font-face-rule-processing
     #[expect(
         clippy::too_many_lines,
@@ -2412,7 +2926,7 @@ impl BaseDocument {
         }
 
         let mut used: HashMap<&str, Vec<(UsedFace, HashSet<char>)>> = HashMap::new();
-        for (_, node) in self.nodes.iter() {
+        for (_, node) in self.nodes.iter_document(self.doc.doc_id) {
             let (style_node_id, content) = match &node.data {
                 NodeData::Text(text) => {
                     let Some(parent) = node.parent else {
@@ -2983,10 +3497,11 @@ impl BaseDocument {
                 snapshot.changed_attrs.push(GenericAtomIdent(attr.clone()));
             }
         } else {
-            self.snapshots.insert(
+            let state = *self.nodes[node_id].element_state();
+            self.doc.snapshots.insert(
                 opaque_node_id,
                 ServoElementSnapshot {
-                    state: Some(*self.nodes[node_id].element_state()),
+                    state: Some(state),
                     attrs,
                     changed_attrs,
                     flags: if needs_attrs {
@@ -3001,6 +3516,7 @@ impl BaseDocument {
         }
     }
 
+    #[must_use]
     pub fn style_depends_on_state(&self, state: ElementState) -> bool {
         self.stylist.iter_origins().any(|(data, _)| {
             data.has_state_dependency(state) || data.has_nth_of_state_dependency(state)
@@ -3070,9 +3586,11 @@ impl BaseDocument {
         self.url_target = Some(target);
         self.has_changes = true;
     }
+}
 
+impl DocRef<'_> {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-fragid
-    fn find_url_target(&self, fragment: &str) -> Option<NodeId> {
+    pub(crate) fn find_url_target(self, fragment: &str) -> Option<NodeId> {
         if let Some(id) = self.get_element_by_id(fragment) {
             return Some(id);
         }
@@ -3087,7 +3605,7 @@ impl BaseDocument {
             {
                 return Some(current);
             }
-            stack.extend(node.children_iter(&self.nodes).rev());
+            stack.extend(node.children_iter(self.nodes).rev());
         }
         None
     }
@@ -3096,11 +3614,12 @@ impl BaseDocument {
         clippy::cast_possible_truncation,
         reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
     )]
+    #[must_use]
     pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
-        self.root_node().first_element_child(&self.nodes)?;
+        self.root_node().first_element_child(self.nodes)?;
         let scroll = self.viewport_scroll();
         self.fragment_tree.hit(
-            &self.nodes,
+            self.nodes,
             &self.styles,
             &self.layout,
             x + scroll.x as f32,
@@ -3108,6 +3627,7 @@ impl BaseDocument {
         )
     }
 
+    #[must_use]
     pub fn element_from_point(&self, x: f32, y: f32) -> Option<NodeId> {
         let viewport = self.viewport();
         let (viewport_width, viewport_height) = viewport.logical_size();
@@ -3127,13 +3647,14 @@ impl BaseDocument {
         clippy::cast_possible_truncation,
         reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
     )]
+    #[must_use]
     pub fn elements_from_point(&self, x: f32, y: f32) -> Vec<NodeId> {
         let viewport = self.viewport();
         let (viewport_width, viewport_height) = viewport.logical_size();
         if x < 0.0 || y < 0.0 || x > viewport_width || y > viewport_height {
             return Vec::new();
         }
-        if self.root_node().first_element_child(&self.nodes).is_none() {
+        if self.root_node().first_element_child(self.nodes).is_none() {
             return Vec::new();
         }
 
@@ -3141,7 +3662,7 @@ impl BaseDocument {
         let mut collector = crate::node::HitCollector::all();
         if let Some(root) = self.fragment_tree.root() {
             self.fragment_tree.hit_inner(
-                &self.nodes,
+                self.nodes,
                 &self.styles,
                 &self.layout,
                 root,
@@ -3185,6 +3706,7 @@ impl BaseDocument {
         }
     }
 
+    #[must_use]
     pub fn nearest_non_anonymous_ancestor(&self, node_id: NodeId) -> Option<NodeId> {
         let mut node = self.get_node(node_id)?;
         loop {
@@ -3198,7 +3720,9 @@ impl BaseDocument {
             node = parent;
         }
     }
+}
 
+impl DocMut<'_> {
     pub fn clear_focus(&mut self) {
         if let Some(id) = self.focus_node_id {
             self.snapshot_node_and(id, ElementState::FOCUS | ElementState::FOCUSRING, |node| {
@@ -3329,11 +3853,11 @@ impl BaseDocument {
                 if self.style_depends_on_state(state) {
                     self.snapshot_node_state_only(id);
                 }
-                apply(&mut self.nodes, id);
+                apply(self.nodes, id);
                 self.mark_ancestors_dirty(id);
                 self.restyle_relative_selector_anchors(id);
             } else {
-                apply(&mut self.nodes, id);
+                apply(self.nodes, id);
                 self.mark_ancestors_dirty(id);
             }
         }
@@ -3454,10 +3978,6 @@ impl BaseDocument {
         true
     }
 
-    pub fn hover_refresh_pending(&self) -> bool {
-        self.hover_refresh_pending && self.last_client_pointer_position.is_some()
-    }
-
     pub fn refresh_hover(&mut self) -> bool {
         self.hover_refresh_pending = false;
         let Some(pos) = self.last_client_pointer_position else {
@@ -3465,7 +3985,9 @@ impl BaseDocument {
         };
         self.set_hover_to(pos.x, pos.y)
     }
+}
 
+impl BaseDocument {
     pub fn get_hover_node_id(&self) -> Option<NodeId> {
         self.hover_node_id
     }
@@ -3576,26 +4098,6 @@ impl BaseDocument {
         })
     }
 
-    pub fn has_active_animations(&self, node_id: NodeId) -> bool {
-        let Some(node) = self.nodes.get(node_id) else {
-            return false;
-        };
-        if !node.flags.is_in_document()
-            || !self
-                .styles
-                .get(node_id)
-                .is_some_and(|slot| slot.may_have_animations.load(Ordering::Relaxed))
-        {
-            return false;
-        }
-        let key = AnimationSetKey::new_for_non_pseudo(node.opaque());
-        self.animations
-            .sets
-            .read()
-            .get(&key)
-            .is_some_and(servo_style::animation::ElementAnimationSet::needs_animation_ticks)
-    }
-
     pub(crate) fn queue_device_changes(&mut self, changes: DeviceChanges) {
         if changes.is_empty() {
             return;
@@ -3604,6 +4106,60 @@ impl BaseDocument {
         self.request_redraw();
     }
 
+    pub fn device(&self) -> &Device {
+        self.stylist.device()
+    }
+
+    pub fn with_text_input(
+        &mut self,
+        node_id: NodeId,
+        cb: impl FnOnce(TextEditorDriver<TextBrush>),
+    ) {
+        if let Some(text_input) = self.layout.text_input_data_mut(node_id) {
+            let mut font_ctx = self.font_ctx.lock().unwrap();
+            let driver = text_input
+                .editor
+                .driver(&mut font_ctx, &mut self.layout_ctx);
+            cb(driver);
+        }
+    }
+
+    pub(crate) fn clamp_text_input_scroll(&mut self, node_id: NodeId) {
+        let final_layout = self.layout.final_layout(node_id);
+        let content_box_width = final_layout.content_box_width();
+        let content_box_height = final_layout.content_box_height();
+
+        if let Some(text_input) = self.layout.text_input_data_mut(node_id) {
+            text_input.clamp_scroll_offset(content_box_width, content_box_height);
+        }
+    }
+}
+
+impl DocRef<'_> {
+    pub fn has_active_animations(self, node_id: NodeId) -> bool {
+        let Some(node) = self.get_node(node_id) else {
+            return false;
+        };
+        if !node.flags.is_in_document()
+            || !self
+                .doc
+                .styles
+                .get(node_id)
+                .is_some_and(|slot| slot.may_have_animations.load(Ordering::Relaxed))
+        {
+            return false;
+        }
+        let key = AnimationSetKey::new_for_non_pseudo(node.opaque());
+        self.doc
+            .animations
+            .sets
+            .read()
+            .get(&key)
+            .is_some_and(servo_style::animation::ElementAnimationSet::needs_animation_ticks)
+    }
+}
+
+impl DocMut<'_> {
     pub(crate) fn flush_pending_device_changes(&mut self) {
         let changes = std::mem::take(&mut self.pending_device_changes);
         if changes.is_empty() {
@@ -3679,60 +4235,63 @@ impl BaseDocument {
                 self.stylist.rebuild_initial_values_for_custom_properties();
             }
             if let Some(root_id) = self.try_root_element().map(|root| root.id) {
-                StyleView::enter(&self.nodes, Some(&self.styles), &self.guard, |view| {
-                    servo_style::invalidation::viewport_units::invalidate(view.node(root_id));
-                });
+                StyleView::enter(
+                    self.nodes,
+                    Some(&self.doc.styles),
+                    &self.doc.guard,
+                    self.doc.quirks_mode(),
+                    |view| {
+                        servo_style::invalidation::viewport_units::invalidate(view.node(root_id));
+                    },
+                );
             }
         }
     }
 
     pub fn stylist_device(&mut self) -> &Device {
         self.flush_pending_device_changes();
-        self.stylist.device()
-    }
-
-    pub fn device(&self) -> &Device {
-        self.stylist.device()
-    }
-
-    pub fn viewport_scroll(&self) -> crate::Point<f64> {
-        self.nodes.viewport_scroll()
+        self.doc.stylist.device()
     }
 
     pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
-        let prev = self.nodes.viewport_scroll();
-        self.nodes.set_viewport_scroll(scroll);
-        if scroll != prev && !self.fragment_tree.is_empty() {
+        let prev = self.doc.viewport_scroll;
+        self.doc.viewport_scroll = scroll;
+        self.doc.bump_geometry_generation();
+        if scroll != prev && !self.doc.fragment_tree.is_empty() {
             self.rebuild_fragment_tree();
         }
     }
+}
 
-    pub fn get_fragment_target(&self, fragment: &str) -> Option<NodeId> {
+impl<'a> DocRef<'a> {
+    #[must_use]
+    pub fn get_fragment_target(self, fragment: &str) -> Option<NodeId> {
         if let Some(node_id) = self.get_element_by_id(fragment) {
             return Some(node_id);
         }
 
-        self.nodes.iter().find_map(|(id, node)| {
+        self.iter_nodes().find_map(|(id, node)| {
             let el = node.element_data()?;
             (el.name.local == local_name!("a") && el.attr(local_name!("name")) == Some(fragment))
                 .then_some(id)
         })
     }
 
-    pub(crate) fn client_scroll_offset(&self, node: &Node) -> crate::Point<f64> {
-        if node.is_viewport_anchored(&self.nodes, &self.styles, &self.layout) {
+    pub(crate) fn client_scroll_offset(self, node: &Node) -> crate::Point<f64> {
+        if node.is_viewport_anchored(self.nodes, &self.doc.styles, &self.doc.layout) {
             crate::Point::ZERO
         } else {
             self.viewport_scroll()
         }
     }
 
-    pub fn offset_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
+    #[must_use]
+    pub fn offset_rect(self, node_id: NodeId) -> Option<BoundingRect> {
         let node = self.get_node(node_id)?;
 
-        let Some(fragments) = node.inline_fragment_boxes(&self.nodes, &self.styles, &self.layout)
+        let Some(fragments) = node.inline_fragment_boxes(self.nodes, &self.styles, &self.layout)
         else {
-            let pos = node.offset_top_left(&self.nodes, &self.styles, &self.layout);
+            let pos = node.offset_top_left(self.nodes, &self.styles, &self.layout);
             if let Some((grid_offset, wrapper_size)) = self.layout.table_wrapper(node_id) {
                 return Some(BoundingRect {
                     x: f64::from(pos.x - grid_offset.x),
@@ -3763,7 +4322,7 @@ impl BaseDocument {
             right: bounds.right.max(rect.right),
             bottom: bounds.bottom.max(rect.bottom),
         })?;
-        let pos = node.offset_top_left(&self.nodes, &self.styles, &self.layout);
+        let pos = node.offset_top_left(self.nodes, &self.styles, &self.layout);
         Some(BoundingRect {
             x: f64::from(pos.x),
             y: f64::from(pos.y),
@@ -3772,12 +4331,13 @@ impl BaseDocument {
         })
     }
 
-    pub fn find_element_by_tag_name(&self, tag: &LocalName) -> Option<&Node> {
+    #[must_use]
+    pub fn find_element_by_tag_name(self, tag: &LocalName) -> Option<&'a Node> {
         let root = self.try_root_element()?;
         if root.data.is_element_with_tag_name(tag) {
             return Some(root);
         }
-        root.children_iter(&self.nodes)
+        root.children_iter(self.nodes)
             .find(|child_id| {
                 self.get_node(*child_id)
                     .is_some_and(|child| child.data.is_element_with_tag_name(tag))
@@ -3789,47 +4349,22 @@ impl BaseDocument {
             .map(|node_id| &self.nodes[node_id])
     }
 
-    pub fn find_body_node(&self) -> Option<&Node> {
+    #[must_use]
+    pub fn find_body_node(self) -> Option<&'a Node> {
         self.find_element_by_tag_name(&local_name!("body"))
     }
 
-    pub fn find_head_node(&self) -> Option<&Node> {
+    #[must_use]
+    pub fn find_head_node(self) -> Option<&'a Node> {
         self.find_element_by_tag_name(&local_name!("head"))
     }
 
-    pub fn find_title_node(&self) -> Option<&Node> {
+    #[must_use]
+    pub fn find_title_node(self) -> Option<&'a Node> {
         self.find_element_by_tag_name(&local_name!("title"))
     }
 
-    pub fn with_text_input(
-        &mut self,
-        node_id: NodeId,
-        cb: impl FnOnce(TextEditorDriver<TextBrush>),
-    ) {
-        if let Some(text_input) = self.layout.text_input_data_mut(node_id) {
-            let mut font_ctx = self.font_ctx.lock().unwrap();
-            let driver = text_input
-                .editor
-                .driver(&mut font_ctx, &mut self.layout_ctx);
-            cb(driver);
-        }
-    }
-
-    pub(crate) fn clamp_text_input_scroll(&mut self, node_id: NodeId) {
-        if !self.nodes.contains_key(node_id) {
-            return;
-        }
-
-        let final_layout = self.layout.final_layout(node_id);
-        let content_box_width = final_layout.content_box_width();
-        let content_box_height = final_layout.content_box_height();
-
-        if let Some(text_input) = self.layout.text_input_data_mut(node_id) {
-            text_input.clamp_scroll_offset(content_box_width, content_box_height);
-        }
-    }
-
-    pub(crate) fn compute_has_canvas(&self) -> bool {
+    pub(crate) fn compute_has_canvas(self) -> bool {
         TreeTraverser::new(self).any(|node_id| {
             let node = &self.nodes[node_id];
             let Some(element) = node.element_data() else {
@@ -3838,7 +4373,9 @@ impl BaseDocument {
             element.name.local == local_name!("canvas") && element.has_attr(local_name!("src"))
         })
     }
+}
 
+impl DocMut<'_> {
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
     #[expect(
         clippy::cast_possible_truncation,
@@ -3859,7 +4396,7 @@ impl BaseDocument {
             Some(hit) => taffy::Point { x: hit.x, y: hit.y },
             None => {
                 let point = kurbo::Point::new(x.into(), y.into());
-                let local = self.client_to_local(node_id, point)?;
+                let local = self.as_ref().client_to_local(node_id, point)?;
                 taffy::Point {
                     x: local.x as f32,
                     y: local.y as f32,
@@ -3881,10 +4418,11 @@ impl BaseDocument {
                 + scroll_y,
         };
 
-        let input = self.layout.text_input_data_mut(node_id)?;
+        let doc = &mut *self.doc;
+        let input = doc.layout.text_input_data_mut(node_id)?;
         input.click_at_point(
-            &mut self.font_ctx.lock().unwrap(),
-            &mut self.layout_ctx,
+            &mut doc.font_ctx.lock().unwrap(),
+            &mut doc.layout_ctx,
             point,
             click_count,
             false,

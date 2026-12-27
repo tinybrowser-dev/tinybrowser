@@ -31,7 +31,7 @@ use thin_vec::ThinVec;
 
 use crate::layout::LayoutPassState;
 use crate::node::NodeData;
-use crate::{BaseDocument, taffy_node_id};
+use crate::{DocMut, taffy_node_id};
 
 use super::construct::create_anonymous_block_node;
 use super::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
@@ -128,10 +128,10 @@ pub struct TableRow {
     pub is_constrained: bool,
 }
 
-fn table_wm(doc: &BaseDocument, table_root_node_id: NodeId) -> WritingMode {
+fn table_wm(doc: &DocMut<'_>, table_root_node_id: NodeId) -> WritingMode {
     {
         if doc.try_root_element().map(|root| root.id) == Some(table_root_node_id) {
-            doc.root_layout_wm(table_root_node_id)
+            doc.as_ref().root_layout_wm(table_root_node_id)
         } else {
             doc.nodes[table_root_node_id].writing_mode(&doc.styles)
         }
@@ -191,7 +191,7 @@ fn percent_plus_length(
     reason = "CSS layout/paint geometry and multi-branch spec rules"
 )]
 pub(crate) fn build_table_context(
-    doc: &mut BaseDocument,
+    doc: &mut DocMut<'_>,
     table_root_node_id: NodeId,
     anonymous_blocks: &mut ThinVec<NodeId>,
 ) -> (TableContext, Vec<NodeId>) {
@@ -261,7 +261,7 @@ pub(crate) fn build_table_context(
     let mut first_cell_border: Option<ServoArc<Border>> = None;
     let mut percent_columns: Vec<(u16, f32, f32)> = Vec::new();
     let mut calc_values: Vec<LengthPercentage> = Vec::new();
-    let row_group_order = |doc: &BaseDocument, child_id: NodeId| -> u8 {
+    let row_group_order = |doc: &DocMut<'_>, child_id: NodeId| -> u8 {
         let display = doc.nodes[child_id].display_style(&doc.styles);
         match display.map(|d| d.inside()) {
             Some(DisplayInside::TableHeaderGroup) => 0,
@@ -476,7 +476,7 @@ pub(crate) fn build_table_context(
 
 // https://www.w3.org/TR/CSS21/tables.html#auto-table-layout
 fn collect_columns(
-    doc: &mut BaseDocument,
+    doc: &mut DocMut<'_>,
     node_id: NodeId,
     wm: WritingMode,
     is_fixed: bool,
@@ -591,8 +591,8 @@ impl AnonymousRun {
     }
 }
 
-struct TableCollector<'a> {
-    doc: &'a mut BaseDocument,
+struct TableCollector<'a, 'd> {
+    doc: &'a mut DocMut<'d>,
     table_root_node_id: NodeId,
     wm: WritingMode,
     is_fixed: bool,
@@ -608,7 +608,7 @@ struct TableCollector<'a> {
     anonymous_blocks: &'a mut ThinVec<NodeId>,
 }
 
-impl TableCollector<'_> {
+impl TableCollector<'_, '_> {
     fn ensure_row(&mut self, run: &mut AnonymousRun) {
         if !run.in_explicit_row && !run.anon_row_open {
             *self.row += 1;

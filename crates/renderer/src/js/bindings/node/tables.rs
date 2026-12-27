@@ -23,7 +23,7 @@ impl<'js> html_table_cell_element_generated::HTMLTableCellElement<'js> for JsNod
     // https://html.spec.whatwg.org/multipage/tables.html#dom-tdth-colspan
     fn get_col_span(&self, ctx: &Ctx<'js>) -> Result<usize> {
         Ok(usize::try_from(reflect_clamped_ulong(
-            content_attr(ctx, self.handle.get().0, "colspan").as_deref(),
+            content_attr(ctx, self.handle.0, "colspan").as_deref(),
             1,
             1,
             1000,
@@ -33,13 +33,13 @@ impl<'js> html_table_cell_element_generated::HTMLTableCellElement<'js> for JsNod
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-tdth-colspan
     fn set_col_span(&self, ctx: &Ctx<'js>, value: u32) -> Result<()> {
-        host::reflect_set_ulong_defaulting(ctx, self.handle.get().0, "colspan", value, 1)
+        host::reflect_set_ulong_defaulting(ctx, self.handle.0, "colspan", value, 1)
     }
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-tdth-rowspan
     fn get_row_span(&self, ctx: &Ctx<'js>) -> Result<usize> {
         Ok(usize::try_from(reflect_clamped_ulong(
-            content_attr(ctx, self.handle.get().0, "rowspan").as_deref(),
+            content_attr(ctx, self.handle.0, "rowspan").as_deref(),
             1,
             0,
             65534,
@@ -49,16 +49,16 @@ impl<'js> html_table_cell_element_generated::HTMLTableCellElement<'js> for JsNod
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-tdth-rowspan
     fn set_row_span(&self, ctx: &Ctx<'js>, value: u32) -> Result<()> {
-        host::reflect_set_ulong_defaulting(ctx, self.handle.get().0, "rowspan", value, 1)
+        host::reflect_set_ulong_defaulting(ctx, self.handle.0, "rowspan", value, 1)
     }
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-tdth-cellindex
     fn get_cell_index(&self, ctx: &Ctx<'js>) -> Result<i32> {
-        let cell = self.handle.get().0;
+        let cell = self.handle.0;
         let Some(row) = parent_named(ctx, cell, &["tr"])? else {
             return Ok(-1);
         };
-        position_in(ctx, row, &CollectionKind::TableRowCells, cell)
+        Ok(position_in(ctx, row, &CollectionKind::TableRowCells, cell))
     }
 }
 
@@ -66,7 +66,7 @@ impl<'js> html_table_col_element_generated::HTMLTableColElement<'js> for JsNode 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-col-span
     fn get_span(&self, ctx: &Ctx<'js>) -> Result<usize> {
         Ok(usize::try_from(reflect_clamped_ulong(
-            content_attr(ctx, self.handle.get().0, "span").as_deref(),
+            content_attr(ctx, self.handle.0, "span").as_deref(),
             1,
             1,
             1000,
@@ -76,19 +76,19 @@ impl<'js> html_table_col_element_generated::HTMLTableColElement<'js> for JsNode 
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-col-span
     fn set_span(&self, ctx: &Ctx<'js>, value: u32) -> Result<()> {
-        host::reflect_set_ulong_defaulting(ctx, self.handle.get().0, "span", value, 1)
+        host::reflect_set_ulong_defaulting(ctx, self.handle.0, "span", value, 1)
     }
 }
 
 impl<'js> html_table_element_generated::HTMLTableElement<'js> for JsNode {
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-caption
     fn get_caption(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        child_value(ctx, first_child_named(ctx, self.handle.get().0, "caption")?)
+        child_value(ctx, first_child_named(ctx, self.handle.0, "caption")?)
     }
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-caption
     fn set_caption(&self, ctx: &Ctx<'js>, value: Value<'js>) -> Result<()> {
-        let table = self.handle.get().0;
+        let table = self.handle.0;
         let caption = nullable_element(ctx, &value, "HTMLTableCaptionElement")?;
         remove_first_child_named(ctx, table, "caption")?;
         match caption {
@@ -99,7 +99,7 @@ impl<'js> html_table_element_generated::HTMLTableElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-createcaption
     fn create_caption(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        let table = self.handle.get().0;
+        let table = self.handle.0;
         if let Some(caption) = first_child_named(&ctx, table, "caption")? {
             return wrap_node(&ctx, caption);
         }
@@ -110,17 +110,17 @@ impl<'js> html_table_element_generated::HTMLTableElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-deletecaption
     fn delete_caption(&self, ctx: Ctx<'js>) -> Result<()> {
-        remove_first_child_named(&ctx, self.handle.get().0, "caption")
+        remove_first_child_named(&ctx, self.handle.0, "caption")
     }
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-thead
     fn get_t_head(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        child_value(ctx, first_child_named(ctx, self.handle.get().0, "thead")?)
+        child_value(ctx, first_child_named(ctx, self.handle.0, "thead")?)
     }
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-thead
     fn set_t_head(&self, ctx: &Ctx<'js>, value: Value<'js>) -> Result<()> {
-        let table = self.handle.get().0;
+        let table = self.handle.0;
         let head = nullable_section(ctx, &value, "thead")?;
         remove_first_child_named(ctx, table, "thead")?;
         match head {
@@ -131,7 +131,7 @@ impl<'js> html_table_element_generated::HTMLTableElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-createthead
     fn create_t_head(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        let table = self.handle.get().0;
+        let table = self.handle.0;
         if let Some(head) = first_child_named(&ctx, table, "thead")? {
             return wrap_node(&ctx, head);
         }
@@ -142,17 +142,17 @@ impl<'js> html_table_element_generated::HTMLTableElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-deletethead
     fn delete_t_head(&self, ctx: Ctx<'js>) -> Result<()> {
-        remove_first_child_named(&ctx, self.handle.get().0, "thead")
+        remove_first_child_named(&ctx, self.handle.0, "thead")
     }
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-tfoot
     fn get_t_foot(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        child_value(ctx, first_child_named(ctx, self.handle.get().0, "tfoot")?)
+        child_value(ctx, first_child_named(ctx, self.handle.0, "tfoot")?)
     }
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-tfoot
     fn set_t_foot(&self, ctx: &Ctx<'js>, value: Value<'js>) -> Result<()> {
-        let table = self.handle.get().0;
+        let table = self.handle.0;
         let foot = nullable_section(ctx, &value, "tfoot")?;
         remove_first_child_named(ctx, table, "tfoot")?;
         match foot {
@@ -163,7 +163,7 @@ impl<'js> html_table_element_generated::HTMLTableElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-createtfoot
     fn create_t_foot(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        let table = self.handle.get().0;
+        let table = self.handle.0;
         if let Some(foot) = first_child_named(&ctx, table, "tfoot")? {
             return wrap_node(&ctx, foot);
         }
@@ -174,14 +174,14 @@ impl<'js> html_table_element_generated::HTMLTableElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-deletetfoot
     fn delete_t_foot(&self, ctx: Ctx<'js>) -> Result<()> {
-        remove_first_child_named(&ctx, self.handle.get().0, "tfoot")
+        remove_first_child_named(&ctx, self.handle.0, "tfoot")
     }
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-tbodies
     fn get_t_bodies(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         live_collection(
             ctx,
-            self.handle.get().0,
+            self.handle.0,
             CollectionKind::TableBodies,
             Some("HTMLCollection"),
         )
@@ -189,9 +189,9 @@ impl<'js> html_table_element_generated::HTMLTableElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-createtbody
     fn create_t_body(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        let table = self.handle.get().0;
+        let table = self.handle.0;
         let body = create_table_element(&ctx, table, "tbody")?;
-        let last = collection_ids(&ctx, table, &CollectionKind::TableBodies)?
+        let last = collection_ids(&ctx, table, &CollectionKind::TableBodies)
             .last()
             .copied();
         let reference = match last {
@@ -206,7 +206,7 @@ impl<'js> html_table_element_generated::HTMLTableElement<'js> for JsNode {
     fn get_rows(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         live_collection(
             ctx,
-            self.handle.get().0,
+            self.handle.0,
             CollectionKind::TableRows,
             Some("HTMLCollection"),
         )
@@ -214,13 +214,13 @@ impl<'js> html_table_element_generated::HTMLTableElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-insertrow
     fn insert_row(&self, ctx: Ctx<'js>, index: i32) -> Result<Value<'js>> {
-        let table = self.handle.get().0;
-        let rows = collection_ids(&ctx, table, &CollectionKind::TableRows)?;
+        let table = self.handle.0;
+        let rows = collection_ids(&ctx, table, &CollectionKind::TableRows);
         let position = insertion_position(&ctx, &rows, index)?;
         let row = create_table_element(&ctx, table, "tr")?;
         match (position, rows.last()) {
             (_, None) => {
-                let bodies = collection_ids(&ctx, table, &CollectionKind::TableBodies)?;
+                let bodies = collection_ids(&ctx, table, &CollectionKind::TableBodies);
                 if let Some(body) = bodies.last() {
                     insert(&ctx, *body, row, None)?;
                 } else {
@@ -241,7 +241,7 @@ impl<'js> html_table_element_generated::HTMLTableElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-table-deleterow
     fn delete_row(&self, ctx: Ctx<'js>, index: i32) -> Result<()> {
-        delete_at(&ctx, self.handle.get().0, &CollectionKind::TableRows, index)
+        delete_at(&ctx, self.handle.0, &CollectionKind::TableRows, index)
     }
 }
 
@@ -250,7 +250,7 @@ impl<'js> html_table_section_element_generated::HTMLTableSectionElement<'js> for
     fn get_rows(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         live_collection(
             ctx,
-            self.handle.get().0,
+            self.handle.0,
             CollectionKind::TableSectionRows,
             Some("HTMLCollection"),
         )
@@ -260,7 +260,7 @@ impl<'js> html_table_section_element_generated::HTMLTableSectionElement<'js> for
     fn insert_row(&self, ctx: Ctx<'js>, index: i32) -> Result<Value<'js>> {
         insert_at(
             &ctx,
-            self.handle.get().0,
+            self.handle.0,
             &CollectionKind::TableSectionRows,
             "tr",
             index,
@@ -271,7 +271,7 @@ impl<'js> html_table_section_element_generated::HTMLTableSectionElement<'js> for
     fn delete_row(&self, ctx: Ctx<'js>, index: i32) -> Result<()> {
         delete_at(
             &ctx,
-            self.handle.get().0,
+            self.handle.0,
             &CollectionKind::TableSectionRows,
             index,
         )
@@ -281,7 +281,7 @@ impl<'js> html_table_section_element_generated::HTMLTableSectionElement<'js> for
 impl<'js> html_table_row_element_generated::HTMLTableRowElement<'js> for JsNode {
     // https://html.spec.whatwg.org/multipage/tables.html#dom-tr-rowindex
     fn get_row_index(&self, ctx: &Ctx<'js>) -> Result<i32> {
-        let row = self.handle.get().0;
+        let row = self.handle.0;
         let table = match parent_named(ctx, row, &["table"])? {
             Some(table) => Some(table),
             None => match parent_named(ctx, row, &["tbody", "thead", "tfoot"])? {
@@ -290,19 +290,24 @@ impl<'js> html_table_row_element_generated::HTMLTableRowElement<'js> for JsNode 
             },
         };
         match table {
-            Some(table) => position_in(ctx, table, &CollectionKind::TableRows, row),
+            Some(table) => Ok(position_in(ctx, table, &CollectionKind::TableRows, row)),
             None => Ok(-1),
         }
     }
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-tr-sectionrowindex
     fn get_section_row_index(&self, ctx: &Ctx<'js>) -> Result<i32> {
-        let row = self.handle.get().0;
+        let row = self.handle.0;
         if let Some(table) = parent_named(ctx, row, &["table"])? {
-            return position_in(ctx, table, &CollectionKind::TableRows, row);
+            return Ok(position_in(ctx, table, &CollectionKind::TableRows, row));
         }
         match parent_named(ctx, row, &["tbody", "thead", "tfoot"])? {
-            Some(section) => position_in(ctx, section, &CollectionKind::TableSectionRows, row),
+            Some(section) => Ok(position_in(
+                ctx,
+                section,
+                &CollectionKind::TableSectionRows,
+                row,
+            )),
             None => Ok(-1),
         }
     }
@@ -311,7 +316,7 @@ impl<'js> html_table_row_element_generated::HTMLTableRowElement<'js> for JsNode 
     fn get_cells(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         live_collection(
             ctx,
-            self.handle.get().0,
+            self.handle.0,
             CollectionKind::TableRowCells,
             Some("HTMLCollection"),
         )
@@ -321,7 +326,7 @@ impl<'js> html_table_row_element_generated::HTMLTableRowElement<'js> for JsNode 
     fn insert_cell(&self, ctx: Ctx<'js>, index: i32) -> Result<Value<'js>> {
         insert_at(
             &ctx,
-            self.handle.get().0,
+            self.handle.0,
             &CollectionKind::TableRowCells,
             "td",
             index,
@@ -330,12 +335,7 @@ impl<'js> html_table_row_element_generated::HTMLTableRowElement<'js> for JsNode 
 
     // https://html.spec.whatwg.org/multipage/tables.html#dom-tr-deletecell
     fn delete_cell(&self, ctx: Ctx<'js>, index: i32) -> Result<()> {
-        delete_at(
-            &ctx,
-            self.handle.get().0,
-            &CollectionKind::TableRowCells,
-            index,
-        )
+        delete_at(&ctx, self.handle.0, &CollectionKind::TableRowCells, index)
     }
 }
 
@@ -368,7 +368,7 @@ fn insert_at<'js>(
     local: &str,
     index: i32,
 ) -> Result<Value<'js>> {
-    let items = collection_ids(ctx, parent, kind)?;
+    let items = collection_ids(ctx, parent, kind);
     let position = insertion_position(ctx, &items, index)?;
     let created = create_table_element(ctx, parent, local)?;
     let reference = match position {
@@ -383,7 +383,7 @@ fn insert_at<'js>(
 // https://html.spec.whatwg.org/multipage/tables.html#dom-tbody-deleterow
 // https://html.spec.whatwg.org/multipage/tables.html#dom-tr-deletecell
 fn delete_at(ctx: &Ctx<'_>, scope: NodeId, kind: &CollectionKind, index: i32) -> Result<()> {
-    let items = collection_ids(ctx, scope, kind)?;
+    let items = collection_ids(ctx, scope, kind);
     if index == -1 {
         return match items.last() {
             Some(last) => remove_tree_node(ctx, *last),
@@ -411,7 +411,7 @@ fn insert(ctx: &Ctx<'_>, parent: NodeId, node: NodeId, reference: Option<NodeId>
         NodeReference::Tree(node),
         reference.map(NodeReference::Tree),
     )?;
-    let node = adopt_node(ctx, parent, node)?;
+    adopt_node(ctx, parent, node)?;
     insert_tree_node(ctx, parent, node, reference)
 }
 
@@ -455,31 +455,25 @@ fn nullable_section<'js>(
     }
 }
 
-fn read<T>(ctx: &Ctx<'_>, id: NodeId, read: impl FnOnce(&layout::BaseDocument) -> T) -> Result<T> {
+fn read<T>(ctx: &Ctx<'_>, id: NodeId, read: impl FnOnce(layout::DocRef<'_>) -> T) -> Result<T> {
     let owner = world_for_node(ctx, id)?;
     let owner = owner.borrow();
     let parsed = owner
         .document(id)
         .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
-    Ok(read(&parsed.document.base))
+    Ok(read(parsed.base()))
 }
 
 fn named(ctx: &Ctx<'_>, id: NodeId, locals: &[&str]) -> Result<bool> {
     read(ctx, id, |base| {
-        locals
-            .iter()
-            .any(|local| is_html_element(base, id.node, local))
+        locals.iter().any(|local| is_html_element(base, id, local))
     })
 }
 
 fn parent_named(ctx: &Ctx<'_>, id: NodeId, locals: &[&str]) -> Result<Option<NodeId>> {
     let found = read(ctx, id, |base| {
-        base.get_node(id.node).and_then(|node| node.parent)
-    })?
-    .map(|node| NodeId {
-        document: id.document,
-        node,
-    });
+        base.get_node(id).and_then(|node| node.parent)
+    })?;
     match found {
         Some(found) if named(ctx, found, locals)? => Ok(Some(found)),
         _ => Ok(None),
@@ -488,25 +482,21 @@ fn parent_named(ctx: &Ctx<'_>, id: NodeId, locals: &[&str]) -> Result<Option<Nod
 
 fn parent(ctx: &Ctx<'_>, id: NodeId) -> Result<NodeId> {
     read(ctx, id, |base| {
-        base.get_node(id.node).and_then(|node| node.parent)
+        base.get_node(id).and_then(|node| node.parent)
     })?
-    .map(|node| NodeId {
-        document: id.document,
-        node,
-    })
     .ok_or_else(|| Exception::throw_type(ctx, "row has no parent"))
 }
 
-fn position_in(ctx: &Ctx<'_>, scope: NodeId, kind: &CollectionKind, item: NodeId) -> Result<i32> {
-    Ok(collection_ids(ctx, scope, kind)?
+fn position_in(ctx: &Ctx<'_>, scope: NodeId, kind: &CollectionKind, item: NodeId) -> i32 {
+    collection_ids(ctx, scope, kind)
         .iter()
         .position(|candidate| *candidate == item)
         .and_then(|position| i32::try_from(position).ok())
-        .unwrap_or(-1))
+        .unwrap_or(-1)
 }
 
 fn children(ctx: &Ctx<'_>, id: NodeId) -> Result<Vec<NodeId>> {
-    read(ctx, id, |base| child_ids(base, id.document, id.node))
+    read(ctx, id, |base| child_ids(base, id))
 }
 
 fn first_child(ctx: &Ctx<'_>, id: NodeId) -> Result<Option<NodeId>> {
@@ -525,7 +515,7 @@ fn first_child_named(ctx: &Ctx<'_>, table: NodeId, local: &str) -> Result<Option
     read(ctx, table, |base| {
         children
             .into_iter()
-            .find(|child| is_html_element(base, child.node, local))
+            .find(|child| is_html_element(base, *child, local))
     })
 }
 
@@ -541,9 +531,9 @@ fn first_child_after_columns(ctx: &Ctx<'_>, table: NodeId) -> Result<Option<Node
     let children = children(ctx, table)?;
     read(ctx, table, |base| {
         children.into_iter().find(|child| {
-            is_element(base, child.node)
-                && !is_html_element(base, child.node, "caption")
-                && !is_html_element(base, child.node, "colgroup")
+            is_element(base, *child)
+                && !is_html_element(base, *child, "caption")
+                && !is_html_element(base, *child, "colgroup")
         })
     })
 }

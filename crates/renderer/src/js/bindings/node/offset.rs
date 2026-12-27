@@ -13,10 +13,7 @@ pub(super) fn offset_parent<'js>(ctx: &Ctx<'js>, id: NodeId) -> Result<Value<'js
         ctx,
         measure(ctx, id, |base, node| {
             node.offset_parent(base.tree(), base.styles())
-                .map(|parent| NodeId {
-                    document: id.document,
-                    node: parent.id,
-                })
+                .map(|parent| parent.id)
         }),
     )
 }
@@ -115,15 +112,15 @@ fn offset_origin(ctx: &Ctx<'_>, id: NodeId) -> Option<(f64, f64)> {
 fn measure<T>(
     ctx: &Ctx<'_>,
     id: NodeId,
-    read: impl FnOnce(&layout::BaseDocument, &layout::Node) -> Option<T>,
+    read: impl FnOnce(layout::DocRef<'_>, &layout::Node) -> Option<T>,
 ) -> Option<T> {
     let world = active_world(ctx, id)?;
     let world = world.borrow();
     let mut parsed = world.document_mut(id)?;
-    let base = &mut parsed.document.base;
+    let base = &mut parsed.base_mut();
     base.resolve_if_needed(world.runtime.animation_seconds());
-    let node = base.get_node(id.node)?;
-    read(base, node)
+    let node = base.get_node(id)?;
+    read(base.as_ref(), node)
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsettop

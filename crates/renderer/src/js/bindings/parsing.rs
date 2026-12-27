@@ -1,18 +1,17 @@
 use super::{
-    NodeContext, create_node, retarget_wrapper, throw_dom, throw_dom_error, validate_and_extract,
-    world, world_for_node, wrap_new_document, wrap_new_document_in_world, wrap_node,
+    NodeContext, create_node, throw_dom, validate_and_extract, world, world_for_node,
+    wrap_new_document, wrap_new_document_in_world, wrap_node,
 };
 
 use super::node::document::DeclarativeShadowRoots;
-use crate::dom::adoption::{ShadowRoots, detach_for_adopt, import_snapshot, materialize_import};
-use crate::dom::custom_element_registry::Registries;
 
 use crate::dom::tree::NodeId;
-use crate::js::world::Handle;
+use crate::js::world::{Handle, World};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use markup5ever::{LocalName, QualName};
 
-use crate::dom::adoption::CloneDepth;
 use rquickjs::{Ctx, Exception, Result, Value, class::Trace};
 
 // https://dom.spec.whatwg.org/#interface-domimplementation
@@ -51,7 +50,7 @@ impl<'js> dom_implementation_generated::DOMImplementation<'js> for JsImplementat
         // https://dom.spec.whatwg.org/#dom-domimplementation-createdocumenttype
         create_node(&ctx, self.document.0, |parsed| {
             parsed
-                .document
+                .doc_mut()
                 .create_doctype(&name, &public_id, &system_id)
         })
     }
@@ -86,15 +85,15 @@ impl<'js> dom_implementation_generated::DOMImplementation<'js> for JsImplementat
             )?)
         };
         let world_rc = world_for_node(&ctx, self.document.0)?;
-        let font_ctx = world_rc.borrow().runtime.font_ctx.clone();
-        let parsed = crate::Parsed::script(content_type, font_ctx);
+        let parsed = new_script_document(&world_rc, content_type);
         // https://dom.spec.whatwg.org/#dom-domimplementation-createdocument
+        let document_id = parsed.id;
         let document_root = world_rc.borrow_mut().add_document(parsed);
         world_rc
             .borrow()
             .registry()
             .borrow_mut()
-            .insert_document(document_root.document_id(), &world_rc);
+            .insert_document(document_id, &world_rc);
         if let Some(super::host::NodeReference::Tree(doctype_id)) = doctype {
             append_adopted_doctype(&ctx, document_root, doctype_id)?;
         }
@@ -103,16 +102,8 @@ impl<'js> dom_implementation_generated::DOMImplementation<'js> for JsImplementat
             let Some(mut parsed) = world.document_mut(document_root) else {
                 return Err(rquickjs::Exception::throw_type(&ctx, "no document"));
             };
-            let element = parsed
-                .document
-                .base
-                .mutate()
-                .create_element(name, Vec::new());
-            parsed
-                .document
-                .base
-                .mutate()
-                .append_children(document_root.node, &[element]);
+            let element = parsed.mutate().create_element(name, Vec::new());
+            parsed.mutate().append_children(document_root, &[element]);
         }
         wrap_node(&ctx, document_root)
     }
@@ -123,105 +114,58 @@ impl<'js> dom_implementation_generated::DOMImplementation<'js> for JsImplementat
         ctx: Ctx<'js>,
         title: Option<rquickjs::String<'js>>,
     ) -> Result<Value<'js>> {
-        let font_ctx = world(&ctx)?.borrow().runtime.font_ctx.clone();
-        let mut parsed = crate::Parsed::script("text/html", font_ctx);
-        // https://dom.spec.whatwg.org/#dom-domimplementation-createhtmldocument
-        let document_root = parsed.document.base.root_node().id;
-        let doctype = parsed.document.create_doctype("html", "", "");
-        parsed
-            .document
-            .base
-            .mutate()
-            .append_children(document_root, &[doctype]);
-        let html = parsed
-            .document
-            .base
-            .mutate()
-            .create_element(html_element_name("html"), Vec::new());
-        parsed
-            .document
-            .base
-            .mutate()
-            .append_children(document_root, &[html]);
-        let head = parsed
-            .document
-            .base
-            .mutate()
-            .create_element(html_element_name("head"), Vec::new());
-        parsed.document.base.mutate().append_children(html, &[head]);
-        if let Some(title) = title {
-            let title_text = title.to_string()?;
-            let title_element = parsed
-                .document
-                .base
-                .mutate()
-                .create_element(html_element_name("title"), Vec::new());
-            parsed
-                .document
-                .base
-                .mutate()
-                .append_children(head, &[title_element]);
-            let text = parsed.document.base.mutate().create_text_node(&title_text);
-            parsed
-                .document
-                .base
-                .mutate()
-                .append_children(title_element, &[text]);
+        let title = title.map(|title| title.to_string()).transpose()?;
+        let owner = world_for_node(&ctx, self.document.0)?;
+        let mut parsed = new_script_document(&owner, "text/html");
+        {
+            let documents = Rc::clone(&owner.borrow().runtime.documents);
+            let mut documents = documents.borrow_mut();
+            let mut view = documents.view_mut(&mut parsed);
+            // https://dom.spec.whatwg.org/#dom-domimplementation-createhtmldocument
+            let document_root = view.document.base.root_node_id();
+            let doctype = view.doc_mut().create_doctype("html", "", "");
+            let mut mutator = view.mutate();
+            mutator.append_children(document_root, &[doctype]);
+            let html = mutator.create_element(html_element_name("html"), Vec::new());
+            mutator.append_children(document_root, &[html]);
+            let head = mutator.create_element(html_element_name("head"), Vec::new());
+            mutator.append_children(html, &[head]);
+            if let Some(title) = title {
+                let element = mutator.create_element(html_element_name("title"), Vec::new());
+                mutator.append_children(head, &[element]);
+                let text = mutator.create_text_node(&title);
+                mutator.append_children(element, &[text]);
+            }
+            let body = mutator.create_element(html_element_name("body"), Vec::new());
+            mutator.append_children(html, &[body]);
         }
-        let body = parsed
-            .document
-            .base
-            .mutate()
-            .create_element(html_element_name("body"), Vec::new());
-        parsed.document.base.mutate().append_children(html, &[body]);
-        wrap_new_document_in_world(&ctx, parsed, &world_for_node(&ctx, self.document.0)?)
+        wrap_new_document_in_world(&ctx, parsed, &owner)
     }
 }
 
 // https://dom.spec.whatwg.org/#concept-node-adopt
 fn append_adopted_doctype(ctx: &Ctx<'_>, document: NodeId, doctype: NodeId) -> Result<()> {
-    let source_world = world_for_node(ctx, doctype)?;
-    let snapshot = {
-        let source = source_world.borrow();
-        let Some(parsed) = source.document(doctype) else {
-            return Err(rquickjs::Exception::throw_type(ctx, "no document"));
-        };
-        import_snapshot(
-            &parsed.document,
-            doctype,
-            CloneDepth::Deep,
-            ShadowRoots::All,
-        )
-        .ok_or_else(|| throw_dom(ctx, "HierarchyRequestError", "node cannot be adopted"))?
+    super::clone::adopt_across_documents(ctx, document, doctype)?;
+    let world = world_for_node(ctx, document)?;
+    let world = world.borrow();
+    let Some(mut parsed) = world.document_mut(document) else {
+        return Err(rquickjs::Exception::throw_type(ctx, "no document"));
     };
-    {
-        let source = source_world.borrow();
-        let Some(mut parsed) = source.document_mut(doctype) else {
-            return Err(rquickjs::Exception::throw_type(ctx, "no document"));
-        };
-        detach_for_adopt(&mut parsed.document, doctype).map_err(|err| throw_dom_error(ctx, err))?;
-    }
-    let fresh = {
-        let target_world = world_for_node(ctx, document)?;
-        let target = target_world.borrow();
-        let Some(mut parsed) = target.document_mut(document) else {
-            return Err(rquickjs::Exception::throw_type(ctx, "no document"));
-        };
-        let fresh = materialize_import(
-            &mut parsed.document,
-            document.document,
-            &snapshot,
-            Registries::Copy,
-        )
-        .map_err(|err| throw_dom_error(ctx, err))?;
-        parsed
-            .document
-            .base
-            .mutate()
-            .append_children(document.node, &[fresh.node]);
-        fresh
-    };
-    retarget_wrapper(ctx, doctype, fresh)
+    parsed.mutate().append_children(document, &[doctype]);
+    Ok(())
+}
+
+pub(super) fn new_script_document(
+    world: &Rc<RefCell<World>>,
+    content_type: &'static str,
+) -> crate::Parsed {
+    let world = world.borrow();
+    let font_ctx = world.runtime.font_ctx.clone();
+    world
+        .runtime
+        .documents
+        .borrow_mut()
+        .create_script(content_type, font_ctx)
 }
 
 fn html_element_name(local: &str) -> QualName {
@@ -284,13 +228,20 @@ fn parse_string_document<'js>(
 ) -> Result<Value<'js>> {
     // https://crbug.com/40814739
     let source = String::from_utf16_lossy(&source.to_utf16()?);
-    let font_ctx = world(ctx)?.borrow().runtime.font_ctx.clone();
+    let world = world(ctx)?;
+    let (font_ctx, documents) = {
+        let world = world.borrow();
+        (
+            world.runtime.font_ctx.clone(),
+            Rc::clone(&world.runtime.documents),
+        )
+    };
     let base = url.parse::<url::Url>().map_or_else(
         |_| crate::render::INVALID_BASE_URL.to_owned(),
         |url| crate::render::blitz_base_url(&url),
     );
     let mut parsed = if content_type == "text/html" {
-        let mut parsed = crate::parse_html(
+        let mut parsed = documents.borrow_mut().parse_html(
             &source,
             layout::DocumentConfig {
                 base_url: Some(base),
@@ -307,9 +258,15 @@ fn parse_string_document<'js>(
         parsed.ready_state = crate::ReadyState::Complete;
         parsed
     } else {
-        crate::xml::parse_document(&source, content_type, base, font_ctx)
+        documents
+            .borrow_mut()
+            .parse_xml_document(&source, content_type, base, font_ctx)
     };
-    parsed.document.mark_all_scripts_started();
+    documents
+        .borrow_mut()
+        .view_mut(&mut parsed)
+        .doc_mut()
+        .mark_all_scripts_started();
     parsed.url = Some(url.to_owned());
     wrap_new_document(ctx, parsed)
 }
@@ -400,11 +357,7 @@ impl<'js> xml_serializer_generated::XMLSerializer<'js> for JsXmlSerializer {
             crate::dom_string::DomString::default,
             |parsed| {
                 let mut output = crate::dom::serialization::HtmlOutput::default();
-                crate::dom::serialization::serialize_xml_node(
-                    &parsed.document,
-                    id.node,
-                    &mut output,
-                );
+                crate::dom::serialization::serialize_xml_node(parsed.doc(), id, &mut output);
                 output.finish()
             },
         );

@@ -3,7 +3,7 @@ use crate::node::{ComputedStyleRef, ImageData, NodeData};
 use crate::stylo_taffy::CopyStyleGetters;
 use crate::stylo_taffy::TaffyStyloStyle;
 use crate::text::parley::document::character_widths;
-use crate::{document::BaseDocument, dom_node_id, node::Node, taffy_node_id};
+use crate::{document::DocMut, dom_node_id, node::Node, taffy_node_id};
 use dom::NodeId as DomNodeId;
 use markup5ever::{LocalName, local_name};
 use servo_style::Atom;
@@ -110,7 +110,7 @@ pub(crate) fn resolve_calc_value(calc: CalcHandle, parent_size: f32) -> f32 {
 }
 
 pub struct LayoutPassState<'doc> {
-    doc: &'doc mut BaseDocument,
+    doc: DocMut<'doc>,
     pub(crate) layout_wm: crate::stylo_taffy::WritingMode,
     root_id: Option<crate::NodeId>,
     root_wm: crate::stylo_taffy::WritingMode,
@@ -128,11 +128,12 @@ impl<'doc> LayoutPassState<'doc> {
         }
     }
 
-    pub fn new(doc: &'doc mut BaseDocument) -> Self {
+    #[must_use]
+    pub fn new(doc: DocMut<'doc>) -> Self {
         let root_id = doc.try_root_element().map(|root| root.id);
         Self {
             root_wm: root_id.map_or(crate::stylo_taffy::WritingMode::empty(), |id| {
-                doc.root_layout_wm(id)
+                doc.as_ref().root_layout_wm(id)
             }),
             doc,
             root_id,
@@ -143,20 +144,20 @@ impl<'doc> LayoutPassState<'doc> {
     }
 }
 
-impl Deref for LayoutPassState<'_> {
-    type Target = BaseDocument;
-    fn deref(&self) -> &BaseDocument {
-        self.doc
+impl<'doc> Deref for LayoutPassState<'doc> {
+    type Target = DocMut<'doc>;
+    fn deref(&self) -> &DocMut<'doc> {
+        &self.doc
     }
 }
 
 impl DerefMut for LayoutPassState<'_> {
-    fn deref_mut(&mut self) -> &mut BaseDocument {
-        self.doc
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.doc
     }
 }
 
-impl BaseDocument {
+impl DocMut<'_> {
     fn clear_hoisted_children(&mut self, containing_block: DomNodeId) {
         self.layout.clear_hoisted_children(containing_block);
     }
@@ -310,8 +311,8 @@ impl LayoutPassState<'_> {
         let orthogonal_percent_basis = self.orthogonal_percent_basis_of(dom_node_id(node_id));
         let font_ctx = self.font_ctx.clone();
         let dom_id = dom_node_id(node_id);
-        let styles = &self.doc.styles;
-        let layout_table = &self.doc.layout;
+        let styles = &self.doc.doc.styles;
+        let layout_table = &self.doc.doc.layout;
         let node = &mut self.doc.nodes[dom_id];
 
         let font_styles = font_size_and_line_height(styles, node);
@@ -554,7 +555,7 @@ impl LayoutPassState<'_> {
                     };
 
                     let (intrinsic_sizes, default_object_size) =
-                        if let Some(image_data) = self.doc.layout.image_data(dom_id) {
+                        if let Some(image_data) = self.doc.doc.layout.image_data(dom_id) {
                             match image_data {
                                 ImageData::Raster(image) => {
                                     let (width, height) = (image.width as f32, image.height as f32);

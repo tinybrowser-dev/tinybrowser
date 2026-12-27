@@ -43,17 +43,17 @@ pub use config::{DocumentConfig, StyleThreading};
 pub use css_font::computed_font;
 pub use cssom::{CssRuleInfo, CssomError};
 pub use document::{
-    BaseDocument, BoundingRect, FocusSource, ImageKey, ImageOutcome, ImageRequestState,
-    ImageRequestStatus, ImageSettlement,
+    BaseDocument, BoundingRect, DocMut, DocRef, FocusSource, ImageKey, ImageOutcome,
+    ImageRequestState, ImageRequestStatus, ImageSettlement, StandaloneDocument,
 };
-pub use documents::BlitzDocument;
+pub use documents::{BlitzDocMut, BlitzDocRef, BlitzDocument, DocumentStore, ParsedMut, ParsedRef};
 pub use dom::dom_string;
 pub use dom::{
     AnonymousBlockData, Atom, Attribute, Attributes, CanvasData, ChildIter, CustomElementRegistry,
     CustomElementState, Dirtiness, DisplayOuter, DocumentData, DocumentUrl, DomString, ElementData,
     ElementRareData, ElementState, ExpandedName, FileData, FlatChildren, FormControlState,
     HitCollector, HitResult, INVALID_BASE_URL, LocalName, Namespace, NamespaceStaticSet, Node,
-    NodeData, NodeFlags, NodeId, NodeKey, NodeKind, NodeTree, Point, Prefix, PrefixStaticSet,
+    NodeData, NodeFlags, NodeId, NodeKind, NodeStore, NodeTree, Point, Prefix, PrefixStaticSet,
     QualName, QuirksMode, ReadyState, ShadowRootInit, SpecialElementData, SpecialElementType,
     TextNodeData, ToggleState, TreeError, VerticalLines, is_valid_custom_element_name,
     is_valid_shadow_host, local_name, matches_tag, namespace_prefix, namespace_url, ns, nsname,
@@ -79,7 +79,7 @@ pub use mutator::DocumentMutator;
 pub use net::ResourceRequest;
 pub use parley::FontContext;
 pub use parley_web::{Affinity, INLINE_BOX_CHAR, full_size_kana, full_width};
-pub use parsed::{Parsed, parse_html};
+pub use parsed::{Parsed, parse_html, parse_html_in};
 pub use placeholder::PlaceholderText;
 pub use query_selector::QueryNodeExt;
 pub use resolved_style::{

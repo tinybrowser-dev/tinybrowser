@@ -1,11 +1,11 @@
 // https://drafts.csswg.org/cssom/#concept-css-rule-list
 // https://drafts.csswg.org/cssom/#remove-a-css-style-sheet
 
-use layout::{BaseDocument, CssRuleInfo, CssomError};
+use layout::{CssRuleInfo, CssomError};
 use rquickjs::{Array, Ctx, Exception, Object, Result, Value};
 
 use super::{host_node_id, throw_dom, world};
-use crate::dom::tree::{BlitzId, NodeId};
+use crate::dom::tree::NodeId;
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let bridge = crate::js::bridge::object(ctx)?;
@@ -183,33 +183,18 @@ fn sheet_owner_nodes<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Array<'
     let Some(parsed) = world.document(id) else {
         return Ok(array);
     };
-    let document_id = parsed.id;
     let is_shadow = parsed
-        .document
-        .base
-        .get_node(id.node)
+        .base()
+        .get_node(id)
         .is_some_and(|node| matches!(node.data, layout::NodeData::ShadowRoot { .. }));
     let owners: Vec<NodeId> = if is_shadow {
         parsed
-            .document
-            .base
-            .shadow_stylesheet_owner_nodes(id.node)
+            .base()
+            .shadow_stylesheet_owner_nodes(id)
             .into_iter()
-            .map(|node| NodeId {
-                document: document_id,
-                node,
-            })
             .collect()
     } else {
-        parsed
-            .document
-            .base
-            .stylesheet_owner_nodes()
-            .map(|node| NodeId {
-                document: document_id,
-                node,
-            })
-            .collect()
+        parsed.base().stylesheet_owner_nodes().collect()
     };
     drop(parsed);
     for (index, id) in owners.into_iter().enumerate() {
@@ -237,7 +222,7 @@ fn node_sheet_id<'js>(ctx: Ctx<'js>, element: Value<'js>) -> f64 {
     parsed
         .document
         .base
-        .node_cssom_sheet_id(id.node)
+        .node_cssom_sheet_id(id)
         .and_then(exact_f64)
         .unwrap_or(-1.0)
 }
@@ -257,7 +242,7 @@ fn hold_node_sheet<'js>(ctx: Ctx<'js>, element: Value<'js>) -> f64 {
     parsed
         .document
         .base
-        .hold_node_cssom_sheet_for_script(id.node)
+        .hold_node_cssom_sheet_for_script(id)
         .and_then(exact_f64)
         .unwrap_or(-1.0)
 }
@@ -310,10 +295,10 @@ fn sheet_disabled<'js>(ctx: Ctx<'js>, element: Value<'js>, id: f64) -> bool {
         return false;
     };
     // https://drafts.csswg.org/cssom/#remove-a-css-style-sheet
-    if parsed.document.base.node_cssom_sheet_id(node.node) != Some(sheet) {
+    if parsed.document.base.node_cssom_sheet_id(node) != Some(sheet) {
         return false;
     }
-    parsed.document.base.stylesheet_disabled(node.node)
+    parsed.document.base.stylesheet_disabled(node)
 }
 
 // https://drafts.csswg.org/cssom/#dom-stylesheet-disabled
@@ -331,13 +316,10 @@ fn set_sheet_disabled<'js>(ctx: Ctx<'js>, element: Value<'js>, id: f64, disabled
     let Some(mut parsed) = world.document_mut(node) else {
         return false;
     };
-    if parsed.document.base.node_cssom_sheet_id(node.node) != Some(sheet) {
+    if parsed.document.base.node_cssom_sheet_id(node) != Some(sheet) {
         return false;
     }
-    parsed
-        .document
-        .base
-        .set_stylesheet_disabled(node.node, disabled)
+    parsed.base_mut().set_stylesheet_disabled(node, disabled)
 }
 
 fn sheet_rule_count<'js>(ctx: Ctx<'js>, element: Value<'js>, id: f64, path: String) -> f64 {
@@ -472,8 +454,7 @@ fn sheet_style_set_css_text<'js>(
     };
     // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext
     let _ = parsed
-        .document
-        .base
+        .base_mut()
         .cssom_rule_style_set_css_text(sheet, &path, &text);
     Ok(())
 }
@@ -570,8 +551,7 @@ fn sheet_style_set_property<'js>(
         return Err(Exception::throw_type(&ctx, "no document"));
     };
     parsed
-        .document
-        .base
+        .base_mut()
         .cssom_rule_style_set_property(sheet, &path, &name, &value, important)
         .map_err(|err| cssom_throw(&ctx, err))
 }
@@ -597,7 +577,7 @@ fn sheet_rule_set_selector_text<'js>(
     let world = world.borrow();
     let current = world
         .document(node)
-        .and_then(|parsed| parsed.document.base.node_cssom_sheet_id(node.node));
+        .and_then(|parsed| parsed.document.base.node_cssom_sheet_id(node));
     if current != Some(sheet) {
         return Err(throw_dom(&ctx, "InvalidStateError", "stylesheet is gone"));
     }
@@ -605,9 +585,8 @@ fn sheet_rule_set_selector_text<'js>(
         return Err(Exception::throw_type(&ctx, "no document"));
     };
     parsed
-        .document
-        .base
-        .stylesheet_rule_set_selector_text(node.node, &path, &selectors)
+        .base_mut()
+        .stylesheet_rule_set_selector_text(node, &path, &selectors)
         .map_err(|err| cssom_throw(&ctx, err))
 }
 
@@ -633,10 +612,7 @@ fn sheet_rule_set_media<'js>(
     let Some(mut parsed) = world.document_mut(node) else {
         return Ok(());
     };
-    let _ = parsed
-        .document
-        .base
-        .cssom_rule_set_media(sheet, &path, &text);
+    let _ = parsed.base_mut().cssom_rule_set_media(sheet, &path, &text);
     Ok(())
 }
 
@@ -663,8 +639,7 @@ fn sheet_rule_set_key_text<'js>(
         return Ok(());
     };
     parsed
-        .document
-        .base
+        .base_mut()
         .cssom_rule_set_key_text(sheet, &path, &text)
         .map_err(|err| cssom_throw(&ctx, err))
 }
@@ -691,10 +666,7 @@ fn sheet_rule_set_name<'js>(
     let Some(mut parsed) = world.document_mut(node) else {
         return Ok(());
     };
-    let _ = parsed
-        .document
-        .base
-        .cssom_rule_set_name(sheet, &path, &name);
+    let _ = parsed.base_mut().cssom_rule_set_name(sheet, &path, &name);
     Ok(())
 }
 
@@ -755,17 +727,15 @@ fn set_adopted_sheets<'js>(ctx: Ctx<'js>, address: Value<'js>, ids: Array<'js>) 
         return false;
     };
     let is_shadow = parsed
-        .document
-        .base
-        .get_node(node.node)
+        .base()
+        .get_node(node)
         .is_some_and(|entry| matches!(entry.data, layout::NodeData::ShadowRoot { .. }));
     if is_shadow {
         parsed
-            .document
-            .base
-            .set_shadow_adopted_stylesheets(node.node, &sheets)
+            .base_mut()
+            .set_shadow_adopted_stylesheets(node, &sheets)
     } else {
-        parsed.document.base.set_adopted_stylesheets(&sheets)
+        parsed.base_mut().set_adopted_stylesheets(&sheets)
     }
 }
 
@@ -796,11 +766,10 @@ fn create_sheet<'js>(
         return -1.0;
     };
     let id = parsed
-        .document
-        .base
+        .base_mut()
         .create_constructable_sheet(&css, &media, base_url.as_ref());
     if disabled {
-        parsed.document.base.set_cssom_sheet_disabled(id, true);
+        parsed.base_mut().set_cssom_sheet_disabled(id, true);
     }
     exact_f64(id).unwrap_or(-1.0)
 }
@@ -834,8 +803,7 @@ fn replace_sheet<'js>(
         return false;
     };
     parsed
-        .document
-        .base
+        .base_mut()
         .cssom_replace_sheet(sheet, &css, base_url.as_ref())
 }
 
@@ -876,10 +844,7 @@ fn set_sheet_media_text<'js>(ctx: Ctx<'js>, address: Value<'js>, id: f64, text: 
     let Some(mut parsed) = world.document_mut(node) else {
         return false;
     };
-    parsed
-        .document
-        .base
-        .set_cssom_sheet_media_text(sheet, &text)
+    parsed.base_mut().set_cssom_sheet_media_text(sheet, &text)
 }
 
 // https://drafts.csswg.org/cssom/#dom-stylesheet-disabled
@@ -924,10 +889,7 @@ fn set_cssom_sheet_disabled<'js>(
     let Some(mut parsed) = world.document_mut(node) else {
         return false;
     };
-    parsed
-        .document
-        .base
-        .set_cssom_sheet_disabled(sheet, disabled)
+    parsed.base_mut().set_cssom_sheet_disabled(sheet, disabled)
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssimportrule-stylesheet
@@ -949,8 +911,7 @@ fn sheet_import_sheet<'js>(ctx: Ctx<'js>, element: Value<'js>, id: f64, path: St
         return -1.0;
     };
     parsed
-        .document
-        .base
+        .base_mut()
         .cssom_import_sheet(sheet, &path)
         .map_or(-1.0, |id| exact_f64(id).unwrap_or(-1.0))
 }
@@ -965,7 +926,7 @@ fn inline_style_css_text<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Valu
     let Some(parsed) = world.document(node) else {
         return Ok(Value::new_null(ctx.clone()));
     };
-    match parsed.document.base.inline_style_css_text(node.node) {
+    match parsed.base().inline_style_css_text(node) {
         Some(css) => Ok(Value::from(rquickjs::String::from_str(ctx, &css)?)),
         None => Ok(Value::new_null(ctx)),
     }
@@ -981,7 +942,7 @@ fn inline_style_property_names<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Resul
     let Some(parsed) = world.document(node) else {
         return Ok(Value::new_null(ctx.clone()));
     };
-    let Some(names) = parsed.document.base.inline_style_property_names(node.node) else {
+    let Some(names) = parsed.base().inline_style_property_names(node) else {
         return Ok(Value::new_null(ctx.clone()));
     };
     let array = Array::new(ctx.clone())?;
@@ -1005,11 +966,7 @@ fn inline_style_get_property<'js>(
     let Some(parsed) = world.document(node) else {
         return Ok(Value::new_null(ctx.clone()));
     };
-    let Some((value, important)) = parsed
-        .document
-        .base
-        .inline_style_get_property(node.node, &name)
-    else {
+    let Some((value, important)) = parsed.base().inline_style_get_property(node, &name) else {
         return Ok(Value::new_null(ctx.clone()));
     };
     let object = Object::new(ctx.clone())?;
@@ -1028,31 +985,28 @@ fn inline_style_set_css_text<'js>(ctx: Ctx<'js>, element: Value<'js>, text: Stri
     let Some(mut parsed) = world.document_mut(node) else {
         return Ok(());
     };
-    parsed
-        .document
-        .base
-        .set_inline_style_css_text(node.node, &text);
+    parsed.base_mut().set_inline_style_css_text(node, &text);
     Ok(())
 }
 
 fn inline_style_update<'js>(
     ctx: Ctx<'js>,
-    base: &mut BaseDocument,
-    node: BlitzId,
+    base: &mut layout::DocMut<'_>,
+    node: NodeId,
     name: &str,
-    update: impl FnOnce(&mut BaseDocument),
+    update: impl FnOnce(&mut layout::DocMut<'_>),
 ) -> Result<Value<'js>> {
-    let before_names = base.inline_style_property_names(node);
-    let before_property = base.inline_style_get_property(node, name);
+    let before_names = base.as_ref().inline_style_property_names(node);
+    let before_property = base.as_ref().inline_style_get_property(node, name);
     update(&mut *base);
-    let property = base.inline_style_get_property(node, name);
+    let property = base.as_ref().inline_style_get_property(node, name);
     let unchanged = before_property == property
         && !property.as_ref().is_some_and(|(value, _)| value.is_empty())
-        && before_names == base.inline_style_property_names(node);
+        && before_names == base.as_ref().inline_style_property_names(node);
     if unchanged {
         return Ok(Value::new_null(ctx));
     }
-    match base.inline_style_css_text(node) {
+    match base.as_ref().inline_style_css_text(node) {
         Some(css) => Ok(Value::from(rquickjs::String::from_str(ctx, &css)?)),
         None => Ok(Value::new_null(ctx)),
     }
@@ -1074,8 +1028,8 @@ fn inline_style_set_property<'js>(
     let Some(mut parsed) = world.document_mut(node) else {
         return Ok(Value::new_null(ctx.clone()));
     };
-    inline_style_update(ctx, &mut parsed.document.base, node.node, &name, |base| {
-        base.set_style_property_with_importance(node.node, &name, &value, important);
+    inline_style_update(ctx, &mut parsed.base_mut(), node, &name, |base| {
+        base.set_style_property_with_importance(node, &name, &value, important);
     })
 }
 
@@ -1093,8 +1047,8 @@ fn inline_style_remove_property<'js>(
     let Some(mut parsed) = world.document_mut(node) else {
         return Ok(Value::new_null(ctx.clone()));
     };
-    inline_style_update(ctx, &mut parsed.document.base, node.node, &name, |base| {
-        base.remove_style_property(node.node, &name);
+    inline_style_update(ctx, &mut parsed.base_mut(), node, &name, |base| {
+        base.remove_style_property(node, &name);
     })
 }
 
@@ -1122,8 +1076,7 @@ fn sheet_insert_rule<'js>(
         return Err(Exception::throw_type(&ctx, "no document"));
     };
     match parsed
-        .document
-        .base
+        .base_mut()
         .cssom_insert_rule(sheet, &path, &rule, index)
     {
         Ok(inserted) => Ok(f64::from(u32::try_from(inserted).unwrap_or(u32::MAX))),
@@ -1154,8 +1107,7 @@ fn sheet_delete_rule<'js>(
         return Err(Exception::throw_type(&ctx, "no document"));
     };
     parsed
-        .document
-        .base
+        .base_mut()
         .cssom_delete_rule(sheet, &path, index)
         .map_err(|err| cssom_throw(&ctx, err))
 }

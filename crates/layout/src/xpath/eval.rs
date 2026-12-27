@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use crate::{BaseDocument, NodeData};
-use dom::NodeId as BlitzId;
+use crate::{DocRef, NodeData};
+use dom::NodeId;
 use markup5ever::ns;
 
 use super::functions::{
@@ -13,10 +13,10 @@ use super::parser::{Axis, BinOp, Expr, NodeTest, Step};
 use super::{XPathError, XPathNode, XPathValue};
 
 pub(crate) struct EvalContext<'a> {
-    pub(crate) base: &'a BaseDocument,
+    pub(crate) base: DocRef<'a>,
     pub(crate) is_html: bool,
-    pub(crate) root: BlitzId,
-    pub(crate) order: &'a HashMap<BlitzId, usize>,
+    pub(crate) root: NodeId,
+    pub(crate) order: &'a HashMap<NodeId, usize>,
     pub(crate) node: XPathNode,
     pub(crate) position: usize,
     pub(crate) size: usize,
@@ -36,7 +36,7 @@ impl EvalContext<'_> {
     }
 }
 
-pub(crate) fn tree_root(base: &BaseDocument, node: &XPathNode) -> BlitzId {
+pub(crate) fn tree_root(base: DocRef<'_>, node: &XPathNode) -> NodeId {
     let mut current = match node {
         XPathNode::Tree(id) => *id,
         XPathNode::Attr { owner, .. } => *owner,
@@ -47,7 +47,7 @@ pub(crate) fn tree_root(base: &BaseDocument, node: &XPathNode) -> BlitzId {
     current
 }
 
-pub(crate) fn build_doc_order(base: &BaseDocument, root: BlitzId) -> HashMap<BlitzId, usize> {
+pub(crate) fn build_doc_order(base: DocRef<'_>, root: NodeId) -> HashMap<NodeId, usize> {
     let mut map = HashMap::new();
     let mut stack = vec![root];
     let mut next = 0usize;
@@ -63,7 +63,7 @@ pub(crate) fn build_doc_order(base: &BaseDocument, root: BlitzId) -> HashMap<Bli
     map
 }
 
-fn node_sort_key(order: &HashMap<BlitzId, usize>, node: &XPathNode) -> (usize, usize) {
+fn node_sort_key(order: &HashMap<NodeId, usize>, node: &XPathNode) -> (usize, usize) {
     match node {
         XPathNode::Tree(id) => (order.get(id).copied().unwrap_or(usize::MAX), 0),
         XPathNode::Attr {
@@ -75,7 +75,7 @@ fn node_sort_key(order: &HashMap<BlitzId, usize>, node: &XPathNode) -> (usize, u
     }
 }
 
-fn sort_and_dedup(order: &HashMap<BlitzId, usize>, nodes: &mut Vec<XPathNode>) {
+fn sort_and_dedup(order: &HashMap<NodeId, usize>, nodes: &mut Vec<XPathNode>) {
     nodes.sort_by_key(|node| node_sort_key(order, node));
     nodes.dedup();
 }
@@ -293,7 +293,7 @@ fn collect_axis_nodes(
     out
 }
 
-fn node_parent(base: &BaseDocument, node: &XPathNode) -> Option<XPathNode> {
+fn node_parent(base: DocRef<'_>, node: &XPathNode) -> Option<XPathNode> {
     match node {
         XPathNode::Attr { owner, .. } => Some(XPathNode::Tree(*owner)),
         XPathNode::Tree(id) => base
@@ -325,7 +325,7 @@ fn collect_ancestors(
 
 fn collect_descendants(
     ctx: &EvalContext<'_>,
-    id: BlitzId,
+    id: NodeId,
     include_self: bool,
     axis: Axis,
     test: &NodeTest,
@@ -529,7 +529,7 @@ fn matches_element_name(is_html: bool, el: &crate::ElementData, test: &NodeTest)
 }
 
 // https://www.w3.org/TR/1999/REC-xpath-19991116/#booleans
-fn eval_binary(base: &BaseDocument, op: BinOp, lhs: &XPathValue, rhs: &XPathValue) -> XPathValue {
+fn eval_binary(base: DocRef<'_>, op: BinOp, lhs: &XPathValue, rhs: &XPathValue) -> XPathValue {
     match op {
         BinOp::Add => XPathValue::Number(to_number(base, lhs) + to_number(base, rhs)),
         BinOp::Sub => XPathValue::Number(to_number(base, lhs) - to_number(base, rhs)),
@@ -543,7 +543,7 @@ fn eval_binary(base: &BaseDocument, op: BinOp, lhs: &XPathValue, rhs: &XPathValu
     }
 }
 
-fn compare_equality(base: &BaseDocument, op: BinOp, lhs: &XPathValue, rhs: &XPathValue) -> bool {
+fn compare_equality(base: DocRef<'_>, op: BinOp, lhs: &XPathValue, rhs: &XPathValue) -> bool {
     let want_eq = op == BinOp::Eq;
     match (lhs, rhs) {
         (XPathValue::NodeSet(a), XPathValue::NodeSet(b)) => {
@@ -568,7 +568,7 @@ fn compare_equality(base: &BaseDocument, op: BinOp, lhs: &XPathValue, rhs: &XPat
 }
 
 fn compare_nodeset_eq(
-    base: &BaseDocument,
+    base: DocRef<'_>,
     nodes: &[XPathNode],
     other: &XPathValue,
     want_eq: bool,
@@ -586,7 +586,7 @@ fn compare_nodeset_eq(
     }
 }
 
-fn compare_relational(base: &BaseDocument, op: BinOp, lhs: &XPathValue, rhs: &XPathValue) -> bool {
+fn compare_relational(base: DocRef<'_>, op: BinOp, lhs: &XPathValue, rhs: &XPathValue) -> bool {
     let cmp = |a: f64, b: f64| match op {
         BinOp::Lt => a < b,
         BinOp::LtEq => a <= b,

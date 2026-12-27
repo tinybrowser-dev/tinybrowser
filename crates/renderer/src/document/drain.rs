@@ -783,9 +783,9 @@ impl Document {
                 // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-pending-parsing-blocking-scripts
                 if self.world.borrow().doc().state.pending_blocking_script == Some(element) {
                     self.world.borrow().doc_mut().state.pending_blocking_script = None;
-                    self.fire_js(|js| js.fire_node_error(element));
+                    self.execute_external_classic_script(element, None);
                     self.resume_unblocked_parser();
-                } else {
+                } else if self.world.borrow().is_main_document_node(element) {
                     self.tasks
                         .push(TaskSource::DomManipulation, Task::NodeError(element));
                 }
@@ -826,7 +826,7 @@ impl Document {
             return;
         };
         let Some(started) = self.world.borrow().with_document(element, |parsed| {
-            parsed.document.script_already_started(element.node)
+            parsed.document.script_already_started(element)
         }) else {
             self.reject_script(element, run);
             return;
@@ -835,7 +835,7 @@ impl Document {
             return;
         }
         if let Some(mut parsed) = self.world.borrow().document_mut(element) {
-            parsed.document.mark_script_started(element.node);
+            parsed.document.mark_script_started(element);
         }
         if let crate::js::Script::ImportMap(source) = script {
             self.queue_dynamic_import_map(element, source);

@@ -1,11 +1,10 @@
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html
 
-use crate::{BaseDocument, Dirtiness, NodeData};
+use crate::{Dirtiness, DocRef, NodeData};
 
-use crate::documents::{BlitzDocument, Selectedness};
-use crate::parsed::Parsed;
+use crate::documents::{BlitzDocMut, BlitzDocRef, ParsedMut, ParsedRef, Selectedness};
 use crate::web_dom::tree::{
-    BlitzId, NodeId, attr, form_owner_of, html_namespace, is_connected, is_html_element, root_of,
+    NodeId, attr, form_owner_of, html_namespace, is_connected, is_html_element, root_of,
 };
 
 pub enum PendingEntry {
@@ -16,7 +15,8 @@ pub enum PendingEntry {
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
-pub fn descendant_controls(base: &BaseDocument, document: u32, root: BlitzId) -> Vec<NodeId> {
+#[must_use]
+pub fn descendant_controls(base: DocRef<'_>, root: NodeId) -> Vec<NodeId> {
     let mut controls = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -33,7 +33,7 @@ pub fn descendant_controls(base: &BaseDocument, document: u32, root: BlitzId) ->
                 "option" | "input" | "selectedcontent"
             )
         {
-            controls.push(NodeId { document, node });
+            controls.push(node);
         }
     }
     controls
@@ -41,7 +41,7 @@ pub fn descendant_controls(base: &BaseDocument, document: u32, root: BlitzId) ->
 
 // https://html.spec.whatwg.org/multipage/input.html#the-input-element
 // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
-pub fn initialize_controls(parsed: &mut Parsed) {
+pub fn initialize_controls(parsed: &mut ParsedMut<'_>) {
     for select in initialize_control_state(parsed) {
         // https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element
         update_selectedcontent(parsed, select);
@@ -50,18 +50,19 @@ pub fn initialize_controls(parsed: &mut Parsed) {
 
 // https://html.spec.whatwg.org/multipage/input.html#the-input-element
 // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
-pub fn initialize_control_state(parsed: &mut Parsed) -> Vec<BlitzId> {
-    let Some(root) = parsed.document.base.try_root_element() else {
+pub fn initialize_control_state(parsed: &mut ParsedMut<'_>) -> Vec<NodeId> {
+    let Some(root) = parsed.base().try_root_element() else {
         return Vec::new();
     };
     let mut inputs = Vec::new();
     let mut selects = Vec::new();
     let mut stack = vec![root.id];
     while let Some(node) = stack.pop() {
-        let Some(target) = parsed.document.base.get_node(node) else {
+        let base = parsed.base();
+        let Some(target) = base.get_node(node) else {
             continue;
         };
-        stack.extend(target.children_iter(parsed.document.base.tree()).rev());
+        stack.extend(target.children_iter(base.tree()).rev());
         let Some(element) = target.data.downcast_element() else {
             continue;
         };
@@ -79,10 +80,11 @@ pub fn initialize_control_state(parsed: &mut Parsed) -> Vec<BlitzId> {
         }
     }
     for node in inputs {
-        crate::web_dom::input::sync_sanitized_value(&mut parsed.document, node);
+        let mut doc = parsed.doc_mut();
+        crate::web_dom::input::sync_sanitized_value(&mut doc, node);
     }
     for select in &selects {
-        parsed.document.invalidate_selectedness(*select);
+        parsed.parsed.document.invalidate_selectedness(*select);
         run_selectedness_setting(parsed, *select);
     }
     selects
@@ -90,13 +92,12 @@ pub fn initialize_control_state(parsed: &mut Parsed) -> Vec<BlitzId> {
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-form-data-set
 pub fn collect_pending_entries(
-    parsed: &mut Parsed,
+    parsed: &mut ParsedMut<'_>,
     form: NodeId,
     submitter: Option<NodeId>,
 ) -> Vec<PendingEntry> {
-    let base = &parsed.document.base;
-    let document = parsed.id;
-    let mut root = form.node;
+    let base = parsed.base();
+    let mut root = form;
     while let Some(parent) = base.get_node(root).and_then(|node| node.parent) {
         root = parent;
     }
@@ -119,15 +120,11 @@ pub fn collect_pending_entries(
         if !is_custom && !matches!(local, "input" | "textarea" | "select" | "button") {
             continue;
         }
-        if form_owner_of(base, document, current) != Some(form) {
+        if form_owner_of(base, current) != Some(form) {
             continue;
         }
         let control_name = attr(base, current, "name").unwrap_or("");
-        let is_submitter = submitter
-            == Some(NodeId {
-                document,
-                node: current,
-            });
+        let is_submitter = submitter == Some(current);
         // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-form-data-set
         let is_image_submitter = is_submitter
             && local == "input"
@@ -154,14 +151,9 @@ pub fn collect_pending_entries(
         controls.push((current, local.to_owned(), control_name.to_owned()));
     }
     for (current, local, control_name) in controls {
-        let is_submitter = submitter
-            == Some(NodeId {
-                document,
-                node: current,
-            });
+        let is_submitter = submitter == Some(current);
         pending.extend(pending_entry(
             parsed,
-            document,
             current,
             &local,
             &control_name,
@@ -172,12 +164,14 @@ pub fn collect_pending_entries(
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled
-pub fn is_disabled(base: &BaseDocument, node: BlitzId) -> bool {
+#[must_use]
+pub fn is_disabled(base: DocRef<'_>, node: NodeId) -> bool {
     base.actually_disabled(node)
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-form-data-set
-pub fn has_datalist_ancestor(base: &BaseDocument, node: BlitzId) -> bool {
+#[must_use]
+pub fn has_datalist_ancestor(base: DocRef<'_>, node: NodeId) -> bool {
     let mut cursor = base.get_node(node).and_then(|target| target.parent);
     while let Some(current) = cursor {
         if is_html_element(base, current, "datalist") {
@@ -190,15 +184,14 @@ pub fn has_datalist_ancestor(base: &BaseDocument, node: BlitzId) -> bool {
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-form-data-set
 pub fn pending_entry(
-    parsed: &mut Parsed,
-    document: u32,
-    node: BlitzId,
+    parsed: &mut ParsedMut<'_>,
+    node: NodeId,
     local: &str,
     control_name: &str,
     is_submitter: bool,
 ) -> Vec<PendingEntry> {
-    let id = NodeId { document, node };
-    let base = &parsed.document.base;
+    let id = node;
+    let base = parsed.base();
     let value_attr = || attr(base, node, "value").unwrap_or_default().to_owned();
     if is_form_associated_custom(base, node) {
         return vec![PendingEntry::Custom(control_name.to_owned(), id)];
@@ -249,7 +242,7 @@ pub fn pending_entry(
                     if checked {
                         vec![PendingEntry::Text(
                             control_name.to_owned(),
-                            current_value(parsed, node),
+                            current_value(parsed.as_ref(), node),
                         )]
                     } else {
                         Vec::new()
@@ -257,7 +250,7 @@ pub fn pending_entry(
                 }
                 _ => vec![PendingEntry::Text(
                     control_name.to_owned(),
-                    current_value(parsed, node),
+                    current_value(parsed.as_ref(), node),
                 )],
             }
         }
@@ -265,12 +258,12 @@ pub fn pending_entry(
             let multiple = attr(base, node, "multiple").is_some();
             if multiple {
                 let selected = effective_selected_options(parsed, node);
-                let base = &parsed.document.base;
+                let base = parsed.base();
                 selected
                     .into_iter()
-                    .filter(|option| !is_disabled(base, option.node))
+                    .filter(|&option| !is_disabled(base, option))
                     .map(|option| {
-                        PendingEntry::Text(control_name.to_owned(), option_value(base, option.node))
+                        PendingEntry::Text(control_name.to_owned(), option_value(base, option))
                     })
                     .collect()
             } else {
@@ -283,16 +276,16 @@ pub fn pending_entry(
     if entries.is_empty() {
         return entries;
     }
-    if let Some(entry) = dirname_entry(parsed, node, local) {
+    if let Some(entry) = dirname_entry(parsed.as_ref(), node, local) {
         entries.push(entry);
     }
     entries
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submitting-element-directionality:-the-dirname-attribute
-fn dirname_entry(parsed: &Parsed, node: BlitzId, local: &str) -> Option<PendingEntry> {
+fn dirname_entry(parsed: ParsedRef<'_>, node: NodeId, local: &str) -> Option<PendingEntry> {
     use crate::web_dom::input::InputType;
-    let base = &parsed.document.base;
+    let base = parsed.base();
     let dirname = attr(base, node, "dirname")?;
     if dirname.is_empty() {
         return None;
@@ -319,7 +312,7 @@ fn dirname_entry(parsed: &Parsed, node: BlitzId, local: &str) -> Option<PendingE
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#the-dir-attribute
-fn directionality(base: &BaseDocument, node: BlitzId, value: &str) -> String {
+fn directionality(base: DocRef<'_>, node: NodeId, value: &str) -> String {
     let mut cursor = Some(node);
     while let Some(current) = cursor {
         if let Some(dir) = attr(base, current, "dir") {
@@ -360,9 +353,10 @@ fn first_strong_is_rtl(value: &str) -> bool {
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#concept-select-option-list
-pub fn select_options(base: &BaseDocument, document: u32, select: BlitzId) -> Vec<NodeId> {
+#[must_use]
+pub fn select_options(base: DocRef<'_>, select: NodeId) -> Vec<NodeId> {
     let mut options = Vec::new();
-    let mut stack: Vec<BlitzId> = base
+    let mut stack: Vec<NodeId> = base
         .get_node(select)
         .map_or_default(|node| node.children_iter(base.tree()).rev().collect());
     while let Some(current) = stack.pop() {
@@ -381,10 +375,7 @@ pub fn select_options(base: &BaseDocument, document: u32, select: BlitzId) -> Ve
             // https://html.spec.whatwg.org/multipage/form-elements.html#concept-select-option-list
             "select" | "hr" | "datalist" | "selectedcontent" => continue,
             "option" => {
-                options.push(NodeId {
-                    document,
-                    node: current,
-                });
+                options.push(current);
                 continue;
             }
             "optgroup" if has_optgroup_ancestor(base, current) => continue,
@@ -395,7 +386,7 @@ pub fn select_options(base: &BaseDocument, document: u32, select: BlitzId) -> Ve
     options
 }
 
-fn has_optgroup_ancestor(base: &BaseDocument, node: BlitzId) -> bool {
+fn has_optgroup_ancestor(base: DocRef<'_>, node: NodeId) -> bool {
     let mut cursor = base.get_node(node).and_then(|target| target.parent);
     while let Some(current) = cursor {
         if is_html_element(base, current, "select") {
@@ -410,7 +401,8 @@ fn has_optgroup_ancestor(base: &BaseDocument, node: BlitzId) -> bool {
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#get-the-nearest-ancestor-select
-pub fn option_select_owner(base: &BaseDocument, node: BlitzId) -> Option<BlitzId> {
+#[must_use]
+pub fn option_select_owner(base: DocRef<'_>, node: NodeId) -> Option<NodeId> {
     let mut ancestor_optgroup = false;
     let mut cursor = base.get_node(node).and_then(|target| target.parent);
     while let Some(current) = cursor {
@@ -436,7 +428,7 @@ pub fn option_select_owner(base: &BaseDocument, node: BlitzId) -> Option<BlitzId
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
 #[must_use]
-pub fn is_form_associated_custom(base: &BaseDocument, node: BlitzId) -> bool {
+pub fn is_form_associated_custom(base: DocRef<'_>, node: NodeId) -> bool {
     base.get_node(node)
         .and_then(|tree| tree.data.downcast_element())
         .is_some_and(crate::ElementData::is_form_associated_custom)
@@ -444,17 +436,17 @@ pub fn is_form_associated_custom(base: &BaseDocument, node: BlitzId) -> bool {
 
 // https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
 #[must_use]
-pub fn form_listed_elements(base: &BaseDocument, form: NodeId) -> Vec<NodeId> {
-    let mut elements = listed_elements(base, form.document, root_of(base, form.node));
-    elements.retain(|element| form_owner_of(base, form.document, element.node) == Some(form));
+pub fn form_listed_elements(base: DocRef<'_>, form: NodeId) -> Vec<NodeId> {
+    let mut elements = listed_elements(base, root_of(base, form));
+    elements.retain(|&element| form_owner_of(base, element) == Some(form));
     elements
 }
 
 // https://html.spec.whatwg.org/multipage/forms.html#category-listed — image inputs are left out, as `form.elements` and `fieldset.elements` ask.
 #[must_use]
-pub fn listed_elements(base: &BaseDocument, document: u32, root: BlitzId) -> Vec<NodeId> {
+pub fn listed_elements(base: DocRef<'_>, root: NodeId) -> Vec<NodeId> {
     let mut listed = Vec::new();
-    let mut stack: Vec<BlitzId> = base.get_node(root).map_or_else(Vec::new, |tree| {
+    let mut stack: Vec<NodeId> = base.get_node(root).map_or_else(Vec::new, |tree| {
         tree.children_iter(base.tree()).rev().collect()
     });
     while let Some(node) = stack.pop() {
@@ -477,14 +469,14 @@ pub fn listed_elements(base: &BaseDocument, document: u32, root: BlitzId) -> Vec
             _ => element.is_form_associated_custom(),
         };
         if is_listed {
-            listed.push(NodeId { document, node });
+            listed.push(node);
         }
     }
     listed
 }
 
 // https://html.spec.whatwg.org/multipage/forms.html#category-label
-fn is_labelable(base: &BaseDocument, node: BlitzId) -> bool {
+fn is_labelable(base: DocRef<'_>, node: NodeId) -> bool {
     let Some(element) = base
         .get_node(node)
         .and_then(|tree| tree.data.downcast_element())
@@ -505,25 +497,21 @@ fn is_labelable(base: &BaseDocument, node: BlitzId) -> bool {
 }
 
 // https://html.spec.whatwg.org/multipage/forms.html#labeled-control
-pub fn labeled_control(base: &BaseDocument, document: u32, label: BlitzId) -> Option<NodeId> {
+pub fn labeled_control(base: DocRef<'_>, label: NodeId) -> Option<NodeId> {
     if let Some(target) = attr(base, label, "for") {
         let found = crate::web_dom::tree::first_element_with_id(
             base,
-            document,
             crate::web_dom::tree::root_of(base, label),
             target,
         )?;
-        return is_labelable(base, found.node).then_some(found);
+        return is_labelable(base, found).then_some(found);
     }
-    let mut stack: Vec<BlitzId> = base.get_node(label).map_or_else(Vec::new, |tree| {
+    let mut stack: Vec<NodeId> = base.get_node(label).map_or_else(Vec::new, |tree| {
         tree.children_iter(base.tree()).rev().collect()
     });
     while let Some(current) = stack.pop() {
         if is_labelable(base, current) {
-            return Some(NodeId {
-                document,
-                node: current,
-            });
+            return Some(current);
         }
         if let Some(tree) = base.get_node(current) {
             stack.extend(tree.children_iter(base.tree()).rev());
@@ -533,7 +521,7 @@ pub fn labeled_control(base: &BaseDocument, document: u32, label: BlitzId) -> Op
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#concept-select-size
-fn select_display_size(base: &BaseDocument, select: BlitzId) -> u32 {
+fn select_display_size(base: DocRef<'_>, select: NodeId) -> u32 {
     if let Some(size) =
         attr(base, select, "size").and_then(crate::web_dom::parse::parse_non_negative_integer)
     {
@@ -547,53 +535,52 @@ fn select_display_size(base: &BaseDocument, select: BlitzId) -> u32 {
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-selectedness
-fn option_selectedness(base: &BaseDocument, option: BlitzId) -> bool {
+fn option_selectedness(base: DocRef<'_>, option: NodeId) -> bool {
     base.get_node(option)
         .and_then(|node| node.data.downcast_element())
         .is_some_and(crate::ElementData::selectedness)
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
-pub fn set_option_selectedness(parsed: &mut Parsed, option: BlitzId, selected: bool) {
+pub fn set_option_selectedness(parsed: &mut ParsedMut<'_>, option: NodeId, selected: bool) {
     parsed
-        .document
-        .base
+        .base_mut()
         .mutate()
         .set_selectedness(option, selected, Dirtiness::Keep);
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-selectedness
-fn clear_other_options(parsed: &mut Parsed, select: BlitzId, keep: BlitzId) {
-    for option in select_options(&parsed.document.base, parsed.id, select) {
-        if option.node != keep && option_selectedness(&parsed.document.base, option.node) {
-            set_option_selectedness(parsed, option.node, false);
+fn clear_other_options(parsed: &mut ParsedMut<'_>, select: NodeId, keep: NodeId) {
+    for option in select_options(parsed.base(), select) {
+        if option != keep && option_selectedness(parsed.base(), option) {
+            set_option_selectedness(parsed, option, false);
         }
     }
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element
-pub fn select_descendants_inserted(parsed: &mut Parsed, nodes: &[NodeId]) {
+pub fn select_descendants_inserted(parsed: &mut ParsedMut<'_>, nodes: &[NodeId]) {
     let selectedness: Vec<bool> = nodes
         .iter()
-        .map(|node| option_selectedness(&parsed.document.base, node.node))
+        .map(|&node| option_selectedness(parsed.base(), node))
         .collect();
-    for (&NodeId { node, .. }, selected) in nodes.iter().zip(selectedness) {
-        let base = &parsed.document.base;
+    for (&node, selected) in nodes.iter().zip(selectedness) {
+        let base = parsed.base();
         if is_html_element(base, node, "option") {
             option_inserted(parsed, node, selected);
         } else if is_html_element(base, node, "selectedcontent")
             && is_connected(base, node)
             && let Some(select) = selectedcontent_select(base, node)
         {
-            queue_selectedcontent_update(&mut parsed.document, select);
+            queue_selectedcontent_update(&mut parsed.doc_mut(), select);
         }
     }
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#update-an-option's-nearest-ancestor-select — an inserted selected option wins over a later one that was already there, matching Chromium, Firefox and WPT
-fn option_inserted(parsed: &mut Parsed, option: BlitzId, selected: bool) {
-    let base = &parsed.document.base;
+fn option_inserted(parsed: &mut ParsedMut<'_>, option: NodeId, selected: bool) {
+    let base = parsed.base();
     let Some(select) = option_select_owner(base, option) else {
         return;
     };
@@ -604,11 +591,12 @@ fn option_inserted(parsed: &mut Parsed, option: BlitzId, selected: bool) {
         set_option_selectedness(parsed, option, true);
         clear_other_options(parsed, select, option);
         parsed
+            .parsed
             .document
             .settle_selectedness(select, Selectedness::SomeSelected);
         true
     } else {
-        let settled = match parsed.document.settled_selectedness(select) {
+        let settled = match parsed.parsed.document.settled_selectedness(select) {
             Some(Selectedness::SomeSelected) => true,
             Some(Selectedness::NoneSelected) => select_display_size(base, select) != 1,
             None => false,
@@ -616,19 +604,19 @@ fn option_inserted(parsed: &mut Parsed, option: BlitzId, selected: bool) {
         if settled {
             return;
         }
-        parsed.document.invalidate_selectedness(select);
+        parsed.parsed.document.invalidate_selectedness(select);
         run_selectedness_setting(parsed, select)
     };
-    if changed && is_connected(&parsed.document.base, select) {
-        queue_selectedcontent_update(&mut parsed.document, select);
+    if changed && is_connected(parsed.base(), select) {
+        queue_selectedcontent_update(&mut parsed.doc_mut(), select);
     }
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
-fn queue_selectedcontent_update(doc: &mut BlitzDocument, select: BlitzId) {
+fn queue_selectedcontent_update(doc: &mut BlitzDocMut<'_>, select: NodeId) {
     if doc.selectedcontent_update_pending(select)
-        || attr(&doc.base, select, "multiple").is_some()
-        || enabled_selectedcontents(&doc.base, select).is_empty()
+        || attr(doc.base(), select, "multiple").is_some()
+        || enabled_selectedcontents(doc.base(), select).is_empty()
     {
         return;
     }
@@ -636,16 +624,20 @@ fn queue_selectedcontent_update(doc: &mut BlitzDocument, select: BlitzId) {
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#perform-a-select's-pending-selectedcontent-update
-pub fn perform_selectedcontent_update(parsed: &mut Parsed, select: BlitzId) {
-    if parsed.document.selectedcontent_update_pending(select) {
+pub fn perform_selectedcontent_update(parsed: &mut ParsedMut<'_>, select: NodeId) {
+    if parsed
+        .parsed
+        .document
+        .selectedcontent_update_pending(select)
+    {
         update_selectedcontent(parsed, select);
     }
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element
-pub fn select_descendant_connected(parsed: &mut Parsed, node: BlitzId) {
-    let base = &parsed.document.base;
+pub fn select_descendant_connected(parsed: &mut ParsedMut<'_>, node: NodeId) {
+    let base = parsed.base();
     let select = if is_html_element(base, node, "option") {
         option_select_owner(base, node)
     } else {
@@ -657,8 +649,8 @@ pub fn select_descendant_connected(parsed: &mut Parsed, node: BlitzId) {
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
-pub fn option_children_parsed(parsed: &mut Parsed, option: BlitzId) {
-    let base = &parsed.document.base;
+pub fn option_children_parsed(parsed: &mut ParsedMut<'_>, option: NodeId) {
+    let base = parsed.base();
     if let Some(select) = option_select_owner(base, option)
         && option_selectedness(base, option)
         && is_connected(base, select)
@@ -668,16 +660,16 @@ pub fn option_children_parsed(parsed: &mut Parsed, option: BlitzId) {
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
-pub fn select_descendants_leaving(doc: &mut BlitzDocument, root: BlitzId) {
-    if let Some(select) = select_unsettled_by_removal(doc, root) {
+pub fn select_descendants_leaving(doc: &mut BlitzDocMut<'_>, root: NodeId) {
+    if let Some(select) = select_unsettled_by_removal(doc.as_ref(), root) {
         doc.invalidate_selectedness(select);
         queue_selectedcontent_update(doc, select);
     }
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
-fn select_unsettled_by_removal(doc: &BlitzDocument, root: BlitzId) -> Option<BlitzId> {
-    let base = &doc.base;
+fn select_unsettled_by_removal(doc: BlitzDocRef<'_>, root: NodeId) -> Option<NodeId> {
+    let base = doc.base();
     let select = option_select_owner(base, root)?;
     let some_selected = doc.settled_selectedness(select)? == Selectedness::SomeSelected;
     let mut stack = vec![root];
@@ -698,53 +690,58 @@ fn select_unsettled_by_removal(doc: &BlitzDocument, root: BlitzId) -> Option<Bli
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element
 pub struct SelectBeforeMove {
-    owner: Option<BlitzId>,
-    unsettled: Option<BlitzId>,
+    owner: Option<NodeId>,
+    unsettled: Option<NodeId>,
 }
 
 impl SelectBeforeMove {
     #[must_use]
-    pub fn of(doc: &BlitzDocument, root: BlitzId) -> Self {
+    pub fn of(doc: BlitzDocRef<'_>, root: NodeId) -> Self {
         Self {
-            owner: option_select_owner(&doc.base, root),
+            owner: option_select_owner(doc.base(), root),
             unsettled: select_unsettled_by_removal(doc, root),
         }
     }
 
-    pub fn finish(self, parsed: &mut Parsed, root: BlitzId) {
-        if option_select_owner(&parsed.document.base, root) == self.owner {
+    pub fn finish(self, parsed: &mut ParsedMut<'_>, root: NodeId) {
+        if option_select_owner(parsed.base(), root) == self.owner {
             return;
         }
         if let Some(select) = self.unsettled {
-            parsed.document.invalidate_selectedness(select);
-            queue_selectedcontent_update(&mut parsed.document, select);
+            parsed.parsed.document.invalidate_selectedness(select);
+            queue_selectedcontent_update(&mut parsed.doc_mut(), select);
         }
-        let moved = descendant_controls(&parsed.document.base, parsed.id, root);
+        let moved = descendant_controls(parsed.base(), root);
         select_descendants_inserted(parsed, &moved);
     }
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
-pub fn run_selectedness_setting(parsed: &mut Parsed, select: BlitzId) -> bool {
-    if parsed.document.settled_selectedness(select).is_some() {
+pub fn run_selectedness_setting(parsed: &mut ParsedMut<'_>, select: NodeId) -> bool {
+    if parsed
+        .parsed
+        .document
+        .settled_selectedness(select)
+        .is_some()
+    {
         return false;
     }
-    let options = select_options(&parsed.document.base, parsed.id, select);
-    if attr(&parsed.document.base, select, "multiple").is_some() {
+    let options = select_options(parsed.base(), select);
+    if attr(parsed.base(), select, "multiple").is_some() {
         return false;
     }
     let current: Vec<bool> = options
         .iter()
-        .map(|option| option_selectedness(&parsed.document.base, option.node))
+        .map(|&option| option_selectedness(parsed.base(), option))
         .collect();
     let last_selected = current.iter().rposition(|selected| *selected);
     let first_enabled = options
         .iter()
-        .position(|option| !parsed.document.base.option_disabled(option.node));
+        .position(|&option| !parsed.base().option_disabled(option));
     let mut desired = vec![false; options.len()];
     if let Some(index) = last_selected {
         desired[index] = true;
-    } else if select_display_size(&parsed.document.base, select) == 1
+    } else if select_display_size(parsed.base(), select) == 1
         && let Some(index) = first_enabled
     {
         desired[index] = true;
@@ -758,41 +755,45 @@ pub fn run_selectedness_setting(parsed: &mut Parsed, select: BlitzId) -> bool {
     } else {
         Selectedness::NoneSelected
     };
-    for (option, selected) in options.iter().zip(desired) {
-        set_option_selectedness(parsed, option.node, selected);
+    for (&option, selected) in options.iter().zip(desired) {
+        set_option_selectedness(parsed, option, selected);
     }
-    parsed.document.settle_selectedness(select, selectedness);
+    parsed
+        .parsed
+        .document
+        .settle_selectedness(select, selectedness);
     changed
 }
 
-pub fn effective_selected_options(parsed: &mut Parsed, select: BlitzId) -> Vec<NodeId> {
+pub fn effective_selected_options(parsed: &mut ParsedMut<'_>, select: NodeId) -> Vec<NodeId> {
     run_selectedness_setting(parsed, select);
-    let base = &parsed.document.base;
-    select_options(base, parsed.id, select)
+    let base = parsed.base();
+    select_options(base, select)
         .into_iter()
-        .filter(|option| option_selectedness(base, option.node))
+        .filter(|&option| option_selectedness(base, option))
         .collect()
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#ask-for-a-reset
-pub fn option_effective_selected(parsed: &mut Parsed, option: BlitzId) -> bool {
-    let Some(select) = option_select_owner(&parsed.document.base, option) else {
-        return option_selectedness(&parsed.document.base, option);
+pub fn option_effective_selected(parsed: &mut ParsedMut<'_>, option: NodeId) -> bool {
+    let Some(select) = option_select_owner(parsed.base(), option) else {
+        return option_selectedness(parsed.base(), option);
     };
     run_selectedness_setting(parsed, select);
-    option_selectedness(&parsed.document.base, option)
+    option_selectedness(parsed.base(), option)
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-value
-pub fn option_value(base: &BaseDocument, option: BlitzId) -> String {
+pub fn option_value(base: DocRef<'_>, option: NodeId) -> String {
     crate::web_dom::tree::attr(base, option, "value")
         .map_or_else(|| option_text(base, option), str::to_owned)
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-text
-pub fn option_text(base: &BaseDocument, option: BlitzId) -> String {
+#[must_use]
+pub fn option_text(base: DocRef<'_>, option: NodeId) -> String {
     let mut text = String::new();
-    let mut stack: Vec<BlitzId> = base
+    let mut stack: Vec<NodeId> = base
         .get_node(option)
         .map_or_default(|node| node.children_iter(base.tree()).rev().collect());
     while let Some(current) = stack.pop() {
@@ -817,39 +818,36 @@ pub fn option_text(base: &BaseDocument, option: BlitzId) -> String {
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-value
-pub fn select_value(parsed: &mut Parsed, select: BlitzId) -> String {
+pub fn select_value(parsed: &mut ParsedMut<'_>, select: NodeId) -> String {
     effective_selected_options(parsed, select)
         .first()
-        .map_or_else(String::new, |option| {
-            option_value(&parsed.document.base, option.node)
-        })
+        .map_or_else(String::new, |&option| option_value(parsed.base(), option))
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedindex
-pub fn selected_index_of(parsed: &mut Parsed, select: BlitzId) -> i32 {
+pub fn selected_index_of(parsed: &mut ParsedMut<'_>, select: NodeId) -> i32 {
     let Some(selected) = effective_selected_options(parsed, select)
         .into_iter()
         .next()
     else {
         return -1;
     };
-    select_options(&parsed.document.base, parsed.id, select)
+    select_options(parsed.base(), select)
         .iter()
         .position(|option| *option == selected)
         .map_or(-1, |index| i32::try_from(index).unwrap_or(-1))
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
-pub fn reset_select_selectedness(parsed: &mut Parsed, select: BlitzId) {
-    for option in select_options(&parsed.document.base, parsed.id, select) {
-        let selected = attr(&parsed.document.base, option.node, "selected").is_some();
+pub fn reset_select_selectedness(parsed: &mut ParsedMut<'_>, select: NodeId) {
+    for option in select_options(parsed.base(), select) {
+        let selected = attr(parsed.base(), option, "selected").is_some();
         parsed
-            .document
-            .base
+            .base_mut()
             .mutate()
-            .set_selectedness(option.node, selected, Dirtiness::Clear);
+            .set_selectedness(option, selected, Dirtiness::Clear);
     }
-    parsed.document.invalidate_selectedness(select);
+    parsed.parsed.document.invalidate_selectedness(select);
     run_selectedness_setting(parsed, select);
     update_selectedcontent(parsed, select);
 }
@@ -938,12 +936,8 @@ pub fn trim_label(label: &str) -> &str {
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#radio-button-group
-pub fn radio_group_members(
-    base: &crate::BaseDocument,
-    document: u32,
-    name: &str,
-    except: BlitzId,
-) -> Vec<NodeId> {
+#[must_use]
+pub fn radio_group_members(base: crate::DocRef<'_>, name: &str, except: NodeId) -> Vec<NodeId> {
     // https://html.spec.whatwg.org/multipage/input.html#radio-button-group
     if name.is_empty() || attr(base, except, "name").is_none() {
         return Vec::new();
@@ -953,7 +947,7 @@ pub fn radio_group_members(
     while let Some(parent) = base.get_node(root).and_then(|node| node.parent) {
         root = parent;
     }
-    let owner = form_owner_of(base, document, except);
+    let owner = form_owner_of(base, except);
     let mut group = Vec::new();
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
@@ -969,18 +963,19 @@ pub fn radio_group_members(
                         .trim()
                         .eq_ignore_ascii_case("radio")
                     && attr(base, id, "name").is_some_and(|candidate| candidate == name)
-                    && form_owner_of(base, document, id) == owner
+                    && form_owner_of(base, id) == owner
             })
         {
-            group.push(NodeId { document, node: id });
+            group.push(id);
         }
         stack.extend(node.children_iter(base.tree()).rev());
     }
     group
 }
 
-pub fn control_value_len(parsed: &Parsed, node: BlitzId) -> usize {
-    let base = &parsed.document.base;
+#[must_use]
+pub fn control_value_len(parsed: ParsedRef<'_>, node: NodeId) -> usize {
+    let base = parsed.base();
     let Some(element) = base
         .get_node(node)
         .and_then(|target| target.data.downcast_element())
@@ -1000,7 +995,7 @@ pub fn control_value_len(parsed: &Parsed, node: BlitzId) -> usize {
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#concept-textarea-api-value
-pub fn textarea_api_value(base: &crate::BaseDocument, node: BlitzId) -> String {
+pub fn textarea_api_value(base: crate::DocRef<'_>, node: NodeId) -> String {
     let raw = base
         .get_node(node)
         .and_then(|target| target.data.downcast_element())
@@ -1013,7 +1008,7 @@ pub fn textarea_api_value(base: &crate::BaseDocument, node: BlitzId) -> String {
     crate::web_dom::text::normalize_newlines(&raw)
 }
 
-pub fn selection_applies(base: &crate::BaseDocument, node: BlitzId) -> bool {
+pub fn selection_applies(base: crate::DocRef<'_>, node: NodeId) -> bool {
     let Some(element) = base
         .get_node(node)
         .and_then(|target| target.data.downcast_element())
@@ -1031,7 +1026,8 @@ pub fn selection_applies(base: &crate::BaseDocument, node: BlitzId) -> bool {
     }
 }
 
-pub fn radios_to_uncheck(base: &BaseDocument, document: u32, input: BlitzId) -> Vec<NodeId> {
+#[must_use]
+pub fn radios_to_uncheck(base: DocRef<'_>, input: NodeId) -> Vec<NodeId> {
     let Some(element) = base
         .get_node(input)
         .and_then(|node| node.data.downcast_element())
@@ -1046,30 +1042,29 @@ pub fn radios_to_uncheck(base: &BaseDocument, document: u32, input: BlitzId) -> 
         .trim()
         .eq_ignore_ascii_case("radio")
         && element.checkedness()
-        && (is_connected(base, input) || form_owner_of(base, document, input).is_some())
+        && (is_connected(base, input) || form_owner_of(base, input).is_some())
     {
         let name = attr(base, input, "name").unwrap_or_default().to_owned();
-        radio_group_members(base, document, &name, input)
+        radio_group_members(base, &name, input)
     } else {
         Vec::new()
     }
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-selected
-pub fn set_option_selected(parsed: &mut Parsed, option: BlitzId, selected: bool) {
-    if let Some(select) = option_select_owner(&parsed.document.base, option)
+pub fn set_option_selected(parsed: &mut ParsedMut<'_>, option: NodeId, selected: bool) {
+    if let Some(select) = option_select_owner(parsed.base(), option)
         && selected
-        && attr(&parsed.document.base, select, "multiple").is_none()
+        && attr(parsed.base(), select, "multiple").is_none()
     {
         clear_other_options(parsed, select, option);
     }
     parsed
-        .document
-        .base
+        .base_mut()
         .mutate()
         .set_selectedness(option, selected, Dirtiness::Set);
-    if let Some(select) = option_select_owner(&parsed.document.base, option) {
-        parsed.document.invalidate_selectedness(select);
+    if let Some(select) = option_select_owner(parsed.base(), option) {
+        parsed.parsed.document.invalidate_selectedness(select);
         run_selectedness_setting(parsed, select);
         // https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-selected
         update_selectedcontent(parsed, select);
@@ -1077,22 +1072,20 @@ pub fn set_option_selected(parsed: &mut Parsed, option: BlitzId, selected: bool)
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedindex
-pub fn set_select_selected_index_value(parsed: &mut Parsed, select: BlitzId, value: i32) {
-    let wanted = usize::try_from(value).ok().and_then(|index| {
-        select_options(&parsed.document.base, parsed.id, select)
-            .get(index)
-            .map(|option| option.node)
-    });
+pub fn set_select_selected_index_value(parsed: &mut ParsedMut<'_>, select: NodeId, value: i32) {
+    let wanted = usize::try_from(value)
+        .ok()
+        .and_then(|index| select_options(parsed.base(), select).get(index).copied());
     select_only_option(parsed, select, wanted);
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-value
-pub fn set_select_value_selectedness(parsed: &mut Parsed, select: BlitzId, value: &str) {
-    let options = select_options(&parsed.document.base, parsed.id, select);
+pub fn set_select_value_selectedness(parsed: &mut ParsedMut<'_>, select: NodeId, value: &str) {
+    let options = select_options(parsed.base(), select);
     let mut first_matching = None;
-    for option in &options {
-        if first_matching.is_none() && option_value(&parsed.document.base, option.node) == value {
-            first_matching = Some(option.node);
+    for &option in &options {
+        if first_matching.is_none() && option_value(parsed.base(), option) == value {
+            first_matching = Some(option);
         }
     }
     select_only_option(parsed, select, first_matching);
@@ -1100,23 +1093,25 @@ pub fn set_select_value_selectedness(parsed: &mut Parsed, select: BlitzId, value
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedindex
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-value
-fn select_only_option(parsed: &mut Parsed, select: BlitzId, keep: Option<BlitzId>) {
-    let options = select_options(&parsed.document.base, parsed.id, select);
-    let mut mutator = parsed.document.base.mutate();
-    for option in options {
-        let selected = Some(option.node) == keep;
-        mutator.set_selectedness(
-            option.node,
-            selected,
-            if selected {
-                Dirtiness::Set
-            } else {
-                Dirtiness::Keep
-            },
-        );
+fn select_only_option(parsed: &mut ParsedMut<'_>, select: NodeId, keep: Option<NodeId>) {
+    let options = select_options(parsed.base(), select);
+    {
+        let mut base = parsed.base_mut();
+        let mut mutator = base.mutate();
+        for option in options {
+            let selected = Some(option) == keep;
+            mutator.set_selectedness(
+                option,
+                selected,
+                if selected {
+                    Dirtiness::Set
+                } else {
+                    Dirtiness::Keep
+                },
+            );
+        }
     }
-    drop(mutator);
-    parsed.document.settle_selectedness(
+    parsed.parsed.document.settle_selectedness(
         select,
         if keep.is_some() {
             Selectedness::SomeSelected
@@ -1129,14 +1124,13 @@ fn select_only_option(parsed: &mut Parsed, select: BlitzId, keep: Option<BlitzId
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#attr-option-selected
-pub fn option_selected_attribute_changed(parsed: &mut Parsed, option: BlitzId) {
-    let Some(select) = option_select_owner(&parsed.document.base, option) else {
+pub fn option_selected_attribute_changed(parsed: &mut ParsedMut<'_>, option: NodeId) {
+    let Some(select) = option_select_owner(parsed.base(), option) else {
         return;
     };
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
     let selected = parsed
-        .document
-        .base
+        .base()
         .get_node(option)
         .and_then(|node| node.data.downcast_element())
         .is_some_and(|element| {
@@ -1145,30 +1139,30 @@ pub fn option_selected_attribute_changed(parsed: &mut Parsed, option: BlitzId) {
                 .is_some_and(crate::FormControlState::dirty_selectedness)
                 && element.selectedness()
         });
-    if selected && attr(&parsed.document.base, select, "multiple").is_none() {
+    if selected && attr(parsed.base(), select, "multiple").is_none() {
         clear_other_options(parsed, select, option);
     }
-    parsed.document.invalidate_selectedness(select);
+    parsed.parsed.document.invalidate_selectedness(select);
     run_selectedness_setting(parsed, select);
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
     update_selectedcontent(parsed, select);
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
-pub fn select_attribute_changed(parsed: &mut Parsed, select: BlitzId, attribute: &str) {
-    if attribute == "multiple" && attr(&parsed.document.base, select, "multiple").is_none() {
+pub fn select_attribute_changed(parsed: &mut ParsedMut<'_>, select: NodeId, attribute: &str) {
+    if attribute == "multiple" && attr(parsed.base(), select, "multiple").is_none() {
         let mut seen = false;
-        for option in select_options(&parsed.document.base, parsed.id, select) {
-            if option_selectedness(&parsed.document.base, option.node) {
+        for option in select_options(parsed.base(), select) {
+            if option_selectedness(parsed.base(), option) {
                 if seen {
-                    set_option_selectedness(parsed, option.node, false);
+                    set_option_selectedness(parsed, option, false);
                 } else {
                     seen = true;
                 }
             }
         }
     }
-    parsed.document.invalidate_selectedness(select);
+    parsed.parsed.document.invalidate_selectedness(select);
     let changed = run_selectedness_setting(parsed, select);
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
     if changed || attribute == "multiple" {
@@ -1177,7 +1171,7 @@ pub fn select_attribute_changed(parsed: &mut Parsed, select: BlitzId, attribute:
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element
-fn selectedcontent_select(base: &BaseDocument, node: BlitzId) -> Option<BlitzId> {
+fn selectedcontent_select(base: DocRef<'_>, node: NodeId) -> Option<NodeId> {
     let mut nearest = None;
     let mut cursor = base.get_node(node).and_then(|tree| tree.parent);
     while let Some(current) = cursor {
@@ -1197,9 +1191,9 @@ fn selectedcontent_select(base: &BaseDocument, node: BlitzId) -> Option<BlitzId>
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element
-fn enabled_selectedcontents(base: &BaseDocument, select: BlitzId) -> Vec<BlitzId> {
+fn enabled_selectedcontents(base: DocRef<'_>, select: NodeId) -> Vec<NodeId> {
     let mut found = Vec::new();
-    let mut stack: Vec<BlitzId> = base.get_node(select).map_or_else(Vec::new, |tree| {
+    let mut stack: Vec<NodeId> = base.get_node(select).map_or_else(Vec::new, |tree| {
         tree.children_iter(base.tree()).rev().collect()
     });
     while let Some(current) = stack.pop() {
@@ -1216,31 +1210,26 @@ fn enabled_selectedcontents(base: &BaseDocument, select: BlitzId) -> Vec<BlitzId
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element
-pub fn update_selectedcontent(parsed: &mut Parsed, select: BlitzId) {
+pub fn update_selectedcontent(parsed: &mut ParsedMut<'_>, select: NodeId) {
     parsed
+        .parsed
         .document
         .set_selectedcontent_update_pending(select, false);
-    if attr(&parsed.document.base, select, "multiple").is_some() {
+    if attr(parsed.base(), select, "multiple").is_some() {
         return;
     }
-    let targets = enabled_selectedcontents(&parsed.document.base, select);
+    let targets = enabled_selectedcontents(parsed.base(), select);
     if targets.is_empty() {
         return;
     }
     run_selectedness_setting(parsed, select);
-    let option = select_options(&parsed.document.base, parsed.id, select)
+    let option = select_options(parsed.base(), select)
         .into_iter()
-        .find(|option| option_selectedness(&parsed.document.base, option.node));
-    let document = parsed.id;
+        .find(|&option| option_selectedness(parsed.base(), option));
     for selectedcontent in targets {
         // https://dom.spec.whatwg.org/#concept-node-replace-all
-        let children = option.map_or_else(Vec::new, |option| {
-            cloned_option_contents(parsed, option.node)
-        });
-        let selectedcontent = NodeId {
-            document,
-            node: selectedcontent,
-        };
+        let children =
+            option.map_or_else(Vec::new, |option| cloned_option_contents(parsed, option));
         let iframes =
             crate::web_dom::insertion::replace_all_journaled(parsed, selectedcontent, children);
         debug_assert_eq!(iframes.len(), 0);
@@ -1248,40 +1237,32 @@ pub fn update_selectedcontent(parsed: &mut Parsed, select: BlitzId) {
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-selectedcontent-element
-fn cloned_option_contents(parsed: &mut Parsed, option: BlitzId) -> Vec<NodeId> {
-    let children: Vec<BlitzId> = parsed
-        .document
-        .base
+fn cloned_option_contents(parsed: &mut ParsedMut<'_>, option: NodeId) -> Vec<NodeId> {
+    let base = parsed.base();
+    let children: Vec<NodeId> = base
         .get_node(option)
-        .map_or_else(Vec::new, |tree| {
-            tree.children_iter(parsed.document.base.tree()).collect()
-        });
-    let document = parsed.id;
+        .map_or_else(Vec::new, |tree| tree.children_iter(base.tree()).collect());
     let mut clones = Vec::new();
     for child in children {
-        let child = NodeId {
-            document,
-            node: child,
-        };
         if let Ok(cloned) = crate::web_dom::adoption::clone_within_document(
-            &mut parsed.document,
-            document,
+            &mut parsed.doc_mut(),
             child,
             crate::web_dom::adoption::CloneDepth::Deep,
         ) {
             clones.push(cloned);
         }
     }
-    remove_unclonable(&mut parsed.document, &clones);
+    remove_unclonable(&mut parsed.doc_mut(), &clones);
     clones
 }
 
 // https://dom.spec.whatwg.org/#concept-node-remove
-fn remove_unclonable(doc: &mut crate::documents::BlitzDocument, roots: &[NodeId]) {
+fn remove_unclonable(doc: &mut crate::documents::BlitzDocMut<'_>, roots: &[NodeId]) {
     let mut doomed = Vec::new();
-    let mut stack: Vec<BlitzId> = roots.iter().rev().map(|root| root.node).collect();
+    let mut stack: Vec<NodeId> = roots.iter().rev().copied().collect();
     while let Some(current) = stack.pop() {
-        let Some(tree) = doc.base.get_node(current) else {
+        let base = doc.base();
+        let Some(tree) = base.get_node(current) else {
             continue;
         };
         if let Some(element) = tree.data.downcast_element() {
@@ -1294,9 +1275,9 @@ fn remove_unclonable(doc: &mut crate::documents::BlitzDocument, roots: &[NodeId]
                 doomed.push(current);
             }
         }
-        stack.extend(tree.children_iter(doc.base.tree()).rev());
+        stack.extend(tree.children_iter(base.tree()).rev());
     }
     for doomed in doomed {
-        doc.base.mutate().remove_node(doomed);
+        doc.base_mut().mutate().remove_node(doomed);
     }
 }

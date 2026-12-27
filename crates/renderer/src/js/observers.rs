@@ -75,7 +75,7 @@ impl MutationObservers {
                 );
             }
             observer.object = Some(object);
-            if let Some(parsed) = documents.get_mut(target.scope().document_id()) {
+            if let Some(mut parsed) = documents.parsed_of_mut(target.scope()) {
                 parsed.document.set_recording(true);
             }
         }
@@ -146,15 +146,14 @@ impl MutationObservers {
     }
 
     fn refresh_recording(&self, documents: &mut DocumentStore) {
+        let observed: HashSet<u32> = self
+            .observers
+            .values()
+            .flat_map(|observer| observer.observations.keys())
+            .filter_map(|target| documents.owner_document(target.scope()))
+            .collect();
         for parsed in documents.values_mut() {
-            let id = parsed.id;
-            let watched = self.custom_element_changes.is_some()
-                || self.observers.values().any(|observer| {
-                    observer
-                        .observations
-                        .keys()
-                        .any(|target| target.scope().document_id() == id)
-                });
+            let watched = self.custom_element_changes.is_some() || observed.contains(&parsed.id);
             parsed.document.set_recording(watched);
         }
     }
@@ -189,15 +188,16 @@ impl MutationObservers {
         let mut observed = false;
         let mut interested: Vec<(usize, u64, u64, RecordData)> = Vec::new();
         for (_, document, entry) in mutations {
-            if let Some(parsed) = documents.get(document) {
+            if let Some(parsed) = documents.parsed_ref(document) {
                 interested.extend(self.observers.iter().filter_map(|(&id, observer)| {
-                    match_observation(&parsed.document.base, document, observer, &entry)
+                    match_observation(parsed.base(), observer, &entry)
                         .map(|(depth, order, record)| (depth, order, id, record))
                 }));
                 if interested.is_empty() && !observed {
-                    observed = self.observers.values().any(|observer| {
-                        observes_region(&parsed.document.base, document, observer, &entry)
-                    });
+                    observed = self
+                        .observers
+                        .values()
+                        .any(|observer| observes_region(parsed.base(), observer, &entry));
                 }
                 // https://dom.spec.whatwg.org/#queue-a-mutation-record — notifies interested observers in ancestor/registration order per DOM rather than Chromium's creation-priority sort
                 interested.sort_by_key(|(depth, order, _, _)| (*depth, *order));
@@ -209,7 +209,7 @@ impl MutationObservers {
                         self.pending.push(id);
                     }
                 }
-                self.register_transients(&parsed.document.base, document, &entry);
+                self.register_transients(parsed.base(), &entry);
             }
             if let Some(changes) = &mut self.custom_element_changes
                 && !matches!(entry, JournalEntry::CharacterData { .. })
@@ -221,12 +221,7 @@ impl MutationObservers {
     }
 
     // https://dom.spec.whatwg.org/#mutation-observers
-    fn register_transients(
-        &mut self,
-        base: &layout::BaseDocument,
-        document: u32,
-        entry: &JournalEntry,
-    ) {
+    fn register_transients(&mut self, base: layout::DocRef<'_>, entry: &JournalEntry) {
         let JournalEntry::ChildList {
             target, removed, ..
         } = entry
@@ -234,9 +229,6 @@ impl MutationObservers {
             return;
         };
         if removed.is_empty() {
-            return;
-        }
-        if target.document != document {
             return;
         }
         let mut sources: Vec<(u64, ObserverOptions, u64)> = Vec::new();
@@ -253,10 +245,7 @@ impl MutationObservers {
                 continue;
             };
             for removed_id in removed {
-                let root = NodeReference::Tree(NodeId {
-                    document: removed_id.document,
-                    node: removed_id.node,
-                });
+                let root = NodeReference::Tree(*removed_id);
                 observer
                     .transient
                     .entry((root, order))
@@ -336,10 +325,11 @@ impl MutationObservers {
                     }
                     JournalEntry::Attributes { target, .. }
                     | JournalEntry::CharacterData { target, .. } => out.push(*target),
-                    JournalEntry::Adopted { node, old_document } => {
-                        out.push(*node);
-                        out.push(*old_document);
-                    }
+                    JournalEntry::Adopted {
+                        node,
+                        old_document,
+                        new_document,
+                    } => out.extend([*node, *old_document, *new_document]),
                 }
             }
         }

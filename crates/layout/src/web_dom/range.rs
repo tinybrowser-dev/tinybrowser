@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use crate::NodeData;
 
-use crate::web_dom::tree::{BlitzId, NodeId, child_ids};
+use crate::web_dom::tree::{NodeId, child_ids};
 
 // https://dom.spec.whatwg.org/#concept-range-bp
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,10 +57,10 @@ impl RangeState {
     }
 
     #[must_use]
-    pub fn document(&self) -> u32 {
+    pub fn scope(&self) -> NodeId {
         match self.attr {
-            Some(attr) => attr.scope.document,
-            None => self.start.node.document,
+            Some(attr) => attr.scope,
+            None => self.start.node,
         }
     }
 }
@@ -70,6 +70,17 @@ impl RangeState {
 struct RangeSlot {
     state: RangeState,
     refs: u32,
+    // https://w3c.github.io/selection-api/#selectionchange-event
+    watched: bool,
+    moved: bool,
+}
+
+impl RangeSlot {
+    fn change(&mut self, change: impl FnOnce(&mut RangeState)) {
+        let before = self.state;
+        change(&mut self.state);
+        self.moved |= self.watched && !before.same_boundaries(&self.state);
+    }
 }
 
 // https://dom.spec.whatwg.org/#concept-range
@@ -78,15 +89,17 @@ pub struct RangeTable {
     slots: Vec<Option<RangeSlot>>,
     free: Vec<usize>,
     live: usize,
-    // https://w3c.github.io/selection-api/#selectionchange-event
-    watched: Option<usize>,
-    watched_moved: bool,
 }
 
 impl RangeTable {
     pub fn alloc(&mut self, state: RangeState) -> usize {
         self.live += 1;
-        let entry = Some(RangeSlot { state, refs: 1 });
+        let entry = Some(RangeSlot {
+            state,
+            refs: 1,
+            watched: false,
+            moved: false,
+        });
         if let Some(slot) = self.free.pop() {
             self.slots[slot] = entry;
             slot
@@ -113,28 +126,39 @@ impl RangeTable {
             .map(|entry| entry.state)
     }
 
+    fn entry_mut(&mut self, slot: usize) -> Option<&mut RangeSlot> {
+        self.slots.get_mut(slot)?.as_mut()
+    }
+
     pub fn set(&mut self, slot: usize, state: RangeState) -> bool {
-        let watched = self.watched == Some(slot);
-        match self.slots.get_mut(slot) {
-            Some(Some(entry)) => {
-                self.watched_moved |= watched && !entry.state.same_boundaries(&state);
-                entry.state = state;
-                true
-            }
-            _ => false,
+        let Some(entry) = self.entry_mut(slot) else {
+            return false;
+        };
+        entry.change(|current| *current = state);
+        true
+    }
+
+    // https://w3c.github.io/selection-api/#selectionchange-event
+    pub fn watch(&mut self, slot: usize) {
+        if let Some(entry) = self.entry_mut(slot) {
+            entry.watched = true;
+            entry.moved = false;
         }
     }
 
     // https://w3c.github.io/selection-api/#selectionchange-event
-    pub const fn watch(&mut self, slot: Option<usize>) {
-        self.watched = slot;
-        self.watched_moved = false;
+    pub fn unwatch(&mut self, slot: usize) {
+        if let Some(entry) = self.entry_mut(slot) {
+            entry.watched = false;
+            entry.moved = false;
+        }
     }
 
     // https://w3c.github.io/selection-api/#selectionchange-event
     #[must_use]
-    pub const fn take_watched_move(&mut self) -> bool {
-        std::mem::replace(&mut self.watched_moved, false)
+    pub fn take_watched_move(&mut self, slot: usize) -> bool {
+        self.entry_mut(slot)
+            .is_some_and(|entry| std::mem::replace(&mut entry.moved, false))
     }
 
     pub fn free(&mut self, slot: usize) {
@@ -167,20 +191,16 @@ impl RangeTable {
     }
 
     pub fn adjust(&mut self, mut change: impl FnMut(&mut RangeState)) {
-        let before = self.watched.and_then(|slot| self.get(slot));
         for entry in self.slots.iter_mut().flatten() {
-            change(&mut entry.state);
-        }
-        let after = self.watched.and_then(|slot| self.get(slot));
-        if let (Some(before), Some(after)) = (before, after) {
-            self.watched_moved |= !before.same_boundaries(&after);
+            entry.change(&mut change);
         }
     }
 }
 
 // https://dom.spec.whatwg.org/#concept-node-length
-pub fn node_length(base: &crate::BaseDocument, id: NodeId) -> u32 {
-    let Some(node) = base.get_node(id.node) else {
+#[must_use]
+pub fn node_length(base: crate::DocRef<'_>, id: NodeId) -> u32 {
+    let Some(node) = base.get_node(id) else {
         return 0;
     };
     match &node.data {
@@ -199,17 +219,19 @@ pub fn node_length(base: &crate::BaseDocument, id: NodeId) -> u32 {
     }
 }
 
-pub fn is_text(base: &crate::BaseDocument, id: NodeId) -> bool {
+#[must_use]
+pub fn is_text(base: crate::DocRef<'_>, id: NodeId) -> bool {
     matches!(
-        base.get_node(id.node).map(|node| &node.data),
+        base.get_node(id).map(|node| &node.data),
         Some(NodeData::Text(_) | NodeData::CDataSection { .. })
     )
 }
 
 // https://dom.spec.whatwg.org/#interface-characterdata
-pub fn is_character_data(base: &crate::BaseDocument, id: NodeId) -> bool {
+#[must_use]
+pub fn is_character_data(base: crate::DocRef<'_>, id: NodeId) -> bool {
     matches!(
-        base.get_node(id.node).map(|node| &node.data),
+        base.get_node(id).map(|node| &node.data),
         Some(
             NodeData::Text(_)
                 | NodeData::CDataSection { .. }
@@ -220,14 +242,15 @@ pub fn is_character_data(base: &crate::BaseDocument, id: NodeId) -> bool {
 }
 
 // https://dom.spec.whatwg.org/#dom-range-stringifier
+#[must_use]
 pub fn range_text(
-    document: &crate::documents::BlitzDocument,
+    document: crate::documents::BlitzDocRef<'_>,
     _document_id: u32,
     state: &RangeState,
 ) -> Vec<u16> {
-    let base = &document.base;
+    let base = document.base();
     let mut units = Vec::new();
-    let data_of = |node: NodeId| document.character_data(node.node).units().into_owned();
+    let data_of = |node: NodeId| document.character_data(node).units().into_owned();
     if state.start.node == state.end.node && is_text(base, state.start.node) {
         let data = data_of(state.start.node);
         let start = (state.start.offset as usize).min(data.len());
@@ -249,16 +272,16 @@ pub fn range_text(
 }
 
 fn append_contained_text(
-    document: &crate::documents::BlitzDocument,
+    document: crate::documents::BlitzDocRef<'_>,
     state: &RangeState,
     ancestor: NodeId,
     units: &mut Vec<u16>,
 ) {
-    let base = &document.base;
-    for descendant in child_ids(base, ancestor.document, ancestor.node) {
+    let base = document.base();
+    for descendant in child_ids(base, ancestor) {
         if is_text(base, descendant) {
-            if is_contained(base, ancestor.document, state, descendant) {
-                units.extend_from_slice(&document.character_data(descendant.node).units());
+            if is_contained(base, state, descendant) {
+                units.extend_from_slice(&document.character_data(descendant).units());
             }
         } else {
             append_contained_text(document, state, descendant, units);
@@ -269,23 +292,23 @@ fn append_contained_text(
 // https://dom.spec.whatwg.org/#concept-tree-order — from the first node the range reaches into to the last
 #[must_use]
 pub fn nodes_in_range(
-    base: &crate::BaseDocument,
+    base: crate::DocRef<'_>,
     start: BoundaryPoint,
     end: BoundaryPoint,
-) -> Vec<BlitzId> {
-    let child = |id: BlitzId, offset: u32| {
+) -> Vec<NodeId> {
+    let child = |id: NodeId, offset: u32| {
         base.get_node(id)?
             .child_at(base.tree(), usize::try_from(offset).ok()?)
     };
     // https://dom.spec.whatwg.org/#concept-tree-following
-    let following = |mut id: BlitzId| loop {
+    let following = |mut id: NodeId| loop {
         let node = base.get_node(id)?;
         if let Some(next) = node.next_sibling {
             return Some(next);
         }
         id = node.parent?;
     };
-    let (start_node, end_node) = (start.node.node, end.node.node);
+    let (start_node, end_node) = (start.node, end.node);
     let first = if is_character_data(base, start.node) {
         Some(start_node)
     } else {
@@ -302,29 +325,23 @@ pub fn nodes_in_range(
 }
 
 // https://dom.spec.whatwg.org/#concept-range-bp
-pub fn is_doctype(base: &crate::BaseDocument, id: NodeId) -> bool {
+#[must_use]
+pub fn is_doctype(base: crate::DocRef<'_>, id: NodeId) -> bool {
     matches!(
-        base.get_node(id.node).map(|node| &node.data),
+        base.get_node(id).map(|node| &node.data),
         Some(NodeData::Doctype { .. })
     )
 }
 
-fn parent_of(base: &crate::BaseDocument, id: NodeId) -> Option<NodeId> {
-    base.get_node(id.node)
-        .and_then(|node| node.parent)
-        .map(|parent| NodeId {
-            document: id.document,
-            node: parent,
-        })
+fn parent_of(base: crate::DocRef<'_>, id: NodeId) -> Option<NodeId> {
+    base.get_node(id).and_then(|node| node.parent)
 }
 
-pub fn is_inclusive_ancestor(base: &crate::BaseDocument, possible: NodeId, node: NodeId) -> bool {
-    if possible.document != node.document {
-        return false;
-    }
-    let mut cursor = node.node;
+#[must_use]
+pub fn is_inclusive_ancestor(base: crate::DocRef<'_>, possible: NodeId, node: NodeId) -> bool {
+    let mut cursor = node;
     loop {
-        if cursor == possible.node {
+        if cursor == possible {
             return true;
         }
         let Some(parent) = base.get_node(cursor).and_then(|node| node.parent) else {
@@ -334,38 +351,33 @@ pub fn is_inclusive_ancestor(base: &crate::BaseDocument, possible: NodeId, node:
     }
 }
 
-fn is_inclusive_descendant(base: &crate::BaseDocument, possible: NodeId, node: NodeId) -> bool {
+fn is_inclusive_descendant(base: crate::DocRef<'_>, possible: NodeId, node: NodeId) -> bool {
     is_inclusive_ancestor(base, node, possible)
 }
 
 // https://dom.spec.whatwg.org/#concept-range-bp-after
-pub fn position(
-    base: &crate::BaseDocument,
-    document: u32,
-    a: BoundaryPoint,
-    b: BoundaryPoint,
-) -> Ordering {
+#[must_use]
+pub fn position(base: crate::DocRef<'_>, a: BoundaryPoint, b: BoundaryPoint) -> Ordering {
     if a.node == b.node {
         return a.offset.cmp(&b.offset);
     }
     if !same_root(base, a.node, b.node) {
-        return a.node.node.cmp(&b.node.node);
+        return a.node.cmp(&b.node);
     }
-    if crate::web_dom::tree::tree_order(base, document, b.node.node, a.node.node) == Ordering::Less
-    {
-        return position(base, document, b, a).reverse();
+    if crate::web_dom::tree::tree_order(base, b.node, a.node) == Ordering::Less {
+        return position(base, b, a).reverse();
     }
     if is_inclusive_ancestor(base, a.node, b.node) {
-        let mut child = b.node.node;
-        while base.get_node(child).and_then(|node| node.parent) != Some(a.node.node) {
+        let mut child = b.node;
+        while base.get_node(child).and_then(|node| node.parent) != Some(a.node) {
             let Some(parent) = base.get_node(child).and_then(|node| node.parent) else {
                 return Ordering::Less;
             };
             child = parent;
         }
-        let index = child_ids(base, document, a.node.node)
+        let index = child_ids(base, a.node)
             .iter()
-            .position(|sibling| sibling.node == child)
+            .position(|&sibling| sibling == child)
             .and_then(|index| u32::try_from(index).ok())
             .unwrap_or(u32::MAX);
         if index < a.offset {
@@ -376,18 +388,17 @@ pub fn position(
     Ordering::Less
 }
 
-pub fn same_root(base: &crate::BaseDocument, a: NodeId, b: NodeId) -> bool {
-    if a.document != b.document {
+#[must_use]
+pub fn same_root(base: crate::DocRef<'_>, a: NodeId, b: NodeId) -> bool {
+    if base.get_node(a).is_none() || base.get_node(b).is_none() {
         return false;
     }
-    if base.get_node(a.node).is_none() || base.get_node(b.node).is_none() {
-        return false;
-    }
-    crate::web_dom::tree::root_of(base, a.node) == crate::web_dom::tree::root_of(base, b.node)
+    crate::web_dom::tree::root_of(base, a) == crate::web_dom::tree::root_of(base, b)
 }
 
 // https://dom.spec.whatwg.org/#concept-range-common-ancestor
-pub fn common_ancestor(base: &crate::BaseDocument, a: NodeId, b: NodeId) -> NodeId {
+#[must_use]
+pub fn common_ancestor(base: crate::DocRef<'_>, a: NodeId, b: NodeId) -> NodeId {
     let mut container = a;
     while !is_inclusive_ancestor(base, container, b) {
         let Some(parent) = parent_of(base, container) else {
@@ -399,25 +410,15 @@ pub fn common_ancestor(base: &crate::BaseDocument, a: NodeId, b: NodeId) -> Node
 }
 
 // https://dom.spec.whatwg.org/#concept-range-contained
-pub fn is_contained(
-    base: &crate::BaseDocument,
-    document: u32,
-    state: &RangeState,
-    node: NodeId,
-) -> bool {
+#[must_use]
+pub fn is_contained(base: crate::DocRef<'_>, state: &RangeState, node: NodeId) -> bool {
     if !same_root(base, node, state.start.node) {
         return false;
     }
     let length = node_length(base, node);
-    position(
-        base,
-        document,
-        BoundaryPoint { node, offset: 0 },
-        state.start,
-    ) == Ordering::Greater
+    position(base, BoundaryPoint { node, offset: 0 }, state.start) == Ordering::Greater
         && position(
             base,
-            document,
             BoundaryPoint {
                 node,
                 offset: length,
@@ -427,18 +428,15 @@ pub fn is_contained(
 }
 
 // https://dom.spec.whatwg.org/#concept-range-partially-contained
-pub fn is_partially_contained(
-    base: &crate::BaseDocument,
-    state: &RangeState,
-    node: NodeId,
-) -> bool {
+#[must_use]
+pub fn is_partially_contained(base: crate::DocRef<'_>, state: &RangeState, node: NodeId) -> bool {
     is_inclusive_ancestor(base, node, state.start.node)
         != is_inclusive_ancestor(base, node, state.end.node)
 }
 
+#[must_use]
 pub fn ancestor_span(
-    base: &crate::BaseDocument,
-    document: u32,
+    base: crate::DocRef<'_>,
     state: &RangeState,
     ancestor: NodeId,
     want_first: bool,
@@ -452,7 +450,7 @@ pub fn ancestor_span(
     let mut first = None;
     let mut last = None;
     let mut contained = Vec::new();
-    for child in child_ids(base, ancestor.document, ancestor.node) {
+    for child in child_ids(base, ancestor) {
         if is_partially_contained(base, state, child) {
             if want_first && first.is_none() {
                 first = Some(child);
@@ -460,7 +458,7 @@ pub fn ancestor_span(
             if want_last {
                 last = Some(child);
             }
-        } else if is_contained(base, document, state, child) {
+        } else if is_contained(base, state, child) {
             contained.push(child);
         }
     }
@@ -480,7 +478,7 @@ pub fn adjust_for_insert(ranges: &mut RangeTable, parent: NodeId, index: u32, co
 
 // https://dom.spec.whatwg.org/#concept-node-remove
 pub fn adjust_for_remove(
-    base: &crate::BaseDocument,
+    base: crate::DocRef<'_>,
     ranges: &mut RangeTable,
     parent: NodeId,
     index: u32,
@@ -570,7 +568,7 @@ pub fn adjust_for_split(
 }
 
 // https://dom.spec.whatwg.org/#concept-node-replace-all
-pub fn adjust_for_replace_all(base: &crate::BaseDocument, ranges: &mut RangeTable, parent: NodeId) {
+pub fn adjust_for_replace_all(base: crate::DocRef<'_>, ranges: &mut RangeTable, parent: NodeId) {
     ranges.adjust(|range| {
         for point in [&mut range.start, &mut range.end] {
             if point.node == parent {

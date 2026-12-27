@@ -19,7 +19,7 @@ impl NodeId {
         clippy::cast_possible_truncation,
         reason = "low 32 bits of SlotMap FFI key hold the slot index"
     )]
-    fn index(self) -> u32 {
+    pub(crate) fn index(self) -> u32 {
         self.0 as u32
     }
 

@@ -2,7 +2,7 @@ use rquickjs::{Class, Ctx, FromJs, Persistent, Result, Value};
 
 use super::range::{JsRange, wrap_range};
 use super::{host_node_id, world, wrap_node};
-use crate::documents::{BlitzDocument, SelectionDirection};
+use crate::documents::SelectionDirection;
 use crate::dom::caret::{
     Alteration, FocusMove, Granularity, MoveDirection, PointRequest, SelectionUnit,
 };
@@ -35,6 +35,9 @@ fn selection_range<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Value<'js
         return Ok(Value::new_null(ctx));
     };
     let caller = world(&ctx)?;
+    let Some(document_id) = caller.borrow().owner_document(document) else {
+        return Ok(Value::new_null(ctx));
+    };
     let slot = {
         let borrowed = caller.borrow();
         let Some(parsed) = borrowed.document(document) else {
@@ -51,7 +54,7 @@ fn selection_range<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Value<'js
             .handles
             .caches
             .selection_range
-            .remove(&document.document);
+            .remove(&document_id);
         return Ok(Value::new_null(ctx));
     };
     let cached = caller
@@ -59,7 +62,7 @@ fn selection_range<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Value<'js
         .handles
         .caches
         .selection_range
-        .get(&document.document)
+        .get(&document_id)
         .filter(|(cached_slot, _)| *cached_slot == slot)
         .map(|(_, value)| value.clone());
     if let Some(saved) = cached {
@@ -67,19 +70,21 @@ fn selection_range<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Value<'js
     }
     let retained = {
         let borrowed = caller.borrow();
-        let Some(mut parsed) = borrowed.document_mut_by_id(document.document) else {
+        let Some(parsed) = borrowed.document_mut(document) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        parsed.document.side.ranges.retain(slot)
+        parsed.document.ranges.borrow_mut().retain(slot)
     };
     if !retained {
         return Ok(Value::new_null(ctx));
     }
-    let range = wrap_range(&ctx, document.document, slot)?;
-    caller.borrow_mut().handles.caches.selection_range.insert(
-        document.document,
-        (slot, Persistent::save(&ctx, range.clone())),
-    );
+    let range = wrap_range(&ctx, slot)?;
+    caller
+        .borrow_mut()
+        .handles
+        .caches
+        .selection_range
+        .insert(document_id, (slot, Persistent::save(&ctx, range.clone())));
     Ok(range)
 }
 
@@ -107,14 +112,20 @@ fn add_range<'js>(ctx: Ctx<'js>, document: Value<'js>, candidate: Value<'js>) ->
     let Ok(range) = Class::<JsRange>::from_js(&ctx, candidate.clone()) else {
         return Ok(());
     };
-    let (range_doc, slot) = range.borrow().registration();
-    if range_doc != document.document {
+    let (scope, slot) = {
+        let range = range.borrow();
+        (range.scope(&ctx)?, range.slot())
+    };
+    let caller = world(&ctx)?;
+    let Some(document_id) = caller.borrow().owner_document(document) else {
+        return Ok(());
+    };
+    if caller.borrow().owner_document(scope) != Some(document_id) {
         return Ok(());
     }
-    let caller = world(&ctx)?;
     let attached = {
         let borrowed = caller.borrow();
-        let Some(mut parsed) = borrowed.document_mut_by_id(document.document) else {
+        let Some(mut parsed) = borrowed.document_mut(document) else {
             return Ok(());
         };
         parsed
@@ -127,7 +138,7 @@ fn add_range<'js>(ctx: Ctx<'js>, document: Value<'js>, candidate: Value<'js>) ->
             .handles
             .caches
             .selection_range
-            .insert(document.document, (slot, Persistent::save(&ctx, candidate)));
+            .insert(document_id, (slot, Persistent::save(&ctx, candidate)));
     }
     Ok(())
 }
@@ -149,28 +160,26 @@ fn set_range<'js>(
         return Ok(());
     };
     let caller = world(&ctx)?;
+    let Some(document_id) = caller.borrow().owner_document(document) else {
+        return Ok(());
+    };
     {
         let borrowed = caller.borrow();
-        let Some(mut parsed) = borrowed.document_mut_by_id(document.document) else {
+        let Some(mut parsed) = borrowed.document_mut(document) else {
             return Ok(());
         };
         // https://dom.spec.whatwg.org/#concept-range-bp-set
         let end_point = BoundaryPoint {
             node: end,
-            offset: end_offset.min(crate::dom::range::node_length(&parsed.document.base, end)),
+            offset: end_offset.min(crate::dom::range::node_length(parsed.base(), end)),
         };
-        let start_point = if crate::dom::range::same_root(&parsed.document.base, start, end) {
+        let start_point = if crate::dom::range::same_root(parsed.base(), start, end) {
             let candidate = BoundaryPoint {
                 node: start,
-                offset: start_offset
-                    .min(crate::dom::range::node_length(&parsed.document.base, start)),
+                offset: start_offset.min(crate::dom::range::node_length(parsed.base(), start)),
             };
-            if crate::dom::range::position(
-                &parsed.document.base,
-                document.document,
-                candidate,
-                end_point,
-            ) == std::cmp::Ordering::Greater
+            if crate::dom::range::position(parsed.base(), candidate, end_point)
+                == std::cmp::Ordering::Greater
             {
                 end_point
             } else {
@@ -193,7 +202,7 @@ fn set_range<'js>(
         .handles
         .caches
         .selection_range
-        .remove(&document.document);
+        .remove(&document_id);
     Ok(())
 }
 
@@ -230,18 +239,19 @@ fn modify<'js>(
             .map_or_default(|segmenter| segmenter.as_borrowed().segment_str(text).collect())
     };
     let caller = world(&ctx)?;
+    let Some(document_id) = caller.borrow().owner_document(document) else {
+        return Ok(());
+    };
     {
         let borrowed = caller.borrow();
-        let Some(mut parsed) = borrowed.document_mut_by_id(document.document) else {
+        let Some(mut parsed) = borrowed.document_mut(document) else {
             return Ok(());
         };
         parsed
-            .document
-            .base
+            .base_mut()
             .resolve_if_needed(borrowed.runtime.animation_seconds());
         modify_selection(
-            &mut parsed.document,
-            document.document,
+            &mut parsed.doc_mut(),
             alteration,
             direction,
             granularity,
@@ -253,14 +263,13 @@ fn modify<'js>(
         .handles
         .caches
         .selection_range
-        .remove(&document.document);
+        .remove(&document_id);
     Ok(())
 }
 
 // https://w3c.github.io/selection-api/#dom-selection-modify
 fn modify_selection(
-    document: &mut BlitzDocument,
-    id: u32,
+    document: &mut crate::documents::BlitzDocMut<'_>,
     alteration: Alteration,
     direction: MoveDirection,
     granularity: Granularity,
@@ -269,7 +278,8 @@ fn modify_selection(
     let Some(selection) = document.document_selection() else {
         return;
     };
-    let Some(range) = document.side.ranges.get(selection.range_slot) else {
+    let range = document.ranges.borrow().get(selection.range_slot);
+    let Some(range) = range else {
         return;
     };
     let (anchor, focus) = if selection.direction == SelectionDirection::Backward {
@@ -277,7 +287,7 @@ fn modify_selection(
     } else {
         (range.start, range.end)
     };
-    let base = &document.base;
+    let base = document.base();
     let collapses = alteration == Alteration::Move
         && granularity == Granularity::Character
         && range.start != range.end;
@@ -306,7 +316,7 @@ fn modify_selection(
     } else {
         anchor
     };
-    let backward = crate::dom::range::position(base, id, focus, anchor) == std::cmp::Ordering::Less;
+    let backward = crate::dom::range::position(base, focus, anchor) == std::cmp::Ordering::Less;
     let (start, end, direction) = if backward {
         (focus, anchor, SelectionDirection::Backward)
     } else {
@@ -336,14 +346,14 @@ fn unit_at<'js>(
     else {
         return Ok(Value::new_null(ctx));
     };
-    let within = host_node_id(&ctx, &within).map(|within| within.node);
+    let within = host_node_id(&ctx, &within);
     let caller = world(&ctx)?;
     let found = {
         let borrowed = caller.borrow();
-        let Some(mut parsed) = borrowed.document_mut_by_id(target.document) else {
+        let Some(mut parsed) = borrowed.document_mut(target) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        let base = &mut parsed.document.base;
+        let base = &mut parsed.base_mut();
         base.resolve_if_needed(borrowed.runtime.animation_seconds());
         #[expect(
             clippy::cast_possible_truncation,
@@ -356,7 +366,7 @@ fn unit_at<'js>(
             y: y as f32,
             unit,
         };
-        crate::dom::caret::unit_at_point(base, &request)
+        crate::dom::caret::unit_at_point(base.as_ref(), &request)
     };
     let Some((start, end)) = found else {
         return Ok(Value::new_null(ctx));
@@ -383,16 +393,16 @@ fn field_at<'js>(
     let caller = world(&ctx)?;
     let selection = {
         let borrowed = caller.borrow();
-        let Some(mut parsed) = borrowed.document_mut_by_id(element.document) else {
+        let Some(mut parsed) = borrowed.document_mut(element) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        let base = &mut parsed.document.base;
+        let base = &mut parsed.base_mut();
         base.resolve_if_needed(borrowed.runtime.animation_seconds());
         #[expect(
             clippy::cast_possible_truncation,
             reason = "Blitz layout is f32; a point inside the viewport is exactly representable"
         )]
-        base.select_text_control_at(element.node, x as f32, y as f32, clicks)
+        base.select_text_control_at(element, x as f32, y as f32, clicks)
     };
     let Some(selection) = selection else {
         return Ok(Value::new_null(ctx));
@@ -410,12 +420,12 @@ fn selectable<'js>(ctx: Ctx<'js>, node: Value<'js>) -> Result<bool> {
     };
     let caller = world(&ctx)?;
     let borrowed = caller.borrow();
-    let Some(mut parsed) = borrowed.document_mut_by_id(node.document) else {
+    let Some(mut parsed) = borrowed.document_mut(node) else {
         return Ok(true);
     };
-    let base = &mut parsed.document.base;
+    let base = &mut parsed.base_mut();
     base.resolve_if_needed(borrowed.runtime.animation_seconds());
-    Ok(crate::dom::caret::is_selectable(base, node.node))
+    Ok(crate::dom::caret::is_selectable(base.as_ref(), node))
 }
 
 // https://w3c.github.io/selection-api/#dom-selection-removerange
@@ -426,14 +436,20 @@ fn remove_range<'js>(ctx: Ctx<'js>, document: Value<'js>, candidate: Value<'js>)
     let Ok(range) = Class::<JsRange>::from_js(&ctx, candidate) else {
         return Ok(false);
     };
-    let (range_doc, slot) = range.borrow().registration();
-    if range_doc != document.document {
+    let (scope, slot) = {
+        let range = range.borrow();
+        (range.scope(&ctx)?, range.slot())
+    };
+    let caller = world(&ctx)?;
+    let Some(document_id) = caller.borrow().owner_document(document) else {
+        return Ok(false);
+    };
+    if caller.borrow().owner_document(scope) != Some(document_id) {
         return Ok(false);
     }
-    let caller = world(&ctx)?;
     let matched = {
         let borrowed = caller.borrow();
-        let Some(mut parsed) = borrowed.document_mut_by_id(document.document) else {
+        let Some(mut parsed) = borrowed.document_mut(document) else {
             return Ok(false);
         };
         if parsed
@@ -453,7 +469,7 @@ fn remove_range<'js>(ctx: Ctx<'js>, document: Value<'js>, candidate: Value<'js>)
             .handles
             .caches
             .selection_range
-            .remove(&document.document);
+            .remove(&document_id);
     }
     Ok(matched)
 }
@@ -464,9 +480,12 @@ fn clear<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<()> {
         return Ok(());
     };
     let caller = world(&ctx)?;
+    let Some(document_id) = caller.borrow().owner_document(document) else {
+        return Ok(());
+    };
     {
         let borrowed = caller.borrow();
-        if let Some(mut parsed) = borrowed.document_mut_by_id(document.document) {
+        if let Some(mut parsed) = borrowed.document_mut(document) {
             parsed.document.clear_document_selection();
         }
     }
@@ -475,7 +494,7 @@ fn clear<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<()> {
         .handles
         .caches
         .selection_range
-        .remove(&document.document);
+        .remove(&document_id);
     Ok(())
 }
 

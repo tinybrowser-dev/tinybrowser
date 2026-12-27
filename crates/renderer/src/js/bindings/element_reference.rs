@@ -3,7 +3,7 @@
 use rquickjs::{Array, Ctx, Exception, Function, Object, Result, Symbol, Value};
 
 use crate::documents::{ElementReference, ReferenceKey, ReferenceSource};
-use crate::dom::tree::{BlitzId, NodeId, attr, in_reflection_scope};
+use crate::dom::tree::{NodeId, attr, in_reflection_scope};
 use crate::js::bindings::{
     find_element_by_id, host_node_id, remove_attribute_sync, set_attribute_sync, world_for_node,
     wrap_node,
@@ -13,7 +13,6 @@ use crate::js::world::ElementReferenceCache;
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflected-target
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ReflectedReference {
-    pub(crate) document: u32,
     pub(crate) key: ReferenceKey,
 }
 
@@ -28,9 +27,8 @@ impl ReflectedReference {
 
     fn new(element: NodeId, source: ReferenceSource, content: &str) -> Self {
         Self {
-            document: element.document,
             key: ReferenceKey {
-                element: element.node,
+                element,
                 source,
                 attribute: content.to_owned(),
             },
@@ -38,13 +36,10 @@ impl ReflectedReference {
     }
 
     fn element(&self) -> NodeId {
-        NodeId {
-            document: self.document,
-            node: self.key.element,
-        }
+        self.key.element
     }
 
-    fn content<'a>(&self, base: &'a layout::BaseDocument) -> Option<&'a str> {
+    fn content<'a>(&self, base: layout::DocRef<'a>) -> Option<&'a str> {
         match self.key.source {
             ReferenceSource::Element => attr(base, self.key.element, &self.key.attribute),
             ReferenceSource::Internals => None,
@@ -63,7 +58,7 @@ pub(crate) fn get_element_reference<'js>(
         let Some(parsed) = world.document(element) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        attr_associated_element(&parsed, reference)
+        attr_associated_element(parsed.view(), reference)
     };
     match found {
         Some(node) => wrap_node(ctx, node),
@@ -83,7 +78,7 @@ pub(crate) fn get_element_reference_list<'js>(
         let Some(parsed) = world.document(element) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        attr_associated_elements(&parsed, reference)
+        attr_associated_elements(parsed.view(), reference)
     };
     let Some(nodes) = nodes else {
         return Ok(Value::new_null(ctx.clone()));
@@ -180,10 +175,10 @@ fn remove_reference(ctx: &Ctx<'_>, reference: &ReflectedReference) -> Result<()>
 
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
 fn attr_associated_element(
-    parsed: &crate::Parsed,
+    parsed: crate::documents::ParsedRef<'_>,
     reference: &ReflectedReference,
 ) -> Option<NodeId> {
-    let base = &parsed.document.base;
+    let base = parsed.base();
     let element = reference.key.element;
     if let Some(ElementReference::Element(target)) =
         parsed.document.element_reference(&reference.key)
@@ -191,15 +186,15 @@ fn attr_associated_element(
         return in_reflection_scope(base, reference.element(), *target).then_some(*target);
     }
     let value = reference.content(base)?;
-    element_with_id(base, parsed.id, element, value)
+    element_with_id(base, element, value)
 }
 
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
 fn attr_associated_elements(
-    parsed: &crate::Parsed,
+    parsed: crate::documents::ParsedRef<'_>,
     reference: &ReflectedReference,
 ) -> Option<Vec<NodeId>> {
-    let base = &parsed.document.base;
+    let base = parsed.base();
     let element = reference.key.element;
     if let Some(ElementReference::Elements(elements)) =
         parsed.document.element_reference(&reference.key)
@@ -217,22 +212,17 @@ fn attr_associated_elements(
         value
             .split([' ', '\t', '\n', '\u{c}', '\r'])
             .filter(|token| !token.is_empty())
-            .filter_map(|id| element_with_id(base, parsed.id, element, id))
+            .filter_map(|id| element_with_id(base, element, id))
             .collect(),
     )
 }
 
 // https://dom.spec.whatwg.org/#concept-id
-fn element_with_id(
-    base: &layout::BaseDocument,
-    document: u32,
-    element: BlitzId,
-    id: &str,
-) -> Option<NodeId> {
-    find_element_by_id(base, document, tree_root(base, element), id)
+fn element_with_id(base: layout::DocRef<'_>, element: NodeId, id: &str) -> Option<NodeId> {
+    find_element_by_id(base, tree_root(base, element), id)
 }
 
-fn tree_root(base: &layout::BaseDocument, node: BlitzId) -> BlitzId {
+fn tree_root(base: layout::DocRef<'_>, node: NodeId) -> NodeId {
     let mut root = node;
     while let Some(parent) = base.get_node(root).and_then(|node| node.parent) {
         root = parent;
@@ -247,9 +237,8 @@ fn element_argument<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<NodeId> {
     let world = world_for_node(ctx, node)?;
     let is_element = world.borrow().document(node).is_some_and(|parsed| {
         parsed
-            .document
-            .base
-            .get_node(node.node)
+            .base()
+            .get_node(node)
             .and_then(|node| node.element_data())
             .is_some()
     });

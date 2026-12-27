@@ -1,9 +1,9 @@
 // https://dom.spec.whatwg.org/#ranges
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use rquickjs::class::{Trace, Tracer};
 use rquickjs::{Class, Ctx, Exception, FromJs, Result, Value};
@@ -15,9 +15,9 @@ use super::node::document::{
 };
 use super::node::element::{bounding_rect, rect_array};
 use super::{
-    attr_wrapper, character_data, destroy_child_navigables, fixup_focus_after_removal,
-    realm_registry, rect_object, replace_character_data, required_node, schedule_mutation_delivery,
-    set_character_data, throw_dom, throw_dom_error, world, world_for_node, wrap_node,
+    attr_wrapper, character_data, destroy_child_navigables, fixup_focus_after_removal, rect_object,
+    replace_character_data, required_node, schedule_mutation_delivery, set_character_data,
+    throw_dom, throw_dom_error, world, world_for_node, wrap_node,
 };
 use crate::dom::adoption::CloneDepth;
 use crate::dom::adoption::{
@@ -27,47 +27,33 @@ use crate::dom::insertion::{
     iframe_containers_in_subtrees, place_journaled, replace_all_journaled, unlink_journaled,
 };
 use crate::dom::range as ranges;
+use crate::dom::range::RangeTable;
 use crate::dom::range::{BoundaryPoint, RangeState};
 use crate::dom::tree::{NodeId, Sibling, child_ids, sibling};
 use crate::dom_string::DomString;
-use crate::js::world::World;
 
 // https://dom.spec.whatwg.org/#interface-range
 #[derive(Trace, rquickjs::JsLifetime)]
 #[rquickjs::class(rename = "Range")]
 pub(crate) struct JsRange {
     registration: Registration,
-    owner: Owner,
 }
 
-// https://dom.spec.whatwg.org/#concept-range-bp-set
+// https://dom.spec.whatwg.org/#live-range
 struct Registration {
-    document: Cell<u32>,
-    slot: Cell<usize>,
+    ranges: Rc<RefCell<RangeTable>>,
+    slot: usize,
 }
 
 impl<'js> Trace<'js> for Registration {
     fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
 }
 
-struct Owner(Weak<RefCell<World>>);
-
-impl<'js> Trace<'js> for Owner {
-    fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
-}
-
-impl Drop for JsRange {
+impl Drop for Registration {
     fn drop(&mut self) {
-        let Some(world) = self.owner.0.upgrade() else {
-            return;
-        };
-        let Ok(world) = world.try_borrow() else {
-            return;
-        };
-        world.try_free_range(
-            self.registration.document.get(),
-            self.registration.slot.get(),
-        );
+        if let Ok(mut ranges) = self.ranges.try_borrow_mut() {
+            ranges.free(self.slot);
+        }
     }
 }
 
@@ -164,8 +150,8 @@ pub(crate) fn new_range<'js>(ctx: &Ctx<'js>, root: NodeId) -> Result<Value<'js>>
         node: root,
         offset: 0,
     };
-    let (document, slot) = alloc_range(ctx, root.document, RangeState::collapsed(point))?;
-    wrap_range(ctx, document, slot)
+    let slot = alloc_range(ctx, RangeState::collapsed(point))?;
+    wrap_range(ctx, slot)
 }
 
 // https://dom.spec.whatwg.org/#dom-staticrange-staticrange
@@ -234,22 +220,22 @@ fn contextual_fragment_context(
     let world_rc = world(ctx)?;
     let world = world_rc.borrow();
     let store = world.store();
-    let Some(parsed) = store.get(start.document) else {
+    let Some(parsed) = store.parsed_of(start) else {
         return Err(Exception::throw_type(ctx, "stale range"));
     };
     let content_type = parsed.content_type;
-    let base = &parsed.document.base;
+    let base = parsed.base();
     let name = if from_attribute {
         None
     } else {
-        match base.get_node(start.node).map(|node| &node.data) {
+        match base.get_node(start).map(|node| &node.data) {
             Some(layout::NodeData::Element(element)) => Some((start, element.name.clone())),
             Some(
                 layout::NodeData::Text(_)
                 | layout::NodeData::CDataSection { .. }
                 | layout::NodeData::Comment { .. },
             ) => parent_of_raw(base, start).and_then(|parent| {
-                match base.get_node(parent.node).map(|node| &node.data) {
+                match base.get_node(parent).map(|node| &node.data) {
                     Some(layout::NodeData::Element(element)) => {
                         Some((parent, element.name.clone()))
                     }
@@ -266,10 +252,7 @@ fn contextual_fragment_context(
                 || name.ns != crate::dom::tree::html_namespace()
         })
         .unwrap_or_else(|| {
-            let document = NodeId {
-                document: start.document,
-                node: base.root_node().id,
-            };
+            let document = base.root_node().id;
             (document, synthetic_body_name())
         });
     Ok((context, name, content_type))
@@ -303,8 +286,7 @@ fn materialize_fragment_value<'js>(
         return Err(Exception::throw_type(ctx, "stale range"));
     };
     let fragment = materialize_children(
-        &mut parsed.document,
-        start.document,
+        &mut parsed.doc_mut(),
         snapshots,
         crate::dom::custom_element_registry::Registries::Copy,
     )
@@ -335,7 +317,7 @@ fn escape_xml_attribute(value: &str) -> String {
 
 // https://html.spec.whatwg.org/multipage/xhtml.html#parsing-xml-fragments
 fn xml_scope(
-    document: &crate::documents::BlitzDocument,
+    document: crate::documents::BlitzDocRef<'_>,
     context: NodeId,
     default_override: Option<&str>,
 ) -> (Option<String>, BTreeMap<String, String>) {
@@ -347,7 +329,7 @@ fn xml_scope(
     let mut default_seen = default.is_some();
     let mut current = Some(context);
     while let Some(id) = current {
-        let Some(node) = document.base.get_node(id.node) else {
+        let Some(node) = document.base().get_node(id) else {
             break;
         };
         if let Some(element) = node.data.downcast_element() {
@@ -378,10 +360,7 @@ fn xml_scope(
                 }
             }
         }
-        current = node.parent.map(|parent| NodeId {
-            document: id.document,
-            node: parent,
-        });
+        current = node.parent;
     }
     (default, prefixes)
 }
@@ -434,36 +413,42 @@ fn xml_contextual_fragment<'js>(
             } else {
                 None
             };
-        let scope = xml_scope(&parsed.document, start, default_override);
+        let scope = xml_scope(parsed.doc(), start, default_override);
         let base_url = parsed.document.base.base_url().as_str().to_owned();
         let font_ctx = world.runtime.font_ctx.clone();
         (scope.0, scope.1, base_url, font_ctx)
     };
     let source = xml_fragment_source(default.as_deref(), &prefixes, markup);
-    let mut base = layout::BaseDocument::new(layout::DocumentConfig {
+    let mut standalone = layout::StandaloneDocument::new(layout::DocumentConfig {
         base_url: Some(base_url),
         font_ctx: Some(font_ctx),
         ua_stylesheets: Vec::new(),
         ..layout::DocumentConfig::default()
     });
     {
+        let mut base = standalone.as_mut();
         let mut mutator = base.mutate();
         layout::html::DocumentHtmlParser::parse_xml_into_mutator(&mut mutator, &source);
     }
-    let mut scratch = crate::documents::BlitzDocument::from_base(base);
-    if !scratch.base.take_parse_errors().is_empty() {
+    let layout::StandaloneDocument { nodes, mut base } = standalone;
+    if !base.take_parse_errors().is_empty() {
         return Err(throw_dom(
             ctx,
             "SyntaxError",
             "markup is not well-formed XML",
         ));
     }
+    let scratch = crate::documents::BlitzDocument::from_base(base);
+    let scratch = crate::documents::BlitzDocRef {
+        nodes: &nodes,
+        doc: &scratch,
+    };
     let children = {
-        let root = scratch.base.root_node().id;
+        let root = scratch.base().root_node().id;
         let top: Vec<_> = scratch
-            .base
+            .base()
             .get_node(root)
-            .map_or_default(|node| node.children_iter(scratch.base.tree()).collect());
+            .map_or_default(|node| node.children_iter(scratch.base().tree()).collect());
         if top.len() != 1 {
             return Err(throw_dom(
                 ctx,
@@ -471,26 +456,22 @@ fn xml_contextual_fragment<'js>(
                 "markup is not well-formed XML",
             ));
         }
-        let wrapper = NodeId {
-            document: start.document,
-            node: top[0],
-        };
+        let wrapper = top[0];
         scratch
-            .base
-            .get_node(wrapper.node)
-            .map_or_default(|node| node.children_iter(scratch.base.tree()).collect::<Vec<_>>())
-            .into_iter()
-            .map(|child| NodeId {
-                document: start.document,
-                node: child,
+            .base()
+            .get_node(wrapper)
+            .map_or_default(|node| {
+                node.children_iter(scratch.base().tree())
+                    .collect::<Vec<_>>()
             })
+            .into_iter()
             .collect::<Vec<_>>()
     };
     let snapshots = children
         .into_iter()
         .map(|child| {
             crate::dom::adoption::import_snapshot(
-                &scratch,
+                scratch,
                 child,
                 CloneDepth::Deep,
                 ShadowRoots::All,
@@ -522,103 +503,84 @@ pub(crate) fn create_range_value<'js>(ctx: &Ctx<'js>, document: NodeId) -> Resul
         node: document,
         offset: 0,
     };
-    let (store, slot) = alloc_range(ctx, document.document, RangeState::collapsed(point))?;
-    wrap_range(ctx, store, slot)
+    let slot = alloc_range(ctx, RangeState::collapsed(point))?;
+    wrap_range(ctx, slot)
 }
 
 // https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
-pub(crate) fn wrap_range<'js>(ctx: &Ctx<'js>, document: u32, slot: usize) -> Result<Value<'js>> {
-    let world = world(ctx)?;
-    let proto = world
+pub(crate) fn wrap_range<'js>(ctx: &Ctx<'js>, slot: usize) -> Result<Value<'js>> {
+    let proto = world(ctx)?
         .borrow()
         .brand("Range")
         .ok_or_else(|| Exception::throw_internal(ctx, "missing Range prototype"))?;
     let proto = proto.restore(ctx)?;
+    let ranges = live_ranges(ctx)?;
     Ok(Class::into_value(instance_proto(
         JsRange {
-            registration: Registration {
-                document: Cell::new(document),
-                slot: Cell::new(slot),
-            },
-            owner: Owner(Rc::downgrade(&world)),
+            registration: Registration { ranges, slot },
         },
         proto,
     )?))
 }
 
+// https://dom.spec.whatwg.org/#live-range
+fn live_ranges(ctx: &Ctx<'_>) -> Result<Rc<RefCell<RangeTable>>> {
+    Ok(Rc::clone(world(ctx)?.borrow().store().ranges()))
+}
+
 impl JsRange {
-    pub(crate) fn registration(&self) -> (u32, usize) {
-        (
-            self.registration.document.get(),
-            self.registration.slot.get(),
-        )
+    pub(crate) fn slot(&self) -> usize {
+        self.registration.slot
+    }
+
+    // https://dom.spec.whatwg.org/#concept-range-root
+    pub(crate) fn scope(&self, ctx: &Ctx<'_>) -> Result<NodeId> {
+        Ok(self.load(ctx)?.scope())
     }
 
     fn load(&self, ctx: &Ctx<'_>) -> Result<RangeState> {
-        let world_rc = world(ctx)?;
-        let world = world_rc.borrow();
-        world
-            .store()
-            .get(self.registration.document.get())
-            .and_then(|parsed| {
-                parsed
-                    .document
-                    .side
-                    .ranges
-                    .get(self.registration.slot.get())
-            })
+        self.registration
+            .ranges
+            .borrow()
+            .get(self.registration.slot)
             .ok_or_else(|| Exception::throw_type(ctx, "stale range"))
     }
 
     // https://dom.spec.whatwg.org/#concept-range-bp-set
     fn save(&self, ctx: &Ctx<'_>, state: RangeState) -> Result<()> {
-        let owner = self.registration.document.get();
-        let slot = self.registration.slot.get();
-        let target = state.document();
-        let world_rc = world(ctx)?;
-        let world = world_rc.borrow();
-        if target == owner {
-            let Some(mut parsed) = world.document_mut_by_id(owner) else {
-                return Err(Exception::throw_type(ctx, "stale range"));
-            };
-            if !parsed.document.side.ranges.set(slot, state) {
-                return Err(Exception::throw_type(ctx, "stale range"));
-            }
+        let slot = self.registration.slot;
+        let previous = self.load(ctx)?;
+        self.detach_from_selection(ctx, previous.scope(), state.scope())?;
+        self.registration.ranges.borrow_mut().set(slot, state);
+        Ok(())
+    }
+
+    // https://w3c.github.io/selection-api/#responding-to-dom-mutations — a selection loses a range that starts in another document.
+    fn detach_from_selection(&self, ctx: &Ctx<'_>, from: NodeId, to: NodeId) -> Result<()> {
+        let world = world(ctx)?;
+        let world = world.borrow();
+        let Some(document) = world.owner_document(from) else {
+            return Ok(());
+        };
+        if world.owner_document(to) == Some(document) {
             return Ok(());
         }
-        {
-            let Some(mut parsed) = world.document_mut_by_id(owner) else {
-                return Err(Exception::throw_type(ctx, "stale range"));
-            };
-            if parsed
-                .document
-                .document_selection()
-                .is_some_and(|selection| selection.range_slot == slot)
-            {
-                parsed.document.clear_document_selection();
-            }
-            parsed.document.side.ranges.free(slot);
-        }
-        let fresh = {
-            let Some(mut parsed) = world.document_mut_by_id(target) else {
-                return Err(Exception::throw_type(ctx, "stale range"));
-            };
-            parsed.document.side.ranges.alloc(state)
+        let Some(mut parsed) = world.document_mut_by_id(document) else {
+            return Ok(());
         };
-        self.registration.document.set(target);
-        self.registration.slot.set(fresh);
+        if parsed
+            .document
+            .document_selection()
+            .is_some_and(|selection| selection.range_slot == self.registration.slot)
+        {
+            parsed.document.clear_document_selection();
+        }
         Ok(())
     }
 }
 
-fn alloc_range(ctx: &Ctx<'_>, document: u32, state: RangeState) -> Result<(u32, usize)> {
-    let world_rc = world(ctx)?;
-    let world = world_rc.borrow();
-    let Some(mut parsed) = world.document_mut_by_id(document) else {
-        return Err(Exception::throw_type(ctx, "stale range"));
-    };
-    let slot = parsed.document.side.ranges.alloc(state);
-    Ok((parsed.id, slot))
+fn alloc_range(ctx: &Ctx<'_>, state: RangeState) -> Result<usize> {
+    Ok(live_ranges(ctx)?.borrow_mut().alloc(state))
 }
 
 // https://dom.spec.whatwg.org/#concept-range-bp
@@ -648,7 +610,7 @@ fn check_point(ctx: &Ctx<'_>, node: NodeReference, offset: u32) -> Result<PointA
             Ok(PointArg::Attribute(ranges::AttrPoint { scope, id }))
         }
         NodeReference::Tree(id) => {
-            let point = read_document(ctx, id.document, |base| {
+            let point = read_document(ctx, id, |base| {
                 if ranges::is_doctype(base, id) {
                     return Err(throw_dom(
                         ctx,
@@ -678,7 +640,7 @@ fn static_point(ctx: &Ctx<'_>, node: NodeReference, offset: u32) -> Result<Point
             "InvalidNodeTypeError",
             "an attribute cannot hold a static range boundary",
         )),
-        NodeReference::Tree(id) => read_document(ctx, id.document, |base| {
+        NodeReference::Tree(id) => read_document(ctx, id, |base| {
             if ranges::is_doctype(base, id) {
                 return Err(throw_dom(
                     ctx,
@@ -693,32 +655,29 @@ fn static_point(ctx: &Ctx<'_>, node: NodeReference, offset: u32) -> Result<Point
 
 fn read_document<R>(
     ctx: &Ctx<'_>,
-    document: u32,
-    read: impl FnOnce(&layout::BaseDocument) -> Result<R>,
+    node: NodeId,
+    read: impl FnOnce(layout::DocRef<'_>) -> Result<R>,
 ) -> Result<R> {
     let world_rc = world(ctx)?;
     let world = world_rc.borrow();
     let store = world.store();
-    let Some(parsed) = store.get(document) else {
+    let Some(parsed) = store.parsed_of(node) else {
         return Err(Exception::throw_type(ctx, "stale range"));
     };
-    read(&parsed.document.base)
+    read(parsed.base())
 }
 
 fn same_tree(ctx: &Ctx<'_>, a: NodeId, b: NodeId) -> Result<bool> {
-    if a.document != b.document {
-        return Ok(false);
-    }
-    read_document(ctx, a.document, |base| Ok(ranges::same_root(base, a, b)))
+    read_document(ctx, a, |base| Ok(ranges::same_root(base, a, b)))
 }
 
 // https://dom.spec.whatwg.org/#concept-range-set-the-start
-fn set_start_point(state: &mut RangeState, base: &layout::BaseDocument, point: BoundaryPoint) {
+fn set_start_point(state: &mut RangeState, base: layout::DocRef<'_>, point: BoundaryPoint) {
     // https://dom.spec.whatwg.org/#concept-range-bp-set
     let left_attribute = state.attr.take().is_some();
     if left_attribute
         || !ranges::same_root(base, state.start.node, point.node)
-        || ranges::position(base, point.node.document, point, state.end) == Ordering::Greater
+        || ranges::position(base, point, state.end) == Ordering::Greater
     {
         state.end = point;
     }
@@ -726,11 +685,11 @@ fn set_start_point(state: &mut RangeState, base: &layout::BaseDocument, point: B
 }
 
 // https://dom.spec.whatwg.org/#concept-range-set-the-end
-fn set_end_point(state: &mut RangeState, base: &layout::BaseDocument, point: BoundaryPoint) {
+fn set_end_point(state: &mut RangeState, base: layout::DocRef<'_>, point: BoundaryPoint) {
     let left_attribute = state.attr.take().is_some();
     if left_attribute
         || !ranges::same_root(base, state.end.node, point.node)
-        || ranges::position(base, point.node.document, point, state.start) == Ordering::Less
+        || ranges::position(base, point, state.start) == Ordering::Less
     {
         state.start = point;
     }
@@ -744,7 +703,7 @@ fn apply_start(ctx: &Ctx<'_>, state: &mut RangeState, arg: PointArg) -> Result<(
             *state = RangeState::attribute(attr);
             Ok(())
         }
-        PointArg::Tree(point) => read_document(ctx, point.node.document, |base| {
+        PointArg::Tree(point) => read_document(ctx, point.node, |base| {
             set_start_point(state, base, point);
             Ok(())
         }),
@@ -757,7 +716,7 @@ fn apply_end(ctx: &Ctx<'_>, state: &mut RangeState, arg: PointArg) -> Result<()>
             *state = RangeState::attribute(attr);
             Ok(())
         }
-        PointArg::Tree(point) => read_document(ctx, point.node.document, |base| {
+        PointArg::Tree(point) => read_document(ctx, point.node, |base| {
             set_end_point(state, base, point);
             Ok(())
         }),
@@ -766,11 +725,11 @@ fn apply_end(ctx: &Ctx<'_>, state: &mut RangeState, arg: PointArg) -> Result<()>
 
 fn child_index_of(
     ctx: &Ctx<'_>,
-    base: &layout::BaseDocument,
+    base: layout::DocRef<'_>,
     parent: NodeId,
     child: NodeId,
 ) -> Result<u32> {
-    child_ids(base, parent.document, parent.node)
+    child_ids(base, parent)
         .iter()
         .position(|sibling| *sibling == child)
         .and_then(|index| u32::try_from(index).ok())
@@ -783,8 +742,8 @@ fn insert_node_target(
     state: &RangeState,
     arg: NodeId,
 ) -> Result<(NodeId, Option<NodeId>)> {
-    read_document(ctx, state.start.node.document, |base| {
-        let start_kind = base.get_node(state.start.node.node).map(|node| &node.data);
+    read_document(ctx, state.start.node, |base| {
+        let start_kind = base.get_node(state.start.node).map(|node| &node.data);
         if matches!(
             start_kind,
             Some(layout::NodeData::ProcessingInstruction { .. } | layout::NodeData::Comment { .. })
@@ -816,7 +775,7 @@ fn insert_node_target(
             let parent = parent_of(ctx, base, reference)?;
             Ok((parent, Some(reference)))
         } else {
-            let children = child_ids(base, state.start.node.document, state.start.node.node);
+            let children = child_ids(base, state.start.node);
             let reference = children.get(state.start.offset as usize).copied();
             Ok((state.start.node, reference))
         }
@@ -828,24 +787,17 @@ fn bound(offset: u32, length: usize) -> usize {
 }
 
 // https://dom.spec.whatwg.org/#dom-range-deletecontents
-fn collapse_point(base: &layout::BaseDocument, state: &RangeState) -> (NodeId, u32) {
+fn collapse_point(base: layout::DocRef<'_>, state: &RangeState) -> (NodeId, u32) {
     if ranges::is_inclusive_ancestor(base, state.start.node, state.end.node) {
         return (state.start.node, state.start.offset);
     }
     let mut reference = state.start.node;
     loop {
-        let Some(parent) = base
-            .get_node(reference.node)
-            .and_then(|node| node.parent)
-            .map(|parent| NodeId {
-                document: reference.document,
-                node: parent,
-            })
-        else {
+        let Some(parent) = base.get_node(reference).and_then(|node| node.parent) else {
             return (state.start.node, state.start.offset);
         };
         if ranges::is_inclusive_ancestor(base, parent, state.end.node) {
-            let index = child_ids(base, parent.document, parent.node)
+            let index = child_ids(base, parent)
                 .iter()
                 .position(|sibling| *sibling == reference)
                 .and_then(|index| u32::try_from(index).ok())
@@ -857,32 +809,29 @@ fn collapse_point(base: &layout::BaseDocument, state: &RangeState) -> (NodeId, u
 }
 
 fn collect_contained(
-    base: &layout::BaseDocument,
-    document: u32,
+    base: layout::DocRef<'_>,
     state: &RangeState,
     ancestor: NodeId,
     out: &mut Vec<NodeId>,
 ) {
-    for child in child_ids(base, document, ancestor.node) {
-        if ranges::is_contained(base, document, state, child) {
+    for child in child_ids(base, ancestor) {
+        if ranges::is_contained(base, state, child) {
             out.push(child);
         } else if ranges::is_partially_contained(base, state, child) {
-            collect_contained(base, document, state, child, out);
+            collect_contained(base, state, child, out);
         }
     }
 }
 
-fn create_fragment_in(ctx: &Ctx<'_>, document: u32) -> Result<NodeId> {
+// https://dom.spec.whatwg.org/#concept-range-extract
+fn create_fragment_in(ctx: &Ctx<'_>, node: NodeId) -> Result<NodeId> {
     let world_rc = world(ctx)?;
     let world = world_rc.borrow();
-    let Some(mut parsed) = world.document_mut_by_id(document) else {
+    let Some(mut parsed) = world.document_mut(node) else {
         return Err(Exception::throw_type(ctx, "stale range"));
     };
-    let node = parsed.document.create_fragment();
-    Ok(NodeId {
-        document: parsed.id,
-        node,
-    })
+    let node = parsed.doc_mut().create_fragment();
+    Ok(node)
 }
 
 fn move_nodes_out(ctx: &Ctx<'_>, nodes: &[NodeId], fragment: Option<NodeId>) -> Result<()> {
@@ -896,7 +845,7 @@ fn move_nodes_out(ctx: &Ctx<'_>, nodes: &[NodeId], fragment: Option<NodeId>) -> 
         let Some(parsed) = world.document(*node) else {
             return Err(Exception::throw_type(ctx, "stale range"));
         };
-        iframes.extend(iframe_containers_in_subtrees(&parsed, &[*node]));
+        iframes.extend(iframe_containers_in_subtrees(parsed.view(), &[*node]));
     }
     {
         for node in nodes {
@@ -905,9 +854,9 @@ fn move_nodes_out(ctx: &Ctx<'_>, nodes: &[NodeId], fragment: Option<NodeId>) -> 
                 let Some(mut parsed) = world.document_mut(*node) else {
                     return Err(Exception::throw_type(ctx, "stale range"));
                 };
-                unlink_journaled(&mut parsed, *node);
+                unlink_journaled(&mut parsed.view_mut(), *node);
                 if let Some(fragment) = fragment {
-                    place_journaled(&mut parsed, fragment, *node, None);
+                    place_journaled(&mut parsed.view_mut(), fragment, *node, None);
                 }
             }
             fixup_focus_after_removal(ctx, *node)?;
@@ -943,8 +892,7 @@ fn clone_into_fragment(
         let Some(mut parsed) = world.document_mut(source) else {
             return Err(Exception::throw_type(ctx, "stale range"));
         };
-        let store = parsed.id;
-        clone_within_document(&mut parsed.document, store, source, depth)
+        clone_within_document(&mut parsed.doc_mut(), source, depth)
             .map_err(|error| throw_dom_error(ctx, error))?
     };
     if let Some(data) = data {
@@ -956,7 +904,7 @@ fn clone_into_fragment(
         let Some(mut parsed) = world.document_mut(fragment) else {
             return Err(Exception::throw_type(ctx, "stale range"));
         };
-        place_journaled(&mut parsed, fragment, clone, None);
+        place_journaled(&mut parsed.view_mut(), fragment, clone, None);
     }
     Ok(clone)
 }
@@ -993,28 +941,24 @@ fn span_parts(ctx: &Ctx<'_>, state: &RangeState) -> Result<SpanParts> {
         state.end.node,
         state.end.offset,
     );
-    let (first, contained, last) = read_document(ctx, snode.document, |base| {
+    let (first, contained, last) = read_document(ctx, snode, |base| {
         let ancestor = ranges::common_ancestor(base, snode, enode);
         let want_first = !ranges::is_inclusive_ancestor(base, snode, enode);
         let want_last = !ranges::is_inclusive_ancestor(base, enode, snode);
-        Ok(ranges::ancestor_span(
-            base,
-            state.start.node.document,
-            state,
-            ancestor,
-            want_first,
-            want_last,
+        Ok(
+            ranges::ancestor_span(base, state, ancestor, want_first, want_last).unwrap_or((
+                None,
+                Vec::new(),
+                None,
+            )),
         )
-        .unwrap_or((None, Vec::new(), None)))
     })?;
     Ok((snode, soff, enode, eoff, first, contained, last))
 }
 
 fn reject_span_doctypes(ctx: &Ctx<'_>, contained: &[NodeId], verb: &str) -> Result<()> {
     for child in contained {
-        let is_doctype = read_document(ctx, child.document, |base| {
-            Ok(ranges::is_doctype(base, *child))
-        })?;
+        let is_doctype = read_document(ctx, *child, |base| Ok(ranges::is_doctype(base, *child)))?;
         if is_doctype {
             return Err(throw_dom(
                 ctx,
@@ -1058,13 +1002,11 @@ fn transfer_partial_element(
     transfer: ContentsTransfer,
 ) -> Result<()> {
     let clone = clone_into_fragment(ctx, fragment, node, CloneDepth::Shallow, None)?;
-    let scratch = create_fragment_in(ctx, fragment.document)?;
+    let scratch = create_fragment_in(ctx, fragment)?;
     produce_contents(ctx, scratch, sub, transfer)?;
     move_nodes_out(
         ctx,
-        &read_document(ctx, scratch.document, |base| {
-            Ok(child_ids(base, scratch.document, scratch.node))
-        })?,
+        &read_document(ctx, scratch, |base| Ok(child_ids(base, scratch)))?,
         Some(clone),
     )?;
     Ok(())
@@ -1078,9 +1020,8 @@ fn transfer_partial_endpoint(
     at_start: bool,
     transfer: ContentsTransfer,
 ) -> Result<()> {
-    let is_character_data = read_document(ctx, node.document, |base| {
-        Ok(ranges::is_character_data(base, node))
-    })?;
+    let is_character_data =
+        read_document(ctx, node, |base| Ok(ranges::is_character_data(base, node)))?;
     if is_character_data {
         // https://dom.spec.whatwg.org/#concept-range-extract
         let offset = if at_start {
@@ -1126,7 +1067,7 @@ fn produce_contents(
     if state.start == state.end {
         return Ok(());
     }
-    let same_text = read_document(ctx, snode.document, |base| {
+    let same_text = read_document(ctx, snode, |base| {
         Ok(snode == enode && ranges::is_character_data(base, snode))
     })?;
     if same_text {
@@ -1161,9 +1102,7 @@ fn produce_contents(
             },
             end: BoundaryPoint {
                 node: first,
-                offset: read_document(ctx, first.document, |base| {
-                    Ok(ranges::node_length(base, first))
-                })?,
+                offset: read_document(ctx, first, |base| Ok(ranges::node_length(base, first)))?,
             },
             attr: None,
         };
@@ -1191,16 +1130,11 @@ fn clone_into(ctx: &Ctx<'_>, fragment: NodeId, state: &RangeState) -> Result<()>
     produce_contents(ctx, fragment, state, ContentsTransfer::Cloned)
 }
 
-fn parent_of_raw(base: &layout::BaseDocument, id: NodeId) -> Option<NodeId> {
-    base.get_node(id.node)
-        .and_then(|node| node.parent)
-        .map(|parent| NodeId {
-            document: id.document,
-            node: parent,
-        })
+fn parent_of_raw(base: layout::DocRef<'_>, id: NodeId) -> Option<NodeId> {
+    base.get_node(id).and_then(|node| node.parent)
 }
 
-fn parent_of(ctx: &Ctx<'_>, base: &layout::BaseDocument, id: NodeId) -> Result<NodeId> {
+fn parent_of(ctx: &Ctx<'_>, base: layout::DocRef<'_>, id: NodeId) -> Result<NodeId> {
     parent_of_raw(base, id)
         .ok_or_else(|| throw_dom(ctx, "InvalidNodeTypeError", "the node has no parent"))
 }
@@ -1210,21 +1144,17 @@ fn check_surround_parent(ctx: &Ctx<'_>, new_parent: NodeId) -> Result<()> {
     let world_rc = world(ctx)?;
     let world = world_rc.borrow();
     let store = world.store();
-    let Some(parsed) = store.get(new_parent.document) else {
+    let Some(parsed) = store.parsed_of(new_parent) else {
         return Err(Exception::throw_type(ctx, "stale range"));
     };
-    if parsed.document.is_fragment(new_parent.node) {
+    if parsed.doc().is_fragment(new_parent) {
         return Err(throw_dom(
             ctx,
             "InvalidNodeTypeError",
             "a fragment cannot surround range contents",
         ));
     }
-    let kind = parsed
-        .document
-        .base
-        .get_node(new_parent.node)
-        .map(|node| &node.data);
+    let kind = parsed.base().get_node(new_parent).map(|node| &node.data);
     if matches!(
         kind,
         Some(
@@ -1244,9 +1174,9 @@ fn check_surround_parent(ctx: &Ctx<'_>, new_parent: NodeId) -> Result<()> {
 
 // https://dom.spec.whatwg.org/#dom-range-surroundcontents
 fn ensure_element_parent(ctx: &Ctx<'_>, new_parent: NodeId) -> Result<()> {
-    let takes_children = read_document(ctx, new_parent.document, |base| {
+    let takes_children = read_document(ctx, new_parent, |base| {
         Ok(base
-            .get_node(new_parent.node)
+            .get_node(new_parent)
             .is_some_and(|node| node.data.downcast_element().is_some()))
     })?;
     if !takes_children {
@@ -1270,7 +1200,7 @@ impl<'js> range_generated::Range<'js> for JsRange {
         if !same_tree(ctx, state.start.node, state.end.node)? {
             return Ok(Value::new_null(ctx.clone()));
         }
-        read_document(ctx, state.start.node.document, |base| {
+        read_document(ctx, state.start.node, |base| {
             let ancestor = ranges::common_ancestor(base, state.start.node, state.end.node);
             wrap_node(ctx, ancestor)
         })
@@ -1294,7 +1224,7 @@ impl<'js> range_generated::Range<'js> for JsRange {
     fn set_start_before(&self, ctx: Ctx<'js>, node: NodeReference) -> Result<()> {
         let id = tree_node(&ctx, node)?;
         let mut state = self.load(&ctx)?;
-        read_document(&ctx, id.document, |base| {
+        read_document(&ctx, id, |base| {
             let parent = parent_of(&ctx, base, id)?;
             let index = child_index_of(&ctx, base, parent, id)?;
             set_start_point(
@@ -1314,7 +1244,7 @@ impl<'js> range_generated::Range<'js> for JsRange {
     fn set_start_after(&self, ctx: Ctx<'js>, node: NodeReference) -> Result<()> {
         let id = tree_node(&ctx, node)?;
         let mut state = self.load(&ctx)?;
-        read_document(&ctx, id.document, |base| {
+        read_document(&ctx, id, |base| {
             let parent = parent_of(&ctx, base, id)?;
             let index = child_index_of(&ctx, base, parent, id)?;
             set_start_point(
@@ -1334,7 +1264,7 @@ impl<'js> range_generated::Range<'js> for JsRange {
     fn set_end_before(&self, ctx: Ctx<'js>, node: NodeReference) -> Result<()> {
         let id = tree_node(&ctx, node)?;
         let mut state = self.load(&ctx)?;
-        read_document(&ctx, id.document, |base| {
+        read_document(&ctx, id, |base| {
             let parent = parent_of(&ctx, base, id)?;
             let index = child_index_of(&ctx, base, parent, id)?;
             set_end_point(
@@ -1354,7 +1284,7 @@ impl<'js> range_generated::Range<'js> for JsRange {
     fn set_end_after(&self, ctx: Ctx<'js>, node: NodeReference) -> Result<()> {
         let id = tree_node(&ctx, node)?;
         let mut state = self.load(&ctx)?;
-        read_document(&ctx, id.document, |base| {
+        read_document(&ctx, id, |base| {
             let parent = parent_of(&ctx, base, id)?;
             let index = child_index_of(&ctx, base, parent, id)?;
             set_end_point(
@@ -1385,7 +1315,7 @@ impl<'js> range_generated::Range<'js> for JsRange {
     fn select_node(&self, ctx: Ctx<'js>, node: NodeReference) -> Result<()> {
         let id = tree_node(&ctx, node)?;
         let mut state = self.load(&ctx)?;
-        read_document(&ctx, id.document, |base| {
+        read_document(&ctx, id, |base| {
             let parent = parent_of(&ctx, base, id)?;
             let index = child_index_of(&ctx, base, parent, id)?;
             state.start = BoundaryPoint {
@@ -1411,7 +1341,7 @@ impl<'js> range_generated::Range<'js> for JsRange {
             }
             PointArg::Tree(start) => {
                 let id = start.node;
-                read_document(&ctx, id.document, |base| {
+                read_document(&ctx, id, |base| {
                     let length = ranges::node_length(base, id);
                     state.start = BoundaryPoint {
                         node: id,
@@ -1468,22 +1398,20 @@ impl<'js> range_generated::Range<'js> for JsRange {
             2 => (state.end, other.end),
             _ => (state.start, other.end),
         };
-        read_document(&ctx, state.start.node.document, |base| {
-            Ok(
-                match ranges::position(base, state.start.node.document, mine, theirs) {
-                    Ordering::Less => -1,
-                    Ordering::Equal => 0,
-                    Ordering::Greater => 1,
-                },
-            )
+        read_document(&ctx, state.start.node, |base| {
+            Ok(match ranges::position(base, mine, theirs) {
+                Ordering::Less => -1,
+                Ordering::Equal => 0,
+                Ordering::Greater => 1,
+            })
         })
     }
 
     // https://dom.spec.whatwg.org/#dom-range-clonerange
     fn clone_range(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         let state = self.load(&ctx)?;
-        let (document, slot) = alloc_range(&ctx, self.registration.document.get(), state)?;
-        wrap_range(&ctx, document, slot)
+        let slot = alloc_range(&ctx, state)?;
+        wrap_range(&ctx, slot)
     }
 
     // https://dom.spec.whatwg.org/#dom-range-detach
@@ -1501,10 +1429,10 @@ impl<'js> range_generated::Range<'js> for JsRange {
         let world_rc = world(ctx)?;
         let world = world_rc.borrow();
         let store = world.store();
-        let Some(parsed) = store.get(self.registration.document.get()) else {
+        let Some(parsed) = store.parsed_of(state.scope()) else {
             return Err(Exception::throw_type(ctx, "stale range"));
         };
-        let units = ranges::range_text(&parsed.document, parsed.id, &state);
+        let units = ranges::range_text(parsed.doc(), parsed.id, &state);
         rquickjs::String::from_utf16(ctx.clone(), &units)
     }
 
@@ -1538,12 +1466,9 @@ impl<'js> range_generated::Range<'js> for JsRange {
             PointArg::Attribute(_) => Ok(true),
             PointArg::Tree(point) => {
                 let id = point.node;
-                read_document(&ctx, id.document, |base| {
-                    Ok(
-                        ranges::position(base, id.document, point, state.start) != Ordering::Less
-                            && ranges::position(base, id.document, point, state.end)
-                                != Ordering::Greater,
-                    )
+                read_document(&ctx, id, |base| {
+                    Ok(ranges::position(base, point, state.start) != Ordering::Less
+                        && ranges::position(base, point, state.end) != Ordering::Greater)
                 })
             }
         }
@@ -1572,12 +1497,10 @@ impl<'js> range_generated::Range<'js> for JsRange {
             PointArg::Attribute(_) => Ok(0),
             PointArg::Tree(point) => {
                 let id = point.node;
-                read_document(&ctx, id.document, |base| {
-                    if ranges::position(base, id.document, point, state.start) == Ordering::Less {
+                read_document(&ctx, id, |base| {
+                    if ranges::position(base, point, state.start) == Ordering::Less {
                         Ok(-1)
-                    } else if ranges::position(base, id.document, point, state.end)
-                        == Ordering::Greater
-                    {
+                    } else if ranges::position(base, point, state.end) == Ordering::Greater {
                         Ok(1)
                     } else {
                         Ok(0)
@@ -1613,14 +1536,13 @@ impl<'js> range_generated::Range<'js> for JsRange {
         if state.attr.is_some() || !same_tree(&ctx, id, state.start.node)? {
             return Ok(false);
         }
-        read_document(&ctx, id.document, |base| {
+        read_document(&ctx, id, |base| {
             let Some(parent) = parent_of_raw(base, id) else {
                 return Ok(true);
             };
             let index = child_index_of(&ctx, base, parent, id)?;
             let before_end = ranges::position(
                 base,
-                id.document,
                 BoundaryPoint {
                     node: parent,
                     offset: index,
@@ -1629,7 +1551,6 @@ impl<'js> range_generated::Range<'js> for JsRange {
             ) == Ordering::Less;
             let after_start = ranges::position(
                 base,
-                id.document,
                 BoundaryPoint {
                     node: parent,
                     offset: index.saturating_add(1),
@@ -1652,7 +1573,7 @@ impl<'js> range_generated::Range<'js> for JsRange {
             state.end.node,
             state.end.offset,
         );
-        let same_text = read_document(&ctx, snode.document, |base| {
+        let same_text = read_document(&ctx, snode, |base| {
             Ok(snode == enode && ranges::is_character_data(base, snode))
         })?;
         if same_text {
@@ -1667,11 +1588,11 @@ impl<'js> range_generated::Range<'js> for JsRange {
             return Ok(());
         }
         let (new_node, new_offset, doomed, start_text, end_text) =
-            read_document(&ctx, snode.document, |base| {
+            read_document(&ctx, snode, |base| {
                 let point = collapse_point(base, &state);
                 let ancestor = ranges::common_ancestor(base, snode, enode);
                 let mut doomed = Vec::new();
-                collect_contained(base, snode.document, &state, ancestor, &mut doomed);
+                collect_contained(base, &state, ancestor, &mut doomed);
                 Ok((
                     point.0,
                     point.1,
@@ -1703,7 +1624,7 @@ impl<'js> range_generated::Range<'js> for JsRange {
     // https://dom.spec.whatwg.org/#dom-range-extractcontents
     fn extract_contents(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         let state = self.load(&ctx)?;
-        let fragment = create_fragment_in(&ctx, state.start.node.document)?;
+        let fragment = create_fragment_in(&ctx, state.start.node)?;
         self.extract_into_slot(&ctx, fragment, &state)?;
         // https://dom.spec.whatwg.org/#clone-a-single-node
         super::custom_elements::upgrade(&ctx, &[fragment])?;
@@ -1713,7 +1634,7 @@ impl<'js> range_generated::Range<'js> for JsRange {
     // https://dom.spec.whatwg.org/#dom-range-clonecontents
     fn clone_contents(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         let state = self.load(&ctx)?;
-        let fragment = create_fragment_in(&ctx, state.start.node.document)?;
+        let fragment = create_fragment_in(&ctx, state.start.node)?;
         clone_into(&ctx, fragment, &state)?;
         // https://dom.spec.whatwg.org/#clone-a-single-node
         super::custom_elements::upgrade(&ctx, &[fragment])?;
@@ -1745,9 +1666,9 @@ impl<'js> range_generated::Range<'js> for JsRange {
         let (parent, reference) = insert_node_target(&ctx, &state, arg)?;
         let (node, reference) =
             insertion_tree_nodes(&ctx, parent, node, reference.map(NodeReference::Tree))?;
-        let node = adopt_node(&ctx, parent, node)?;
+        adopt_node(&ctx, parent, node)?;
         let mut reference = reference;
-        if read_document(&ctx, state.start.node.document, |base| {
+        if read_document(&ctx, state.start.node, |base| {
             Ok(ranges::is_text(base, state.start.node))
         })? {
             // https://dom.spec.whatwg.org/#dom-range-insertnode
@@ -1755,21 +1676,16 @@ impl<'js> range_generated::Range<'js> for JsRange {
             reference = Some(required_node(&ctx, &split)?);
         }
         if Some(node) == reference {
-            reference = read_document(&ctx, parent.document, |base| {
-                Ok(reference.and_then(|reference| {
-                    sibling(base, reference.node, Sibling::Next).map(|next| NodeId {
-                        document: parent.document,
-                        node: next,
-                    })
-                }))
+            reference = read_document(&ctx, parent, |base| {
+                Ok(reference.and_then(|reference| sibling(base, reference, Sibling::Next)))
             })?;
         }
         insert_tree_node(&ctx, parent, node, reference)?;
         let state = self.load(&ctx)?;
         if state.start == state.end {
-            let new_offset = read_document(&ctx, parent.document, |base| {
+            let new_offset = read_document(&ctx, parent, |base| {
                 Ok(match reference {
-                    Some(reference) => child_ids(base, parent.document, parent.node)
+                    Some(reference) => child_ids(base, parent)
                         .iter()
                         .position(|sibling| *sibling == reference)
                         .and_then(|index| u32::try_from(index).ok())
@@ -1797,17 +1713,10 @@ impl<'js> range_generated::Range<'js> for JsRange {
         let new_parent = tree_node(&ctx, node)?;
         let state = self.load(&ctx)?;
         // https://dom.spec.whatwg.org/#dom-range-surroundcontents
-        read_document(&ctx, state.start.node.document, |base| {
+        read_document(&ctx, state.start.node, |base| {
             let ancestor = ranges::common_ancestor(base, state.start.node, state.end.node);
-            let (first, _, last) = ranges::ancestor_span(
-                base,
-                state.start.node.document,
-                &state,
-                ancestor,
-                true,
-                true,
-            )
-            .unwrap_or((None, Vec::new(), None));
+            let (first, _, last) = ranges::ancestor_span(base, &state, ancestor, true, true)
+                .unwrap_or((None, Vec::new(), None));
             for part in [first, last].into_iter().flatten() {
                 if !ranges::is_text(base, part) {
                     return Err(throw_dom(
@@ -1820,7 +1729,7 @@ impl<'js> range_generated::Range<'js> for JsRange {
             Ok(())
         })?;
         check_surround_parent(&ctx, new_parent)?;
-        let fragment = create_fragment_in(&ctx, state.start.node.document)?;
+        let fragment = create_fragment_in(&ctx, state.start.node)?;
         self.extract_into_slot(&ctx, fragment, &state)?;
         {
             let world_rc = world(&ctx)?;
@@ -1828,23 +1737,20 @@ impl<'js> range_generated::Range<'js> for JsRange {
             let Some(mut parsed) = world.document_mut(new_parent) else {
                 return Err(Exception::throw_type(&ctx, "stale range"));
             };
-            let iframes = replace_all_journaled(&mut parsed, new_parent, Vec::new());
+            let iframes = replace_all_journaled(&mut parsed.view_mut(), new_parent, Vec::new());
             drop(parsed);
             drop(world);
             destroy_child_navigables(&ctx, &iframes)?;
         }
         self.insert_node(ctx.clone(), NodeReference::Tree(new_parent))?;
         // https://dom.spec.whatwg.org/#concept-node-adopt
-        let new_parent = realm_registry(&ctx)?.borrow_mut().live_node_id(new_parent);
         ensure_element_parent(&ctx, new_parent)?;
         move_nodes_out(
             &ctx,
-            &read_document(&ctx, fragment.document, |base| {
-                Ok(child_ids(base, fragment.document, fragment.node))
-            })?,
+            &read_document(&ctx, fragment, |base| Ok(child_ids(base, fragment)))?,
             Some(new_parent),
         )?;
-        let (parent, index) = read_document(&ctx, new_parent.document, |base| {
+        let (parent, index) = read_document(&ctx, new_parent, |base| {
             let parent = parent_of(&ctx, base, new_parent)?;
             let index = child_index_of(&ctx, base, parent, new_parent)?;
             Ok((parent, index))
@@ -1924,10 +1830,10 @@ impl JsRange {
         let Some(mut parsed) = world.document_mut(state.start.node) else {
             return Ok(Vec::new());
         };
-        let base = &mut parsed.document.base;
+        let base = &mut parsed.base_mut();
         base.resolve_if_needed(world.runtime.animation_seconds());
         Ok(
-            crate::dom::range_geometry::range_client_rects(base, state.start, state.end)
+            crate::dom::range_geometry::range_client_rects(base.as_ref(), state.start, state.end)
                 .into_iter()
                 .map(|rect| (rect.x, rect.y, rect.width, rect.height))
                 .collect(),
@@ -1940,7 +1846,7 @@ impl JsRange {
             return Ok(());
         }
         // https://dom.spec.whatwg.org/#concept-range-extract
-        let same_text = read_document(ctx, state.start.node.document, |base| {
+        let same_text = read_document(ctx, state.start.node, |base| {
             Ok(state.start.node == state.end.node
                 && ranges::is_character_data(base, state.start.node))
         })?;
@@ -1948,7 +1854,7 @@ impl JsRange {
             let (_, _, _, _, _, contained, _) = span_parts(ctx, state)?;
             reject_span_doctypes(ctx, &contained, "extracted")?;
         }
-        let (new_node, new_offset) = read_document(ctx, state.start.node.document, |base| {
+        let (new_node, new_offset) = read_document(ctx, state.start.node, |base| {
             Ok(collapse_point(base, state))
         })?;
         self.save(

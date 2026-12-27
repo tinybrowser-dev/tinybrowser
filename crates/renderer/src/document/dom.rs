@@ -18,46 +18,34 @@ use crate::engine::input::FrameInput;
 use crate::js::World;
 use crate::{
     AxTreeOptions, DomBoxModel, DomNode, DomNodeState, DomRect, DomReply, DomRequest,
-    DomStyleSheet, Parsed, TabError,
+    DomStyleSheet, TabError,
 };
 
 // https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
 pub(crate) fn element_outer_html(world: &World, node: NodeId) -> Option<DomString> {
     let parsed = world.document(node)?;
-    let element = parsed
-        .document
-        .base
-        .get_node(node.node)?
-        .data
-        .downcast_element()?;
+    let element = parsed.base().get_node(node)?.data.downcast_element()?;
     let name = element.name.clone();
     let attributes = element.attrs.iter().cloned().collect::<Vec<_>>();
-    let contents = parsed.document.template_owner(node.node);
+    let contents = parsed.document.template_owner(node);
     let html = parsed.content_type == "text/html";
     let markup = if html {
-        serialize_html_outer(&parsed.document, node.node, &name, &attributes)
+        serialize_html_outer(parsed.doc(), node, &name, &attributes)
     } else {
         let mut output = HtmlOutput::default();
-        serialize_xml_element(&parsed.document, node.node, &name, &attributes, &mut output);
+        serialize_xml_element(parsed.doc(), node, &name, &attributes, &mut output);
         output.finish()
     };
-    let Some((document, fragment)) = contents else {
+    let Some(fragment) = contents else {
         return Some(markup);
     };
-    let contents_id = NodeId {
-        document,
-        node: fragment,
-    };
+    let contents_id = fragment;
     let children = world
         .with_document(contents_id, |parsed| {
             if html {
-                serialize_html_children(
-                    &parsed.document,
-                    fragment,
-                    SerializedShadowRoots::default(),
-                )
+                serialize_html_children(parsed.doc(), fragment, SerializedShadowRoots::default())
             } else {
-                serialize_xml_children(&parsed.document, fragment)
+                serialize_xml_children(parsed.doc(), fragment)
             }
         })
         .unwrap_or_default();
@@ -141,11 +129,11 @@ impl Document {
                 let Some(parsed) = world.document(node) else {
                     return Err(crate::ActionOriginError::Stale);
                 };
-                let base = &parsed.document.base;
-                if !crate::dom::tree::is_connected(base, node.node) {
+                let base = parsed.base();
+                if !crate::dom::tree::is_connected(base, node) {
                     return Err(crate::ActionOriginError::Stale);
                 }
-                let Some(raw) = base.get_node(node.node) else {
+                let Some(raw) = base.get_node(node) else {
                     return Err(crate::ActionOriginError::Stale);
                 };
                 match raw.data {
@@ -181,7 +169,7 @@ impl Document {
                 let Some(parsed) = world.document(node) else {
                     return Err(crate::ActionOriginError::NoSuchNode);
                 };
-                let Some(raw) = parsed.document.base.get_node(node.node) else {
+                let Some(raw) = parsed.base().get_node(node) else {
                     return Err(crate::ActionOriginError::NoSuchNode);
                 };
                 if matches!(raw.data, NodeData::Element(_)) {
@@ -334,18 +322,9 @@ impl Document {
                 let world = self.world.borrow();
                 world.with_document(scope, |parsed| {
                     parsed
-                        .document
-                        .base
-                        .query_selector_all_in(scope.node, &selector)
-                        .map(|nodes| {
-                            nodes
-                                .into_iter()
-                                .map(|node| NodeId {
-                                    document: scope.document,
-                                    node,
-                                })
-                                .collect::<Vec<_>>()
-                        })
+                        .base()
+                        .query_selector_all_in(scope, &selector)
+                        .map(|nodes| nodes.into_iter().collect::<Vec<_>>())
                         .map_err(|_error| TabError::Dom {
                             message: "Invalid selector".to_owned(),
                         })
@@ -367,15 +346,8 @@ impl Document {
                 let world = self.world.borrow();
                 world.with_document(scope, |parsed| {
                     parsed
-                        .document
-                        .base
-                        .query_selector_in(scope.node, &selector)
-                        .map(|node| {
-                            node.map(|node| NodeId {
-                                document: scope.document,
-                                node,
-                            })
-                        })
+                        .base()
+                        .query_selector_in(scope, &selector)
                         .map_err(|_error| TabError::Dom {
                             message: "Invalid selector".to_owned(),
                         })
@@ -405,18 +377,14 @@ impl Document {
             let world = self.world.borrow();
             world
                 .with_document(node, |parsed| {
-                    let base = &parsed.document.base;
-                    match &base.get_node(node.node)?.data {
+                    let base = parsed.base();
+                    match &base.get_node(node)?.data {
                         NodeData::Document(_) => Some(
-                            base.get_node(node.node)?
+                            base.get_node(node)?
                                 .children_iter(base.tree())
                                 .find(|child| {
                                     base.get_node(*child)
                                         .is_some_and(|node| node.data.downcast_element().is_some())
-                                })
-                                .map(|child| NodeId {
-                                    document: node.document,
-                                    node: child,
                                 }),
                         ),
                         NodeData::Element(_) => Some(Some(node)),
@@ -431,9 +399,8 @@ impl Document {
                 world
                     .with_document(node, |parsed| {
                         parsed
-                            .document
-                            .base
-                            .get_node(node.node)
+                            .base()
+                            .get_node(node)
                             .is_some_and(|node| matches!(node.data, NodeData::Document(_)))
                     })
                     .unwrap_or(false)
@@ -465,9 +432,8 @@ impl Document {
         let element = world
             .with_document(node, |parsed| {
                 parsed
-                    .document
-                    .base
-                    .get_node(node.node)
+                    .base()
+                    .get_node(node)
                     .map(|node| node.data.downcast_element().map(element_attributes))
             })
             .flatten()
@@ -553,10 +519,8 @@ impl Document {
             let quads = crate::js::element_client_quads(&world, node, area);
             enclosing_quad(&quads)
         };
-        let size = crate::js::with_boxes(&world, node, |base| {
-            base.get_layout_bounding_rect(node.node)
-        })
-        .flatten();
+        let size = crate::js::with_boxes(&world, node, |base| base.get_layout_bounding_rect(node))
+            .flatten();
         let model = size.and_then(|size| {
             Some(DomBoxModel {
                 content: quad(BoxArea::Content)?,
@@ -589,16 +553,15 @@ impl Document {
             return DomReply::Unit;
         };
         parsed
-            .document
-            .base
+            .base_mut()
             .resolve_if_needed(world.runtime.animation_seconds());
-        let base = &parsed.document.base;
+        let base = parsed.base();
         if base
-            .get_node(node.node)
+            .get_node(node)
             .is_some_and(|n| n.has_boxes(base.tree(), base.styles()))
         {
-            parsed.document.base.scroll_into_view(
-                node.node,
+            parsed.base_mut().scroll_into_view(
+                node,
                 layout::ScrollBehavior::Instant,
                 layout::ScrollLogicalPosition::Center,
                 layout::ScrollLogicalPosition::Center,
@@ -622,17 +585,13 @@ impl Document {
             };
         };
         parsed
-            .document
-            .base
+            .base_mut()
             .resolve_if_needed(world.runtime.animation_seconds());
-        let names = parsed
-            .document
-            .base
-            .computed_style_property_names(node.node, None);
+        let names = parsed.base().computed_style_property_names(node, None);
         let properties = names
             .into_iter()
             .map(|name| {
-                let value = parsed.document.base.resolved_style_value(node.node, &name);
+                let value = parsed.base().resolved_style_value(node, &name);
                 (name, value)
             })
             .collect();
@@ -645,7 +604,7 @@ impl Document {
         let Some(parsed) = world.main_document() else {
             return DomReply::StyleSheets { sheets: Vec::new() };
         };
-        let base = &parsed.document.base;
+        let base = parsed.base();
         let base_url = world.main_base_url();
         let sheets = base
             .stylesheet_owner_nodes()
@@ -691,7 +650,7 @@ impl Document {
             Some(remote) => self.node_by_remote(remote).ok_or_else(Self::missing_node)?,
             None => root,
         };
-        let focused = self.world.borrow().active_element(tree_root.document);
+        let focused = self.world.borrow().active_element_in_document_of(tree_root);
         let base_url = self.world.borrow().document_base_url(tree_root);
         let (built, mutation_epoch) = {
             let world = self.world.borrow();
@@ -701,11 +660,10 @@ impl Document {
                 });
             };
             parsed
-                .document
-                .base
+                .base_mut()
                 .resolve_if_needed(world.runtime.animation_seconds());
             let built = crate::accessibility::build_ax_tree(
-                &mut parsed,
+                &mut parsed.view_mut(),
                 tree_root,
                 focused,
                 Some(&base_url),
@@ -741,7 +699,7 @@ impl Document {
         let Some(node) = self.node_by_remote(remote) else {
             return DomReply::AxNode { node: None };
         };
-        let focused = self.world.borrow().active_element(node.document);
+        let focused = self.world.borrow().active_element_in_document_of(node);
         let base_url = self.world.borrow().document_base_url(node);
         let options = AxTreeOptions {
             max_nodes: Some(1),
@@ -752,11 +710,10 @@ impl Document {
             return DomReply::AxNode { node: None };
         };
         parsed
-            .document
-            .base
+            .base_mut()
             .resolve_if_needed(world.runtime.animation_seconds());
         let built = crate::accessibility::build_ax_tree(
-            &mut parsed,
+            &mut parsed.view_mut(),
             node,
             focused,
             Some(&base_url),
@@ -814,19 +771,17 @@ impl Document {
             return DomReply::NodeState { state: None };
         };
         parsed
-            .document
-            .base
+            .base_mut()
             .resolve_if_needed(world.runtime.animation_seconds());
         let is_option = parsed
-            .document
-            .base
-            .get_node(node.node)
+            .base()
+            .get_node(node)
             .and_then(|tree| tree.data.downcast_element())
             .is_some_and(|element| html_element_named(element, "option"));
-        let effective_selected =
-            is_option.then(|| crate::dom::forms::option_effective_selected(&mut parsed, node.node));
-        let base = &parsed.document.base;
-        let Some(tree) = base.get_node(node.node) else {
+        let effective_selected = is_option
+            .then(|| crate::dom::forms::option_effective_selected(&mut parsed.view_mut(), node));
+        let base = parsed.base();
+        let Some(tree) = base.get_node(node) else {
             return DomReply::NodeState { state: None };
         };
         let Some(node_type) = crate::dom::tree::node_type(Some(&tree.data))
@@ -835,19 +790,19 @@ impl Document {
             return DomReply::NodeState { state: None };
         };
         let case = crate::dom::tree::NameCase::for_content_type(parsed.content_type);
-        let tag_name = crate::dom::tree::node_name(base, node.node, case).unwrap_or_default();
+        let tag_name = crate::dom::tree::node_name(base, node, case).unwrap_or_default();
         let namespace = tree
             .data
             .downcast_element()
             .map_or_else(String::new, |element| element.name.ns.to_string());
-        let flags = node_flags(base, parsed.document.active_element(), node.node, tree);
+        let flags = node_flags(base, parsed.document.active_element(), node, tree);
         let (checked, indeterminate, selected) = match tree.data.downcast_element() {
             Some(element) if html_element_named(element, "option") => {
                 (None, None, effective_selected)
             }
             Some(element) if html_element_named(element, "input") => {
                 let checkable = matches!(
-                    crate::dom::input::input_type(base, node.node),
+                    crate::dom::input::input_type(base, node),
                     Some(
                         crate::dom::input::InputType::Checkbox
                             | crate::dom::input::InputType::Radio
@@ -869,7 +824,7 @@ impl Document {
             }
             Some(_) | None => (None, None, None),
         };
-        let value = crate::accessibility::live_value(&mut parsed, node.node);
+        let value = crate::accessibility::live_value(&mut parsed.view_mut(), node);
         DomReply::NodeState {
             state: Some(DomNodeState {
                 node_type,
@@ -895,24 +850,25 @@ impl Document {
         } else {
             let focusable = {
                 let world = self.world.borrow();
-                world.document(node).is_some_and(|parsed| {
-                    crate::js::world::is_focusable_in(&parsed.document.base, node.node)
-                })
+                world
+                    .document(node)
+                    .is_some_and(|parsed| crate::js::world::is_focusable_in(parsed.base(), node))
             };
             if focusable {
-                self.world
-                    .borrow_mut()
-                    .set_active_element(node.document, Some(node));
+                let mut world = self.world.borrow_mut();
+                if let Some(document) = world.owner_document(node) {
+                    world.set_active_element(document, Some(node));
+                }
             }
         }
-        let active = self.world.borrow().active_element(node.document);
+        let active = self.world.borrow().active_element_in_document_of(node);
         Ok(DomReply::Focused {
             node_id: active.map(|active| self.remote_id(active)),
         })
     }
 }
 
-fn not_rendered(base: &layout::BaseDocument, node: crate::dom::tree::BlitzId) -> bool {
+fn not_rendered(base: layout::DocRef<'_>, node: crate::dom::tree::NodeId) -> bool {
     let mut cursor = Some(node);
     while let Some(current) = cursor {
         if crate::dom::text::not_rendered(base, current) {
@@ -925,9 +881,9 @@ fn not_rendered(base: &layout::BaseDocument, node: crate::dom::tree::BlitzId) ->
 
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#type-Node
 fn node_flags(
-    base: &layout::BaseDocument,
-    active: Option<crate::dom::tree::BlitzId>,
-    node: crate::dom::tree::BlitzId,
+    base: layout::DocRef<'_>,
+    active: Option<crate::dom::tree::NodeId>,
+    node: crate::dom::tree::NodeId,
     tree: &layout::Node,
 ) -> crate::NodeFlags {
     let has_shadow_root = tree
@@ -969,8 +925,8 @@ fn node_flags(
 }
 
 fn is_node_rendered(
-    base: &layout::BaseDocument,
-    node: crate::dom::tree::BlitzId,
+    base: layout::DocRef<'_>,
+    node: crate::dom::tree::NodeId,
     tree: &layout::Node,
 ) -> bool {
     !not_rendered(base, node)
@@ -999,8 +955,8 @@ fn html_element_named(element: &layout::ElementData, name: &str) -> bool {
 }
 
 fn is_editable_control(
-    base: &layout::BaseDocument,
-    node: crate::dom::tree::BlitzId,
+    base: layout::DocRef<'_>,
+    node: crate::dom::tree::NodeId,
     tree: &layout::Node,
     enabled: bool,
 ) -> bool {
@@ -1036,20 +992,13 @@ fn is_editable_control(
     })
 }
 
-fn collect_nodes(parsed: &Parsed, root: NodeId, out: &mut Vec<NodeId>) {
-    let Some(node) = parsed.document.base.get_node(root.node) else {
+fn collect_nodes(parsed: crate::documents::ParsedRef<'_>, root: NodeId, out: &mut Vec<NodeId>) {
+    let Some(node) = parsed.base().get_node(root) else {
         return;
     };
     out.push(root);
-    for child in node.children_iter(parsed.document.base.tree()) {
-        collect_nodes(
-            parsed,
-            NodeId {
-                document: root.document,
-                node: child,
-            },
-            out,
-        );
+    for child in node.children_iter(parsed.base().tree()) {
+        collect_nodes(parsed, child, out);
     }
 }
 
@@ -1081,14 +1030,14 @@ fn compatibility_mode(mode: QuirksMode) -> &'static str {
 
 fn dom_node(
     world: &World,
-    parsed: &Parsed,
+    parsed: crate::documents::ParsedRef<'_>,
     node: NodeId,
     ids: &HashMap<NodeId, u64>,
 ) -> Option<DomNode> {
-    let data = &parsed.document.base.get_node(node.node)?.data;
+    let data = &parsed.base().get_node(node)?.data;
     let node_type = crate::dom::tree::node_type(Some(data))?;
     let case = crate::dom::tree::NameCase::for_content_type(parsed.content_type);
-    let node_name = crate::dom::tree::node_name(&parsed.document.base, node.node, case)?;
+    let node_name = crate::dom::tree::node_name(parsed.base(), node, case)?;
     let mut local_name = None;
     let mut node_value = String::new();
     let mut attributes = Vec::new();
@@ -1111,29 +1060,18 @@ fn dom_node(
         | NodeData::CDataSection { .. }
         | NodeData::Doctype { .. } => {
             node_value = parsed
-                .document
-                .character_data(node.node)
+                .doc()
+                .character_data(node)
                 .to_string_lossy()
                 .into_owned();
         }
         NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } | NodeData::AnonymousBlock(_) => {}
     }
     let children: Vec<DomNode> = parsed
-        .document
-        .base
-        .get_node(node.node)?
-        .children_iter(parsed.document.base.tree())
-        .filter_map(|child| {
-            dom_node(
-                world,
-                parsed,
-                NodeId {
-                    document: node.document,
-                    node: child,
-                },
-                ids,
-            )
-        })
+        .base()
+        .get_node(node)?
+        .children_iter(parsed.base().tree())
+        .filter_map(|child| dom_node(world, parsed, child, ids))
         .collect();
     Some(DomNode {
         node_id: ids.get(&node).copied().unwrap_or_default(),
@@ -1151,11 +1089,15 @@ fn dom_node(
     })
 }
 
-fn describe_node(parsed: &Parsed, node: NodeId, id: u64) -> Option<DomNode> {
-    let data = &parsed.document.base.get_node(node.node)?.data;
+fn describe_node(
+    parsed: crate::documents::ParsedRef<'_>,
+    node: NodeId,
+    id: u64,
+) -> Option<DomNode> {
+    let data = &parsed.base().get_node(node)?.data;
     let node_type = crate::dom::tree::node_type(Some(data))?;
     let case = crate::dom::tree::NameCase::for_content_type(parsed.content_type);
-    let node_name = crate::dom::tree::node_name(&parsed.document.base, node.node, case)?;
+    let node_name = crate::dom::tree::node_name(parsed.base(), node, case)?;
     let (local_name, attributes) = match data {
         NodeData::Element(element) => (
             Some(element.name.local.to_string()),
@@ -1163,8 +1105,8 @@ fn describe_node(parsed: &Parsed, node: NodeId, id: u64) -> Option<DomNode> {
         ),
         _ => (None, Vec::new()),
     };
-    let child_node_count = parsed.document.base.get_node(node.node).map_or(0, |node| {
-        u32::try_from(node.child_count(parsed.document.base.tree())).unwrap_or(u32::MAX)
+    let child_node_count = parsed.base().get_node(node).map_or(0, |node| {
+        u32::try_from(node.child_count(parsed.base().tree())).unwrap_or(u32::MAX)
     });
     Some(DomNode {
         node_id: id,

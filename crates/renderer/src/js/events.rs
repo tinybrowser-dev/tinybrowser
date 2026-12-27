@@ -1391,7 +1391,7 @@ fn stop_at_disabled_control(
         };
         let world = bindings::world_for_node(ctx, node)?;
         let disabled = world.borrow().document(node).is_some_and(|parsed| {
-            super::bindings::focus::is_disabled_form_control(&parsed.document.base, node.node)
+            super::bindings::focus::is_disabled_form_control(parsed.base(), node)
         });
         if disabled {
             path.truncate(index);
@@ -1644,14 +1644,7 @@ fn is_html_form(item: &EventTargetRef) -> bool {
     let Some(parsed) = world.document(id) else {
         return false;
     };
-    crate::dom::tree::is_html_tag(
-        parsed
-            .document
-            .base
-            .get_node(id.node)
-            .map(|tree| &tree.data),
-        "form",
-    )
+    crate::dom::tree::is_html_tag(parsed.base().get_node(id).map(|tree| &tree.data), "form")
 }
 
 // https://dom.spec.whatwg.org/#event-path-item
@@ -1728,9 +1721,7 @@ fn retarget_related<'js>(
     };
     // https://dom.spec.whatwg.org/#retarget
     let against_node = match against.key {
-        EventTargetKey::Node(id) => {
-            Some(bindings::realm_registry(ctx)?.borrow_mut().live_node_id(id))
-        }
+        EventTargetKey::Node(id) => Some(id),
         _ => None,
     };
     let original = id;
@@ -1792,9 +1783,8 @@ fn node_root_is_shadow(world: &Rc<RefCell<World>>, mut id: NodeId) -> bool {
         return false;
     };
     parsed
-        .document
-        .base
-        .get_node(id.node)
+        .base()
+        .get_node(id)
         .is_some_and(|node| matches!(node.data, layout::NodeData::ShadowRoot { .. }))
 }
 
@@ -1897,7 +1887,7 @@ fn ancestor_path_item<'js>(
 // https://dom.spec.whatwg.org/#concept-event-path-append
 fn node_is_closed_shadow_root(world: &Rc<RefCell<World>>, id: NodeId) -> bool {
     world.borrow().document(id).is_some_and(|parsed| {
-        parsed.document.base.get_node(id.node).is_some_and(
+        parsed.base().get_node(id).is_some_and(
             |node| matches!(&node.data, layout::NodeData::ShadowRoot { init, .. } if init.closed),
         )
     })
@@ -2016,13 +2006,7 @@ fn build_path<'js>(
 // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
 fn target_global_world(ctx: &Ctx<'_>, reference: &EventTargetRef) -> Option<Rc<RefCell<World>>> {
     match reference.key {
-        EventTargetKey::Node(id) => {
-            let id = bindings::realm_registry(ctx)
-                .ok()?
-                .borrow_mut()
-                .live_node_id(id);
-            bindings::owning_world(ctx, id)
-        }
+        EventTargetKey::Node(id) => bindings::owning_world(ctx, id),
         EventTargetKey::Window
         | EventTargetKey::Attribute { .. }
         | EventTargetKey::Standalone(_) => Some(Rc::clone(&reference.world)),
@@ -2358,9 +2342,9 @@ fn default_passive(ctx: &Ctx<'_>, typ: &str, target: EventTargetKey) -> Result<b
             let Some(parsed) = world.document(id) else {
                 return Ok(false);
             };
-            let base = &parsed.document.base;
+            let base = parsed.base();
             let root = base.root_node().id;
-            if root == id.node {
+            if root == id {
                 return Ok(true);
             }
             // https://dom.spec.whatwg.org/#document-element
@@ -2372,7 +2356,7 @@ fn default_passive(ctx: &Ctx<'_>, typ: &str, target: EventTargetKey) -> Result<b
             }) else {
                 return Ok(false);
             };
-            if html == id.node {
+            if html == id {
                 return Ok(true);
             }
             if !crate::dom::tree::is_html_tag(base.get_node(html).map(|node| &node.data), "html") {
@@ -2387,7 +2371,7 @@ fn default_passive(ctx: &Ctx<'_>, typ: &str, target: EventTargetKey) -> Result<b
                     )
                 })
             });
-            Ok(body == Some(id.node))
+            Ok(body == Some(id))
         }
     }
 }
@@ -2463,7 +2447,7 @@ pub(crate) fn handler_attribute_violations(
         },
     );
     for violation in &mut violations {
-        violation.element = Some(id.to_raw());
+        violation.element = Some(id.as_u64());
     }
     violations
 }
@@ -2673,10 +2657,10 @@ pub(crate) fn current_handler_value<'js>(
             // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-scripts-browsing-context-flag
             let has_context = {
                 let world = world.borrow();
-                let document =
-                    target.map_or_else(|| world.main_document_id(), |id| Some(id.document_id()));
-                document.is_some_and(|document| world.main_document_id() == Some(document))
-                    && !world.scripting_disabled()
+                target.map_or_else(
+                    || world.main_document_id().is_some(),
+                    |id| world.is_main_document_node(id),
+                ) && !world.scripting_disabled()
             };
             if !has_context {
                 return Ok(Value::new_null(ctx.clone()));
@@ -2832,15 +2816,14 @@ pub(crate) fn deactivate_handler(
 // https://dom.spec.whatwg.org/#concept-node-adopt
 pub(crate) fn transfer_node_handlers(
     from_world: &Rc<RefCell<World>>,
-    from: NodeId,
     to_world: &Rc<RefCell<World>>,
-    to: NodeId,
+    node: NodeId,
 ) {
-    let names = from_world.borrow().handler_names(Some(from));
+    let names = from_world.borrow().handler_names(Some(node));
     for (script_world, name) in names {
         let Some(slot) = from_world
             .borrow_mut()
-            .take_handler(script_world, Some(from), &name)
+            .take_handler(script_world, Some(node), &name)
         else {
             continue;
         };
@@ -2848,19 +2831,19 @@ pub(crate) fn transfer_node_handlers(
             listener.removed.set(true);
             from_world
                 .borrow_mut()
-                .remove_listener(EventTargetKey::Node(from), listener);
+                .remove_listener(EventTargetKey::Node(node), listener);
         }
         to_world
             .borrow_mut()
-            .set_handler_value(script_world, Some(to), &name, slot.value);
+            .set_handler_value(script_world, Some(node), &name, slot.value);
         if slot.listener.is_some() {
             let listener = handler_listener(script_world, &name);
             to_world
                 .borrow_mut()
-                .add_listener(EventTargetKey::Node(to), Rc::clone(&listener));
+                .add_listener(EventTargetKey::Node(node), Rc::clone(&listener));
             to_world.borrow_mut().set_handler_listener(
                 script_world,
-                Some(to),
+                Some(node),
                 &name,
                 Some(listener),
             );

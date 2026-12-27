@@ -2,7 +2,7 @@
 // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
 
 #[must_use]
-pub fn meta_policy(base: &layout::BaseDocument, id: dom::NodeId) -> Option<String> {
+pub fn meta_policy(base: layout::DocRef<'_>, id: dom::NodeId) -> Option<String> {
     if !layout::web_dom::tree::is_html_element(base, id, "meta") {
         return None;
     }
@@ -16,7 +16,7 @@ pub fn meta_policy(base: &layout::BaseDocument, id: dom::NodeId) -> Option<Strin
     layout::web_dom::tree::attr(base, id, "content").map(str::to_owned)
 }
 
-fn ancestor_is(base: &layout::BaseDocument, id: dom::NodeId, name: &str) -> bool {
+fn ancestor_is(base: layout::DocRef<'_>, id: dom::NodeId, name: &str) -> bool {
     let mut current = Some(id);
     while let Some(node) = current {
         if layout::web_dom::tree::is_html_element(base, node, name) {
@@ -29,7 +29,7 @@ fn ancestor_is(base: &layout::BaseDocument, id: dom::NodeId, name: &str) -> bool
 
 #[must_use]
 pub fn element_nonce(
-    base: &layout::BaseDocument,
+    base: layout::DocRef<'_>,
     id: dom::NodeId,
     slot: Option<&str>,
 ) -> (String, bool) {

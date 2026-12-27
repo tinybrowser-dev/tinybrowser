@@ -734,11 +734,10 @@ pub(crate) fn fire_selectionchange(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
         let Some(mut parsed) = world.document_mut(id) else {
             return Ok(());
         };
-        parsed.document.unschedule_selectionchange(id.node);
+        parsed.document.unschedule_selectionchange(id);
         parsed
-            .document
-            .base
-            .get_node(id.node)
+            .base()
+            .get_node(id)
             .is_some_and(layout::Node::is_element)
     };
     events::fire_trusted(
@@ -792,17 +791,10 @@ pub(crate) fn fire_scroll_event(ctx: &Ctx<'_>, event: layout::PendingScrollEvent
             Ok(())
         }
         layout::ScrollEventTarget::Element(node) => {
-            let document = world(ctx)?.borrow().main_document_id();
-            let Some(document) = document else {
+            if world(ctx)?.borrow().main_document_id().is_none() {
                 return Ok(());
-            };
-            events::fire_trusted(
-                ctx,
-                EventTargetKey::Node(NodeId { document, node }),
-                typ,
-                false,
-                false,
-            )
+            }
+            events::fire_trusted(ctx, EventTargetKey::Node(node), typ, false, false)
         }
     }
 }
@@ -812,18 +804,10 @@ pub(crate) fn fire_animation_event(
     ctx: &Ctx<'_>,
     event: &layout::animation_events::PendingAnimationEvent,
 ) -> Result<()> {
-    let document = world(ctx)?.borrow().main_document_id();
-    let Some(document) = document else {
+    if world(ctx)?.borrow().main_document_id().is_none() {
         return Ok(());
-    };
-    events::fire_animation_event(
-        ctx,
-        EventTargetKey::Node(NodeId {
-            document,
-            node: event.target,
-        }),
-        event,
-    )
+    }
+    events::fire_animation_event(ctx, EventTargetKey::Node(event.target), event)
 }
 
 // https://w3c.github.io/webappsec-csp/#report-violation

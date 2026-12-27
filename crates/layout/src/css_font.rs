@@ -7,7 +7,7 @@ use style::css::font::{default_style, font_declarations, is_system_font};
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font
 #[must_use]
 pub fn computed_font(
-    base: &crate::BaseDocument,
+    base: crate::DocRef<'_>,
     source: Option<NodeId>,
     value: &str,
 ) -> Option<Arc<ComputedValues>> {

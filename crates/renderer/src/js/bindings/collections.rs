@@ -12,7 +12,7 @@ use rquickjs::{
 
 use crate::dom::forms::{effective_selected_options, select_options};
 use crate::dom::insertion::place_journaled;
-use crate::dom::tree::{BlitzId, NodeId, attr, html_namespace, is_element};
+use crate::dom::tree::{NodeId, attr, html_namespace, is_element};
 use crate::js::world::Handle;
 use crate::names::qualified_name_eq;
 use layout::NodeData;
@@ -68,7 +68,7 @@ pub(crate) struct CollectionQuery {
 
 struct CollectionCache {
     document: u32,
-    node: BlitzId,
+    node: NodeId,
     generation: u64,
     nodes: usize,
     ids: std::rc::Rc<Vec<NodeId>>,
@@ -88,7 +88,7 @@ impl CollectionQuery {
         }
     }
 
-    fn ids(&self, ctx: &Ctx<'_>) -> Result<std::rc::Rc<Vec<NodeId>>> {
+    fn ids(&self, ctx: &Ctx<'_>) -> std::rc::Rc<Vec<NodeId>> {
         // https://dom.spec.whatwg.org/#concept-collection
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
         if matches!(
@@ -97,48 +97,44 @@ impl CollectionQuery {
                 | CollectionKind::SelectedOptions
                 | CollectionKind::WindowNamed(_)
         ) {
-            return query_ids(ctx, self.scope.0, &self.kind).map(std::rc::Rc::new);
+            return std::rc::Rc::new(query_ids(ctx, self.scope.0, &self.kind));
         }
-        let registry = super::realm_registry(ctx)?;
-        let scope = registry.borrow_mut().live_node_id(self.scope.0);
-        let Some(owner) = registry.borrow().owner_world(scope) else {
-            return Ok(std::rc::Rc::new(Vec::new()));
+        let scope = self.scope.0;
+        let Some(owner) = super::owning_world(ctx, scope) else {
+            return std::rc::Rc::new(Vec::new());
         };
         let owner = owner.borrow();
         let Some(parsed) = owner.document(scope) else {
-            return Ok(std::rc::Rc::new(Vec::new()));
+            return std::rc::Rc::new(Vec::new());
         };
         let generation = parsed.document.side.mutation_generation;
-        let nodes = parsed.document.base.tree().len();
+        let nodes = parsed.base().tree().document_node_count(parsed.id);
+        let document = parsed.id;
         if let Some(cache) = self.cache.borrow().as_ref()
-            && cache.document == scope.document
-            && cache.node == scope.node
+            && cache.document == document
+            && cache.node == scope
             && cache.generation == generation
             && cache.nodes == nodes
         {
-            return Ok(std::rc::Rc::clone(&cache.ids));
+            return std::rc::Rc::clone(&cache.ids);
         }
         drop(parsed);
         drop(owner);
-        let ids = std::rc::Rc::new(query_ids(ctx, scope, &self.kind)?);
+        let ids = std::rc::Rc::new(query_ids(ctx, scope, &self.kind));
         *self.cache.borrow_mut() = Some(CollectionCache {
-            document: scope.document,
-            node: scope.node,
+            document,
+            node: scope,
             generation,
             nodes,
             ids: std::rc::Rc::clone(&ids),
         });
-        Ok(ids)
+        ids
     }
 
     fn item<'js>(&self, ctx: &Ctx<'js>, index: usize) -> Result<Value<'js>> {
         let id = match &self.kind {
             CollectionKind::Static(handles) => {
-                if super::realm_registry(ctx)?
-                    .borrow()
-                    .owner_world(self.scope.0)
-                    .is_none()
-                {
+                if super::owning_world(ctx, self.scope.0).is_none() {
                     return Ok(Value::new_null(ctx.clone()));
                 }
                 handles.get(index).map(|handle| handle.0)
@@ -162,7 +158,7 @@ impl CollectionQuery {
             | CollectionKind::TableBodies
             | CollectionKind::TableRows
             | CollectionKind::TableSectionRows
-            | CollectionKind::TableRowCells => self.ids(ctx)?.get(index).copied(),
+            | CollectionKind::TableRowCells => self.ids(ctx).get(index).copied(),
         };
         match id {
             Some(id) => wrap_node(ctx, id),
@@ -171,132 +167,98 @@ impl CollectionQuery {
     }
 }
 
-pub(crate) fn collection_ids(
-    ctx: &Ctx<'_>,
-    scope: NodeId,
-    kind: &CollectionKind,
-) -> Result<Vec<NodeId>> {
+pub(crate) fn collection_ids(ctx: &Ctx<'_>, scope: NodeId, kind: &CollectionKind) -> Vec<NodeId> {
     query_ids(ctx, scope, kind)
 }
 
-fn query_ids(ctx: &Ctx<'_>, scope: NodeId, kind: &CollectionKind) -> Result<Vec<NodeId>> {
-    let registry = super::realm_registry(ctx)?;
-    let scope = registry.borrow_mut().live_node_id(scope);
-    let Some(owner) = registry.borrow().owner_world(scope) else {
-        return Ok(Vec::new());
+fn query_ids(ctx: &Ctx<'_>, scope: NodeId, kind: &CollectionKind) -> Vec<NodeId> {
+    let Some(owner) = super::owning_world(ctx, scope) else {
+        return Vec::new();
     };
     let owner = owner.borrow();
     if matches!(kind, CollectionKind::SelectedOptions) {
         let Some(mut parsed) = owner.document_mut(scope) else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
-        return Ok(effective_selected_options(&mut parsed, scope.node)
-            .into_iter()
-            .map(|option| NodeId {
-                document: scope.document,
-                node: option.node,
-            })
-            .collect());
+        return effective_selected_options(&mut parsed.view_mut(), scope);
     }
     let Some(parsed) = owner.document(scope) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
-    let base = &parsed.document.base;
-    let document = scope.document;
-    Ok(match kind {
-        CollectionKind::Children => crate::dom::tree::child_ids(base, document, scope.node),
-        CollectionKind::ElementChildren => crate::dom::tree::child_ids(base, document, scope.node)
+    let base = parsed.base();
+    match kind {
+        CollectionKind::Children => crate::dom::tree::child_ids(base, scope),
+        CollectionKind::ElementChildren => crate::dom::tree::child_ids(base, scope)
             .into_iter()
-            .filter(|kid| is_element(base, kid.node))
+            .filter(|kid| is_element(base, *kid))
             .collect(),
         CollectionKind::ElementsByTag {
             name,
             html_document,
-        } => collect_by_tag(base, document, scope.node, name, *html_document),
+        } => collect_by_tag(base, scope, name, *html_document),
         CollectionKind::ElementsByTagNs { namespace, local } => {
-            collect_by_tag_ns(base, document, scope.node, namespace, local)
+            collect_by_tag_ns(base, scope, namespace, local)
         }
         CollectionKind::ElementsByClass(names) => collect_by_class(
             base,
-            document,
-            scope.node,
+            scope,
             names,
             parsed.quirks_mode == markup5ever::interface::QuirksMode::Quirks,
         ),
-        CollectionKind::ElementsByName(name) => collect_by_name(base, document, scope.node, name),
-        CollectionKind::SelectOptions => select_options(base, document, scope.node),
-        CollectionKind::DataListOptions => {
-            collect_html_descendants(&parsed.document, document, scope.node, "option")
-        }
+        CollectionKind::ElementsByName(name) => collect_by_name(base, scope, name),
+        CollectionKind::SelectOptions => select_options(base, scope),
+        CollectionKind::DataListOptions => collect_html_descendants(parsed.doc(), scope, "option"),
         CollectionKind::SelectedOptions => Vec::new(),
-        CollectionKind::WindowNamed(name) => {
-            collect_window_named(&owner, base, document, scope.node, name)
-        }
-        CollectionKind::DocumentNamed(name) => {
-            collect_document_named(base, document, scope.node, name)
-        }
-        CollectionKind::HtmlScripts => collect_html_scripts(&parsed.document, document, scope.node),
-        CollectionKind::HtmlLinks => collect_html_links(&parsed.document, document, scope.node),
-        CollectionKind::HtmlImages => {
-            collect_html_descendants(&parsed.document, document, scope.node, "img")
-        }
-        CollectionKind::HtmlForms => {
-            collect_html_descendants(&parsed.document, document, scope.node, "form")
-        }
-        CollectionKind::HtmlEmbeds => {
-            collect_html_descendants(&parsed.document, document, scope.node, "embed")
-        }
-        CollectionKind::TableBodies => table_bodies(base, document, scope.node),
-        CollectionKind::TableRows => table_rows(base, document, scope.node),
-        CollectionKind::TableSectionRows => table_section_rows(base, document, scope.node),
-        CollectionKind::TableRowCells => table_row_cells(base, document, scope.node),
+        CollectionKind::WindowNamed(name) => collect_window_named(&owner, base, scope, name),
+        CollectionKind::DocumentNamed(name) => collect_document_named(base, scope, name),
+        CollectionKind::HtmlScripts => collect_html_scripts(parsed.doc(), scope),
+        CollectionKind::HtmlLinks => collect_html_links(parsed.doc(), scope),
+        CollectionKind::HtmlImages => collect_html_descendants(parsed.doc(), scope, "img"),
+        CollectionKind::HtmlForms => collect_html_descendants(parsed.doc(), scope, "form"),
+        CollectionKind::HtmlEmbeds => collect_html_descendants(parsed.doc(), scope, "embed"),
+        CollectionKind::TableBodies => table_bodies(base, scope),
+        CollectionKind::TableRows => table_rows(base, scope),
+        CollectionKind::TableSectionRows => table_section_rows(base, scope),
+        CollectionKind::TableRowCells => table_row_cells(base, scope),
         CollectionKind::Static(handles) => handles.iter().map(|handle| handle.0).collect(),
-    })
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-scripts
-fn collect_html_scripts(
-    doc: &crate::documents::BlitzDocument,
-    document: u32,
-    scope: BlitzId,
-) -> Vec<NodeId> {
+fn collect_html_scripts(doc: crate::documents::BlitzDocRef<'_>, scope: NodeId) -> Vec<NodeId> {
     let mut order = Vec::new();
-    let mut stack: Vec<BlitzId> = doc
-        .base
+    let mut stack: Vec<NodeId> = doc
+        .base()
         .get_node(scope)
-        .map_or_default(|node| node.children_iter(doc.base.tree()).rev().collect());
+        .map_or_default(|node| node.children_iter(doc.base().tree()).rev().collect());
     while let Some(id) = stack.pop() {
-        if crate::dom::tree::is_html_element(&doc.base, id, "script")
+        if crate::dom::tree::is_html_element(doc.base(), id, "script")
             && script_is_in_document(doc, id)
         {
-            order.push(NodeId { document, node: id });
+            order.push(id);
         }
-        if let Some(node) = doc.base.get_node(id) {
-            stack.extend(node.children_iter(doc.base.tree()).rev());
+        if let Some(node) = doc.base().get_node(id) {
+            stack.extend(node.children_iter(doc.base().tree()).rev());
         }
     }
     order
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-links
-fn collect_html_links(
-    doc: &crate::documents::BlitzDocument,
-    document: u32,
-    scope: BlitzId,
-) -> Vec<NodeId> {
+fn collect_html_links(doc: crate::documents::BlitzDocRef<'_>, scope: NodeId) -> Vec<NodeId> {
     let mut order = Vec::new();
-    let mut stack: Vec<BlitzId> = doc
-        .base
+    let mut stack: Vec<NodeId> = doc
+        .base()
         .get_node(scope)
-        .map_or_default(|node| node.children_iter(doc.base.tree()).rev().collect());
+        .map_or_default(|node| node.children_iter(doc.base().tree()).rev().collect());
     while let Some(id) = stack.pop() {
-        let is_link = crate::dom::tree::is_html_element(&doc.base, id, "a")
-            || crate::dom::tree::is_html_element(&doc.base, id, "area");
-        if is_link && crate::dom::tree::attr(&doc.base, id, "href").is_some() {
-            order.push(NodeId { document, node: id });
+        let is_link = crate::dom::tree::is_html_element(doc.base(), id, "a")
+            || crate::dom::tree::is_html_element(doc.base(), id, "area");
+        if is_link && crate::dom::tree::attr(doc.base(), id, "href").is_some() {
+            order.push(id);
         }
-        if let Some(node) = doc.base.get_node(id) {
-            stack.extend(node.children_iter(doc.base.tree()).rev());
+        if let Some(node) = doc.base().get_node(id) {
+            stack.extend(node.children_iter(doc.base().tree()).rev());
         }
     }
     order
@@ -305,22 +267,21 @@ fn collect_html_links(
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-images
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-forms
 fn collect_html_descendants(
-    doc: &crate::documents::BlitzDocument,
-    document: u32,
-    scope: BlitzId,
+    doc: crate::documents::BlitzDocRef<'_>,
+    scope: NodeId,
     local: &str,
 ) -> Vec<NodeId> {
     let mut order = Vec::new();
-    let mut stack: Vec<BlitzId> = doc
-        .base
+    let mut stack: Vec<NodeId> = doc
+        .base()
         .get_node(scope)
-        .map_or_default(|node| node.children_iter(doc.base.tree()).rev().collect());
+        .map_or_default(|node| node.children_iter(doc.base().tree()).rev().collect());
     while let Some(id) = stack.pop() {
-        if crate::dom::tree::is_html_element(&doc.base, id, local) {
-            order.push(NodeId { document, node: id });
+        if crate::dom::tree::is_html_element(doc.base(), id, local) {
+            order.push(id);
         }
-        if let Some(node) = doc.base.get_node(id) {
-            stack.extend(node.children_iter(doc.base.tree()).rev());
+        if let Some(node) = doc.base().get_node(id) {
+            stack.extend(node.children_iter(doc.base().tree()).rev());
         }
     }
     order
@@ -328,32 +289,28 @@ fn collect_html_descendants(
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-scripts
 // https://dom.spec.whatwg.org/#connected
-fn script_is_in_document(doc: &crate::documents::BlitzDocument, mut id: BlitzId) -> bool {
+fn script_is_in_document(doc: crate::documents::BlitzDocRef<'_>, mut id: NodeId) -> bool {
     if !doc
-        .base
+        .base()
         .get_node(id)
         .is_some_and(|node| node.flags.is_in_document())
     {
         return false;
     }
-    let root = doc.base.root_node().id;
+    let root = doc.base().root_node().id;
     loop {
         if id == root {
             return true;
         }
-        match doc.base.get_node(id).and_then(|node| node.parent) {
+        match doc.base().get_node(id).and_then(|node| node.parent) {
             Some(parent) => id = parent,
             None => return false,
         }
     }
 }
 
-fn each_descendant(
-    base: &layout::BaseDocument,
-    scope: BlitzId,
-    mut visit: impl FnMut(BlitzId) -> bool,
-) {
-    let mut stack: Vec<BlitzId> = base
+fn each_descendant(base: layout::DocRef<'_>, scope: NodeId, mut visit: impl FnMut(NodeId) -> bool) {
+    let mut stack: Vec<NodeId> = base
         .get_node(scope)
         .map_or_default(|node| node.children_iter(base.tree()).rev().collect());
     while let Some(id) = stack.pop() {
@@ -367,15 +324,14 @@ fn each_descendant(
 }
 
 fn collect_descendants(
-    base: &layout::BaseDocument,
-    document: u32,
-    scope: BlitzId,
-    mut keep: impl FnMut(BlitzId) -> bool,
+    base: layout::DocRef<'_>,
+    scope: NodeId,
+    mut keep: impl FnMut(NodeId) -> bool,
 ) -> Vec<NodeId> {
     let mut order = Vec::new();
     each_descendant(base, scope, |id| {
         if keep(id) {
-            order.push(NodeId { document, node: id });
+            order.push(id);
         }
         true
     });
@@ -383,9 +339,9 @@ fn collect_descendants(
 }
 
 fn any_descendant(
-    base: &layout::BaseDocument,
-    scope: BlitzId,
-    mut visit: impl FnMut(BlitzId) -> bool,
+    base: layout::DocRef<'_>,
+    scope: NodeId,
+    mut visit: impl FnMut(NodeId) -> bool,
 ) -> bool {
     let mut found = false;
     each_descendant(base, scope, |id| {
@@ -399,27 +355,26 @@ fn any_descendant(
     found
 }
 
-fn element_name(base: &layout::BaseDocument, id: BlitzId) -> Option<&QualName> {
+fn element_name(base: layout::DocRef<'_>, id: NodeId) -> Option<&QualName> {
     base.get_node(id)
         .and_then(|node| node.data.downcast_element())
         .map(|element| &element.name)
 }
 
-fn is_option_element(base: &layout::BaseDocument, id: BlitzId) -> bool {
+fn is_option_element(base: layout::DocRef<'_>, id: NodeId) -> bool {
     element_name(base, id)
         .is_some_and(|name| name.ns == html_namespace() && name.local.as_str() == "option")
 }
 
 fn collect_by_tag(
-    base: &layout::BaseDocument,
-    document: u32,
-    scope: BlitzId,
+    base: layout::DocRef<'_>,
+    scope: NodeId,
     name: &str,
     html_document: bool,
 ) -> Vec<NodeId> {
     // https://dom.spec.whatwg.org/#concept-getelementsbytagname
     let lowered = name.to_ascii_lowercase();
-    collect_descendants(base, document, scope, |id| {
+    collect_descendants(base, scope, |id| {
         let Some(qual) = element_name(base, id) else {
             return false;
         };
@@ -432,19 +387,14 @@ fn collect_by_tag(
     })
 }
 
-fn collect_by_name(
-    base: &layout::BaseDocument,
-    document: u32,
-    scope: BlitzId,
-    name: &str,
-) -> Vec<NodeId> {
-    collect_descendants(base, document, scope, |id| {
+fn collect_by_name(base: layout::DocRef<'_>, scope: NodeId, name: &str) -> Vec<NodeId> {
+    collect_descendants(base, scope, |id| {
         // https://html.spec.whatwg.org/multipage/dom.html#dom-document-getelementsbyname
         is_html_element(base, id) && attr(base, id, "name").is_some_and(|value| value == name)
     })
 }
 
-fn is_html_element(base: &layout::BaseDocument, id: BlitzId) -> bool {
+fn is_html_element(base: layout::DocRef<'_>, id: NodeId) -> bool {
     base.get_node(id)
         .and_then(|node| node.data.downcast_element())
         .is_some_and(|element| element.name.ns == html_namespace())
@@ -453,25 +403,23 @@ fn is_html_element(base: &layout::BaseDocument, id: BlitzId) -> bool {
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
 fn collect_window_named(
     world: &crate::js::world::World,
-    base: &layout::BaseDocument,
-    document: u32,
-    scope: BlitzId,
+    base: layout::DocRef<'_>,
+    scope: NodeId,
     name: &str,
 ) -> Vec<NodeId> {
     if name.is_empty() {
         return Vec::new();
     }
-    collect_descendants(base, document, scope, |id| {
-        is_window_named_object(world, base, document, id, name)
+    collect_descendants(base, scope, |id| {
+        is_window_named_object(world, base, id, name)
     })
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
 fn is_window_named_object(
     world: &crate::js::world::World,
-    base: &layout::BaseDocument,
-    document: u32,
-    id: BlitzId,
+    base: layout::DocRef<'_>,
+    id: NodeId,
     name: &str,
 ) -> bool {
     if attr(base, id, "id").is_some_and(|value| value == name) {
@@ -487,10 +435,7 @@ fn is_window_named_object(
         "embed" | "form" | "img" | "object" => {
             attr(base, id, "name").is_some_and(|value| value == name)
         }
-        "iframe" | "frame" => {
-            let id = NodeId { document, node: id };
-            navigable_target_name(world, id).is_some_and(|target| target == name)
-        }
+        "iframe" | "frame" => navigable_target_name(world, id).is_some_and(|target| target == name),
         _ => false,
     }
 }
@@ -560,19 +505,19 @@ thread_local! {
 // https://dom.spec.whatwg.org/#concept-id
 fn window_named_exists(
     world: &crate::js::world::World,
-    parsed: &crate::Parsed,
+    parsed: crate::documents::ParsedRef<'_>,
     name: &str,
 ) -> bool {
     if name.is_empty() {
         return false;
     }
-    let base = &parsed.document.base;
+    let base = parsed.base();
     if window_id_exists(base, name) {
         return true;
     }
     let frames = window_frame_signature(world);
     let generation = parsed.document.side.mutation_generation;
-    let nodes = base.tree().len();
+    let nodes = base.tree().document_node_count(parsed.id);
     let cached = WINDOW_NAMED_INDEX.with(|cache| {
         let cache = cache.borrow();
         cache
@@ -583,7 +528,7 @@ fn window_named_exists(
     if let Some(found) = cached {
         return found;
     }
-    let names = window_named_non_id_names(world, base, parsed.id);
+    let names = window_named_non_id_names(world, base);
     let found = names.contains(name);
     WINDOW_NAMED_INDEX.with(|cache| {
         *cache.borrow_mut() = Some(WindowNamedIndex {
@@ -599,7 +544,7 @@ fn window_named_exists(
 }
 
 // https://dom.spec.whatwg.org/#concept-id
-fn window_id_exists(base: &layout::BaseDocument, name: &str) -> bool {
+fn window_id_exists(base: layout::DocRef<'_>, name: &str) -> bool {
     let Some(node) = base.get_element_by_id(name) else {
         return false;
     };
@@ -619,8 +564,7 @@ fn window_id_exists(base: &layout::BaseDocument, name: &str) -> bool {
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
 fn window_named_non_id_names(
     world: &crate::js::world::World,
-    base: &layout::BaseDocument,
-    document: u32,
+    base: layout::DocRef<'_>,
 ) -> HashSet<String> {
     let mut names = HashSet::new();
     each_descendant(base, base.root_node().id, |id| {
@@ -639,7 +583,7 @@ fn window_named_non_id_names(
                 }
             }
             "iframe" | "frame" => {
-                if let Some(target) = navigable_target_name(world, NodeId { document, node: id }) {
+                if let Some(target) = navigable_target_name(world, id) {
                     names.insert(target);
                 }
             }
@@ -690,19 +634,18 @@ fn window_frame_signature(world: &crate::js::world::World) -> Vec<WindowFrameSta
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
 pub(crate) fn collect_document_named(
-    base: &layout::BaseDocument,
-    document: u32,
-    scope: BlitzId,
+    base: layout::DocRef<'_>,
+    scope: NodeId,
     name: &str,
 ) -> Vec<NodeId> {
     if name.is_empty() {
         return Vec::new();
     }
-    collect_descendants(base, document, scope, |id| is_named_element(base, id, name))
+    collect_descendants(base, scope, |id| is_named_element(base, id, name))
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
-fn is_named_element(base: &layout::BaseDocument, id: BlitzId, name: &str) -> bool {
+fn is_named_element(base: layout::DocRef<'_>, id: NodeId, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
@@ -725,7 +668,7 @@ fn is_named_element(base: &layout::BaseDocument, id: BlitzId, name: &str) -> boo
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
-pub(crate) fn document_supported_names(base: &layout::BaseDocument, scope: BlitzId) -> Vec<String> {
+pub(crate) fn document_supported_names(base: layout::DocRef<'_>, scope: NodeId) -> Vec<String> {
     let mut names = Vec::new();
     let mut seen = HashSet::new();
     each_descendant(base, scope, |id| {
@@ -747,21 +690,20 @@ pub(crate) fn document_supported_names(base: &layout::BaseDocument, scope: Blitz
 }
 
 pub(crate) fn document_has_named_property(
-    base: &layout::BaseDocument,
-    scope: BlitzId,
+    base: layout::DocRef<'_>,
+    scope: NodeId,
     name: &str,
 ) -> bool {
     !name.is_empty() && any_descendant(base, scope, |id| is_named_element(base, id, name))
 }
 
 fn collect_by_tag_ns(
-    base: &layout::BaseDocument,
-    document: u32,
-    scope: BlitzId,
+    base: layout::DocRef<'_>,
+    scope: NodeId,
     namespace: &str,
     local: &str,
 ) -> Vec<NodeId> {
-    collect_descendants(base, document, scope, |id| {
+    collect_descendants(base, scope, |id| {
         element_name(base, id).is_some_and(|name| {
             (namespace == "*" || name.ns.as_str() == namespace)
                 && (local == "*" || name.local.as_str() == local)
@@ -770,9 +712,8 @@ fn collect_by_tag_ns(
 }
 
 fn collect_by_class(
-    base: &layout::BaseDocument,
-    document: u32,
-    scope: BlitzId,
+    base: layout::DocRef<'_>,
+    scope: NodeId,
     names: &str,
     quirks: bool,
 ) -> Vec<NodeId> {
@@ -781,7 +722,7 @@ fn collect_by_class(
     if wanted.is_empty() {
         return Vec::new();
     }
-    collect_descendants(base, document, scope, |id| {
+    collect_descendants(base, scope, |id| {
         if !is_element(base, id) {
             return false;
         }
@@ -801,7 +742,7 @@ fn collect_by_class(
     })
 }
 
-fn class_attribute(base: &layout::BaseDocument, id: BlitzId) -> Option<&str> {
+fn class_attribute(base: layout::DocRef<'_>, id: NodeId) -> Option<&str> {
     base.get_node(id)?
         .data
         .downcast_element()?
@@ -813,50 +754,45 @@ fn class_attribute(base: &layout::BaseDocument, id: BlitzId) -> Option<&str> {
         .map(|attribute| attribute.value.as_lossy_str())
 }
 
-fn html_named(base: &layout::BaseDocument, id: BlitzId, local: &str) -> bool {
+fn html_named(base: layout::DocRef<'_>, id: NodeId, local: &str) -> bool {
     element_name(base, id)
         .is_some_and(|name| name.ns == html_namespace() && name.local.as_str() == local)
 }
 
-fn html_child_elements(
-    base: &layout::BaseDocument,
-    document: u32,
-    parent: BlitzId,
-    locals: &[&str],
-) -> Vec<NodeId> {
-    crate::dom::tree::child_ids(base, document, parent)
+fn html_child_elements(base: layout::DocRef<'_>, parent: NodeId, locals: &[&str]) -> Vec<NodeId> {
+    crate::dom::tree::child_ids(base, parent)
         .into_iter()
-        .filter(|kid| locals.iter().any(|local| html_named(base, kid.node, local)))
+        .filter(|kid| locals.iter().any(|local| html_named(base, *kid, local)))
         .collect()
 }
 
 // https://html.spec.whatwg.org/multipage/tables.html#dom-table-tbodies
-fn table_bodies(base: &layout::BaseDocument, document: u32, table: BlitzId) -> Vec<NodeId> {
-    html_child_elements(base, document, table, &["tbody"])
+fn table_bodies(base: layout::DocRef<'_>, table: NodeId) -> Vec<NodeId> {
+    html_child_elements(base, table, &["tbody"])
 }
 
-fn table_section_rows(base: &layout::BaseDocument, document: u32, section: BlitzId) -> Vec<NodeId> {
-    html_child_elements(base, document, section, &["tr"])
+fn table_section_rows(base: layout::DocRef<'_>, section: NodeId) -> Vec<NodeId> {
+    html_child_elements(base, section, &["tr"])
 }
 
 // https://html.spec.whatwg.org/multipage/tables.html#dom-tr-cells
-fn table_row_cells(base: &layout::BaseDocument, document: u32, row: BlitzId) -> Vec<NodeId> {
-    html_child_elements(base, document, row, &["td", "th"])
+fn table_row_cells(base: layout::DocRef<'_>, row: NodeId) -> Vec<NodeId> {
+    html_child_elements(base, row, &["td", "th"])
 }
 
 // https://html.spec.whatwg.org/multipage/tables.html#dom-table-rows
-fn table_rows(base: &layout::BaseDocument, document: u32, table: BlitzId) -> Vec<NodeId> {
+fn table_rows(base: layout::DocRef<'_>, table: NodeId) -> Vec<NodeId> {
     let mut head = Vec::new();
     let mut body = Vec::new();
     let mut foot = Vec::new();
-    for kid in crate::dom::tree::child_ids(base, document, table) {
-        if html_named(base, kid.node, "thead") {
-            head.extend(table_section_rows(base, document, kid.node));
-        } else if html_named(base, kid.node, "tfoot") {
-            foot.extend(table_section_rows(base, document, kid.node));
-        } else if html_named(base, kid.node, "tbody") {
-            body.extend(table_section_rows(base, document, kid.node));
-        } else if html_named(base, kid.node, "tr") {
+    for kid in crate::dom::tree::child_ids(base, table) {
+        if html_named(base, kid, "thead") {
+            head.extend(table_section_rows(base, kid));
+        } else if html_named(base, kid, "tfoot") {
+            foot.extend(table_section_rows(base, kid));
+        } else if html_named(base, kid, "tbody") {
+            body.extend(table_section_rows(base, kid));
+        } else if html_named(base, kid, "tr") {
             body.push(kid);
         }
     }
@@ -865,14 +801,9 @@ fn table_rows(base: &layout::BaseDocument, document: u32, table: BlitzId) -> Vec
     head
 }
 
-fn create_option_element(parsed: &mut crate::Parsed, document: u32) -> NodeId {
+fn create_option_element(parsed: &mut crate::documents::ParsedMut<'_>) -> NodeId {
     let name = QualName::new(None, html_namespace(), LocalName::from("option"));
-    let node = parsed
-        .document
-        .base
-        .mutate()
-        .create_element(name, Vec::new());
-    NodeId { document, node }
+    parsed.mutate().create_element(name, Vec::new())
 }
 
 // https://webidl.spec.whatwg.org/#is-an-array-index
@@ -923,9 +854,8 @@ include!(concat!(env!("OUT_DIR"), "/NodeList.rs"));
 impl<'js> node_list_generated::NodeList<'js> for JsNodeList {
     // https://dom.spec.whatwg.org/#dom-nodelist-length
     fn get_length(&self, ctx: &Ctx<'js>) -> Result<usize> {
-        let registry = super::realm_registry(ctx)?;
-        let scope = registry.borrow_mut().live_node_id(self.query.scope.0);
-        let Some(world) = registry.borrow().owner_world(scope) else {
+        let scope = self.query.scope.0;
+        let Some(world) = super::owning_world(ctx, scope) else {
             return Ok(0);
         };
         let world = world.borrow();
@@ -935,10 +865,9 @@ impl<'js> node_list_generated::NodeList<'js> for JsNodeList {
         Ok(match &self.query.kind {
             CollectionKind::Static(handles) => handles.len(),
             CollectionKind::Children => parsed
-                .document
-                .base
-                .get_node(scope.node)
-                .map_or(0, |node| node.child_count(parsed.document.base.tree())),
+                .base()
+                .get_node(scope)
+                .map_or(0, |node| node.child_count(parsed.base().tree())),
             CollectionKind::ElementChildren
             | CollectionKind::ElementsByTag { .. }
             | CollectionKind::ElementsByTagNs { .. }
@@ -957,7 +886,7 @@ impl<'js> node_list_generated::NodeList<'js> for JsNodeList {
             | CollectionKind::TableBodies
             | CollectionKind::TableRows
             | CollectionKind::TableSectionRows
-            | CollectionKind::TableRowCells => self.query.ids(ctx)?.len(),
+            | CollectionKind::TableRowCells => self.query.ids(ctx).len(),
         })
     }
 
@@ -977,7 +906,7 @@ include!(concat!(env!("OUT_DIR"), "/HTMLCollection.rs"));
 impl<'js> html_collection_generated::HTMLCollection<'js> for JsHtmlCollection {
     // https://dom.spec.whatwg.org/#dom-htmlcollection-length
     fn get_length(&self, ctx: &Ctx<'js>) -> Result<usize> {
-        self.query.ids(ctx).map(|ids| ids.len())
+        Ok(self.query.ids(ctx).len())
     }
 
     // https://dom.spec.whatwg.org/#dom-htmlcollection-item
@@ -990,7 +919,7 @@ impl<'js> html_collection_generated::HTMLCollection<'js> for JsHtmlCollection {
     }
 
     fn supported_names(&self, ctx: &Ctx<'js>) -> Result<Vec<String>> {
-        named_keys(ctx, &self.query.ids(ctx)?)
+        Ok(named_keys(ctx, &self.query.ids(ctx)))
     }
 }
 
@@ -1005,8 +934,7 @@ impl JsOptionsCollection {
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-htmloptionscollection-length
     fn set_length(&self, ctx: &Ctx<'_>, value: u32) -> Result<()> {
         let select = self.query.scope.0;
-        let registry = super::realm_registry(ctx)?;
-        let Some(owner) = registry.borrow().owner_world(select) else {
+        let Some(owner) = super::owning_world(ctx, select) else {
             return Ok(());
         };
         let length = value as usize;
@@ -1015,8 +943,8 @@ impl JsOptionsCollection {
             return Ok(());
         };
         let current = {
-            let base = &parsed.document.base;
-            select_options(base, select.document, select.node).len()
+            let base = parsed.base();
+            select_options(base, select).len()
         };
         if length == current {
             return Ok(());
@@ -1030,8 +958,8 @@ impl JsOptionsCollection {
             return append_blank_options(ctx, select, length - current);
         }
         let removed: Vec<NodeId> = {
-            let base = &parsed.document.base;
-            select_options(base, select.document, select.node)[length..].to_vec()
+            let base = parsed.base();
+            select_options(base, select)[length..].to_vec()
         };
         drop(parsed);
         drop(owner);
@@ -1090,8 +1018,7 @@ impl JsOptionsCollection {
         let Ok(index) = usize::try_from(index) else {
             return Ok(());
         };
-        let registry = super::realm_registry(ctx)?;
-        let Some(owner) = registry.borrow().owner_world(select) else {
+        let Some(owner) = super::owning_world(ctx, select) else {
             return Ok(());
         };
         let target = {
@@ -1099,49 +1026,41 @@ impl JsOptionsCollection {
             let Some(parsed) = owner.document(select) else {
                 return Ok(());
             };
-            let base = &parsed.document.base;
-            select_options(base, select.document, select.node)
-                .get(index)
-                .copied()
+            let base = parsed.base();
+            select_options(base, select).get(index).copied()
         };
         target.map_or(Ok(()), |target| remove_tree_node(ctx, target))
     }
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedindex
-    fn selected_index(&self, ctx: &Ctx<'_>) -> Result<i32> {
+    fn selected_index(&self, ctx: &Ctx<'_>) -> i32 {
         let select = self.query.scope.0;
-        let registry = super::realm_registry(ctx)?;
-        let Some(owner) = registry.borrow().owner_world(select) else {
-            return Ok(-1);
+        let Some(owner) = super::owning_world(ctx, select) else {
+            return -1;
         };
         let owner = owner.borrow();
         let Some(mut parsed) = owner.document_mut(select) else {
-            return Ok(-1);
+            return -1;
         };
-        Ok(crate::dom::forms::selected_index_of(
-            &mut parsed,
-            select.node,
-        ))
+        crate::dom::forms::selected_index_of(&mut parsed.view_mut(), select)
     }
 
-    fn set_selected_index(&self, ctx: &Ctx<'_>, value: i32) -> Result<()> {
+    fn set_selected_index(&self, ctx: &Ctx<'_>, value: i32) {
         let select = self.query.scope.0;
-        let registry = super::realm_registry(ctx)?;
-        let Some(owner) = registry.borrow().owner_world(select) else {
-            return Ok(());
+        let Some(owner) = super::owning_world(ctx, select) else {
+            return;
         };
         let owner = owner.borrow();
         let Some(mut parsed) = owner.document_mut(select) else {
-            return Ok(());
+            return;
         };
-        crate::dom::forms::set_select_selected_index_value(&mut parsed, select.node, value);
-        Ok(())
+        crate::dom::forms::set_select_selected_index_value(&mut parsed.view_mut(), select, value);
     }
 }
 impl<'js> html_options_collection_generated::HTMLOptionsCollection<'js> for JsOptionsCollection {
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-htmloptionscollection-length
     fn get_length(&self, ctx: &Ctx<'js>) -> Result<usize> {
-        self.query.ids(ctx).map(|ids| ids.len())
+        Ok(self.query.ids(ctx).len())
     }
 
     // https://dom.spec.whatwg.org/#dom-htmlcollection-item
@@ -1160,7 +1079,7 @@ impl<'js> html_options_collection_generated::HTMLOptionsCollection<'js> for JsOp
     }
 
     fn supported_names(&self, ctx: &Ctx<'js>) -> Result<Vec<String>> {
-        named_keys(ctx, &self.query.ids(ctx)?)
+        Ok(named_keys(ctx, &self.query.ids(ctx)))
     }
 
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-htmloptionscollection-add
@@ -1182,8 +1101,7 @@ impl<'js> html_options_collection_generated::HTMLOptionsCollection<'js> for JsOp
         }
         let option = require_option_element(&ctx, &value)?;
         let index_usize = index as usize;
-        let registry = super::realm_registry(&ctx)?;
-        let Some(owner) = registry.borrow().owner_world(select) else {
+        let Some(owner) = super::owning_world(&ctx, select) else {
             return Ok(());
         };
         let current = {
@@ -1191,8 +1109,8 @@ impl<'js> html_options_collection_generated::HTMLOptionsCollection<'js> for JsOp
             let Some(parsed) = owner.document(select) else {
                 return Ok(());
             };
-            let base = &parsed.document.base;
-            select_options(base, select.document, select.node).len()
+            let base = parsed.base();
+            select_options(base, select).len()
         };
         if index_usize > current && index_usize >= 100_000 {
             return Ok(());
@@ -1213,12 +1131,13 @@ impl<'js> html_options_collection_generated::HTMLOptionsCollection<'js> for JsOp
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedindex
     fn get_selected_index(&self, ctx: &Ctx<'js>) -> Result<i32> {
-        self.selected_index(ctx)
+        Ok(self.selected_index(ctx))
     }
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedindex
     fn set_selected_index(&self, ctx: &Ctx<'js>, value: i32) -> Result<()> {
-        self.set_selected_index(ctx, value)
+        self.set_selected_index(ctx, value);
+        Ok(())
     }
 }
 
@@ -1229,8 +1148,7 @@ fn require_option_element<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Nod
             "option must be an HTMLOptionElement",
         ));
     };
-    let registry = super::realm_registry(ctx)?;
-    let Some(owner) = registry.borrow().owner_world(option) else {
+    let Some(owner) = super::owning_world(ctx, option) else {
         return Err(Exception::throw_type(
             ctx,
             "option must be an HTMLOptionElement",
@@ -1243,7 +1161,7 @@ fn require_option_element<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Nod
             "option must be an HTMLOptionElement",
         ));
     };
-    if is_option_element(&parsed.document.base, option.node) {
+    if is_option_element(parsed.base(), option) {
         Ok(option)
     } else {
         Err(Exception::throw_type(
@@ -1275,8 +1193,7 @@ fn insert_before_element(
     element: NodeId,
     before_id: NodeId,
 ) -> Result<()> {
-    let registry = super::realm_registry(ctx)?;
-    let Some(select_owner) = registry.borrow().owner_world(select) else {
+    let Some(select_owner) = super::owning_world(ctx, select) else {
         return Ok(());
     };
     if !is_select_descendant(&select_owner, select, before_id) {
@@ -1299,14 +1216,9 @@ fn insert_before_element(
             return Ok(());
         };
         parsed
-            .document
-            .base
-            .get_node(before_id.node)
+            .base()
+            .get_node(before_id)
             .and_then(|node| node.parent)
-            .map(|parent| NodeId {
-                document: before_id.document,
-                node: parent,
-            })
     };
     let Some(parent) = parent else {
         return Err(super::throw_dom(
@@ -1319,13 +1231,12 @@ fn insert_before_element(
 }
 
 fn insert_before_index(ctx: &Ctx<'_>, select: NodeId, element: NodeId, index: i32) -> Result<()> {
-    let reference = select_option_at(ctx, select, index)?;
+    let reference = select_option_at(ctx, select, index);
     let Some(reference) = reference else {
         return insert_select_child(ctx, select, element, None);
     };
     let parent = {
-        let registry = super::realm_registry(ctx)?;
-        let Some(owner) = registry.borrow().owner_world(select) else {
+        let Some(owner) = super::owning_world(ctx, select) else {
             return Ok(());
         };
         let owner = owner.borrow();
@@ -1333,14 +1244,9 @@ fn insert_before_index(ctx: &Ctx<'_>, select: NodeId, element: NodeId, index: i3
             return Ok(());
         };
         parsed
-            .document
-            .base
-            .get_node(reference.node)
+            .base()
+            .get_node(reference)
             .and_then(|node| node.parent)
-            .map(|parent| NodeId {
-                document: reference.document,
-                node: parent,
-            })
     };
     let Some(parent) = parent else {
         return Ok(());
@@ -1348,24 +1254,14 @@ fn insert_before_index(ctx: &Ctx<'_>, select: NodeId, element: NodeId, index: i3
     insert_select_child(ctx, parent, element, Some(reference))
 }
 
-fn select_option_at(ctx: &Ctx<'_>, select: NodeId, before_index: i32) -> Result<Option<NodeId>> {
-    let registry = super::realm_registry(ctx)?;
-    let Some(owner) = registry.borrow().owner_world(select) else {
-        return Ok(None);
-    };
+fn select_option_at(ctx: &Ctx<'_>, select: NodeId, before_index: i32) -> Option<NodeId> {
+    let owner = super::owning_world(ctx, select)?;
     let owner = owner.borrow();
-    let Some(parsed) = owner.document(select) else {
-        return Ok(None);
-    };
-    let base = &parsed.document.base;
-    let options = select_options(base, select.document, select.node);
-    if before_index < 0 {
-        return Ok(None);
-    }
-    let Ok(index) = usize::try_from(before_index) else {
-        return Ok(None);
-    };
-    Ok(options.get(index).copied())
+    let parsed = owner.document(select)?;
+    let base = parsed.base();
+    let options = select_options(base, select);
+    let index = usize::try_from(before_index).ok()?;
+    options.get(index).copied()
 }
 
 fn is_select_descendant(
@@ -1377,10 +1273,10 @@ fn is_select_descendant(
     let Some(parsed) = select_owner.document(select) else {
         return false;
     };
-    let base = &parsed.document.base;
-    let mut current = Some(descendant.node);
+    let base = parsed.base();
+    let mut current = Some(descendant);
     while let Some(id) = current {
-        if id == select.node {
+        if id == select {
             return true;
         }
         current = base.get_node(id).and_then(|node| node.parent);
@@ -1394,27 +1290,20 @@ fn replace_collection_option(
     index: usize,
     option: NodeId,
 ) -> Result<()> {
-    let registry = super::realm_registry(ctx)?;
     let existing = {
-        let Some(owner) = registry.borrow().owner_world(select) else {
+        let Some(owner) = super::owning_world(ctx, select) else {
             return Ok(());
         };
         let owner = owner.borrow();
         let Some(parsed) = owner.document(select) else {
             return Ok(());
         };
-        let base = &parsed.document.base;
-        let options = select_options(base, select.document, select.node);
+        let base = parsed.base();
+        let options = select_options(base, select);
         let Some(&existing) = options.get(index) else {
             return Ok(());
         };
-        let parent = base
-            .get_node(existing.node)
-            .and_then(|node| node.parent)
-            .map(|parent| NodeId {
-                document: existing.document,
-                node: parent,
-            });
+        let parent = base.get_node(existing).and_then(|node| node.parent);
         parent.map(|parent| (existing, parent))
     };
     let Some((existing, parent)) = existing else {
@@ -1439,8 +1328,8 @@ fn append_blank_options(ctx: &Ctx<'_>, select: NodeId, count: usize) -> Result<(
         };
         (0..count)
             .map(|_| {
-                let option = create_option_element(&mut parsed, select.document);
-                place_journaled(&mut parsed, select, option, None);
+                let option = create_option_element(&mut parsed.view_mut());
+                place_journaled(&mut parsed.view_mut(), select, option, None);
                 option
             })
             .collect()
@@ -1500,11 +1389,11 @@ fn window_named_value(ctx: Ctx<'_>, name: String) -> Result<Value<'_>> {
         let Some(parsed) = owner.main_document() else {
             return Ok(Value::new_undefined(ctx.clone()));
         };
-        if !window_named_exists(&owner, &parsed, &name) {
+        if !window_named_exists(&owner, parsed.view(), &name) {
             return Ok(Value::new_undefined(ctx.clone()));
         }
     }
-    let ids = query_ids(&ctx, document, &CollectionKind::WindowNamed(name.clone()))?;
+    let ids = query_ids(&ctx, document, &CollectionKind::WindowNamed(name.clone()));
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-nameditem
     {
         let owner = world.borrow();
@@ -1550,7 +1439,7 @@ fn window_named_has(ctx: Ctx<'_>, name: String) -> Result<bool> {
     let Some(parsed) = world.main_document() else {
         return Ok(false);
     };
-    Ok(window_named_exists(&world, &parsed, &name))
+    Ok(window_named_exists(&world, parsed.view(), &name))
 }
 
 fn named_item<'js>(ctx: &Ctx<'js>, query: &CollectionQuery, name: &str) -> Result<Value<'js>> {
@@ -1558,10 +1447,9 @@ fn named_item<'js>(ctx: &Ctx<'js>, query: &CollectionQuery, name: &str) -> Resul
     if name.is_empty() {
         return Ok(Value::new_null(ctx.clone()));
     }
-    let ids = query.ids(ctx)?;
-    let registry = super::realm_registry(ctx)?;
+    let ids = query.ids(ctx);
     for id in &*ids {
-        let owner = registry.borrow().owner_world(*id);
+        let owner = super::owning_world(ctx, *id);
         let Some(owner) = owner else {
             continue;
         };
@@ -1570,14 +1458,14 @@ fn named_item<'js>(ctx: &Ctx<'js>, query: &CollectionQuery, name: &str) -> Resul
             let Some(parsed) = owner.document(*id) else {
                 continue;
             };
-            attr(&parsed.document.base, id.node, "id").is_some_and(|value| value == name)
+            attr(parsed.base(), *id, "id").is_some_and(|value| value == name)
         };
         if matches {
             return wrap_node(ctx, *id);
         }
     }
     for id in &*ids {
-        let owner = registry.borrow().owner_world(*id);
+        let owner = super::owning_world(ctx, *id);
         let Some(owner) = owner else {
             continue;
         };
@@ -1586,9 +1474,9 @@ fn named_item<'js>(ctx: &Ctx<'js>, query: &CollectionQuery, name: &str) -> Resul
             let Some(parsed) = owner.document(*id) else {
                 continue;
             };
-            let base = &parsed.document.base;
-            element_name(base, id.node).is_some_and(|qual| qual.ns == html_namespace())
-                && attr(base, id.node, "name").is_some_and(|value| value == name)
+            let base = parsed.base();
+            element_name(base, *id).is_some_and(|qual| qual.ns == html_namespace())
+                && attr(base, *id, "name").is_some_and(|value| value == name)
         };
         if matches {
             return wrap_node(ctx, *id);
@@ -1598,13 +1486,12 @@ fn named_item<'js>(ctx: &Ctx<'js>, query: &CollectionQuery, name: &str) -> Resul
 }
 
 // https://dom.spec.whatwg.org/#interface-htmlcollection
-fn named_keys(ctx: &Ctx<'_>, ids: &[NodeId]) -> Result<Vec<String>> {
+fn named_keys(ctx: &Ctx<'_>, ids: &[NodeId]) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     {
-        let registry = super::realm_registry(ctx)?;
         for &id in ids {
-            let owner = registry.borrow().owner_world(id);
+            let owner = super::owning_world(ctx, id);
             let Some(owner) = owner else {
                 continue;
             };
@@ -1612,17 +1499,17 @@ fn named_keys(ctx: &Ctx<'_>, ids: &[NodeId]) -> Result<Vec<String>> {
             let Some(parsed) = owner.document(id) else {
                 continue;
             };
-            let base = &parsed.document.base;
-            if let Some(element_id) = attr(base, id.node, "id")
+            let base = parsed.base();
+            if let Some(element_id) = attr(base, id, "id")
                 && !element_id.is_empty()
                 && seen.insert(element_id.to_owned())
             {
                 keys.push(element_id.to_owned());
             }
             let exposes_name =
-                element_name(base, id.node).is_some_and(|qual| qual.ns == html_namespace());
+                element_name(base, id).is_some_and(|qual| qual.ns == html_namespace());
             if exposes_name
-                && let Some(element_name) = attr(base, id.node, "name")
+                && let Some(element_name) = attr(base, id, "name")
                 && !element_name.is_empty()
                 && seen.insert(element_name.to_owned())
             {
@@ -1630,7 +1517,7 @@ fn named_keys(ctx: &Ctx<'_>, ids: &[NodeId]) -> Result<Vec<String>> {
             }
         }
     }
-    Ok(keys)
+    keys
 }
 
 // https://webidl.spec.whatwg.org/#dfn-named-property-visibility

@@ -40,7 +40,6 @@ rt = { workspace = true }
 selectors = "0.44.0"
 servo_style = { package = "stylo", version = "0.26.0" }
 skrifa = { version = "0.50", default-features = false, features = ["std"] }
-slotmap = "1.0.7"
 smallvec = "1"
 style = { workspace = true }
 style_atoms = { package = "stylo_atoms", version = "0.26.0" }

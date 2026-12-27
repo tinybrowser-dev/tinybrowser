@@ -49,6 +49,7 @@ pub(super) use attributes::{
     attr_state, attr_wrapper, import_attr, new_detached_attr, remove_attribute_sync,
     set_attribute_node, set_attribute_sync, touch_attr,
 };
+pub(crate) use clone::finish_adoption;
 pub(super) use clone::{
     adopt_across_documents, adopt_into_document, clone_document, copy_nonce_subtree,
 };
@@ -130,7 +131,7 @@ use rquickjs::{
 use node::element::{get_html_host, insert_html_unsafe_host, set_html_unsafe_host};
 
 use super::events::{self, JsEvent, JsEventTarget};
-use super::node_wrappers::{NodeWrappers, WrapperSlot};
+use super::node_wrappers::WrapperSlot;
 
 use super::world::{Handle, RealmRegistry, WeakReferences, World};
 
@@ -180,7 +181,7 @@ pub(crate) fn forget_registry(registry: &Rc<RefCell<RealmRegistry>>) {
 }
 
 pub(super) fn cached_selector_list(
-    base: &layout::BaseDocument,
+    base: layout::DocRef<'_>,
     selectors: &str,
 ) -> std::result::Result<layout::SelectorList, style_traits::ParseError> {
     const SELECTOR_CACHE_LIMIT: usize = 64;
@@ -234,10 +235,7 @@ pub(crate) fn realm_registry(ctx: &Ctx<'_>) -> Result<Rc<RefCell<RealmRegistry>>
 pub(crate) fn main_document(ctx: &Ctx<'_>) -> Result<NodeId> {
     world(ctx)?
         .borrow()
-        .with_main_document(|parsed| NodeId {
-            document: parsed.id,
-            node: parsed.document.base.root_node().id,
-        })
+        .with_main_document(|parsed| parsed.base().root_node().id)
         .ok_or_else(|| Exception::throw_type(ctx, "no document"))
 }
 
@@ -955,10 +953,9 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     Class::<JsAttr>::define(&globals)?;
     install_collection_brand(ctx)?;
 
-    let document_id = world.borrow().with_main_document(|parsed| NodeId {
-        document: parsed.id,
-        node: parsed.document.base.root_node().id,
-    });
+    let document_id = world
+        .borrow()
+        .with_main_document(|parsed| parsed.base().root_node().id);
     if let Some(id) = document_id {
         globals.set("document", wrap_node(ctx, id)?)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
@@ -1050,13 +1047,15 @@ fn resolved_style<'js>(
     let Some(mut parsed) = world.document_mut(id) else {
         return String::new();
     };
-    let base = &mut parsed.document.base;
+    let base = &mut parsed.base_mut();
     // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
     base.resolve_if_needed(world.runtime.animation_seconds());
     match computed_pseudo_element(pseudo) {
-        Some(pseudo) => base.resolved_pseudo_style_value(id.node, pseudo, &property),
+        Some(pseudo) => base
+            .as_ref()
+            .resolved_pseudo_style_value(id, pseudo, &property),
         None if pseudo != 0 => String::new(),
-        None => base.resolved_style_value(id.node, &property),
+        None => base.as_ref().resolved_style_value(id, &property),
     }
 }
 
@@ -1107,9 +1106,8 @@ fn computed_style_names<'js>(
         return Ok(array);
     };
     let names = parsed
-        .document
-        .base
-        .computed_style_property_names(id.node, computed_pseudo_element(pseudo));
+        .base()
+        .computed_style_property_names(id, computed_pseudo_element(pseudo));
     for (index, name) in names.into_iter().enumerate() {
         array.set(index, name)?;
     }
@@ -1134,11 +1132,11 @@ fn has_computed_style<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
         let Some(mut parsed) = world.document_mut(id) else {
             return false;
         };
-        let base = &mut parsed.document.base;
+        let base = &mut parsed.base_mut();
         // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
         base.resolve_if_needed(world.runtime.animation_seconds());
-        if !crate::dom::tree::is_connected(base, id.node)
-            || !crate::dom::tree::is_in_flat_tree(base, id.node)
+        if !crate::dom::tree::is_connected(base.as_ref(), id)
+            || !crate::dom::tree::is_in_flat_tree(base.as_ref(), id)
         {
             return false;
         }
@@ -1147,7 +1145,7 @@ fn has_computed_style<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
     let Some(owner) = owning_world(&ctx, id) else {
         return false;
     };
-    let has_context = owner.borrow().main_document_id() == Some(id.document_id());
+    let has_context = owner.borrow().is_main_document_node(id);
     if !has_context {
         return false;
     }
@@ -1159,10 +1157,10 @@ fn has_computed_style<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
     let Some(mut parsed) = world.document_mut(container) else {
         return false;
     };
-    let base = &mut parsed.document.base;
+    let base = &mut parsed.base_mut();
     base.resolve_if_needed(world.runtime.animation_seconds());
     base.styles()
-        .stylo_data(container.node)
+        .stylo_data(container)
         .and_then(layout::node::StyloData::get)
         .and_then(|data| {
             data.styles
@@ -1235,7 +1233,7 @@ fn match_media(ctx: Ctx<'_>, query: String) -> bool {
     let Some(mut parsed) = world.main_document_mut() else {
         return false;
     };
-    layout::parse_media_query(&query).matches(&mut parsed.document.base)
+    layout::parse_media_query(&query).matches(&mut parsed.base_mut())
 }
 
 // https://w3c.github.io/pointerevents/#dom-navigator-maxtouchpoints
@@ -1427,9 +1425,9 @@ pub(super) fn webdriver_element(ctx: Ctx<'_>, remote_id: f64) -> Result<Value<'_
         return Ok(Value::new_null(ctx));
     };
     let valid = world.borrow().document(node).is_some_and(|parsed| {
-        let base = &parsed.document.base;
-        crate::dom::tree::is_connected(base, node.node)
-            && base.get_node(node.node).is_some_and(|node| {
+        let base = parsed.base();
+        crate::dom::tree::is_connected(base, node)
+            && base.get_node(node).is_some_and(|node| {
                 matches!(
                     node.data,
                     NodeData::Element(_) | NodeData::ShadowRoot { .. }
@@ -1466,7 +1464,7 @@ pub(super) fn webdriver_node(ctx: Ctx<'_>, remote_id: f64) -> Result<Value<'_>> 
     let exists = world
         .borrow()
         .document(node)
-        .is_some_and(|parsed| parsed.document.base.get_node(node.node).is_some());
+        .is_some_and(|parsed| parsed.base().get_node(node).is_some());
     if !exists {
         return Ok(Value::new_null(ctx));
     }
@@ -1484,18 +1482,8 @@ pub(crate) use node::element::{
 )]
 pub(crate) fn element_at_point(world: &World, document: NodeId, x: f64, y: f64) -> Option<NodeId> {
     let mut parsed = world.document_mut(document)?;
-    crate::render::resolve_until_settled(
-        &mut parsed.document.base,
-        world.runtime.animation_seconds(),
-    );
-    parsed
-        .document
-        .base
-        .element_from_point(x as f32, y as f32)
-        .map(|node| NodeId {
-            document: document.document,
-            node,
-        })
+    crate::render::resolve_until_settled(&mut parsed.base_mut(), world.runtime.animation_seconds());
+    parsed.base().element_from_point(x as f32, y as f32)
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-document-elementsfrompoint
@@ -1507,19 +1495,11 @@ pub(crate) fn elements_at_point(world: &World, document: NodeId, x: f64, y: f64)
     let Some(mut parsed) = world.document_mut(document) else {
         return Vec::new();
     };
-    crate::render::resolve_until_settled(
-        &mut parsed.document.base,
-        world.runtime.animation_seconds(),
-    );
+    crate::render::resolve_until_settled(&mut parsed.base_mut(), world.runtime.animation_seconds());
     parsed
-        .document
-        .base
+        .base()
         .elements_from_point(x as f32, y as f32)
         .into_iter()
-        .map(|node| NodeId {
-            document: document.document,
-            node,
-        })
         .collect()
 }
 
@@ -1550,52 +1530,6 @@ pub(super) fn rect_object<'js>(
     object.set("right", left + width)?;
     object.set("bottom", top + height)?;
     Ok(object)
-}
-
-// https://dom.spec.whatwg.org/#concept-node-adopt
-pub(super) fn retarget_wrapper(ctx: &Ctx<'_>, from: NodeId, to: NodeId) -> Result<()> {
-    let world_rc = world(ctx)?;
-    if let Some(source) = world_rc.borrow().owner_world(from) {
-        world_rc
-            .borrow()
-            .registry()
-            .borrow_mut()
-            .stamp_creation_realm(from, &source);
-    }
-    world_rc
-        .borrow()
-        .registry()
-        .borrow_mut()
-        .rekey_wrapper(from, to);
-    world_rc.borrow_mut().rekey_input_files(from, to);
-    let (shared, own) = {
-        let world = world_rc.borrow();
-        (
-            Rc::clone(&world.runtime.wrappers),
-            Rc::clone(&world.wrappers),
-        )
-    };
-    retarget_cached_wrapper(ctx, &shared, from, to)?;
-    if !Rc::ptr_eq(&shared, &own) {
-        retarget_cached_wrapper(ctx, &own, from, to)?;
-    }
-    Ok(())
-}
-
-// https://dom.spec.whatwg.org/#concept-node-adopt
-fn retarget_cached_wrapper(
-    ctx: &Ctx<'_>,
-    wrappers: &NodeWrappers,
-    from: NodeId,
-    to: NodeId,
-) -> Result<()> {
-    wrappers.rekey(from, to);
-    let Some(saved) = wrappers.get(to) else {
-        return Ok(());
-    };
-    let class = Class::<JsNode>::from_js(ctx, saved.restore(ctx)?)?;
-    class.borrow().handle.set(Handle(to));
-    Ok(())
 }
 
 pub(crate) fn wrap_node<'js>(ctx: &Ctx<'js>, id: NodeId) -> Result<Value<'js>> {
@@ -1649,7 +1583,7 @@ pub(crate) fn destroy_child_navigables(ctx: &Ctx<'_>, containers: &[NodeId]) -> 
         if let Some(child) = child
             && let Some(mut parsed) = child.borrow().main_document_mut()
         {
-            parsed.document.drop_rendering_state();
+            parsed.doc_mut().drop_rendering_state();
         }
     }
     Ok(())
@@ -1687,11 +1621,10 @@ pub(super) fn wrap_new_document_in_world<'js>(
     parsed: crate::Parsed,
     world_rc: &Rc<RefCell<World>>,
 ) -> Result<Value<'js>> {
+    let document = parsed.id;
     let root = world_rc.borrow_mut().add_document(parsed);
     let registry = world_rc.borrow().registry();
-    registry
-        .borrow_mut()
-        .insert_document(root.document_id(), world_rc);
+    registry.borrow_mut().insert_document(document, world_rc);
     wrap_node(ctx, root)
 }
 
@@ -1727,7 +1660,7 @@ fn wrap_with_brand<'js>(
     slot: WrapperSlot,
 ) -> Result<Value<'js>> {
     let value = JsNode {
-        handle: std::cell::Cell::new(Handle(id)),
+        handle: Handle(id),
         legacy: std::cell::Cell::new(node::LegacyShape::of_brand(brand)),
         slot,
     };
@@ -2019,21 +1952,18 @@ pub(crate) fn world_for_node(ctx: &Ctx<'_>, id: NodeId) -> Result<Rc<RefCell<Wor
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#concept-relevant-realm — adopting a node into another document does not change its realm
 pub(crate) fn relevant_world(ctx: &Ctx<'_>, id: NodeId) -> Option<Rc<RefCell<World>>> {
-    let registry = realm_registry(ctx).ok()?;
-    let registry = registry.borrow();
-    registry
-        .creation_realm(id)
-        .or_else(|| registry.owner_world(id))
+    let created = realm_registry(ctx).ok()?.borrow().creation_realm(id);
+    created.or_else(|| owning_world(ctx, id))
 }
 
 pub(crate) fn owning_world(ctx: &Ctx<'_>, id: NodeId) -> Option<Rc<RefCell<World>>> {
-    realm_registry(ctx).ok()?.borrow().owner_world(id)
+    world(ctx).ok()?.borrow().owner_world(id)
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
 pub(crate) fn active_world(ctx: &Ctx<'_>, id: NodeId) -> Option<Rc<RefCell<World>>> {
     let world = owning_world(ctx, id)?;
-    if world.borrow().main_document_id() != Some(id.document) {
+    if !world.borrow().is_main_document_node(id) {
         return None;
     }
     Some(world)
@@ -2055,13 +1985,7 @@ pub(super) fn with_node_data<T>(
     let Some(parsed) = parsed.document(id) else {
         return Err(Exception::throw_type(ctx, "no document"));
     };
-    Ok(read(
-        parsed
-            .document
-            .base
-            .get_node(id.node)
-            .map(|node| &node.data),
-    ))
+    Ok(read(parsed.base().get_node(id).map(|node| &node.data)))
 }
 
 pub(crate) fn character_data(ctx: &Ctx<'_>, id: NodeId) -> Result<crate::dom_string::DomString> {
@@ -2070,7 +1994,7 @@ pub(crate) fn character_data(ctx: &Ctx<'_>, id: NodeId) -> Result<crate::dom_str
     let Some(parsed) = parsed.document(id) else {
         return Err(Exception::throw_type(ctx, "no document"));
     };
-    Ok(parsed.document.character_data(id.node))
+    Ok(parsed.doc().character_data(id))
 }
 
 pub(super) fn attribute_value(ctx: &Ctx<'_>, id: NodeId, local: &str) -> Result<String> {
@@ -2078,9 +2002,7 @@ pub(super) fn attribute_value(ctx: &Ctx<'_>, id: NodeId, local: &str) -> Result<
     Ok(owner
         .borrow()
         .document(id)
-        .and_then(|parsed| {
-            crate::dom::tree::attr(&parsed.document.base, id.node, local).map(str::to_owned)
-        })
+        .and_then(|parsed| crate::dom::tree::attr(parsed.base(), id, local).map(str::to_owned))
         .unwrap_or_default())
 }
 
@@ -2115,31 +2037,28 @@ pub(super) fn set_pi_attributes(
         return Ok(());
     };
     if !parsed
-        .document
-        .base
-        .get_node(id.node)
+        .base()
+        .get_node(id)
         .is_some_and(|node| matches!(node.data, NodeData::ProcessingInstruction { .. }))
     {
         return Ok(());
     }
-    let old_value = parsed.document.character_data(id.node);
+    let old_value = parsed.doc().character_data(id);
     let old_length = old_value.units().len();
     let data = crate::dom_string::DomString::from(
         parsed
-            .document
-            .base
             .mutate()
-            .set_processing_instruction_attributes(id.node, attributes),
+            .set_processing_instruction_attributes(id, attributes),
     );
     crate::dom::range::adjust_for_replace_data(
-        &mut parsed.document.side.ranges,
+        &mut parsed.document.ranges.borrow_mut(),
         id,
         0,
         u32::try_from(old_length).unwrap_or(u32::MAX),
         u32::try_from(data.units().len()).unwrap_or(u32::MAX),
     );
     parsed
-        .document
+        .doc_mut()
         .record(crate::documents::JournalEntry::CharacterData {
             target: id,
             old_value,
@@ -2150,21 +2069,21 @@ pub(super) fn set_pi_attributes(
 }
 
 fn write_character_data(
-    base: &mut layout::BaseDocument,
+    base: &mut layout::DocMut<'_>,
     id: NodeId,
     data: crate::dom_string::DomString,
 ) -> bool {
-    let Some(node) = base.get_node(id.node) else {
+    let Some(node) = base.get_node(id) else {
         return false;
     };
     match &node.data {
         NodeData::Text(_) => {
-            base.mutate().set_node_text_dom(id.node, data);
+            base.mutate().set_node_text_dom(id, data);
             true
         }
         NodeData::Comment { .. } => {
-            base.snapshot_node_state_only(id.node);
-            base.get_node_mut(id.node)
+            base.snapshot_node_state_only(id);
+            base.get_node_mut(id)
                 .and_then(|node| match &mut node.data {
                     NodeData::Comment { contents } => Some(contents),
                     _ => None,
@@ -2175,15 +2094,14 @@ fn write_character_data(
                 })
         }
         NodeData::ProcessingInstruction { .. } => {
-            base.snapshot_node_state_only(id.node);
+            base.snapshot_node_state_only(id);
             // https://www.w3.org/TR/xml-stylesheet/#dt-parsing
-            base.mutate()
-                .set_processing_instruction_data_dom(id.node, data);
+            base.mutate().set_processing_instruction_data_dom(id, data);
             true
         }
         NodeData::CDataSection { .. } => {
-            base.snapshot_node_state_only(id.node);
-            base.get_node_mut(id.node)
+            base.snapshot_node_state_only(id);
+            base.get_node_mut(id)
                 .and_then(|node| match &mut node.data {
                     NodeData::CDataSection { contents } => Some(contents),
                     _ => None,
@@ -2210,7 +2128,7 @@ fn replace_character_data_inner(
         return Ok(());
     };
     let old_value = {
-        let is_character_data = parsed.document.base.get_node(id.node).is_some_and(|node| {
+        let is_character_data = parsed.base().get_node(id).is_some_and(|node| {
             matches!(
                 node.data,
                 NodeData::Text(_)
@@ -2222,7 +2140,7 @@ fn replace_character_data_inner(
         if !is_character_data {
             return Ok(());
         }
-        parsed.document.character_data(id.node)
+        parsed.doc().character_data(id)
     };
     // https://dom.spec.whatwg.org/#concept-cd-replace
     let old_units = old_value.units().into_owned();
@@ -2232,18 +2150,18 @@ fn replace_character_data_inner(
     let mut units = old_units;
     units.splice(offset..offset + count, replacement.iter().copied());
     let exact = crate::dom_string::DomString::from_utf16(units);
-    if !write_character_data(&mut parsed.document.base, id, exact) {
+    if !write_character_data(&mut parsed.base_mut(), id, exact) {
         return Ok(());
     }
     crate::dom::range::adjust_for_replace_data(
-        &mut parsed.document.side.ranges,
+        &mut parsed.document.ranges.borrow_mut(),
         id,
         u32::try_from(offset).unwrap_or(u32::MAX),
         u32::try_from(count).unwrap_or(u32::MAX),
         u32::try_from(replacement.len()).unwrap_or(u32::MAX),
     );
     parsed
-        .document
+        .doc_mut()
         .record(crate::documents::JournalEntry::CharacterData {
             target: id,
             old_value,
@@ -2283,12 +2201,10 @@ pub(super) fn sibling_value<'js>(
     direction: Sibling,
 ) -> Result<Value<'js>> {
     let world = world(ctx)?;
-    let sibling = world.borrow().document(id).and_then(|parsed| {
-        sibling(&parsed.document.base, id.node, direction).map(|node| NodeId {
-            document: id.document,
-            node,
-        })
-    });
+    let sibling = world
+        .borrow()
+        .document(id)
+        .and_then(|parsed| sibling(parsed.base(), id, direction));
     child_value(ctx, sibling)
 }
 
@@ -2304,18 +2220,15 @@ pub(super) fn element_sibling_value<'js>(
         let Some(parsed) = parsed.document(id) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        let base = &parsed.document.base;
-        let mut cursor = sibling(base, id.node, direction);
+        let base = parsed.base();
+        let mut cursor = sibling(base, id, direction);
         while let Some(next) = cursor {
-            if is_element(&parsed.document.base, next) {
+            if is_element(parsed.base(), next) {
                 break;
             }
             cursor = sibling(base, next, direction);
         }
-        cursor.map(|node| NodeId {
-            document: id.document,
-            node,
-        })
+        cursor
     };
     child_value(ctx, found)
 }
@@ -2326,10 +2239,9 @@ pub(super) fn string_value<'js>(ctx: &Ctx<'js>, text: &str) -> Result<Value<'js>
 
 pub(crate) fn refresh_document_global(ctx: &Ctx<'_>) -> Result<()> {
     let world = world(ctx)?;
-    let document_id = world.borrow().with_main_document(|parsed| NodeId {
-        document: parsed.id,
-        node: parsed.document.base.root_node().id,
-    });
+    let document_id = world
+        .borrow()
+        .with_main_document(|parsed| parsed.base().root_node().id);
     if let Some(id) = document_id {
         ctx.globals().set("document", wrap_node(ctx, id)?)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
@@ -2508,9 +2420,8 @@ pub(super) fn live_collection<'js>(
 }
 
 pub(super) fn find_element_by_id(
-    base: &layout::BaseDocument,
-    document: u32,
-    scope: crate::dom::tree::BlitzId,
+    base: layout::DocRef<'_>,
+    scope: crate::dom::tree::NodeId,
     id: &str,
 ) -> Option<NodeId> {
     // https://dom.spec.whatwg.org/#concept-id
@@ -2521,7 +2432,7 @@ pub(super) fn find_element_by_id(
         && let Some(node) = base.get_element_by_id(id)
         && !in_shadow_tree(base, node)
     {
-        return Some(NodeId { document, node });
+        return Some(node);
     }
     let mut stack = vec![scope];
     while let Some(current) = stack.pop() {
@@ -2533,10 +2444,7 @@ pub(super) fn find_element_by_id(
                 .attr(markup5ever::LocalName::from("id"))
                 .is_some_and(|value| value == id)
         }) {
-            return Some(NodeId {
-                document,
-                node: current,
-            });
+            return Some(current);
         }
         stack.extend(node.children_iter(base.tree()).rev());
     }
@@ -2544,7 +2452,7 @@ pub(super) fn find_element_by_id(
 }
 
 // https://dom.spec.whatwg.org/#concept-shadow-including-tree-order
-fn in_shadow_tree(base: &layout::BaseDocument, node: crate::dom::tree::BlitzId) -> bool {
+fn in_shadow_tree(base: layout::DocRef<'_>, node: crate::dom::tree::NodeId) -> bool {
     let mut current = Some(node);
     while let Some(id) = current {
         let Some(tree) = base.get_node(id) else {
@@ -2568,7 +2476,6 @@ mod realm_tests {
     use url::Url;
 
     use super::{world, wrap_node};
-    use crate::dom::tree::NodeId;
     use crate::js::Stop;
     use crate::js::node_wrappers::NodeWrappers;
     use crate::js::{JsRealm, SharedJsRuntime, World};
@@ -2623,16 +2530,14 @@ mod realm_tests {
             Rc::new(RefCell::new(Vec::new())),
             Rc::new(RefCell::new(Vec::new())),
         );
-        let id = world.replace_document(
-            crate::parse_html(
-                html,
-                layout::DocumentConfig {
-                    font_ctx: Some(crate::Fonts::system().into_font_context()),
-                    ..layout::DocumentConfig::default()
-                },
-            ),
-            crate::js::world::WindowObject::New,
+        let parsed = documents.borrow_mut().parse_html(
+            html,
+            layout::DocumentConfig {
+                font_ctx: Some(crate::Fonts::system().into_font_context()),
+                ..layout::DocumentConfig::default()
+            },
         );
+        let id = world.replace_document(parsed, crate::js::world::WindowObject::New);
         let world = Rc::new(RefCell::new(world));
         registry.borrow_mut().insert_document(id, &world);
         registry.borrow_mut().insert_frame(0, FrameId::MAIN, &world);
@@ -2928,10 +2833,7 @@ mod realm_tests {
             JsRealm::new(&shared.handle(), world_b.clone(), Arc::clone(&stop)).expect("realm b");
         let b_root = world_b
             .borrow()
-            .with_main_document(|parsed| NodeId {
-                document: parsed.id,
-                node: parsed.document.base.root_node().id,
-            })
+            .with_main_document(|parsed| parsed.document.base.root_node_id())
             .expect("b document");
 
         let from_a = realm_a.context.with(|ctx| {
@@ -3227,13 +3129,13 @@ mod realm_tests {
                     realm: crate::task_queue::RealmId(1),
                 },
             ));
-        world.borrow_mut().replace_document(
-            crate::parse_html(
-                "<!doctype html><p>new</p>",
-                layout::DocumentConfig::default(),
-            ),
-            crate::js::world::WindowObject::New,
+        let parsed = documents.borrow_mut().parse_html(
+            "<!doctype html><p>new</p>",
+            layout::DocumentConfig::default(),
         );
+        world
+            .borrow_mut()
+            .replace_document(parsed, crate::js::world::WindowObject::New);
         assert!(matches!(
             world.borrow().pop_outbox(),
             Some(crate::js::RealmRequest::ClearTimer(
@@ -3695,7 +3597,7 @@ mod realm_tests {
         );
         let initial_nodes = world
             .borrow()
-            .with_main_document(|parsed| parsed.document.base.node_count())
+            .with_main_document(|parsed| parsed.base().node_count())
             .expect("main doc");
 
         realm
@@ -3710,7 +3612,7 @@ mod realm_tests {
             .expect("create detached");
         let after_create = world
             .borrow()
-            .with_main_document(|parsed| parsed.document.base.node_count())
+            .with_main_document(|parsed| parsed.base().node_count())
             .expect("main doc");
         assert!(
             after_create >= initial_nodes + 400,
@@ -3722,7 +3624,7 @@ mod realm_tests {
         assert!(swept >= 400, "expected >= 400 nodes reclaimed, got {swept}");
         let after_sweep = world
             .borrow()
-            .with_main_document(|parsed| parsed.document.base.node_count())
+            .with_main_document(|parsed| parsed.base().node_count())
             .expect("main doc");
         assert_eq!(
             after_sweep, initial_nodes,
@@ -3744,7 +3646,7 @@ mod realm_tests {
         );
         let initial_nodes = world
             .borrow()
-            .with_main_document(|parsed| parsed.document.base.node_count())
+            .with_main_document(|parsed| parsed.base().node_count())
             .expect("main doc");
 
         realm
@@ -3778,7 +3680,7 @@ mod realm_tests {
         );
         let pinned_nodes = world
             .borrow()
-            .with_main_document(|parsed| parsed.document.base.node_count())
+            .with_main_document(|parsed| parsed.base().node_count())
             .expect("main doc");
         assert!(
             pinned_nodes > initial_nodes,
@@ -3792,7 +3694,7 @@ mod realm_tests {
         let _ = world.borrow().reclaim_unreachable_nodes();
         let after_unpin = world
             .borrow()
-            .with_main_document(|parsed| parsed.document.base.node_count())
+            .with_main_document(|parsed| parsed.base().node_count())
             .expect("main doc");
         assert_eq!(
             after_unpin, initial_nodes,
@@ -3842,23 +3744,23 @@ mod realm_tests {
         {
             let world_ref = world.borrow();
             let mut parsed = world_ref.main_document_mut().expect("main doc");
-            parsed.document.base.resolve_if_needed(0.0);
+            parsed.base_mut().resolve_if_needed(0.0);
             assert!(
-                parsed.document.base.tree().iter().any(|(id, _)| parsed
+                parsed.base().tree().iter().any(|(id, _)| parsed
                     .document
                     .base
                     .primary_styles(id)
                     .is_some()),
                 "resolved document should carry style data"
             );
-            parsed.document.drop_rendering_state();
+            parsed.doc_mut().drop_rendering_state();
             assert_eq!(
                 parsed.document.base.styles().len(),
                 1,
                 "drop_rendering_state must drop all element StyleSlots (keeping only root Document)"
             );
             assert!(
-                !parsed.document.base.tree().iter().any(|(id, node)| {
+                !parsed.base().tree().iter().any(|(id, node)| {
                     node.element_data().is_some()
                         && parsed.document.base.primary_styles(id).is_some()
                 }),
@@ -3872,14 +3774,14 @@ mod realm_tests {
                 parsed.document.base.fragment_tree().is_empty(),
                 "drop_rendering_state must clear FragmentTree"
             );
-            parsed.document.base.resolve_if_needed(0.0);
+            parsed.base_mut().resolve_if_needed(0.0);
             assert!(
                 !parsed.document.base.layout().is_empty()
                     && !parsed.document.base.fragment_tree().is_empty(),
                 "resolve_if_needed must rebuild LayoutTable and FragmentTree after drop_rendering_state"
             );
             assert!(
-                parsed.document.base.tree().iter().any(|(id, node)| {
+                parsed.base().tree().iter().any(|(id, node)| {
                     node.element_data().is_some()
                         && parsed.document.base.primary_styles(id).is_some()
                 }),

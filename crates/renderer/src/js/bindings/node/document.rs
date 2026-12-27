@@ -29,10 +29,11 @@ use crate::dom::insertion::{
     place_journaled, replace_all_journaled, replace_parsed,
 };
 use crate::dom::tree::{
-    BlitzId, NodeId, Sibling, html_namespace, is_connected, is_html_element, qualified_name,
+    NodeId, Sibling, html_namespace, is_connected, is_html_element, qualified_name,
     shadow_root_host, sibling, svg_namespace,
 };
 
+use super::super::parsing::new_script_document;
 use super::super::{adopt_into_document, custom_elements};
 use crate::dom::custom_element_registry::Registries;
 use crate::js::world::{NodeReference, SameObject};
@@ -58,7 +59,7 @@ include!(concat!(env!("OUT_DIR"), "/HTMLFrameElement.rs"));
 impl<'js> document_generated::Document<'js> for JsNode {
     // https://dom.spec.whatwg.org/#dom-documentorshadowroot-customelementregistry
     fn get_custom_element_registry(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        custom_elements::registry_value(ctx, self.handle.get().0)
+        custom_elements::registry_value(ctx, self.handle.0)
     }
 
     // https://dom.spec.whatwg.org/#dom-document-implementation
@@ -133,10 +134,7 @@ impl<'js> document_generated::Document<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/dom.html#dom-document-referrer
     fn get_referrer(&self, ctx: &Ctx<'js>) -> Result<crate::dom_string::DomString> {
-        Ok(
-            crate::js::bindings::document::document_referrer_string(ctx, self.handle.get().0)
-                .into(),
-        )
+        Ok(crate::js::bindings::document::document_referrer_string(ctx, self.handle.0).into())
     }
 
     // https://dom.spec.whatwg.org/#dom-document-compatmode
@@ -227,11 +225,11 @@ impl<'js> document_generated::Document<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/dom.html#dom-document-dir
     fn get_dir(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        let owner = world_for_node(ctx, self.handle.get().0)?;
+        let owner = world_for_node(ctx, self.handle.0)?;
         let value = owner
             .borrow()
-            .document(self.handle.get().0)
-            .and_then(|parsed| document_first_child(&parsed, is_element_data))
+            .document(self.handle.0)
+            .and_then(|parsed| document_first_child(parsed.view(), is_element_data))
             .and_then(|element| content_attr(ctx, element, "dir"));
         rquickjs::String::from_str(
             ctx.clone(),
@@ -242,11 +240,11 @@ impl<'js> document_generated::Document<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/dom.html#dom-document-dir
     fn set_dir(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
-        let owner = world_for_node(ctx, self.handle.get().0)?;
+        let owner = world_for_node(ctx, self.handle.0)?;
         let element = owner
             .borrow()
-            .document(self.handle.get().0)
-            .and_then(|parsed| document_first_child(&parsed, is_element_data));
+            .document(self.handle.0)
+            .and_then(|parsed| document_first_child(parsed.view(), is_element_data));
         if let Some(element) = element {
             set_attribute_sync(ctx, element, "dir", &value.to_string()?)?;
         }
@@ -255,52 +253,52 @@ impl<'js> document_generated::Document<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-bgcolor
     fn get_fg_color(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        document_body_attr(ctx, self.handle.get().0, "text")
+        document_body_attr(ctx, self.handle.0, "text")
     }
 
     // https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-bgcolor
     fn set_fg_color(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
-        set_document_body_attr(ctx, self.handle.get().0, "text", &value.to_string()?)
+        set_document_body_attr(ctx, self.handle.0, "text", &value.to_string()?)
     }
 
     // https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-bgcolor
     fn get_link_color(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        document_body_attr(ctx, self.handle.get().0, "link")
+        document_body_attr(ctx, self.handle.0, "link")
     }
 
     // https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-bgcolor
     fn set_link_color(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
-        set_document_body_attr(ctx, self.handle.get().0, "link", &value.to_string()?)
+        set_document_body_attr(ctx, self.handle.0, "link", &value.to_string()?)
     }
 
     // https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-bgcolor
     fn get_vlink_color(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        document_body_attr(ctx, self.handle.get().0, "vlink")
+        document_body_attr(ctx, self.handle.0, "vlink")
     }
 
     // https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-bgcolor
     fn set_vlink_color(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
-        set_document_body_attr(ctx, self.handle.get().0, "vlink", &value.to_string()?)
+        set_document_body_attr(ctx, self.handle.0, "vlink", &value.to_string()?)
     }
 
     // https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-bgcolor
     fn get_alink_color(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        document_body_attr(ctx, self.handle.get().0, "alink")
+        document_body_attr(ctx, self.handle.0, "alink")
     }
 
     // https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-bgcolor
     fn set_alink_color(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
-        set_document_body_attr(ctx, self.handle.get().0, "alink", &value.to_string()?)
+        set_document_body_attr(ctx, self.handle.0, "alink", &value.to_string()?)
     }
 
     // https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-bgcolor
     fn get_bg_color(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        document_body_attr(ctx, self.handle.get().0, "bgcolor")
+        document_body_attr(ctx, self.handle.0, "bgcolor")
     }
 
     // https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-bgcolor
     fn set_bg_color(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
-        set_document_body_attr(ctx, self.handle.get().0, "bgcolor", &value.to_string()?)
+        set_document_body_attr(ctx, self.handle.0, "bgcolor", &value.to_string()?)
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write
@@ -343,7 +341,7 @@ impl<'js> document_generated::Document<'js> for JsNode {
         arg_0: rquickjs::String<'js>,
         options: document_generated::DOMStringOrElementCreationOptions,
     ) -> Result<Value<'js>> {
-        let document = self.handle.get().0;
+        let document = self.handle.0;
         let name = html_element_name(&ctx, document, &arg_0.to_string()?)?;
         let (is, registry) = flatten_creation_options(&ctx, document, options)?;
         custom_elements::create_element(&ctx, document, name, is, registry)
@@ -357,7 +355,7 @@ impl<'js> document_generated::Document<'js> for JsNode {
         arg_1: rquickjs::String<'js>,
         options: document_generated::DOMStringOrElementCreationOptions,
     ) -> Result<Value<'js>> {
-        let document = self.handle.get().0;
+        let document = self.handle.0;
         // https://dom.spec.whatwg.org/#internal-createelementns-steps
         let name = validate_and_extract(
             &ctx,
@@ -437,7 +435,7 @@ impl<'js> document_generated::Document<'js> for JsNode {
 
     // https://dom.spec.whatwg.org/#dom-document-createrange
     fn create_range(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        super::super::range::create_range_value(&ctx, self.handle.get().0)
+        super::super::range::create_range_value(&ctx, self.handle.0)
     }
 
     // https://dom.spec.whatwg.org/#dom-document-importnode
@@ -453,7 +451,7 @@ impl<'js> document_generated::Document<'js> for JsNode {
                 let registry = options
                     .custom_element_registry
                     .map(|registry| {
-                        custom_elements::requested_registry(&ctx, self.handle.get().0, &registry)
+                        custom_elements::requested_registry(&ctx, self.handle.0, &registry)
                     })
                     .transpose()?;
                 (!options.self_only, registry)
@@ -461,9 +459,7 @@ impl<'js> document_generated::Document<'js> for JsNode {
         };
         match arg_0 {
             NodeReference::Tree(id) => self.import_node(ctx, id, deep, registry),
-            NodeReference::Attribute { scope, id } => {
-                import_attr(&ctx, self.handle.get().0, scope, id)
-            }
+            NodeReference::Attribute { scope, id } => import_attr(&ctx, self.handle.0, scope, id),
         }
     }
 
@@ -602,7 +598,7 @@ impl<'js> document_generated::Document<'js> for JsNode {
 impl<'js> document_fragment_generated::DocumentFragment<'js> for JsNode {
     // https://dom.spec.whatwg.org/#dom-nonelementparentnode-getelementbyid
     fn get_element_by_id(&self, ctx: Ctx<'js>, id: rquickjs::String<'js>) -> Result<Value<'js>> {
-        element_by_id(&ctx, self.handle.get().0, &id.to_string()?)
+        element_by_id(&ctx, self.handle.0, &id.to_string()?)
     }
 }
 
@@ -614,7 +610,7 @@ impl<'js> shadow_root_generated::ShadowRoot<'js> for JsNode {
 
     // https://dom.spec.whatwg.org/#dom-documentorshadowroot-customelementregistry
     fn get_custom_element_registry(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        custom_elements::registry_value(ctx, self.handle.get().0)
+        custom_elements::registry_value(ctx, self.handle.0)
     }
 
     // https://dom.spec.whatwg.org/#dom-shadowroot-mode
@@ -672,89 +668,63 @@ impl<'js> shadow_root_generated::ShadowRoot<'js> for JsNode {
 impl<'js> html_template_element_generated::HTMLTemplateElement<'js> for JsNode {
     // https://html.spec.whatwg.org/multipage/scripting.html#dom-template-contents
     fn get_content(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        let owner = world_for_node(ctx, self.handle.get().0)?;
-        if let Some((document, fragment)) = owner
+        let owner = world_for_node(ctx, self.handle.0)?;
+        if let Some(fragment) = owner
             .borrow()
-            .document(self.handle.get().0)
-            .and_then(|parsed| parsed.document.template_owner(self.handle.get().0.node))
+            .document(self.handle.0)
+            .and_then(|parsed| parsed.document.template_owner(self.handle.0))
         {
-            let fragment = NodeId {
-                document,
-                node: fragment,
-            };
-            let fragment = owner
-                .borrow()
-                .registry()
-                .borrow_mut()
-                .live_node_id(fragment);
             return wrap_node(ctx, fragment);
         }
         let (snapshots, host_children) = {
             let borrowed = owner.borrow();
-            let Some(mut parsed) = borrowed.document_mut(self.handle.get().0) else {
+            let Some(mut parsed) = borrowed.document_mut(self.handle.0) else {
                 return Err(Exception::throw_type(ctx, "no document"));
             };
-            let fragment = parsed
-                .document
-                .base
-                .mutate()
-                .template_contents(self.handle.get().0.node);
-            let children = parsed
-                .document
-                .base
-                .get_node(fragment)
-                .map_or_default(|node| {
-                    node.children_iter(parsed.document.base.tree())
-                        .collect::<Vec<_>>()
-                });
+            let fragment = parsed.mutate().template_contents(self.handle.0);
+            let children = parsed.base().get_node(fragment).map_or_default(|node| {
+                node.children_iter(parsed.base().tree()).collect::<Vec<_>>()
+            });
             let snapshots = crate::dom::adoption::snapshot_children(
-                &parsed.document,
-                self.handle.get().0.document,
+                parsed.doc(),
                 children.iter().copied(),
                 ShadowRoots::All,
             );
             (snapshots, children)
         };
-        let font = owner.borrow().runtime.font_ctx.clone();
-        let mut inert = crate::Parsed::script("text/html", font);
-        let fragment = crate::dom::adoption::materialize_children(
-            &mut inert.document,
-            0,
-            &snapshots,
-            Registries::Copy,
-        )
-        .map_err(|err| throw_dom_error(ctx, err))?;
-        let root = owner.borrow_mut().add_document(inert);
+        let mut inert = new_script_document(&owner, "text/html");
+        let fragment = {
+            let documents = Rc::clone(&owner.borrow().runtime.documents);
+            let mut documents = documents.borrow_mut();
+            crate::dom::adoption::materialize_children(
+                &mut documents.view_mut(&mut inert).doc_mut(),
+                &snapshots,
+                Registries::Copy,
+            )
+            .map_err(|err| throw_dom_error(ctx, err))?
+        };
+        let inert_id = inert.id;
+        owner.borrow_mut().add_document(inert);
         // https://dom.spec.whatwg.org/#concept-node-adopt
         owner
             .borrow()
             .registry()
             .borrow_mut()
-            .insert_document(root.document_id(), &owner);
-        let fragment = NodeId {
-            document: root.document,
-            node: fragment.node,
-        };
+            .insert_document(inert_id, &owner);
         {
             let borrowed = owner.borrow();
-            let Some(mut parsed) = borrowed.document_mut(self.handle.get().0) else {
+            let Some(mut parsed) = borrowed.document_mut(self.handle.0) else {
                 return Err(Exception::throw_type(ctx, "no document"));
             };
-            parsed.document.set_template_owner(
-                self.handle.get().0.node,
-                fragment.document,
-                fragment.node,
-            );
-            let mut mutator = parsed.document.base.mutate();
+            parsed.document.set_template_owner(self.handle.0, fragment);
+            let mut mutator = parsed.mutate();
             for child in host_children {
                 mutator.remove_node(child);
             }
         }
         // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
         if let Some(mut inert) = owner.borrow_mut().document_mut(fragment) {
-            inert
-                .document
-                .set_template_host(self.handle.get().0.document, self.handle.get().0.node);
+            inert.document.set_template_host(self.handle.0);
         }
         wrap_node(ctx, fragment)
     }
@@ -778,22 +748,22 @@ impl<'js> htmli_frame_element_generated::HTMLIFrameElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-srcdoc
     fn get_srcdoc(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        host::reflect_string(ctx, self.handle.get().0, "srcdoc")
+        host::reflect_string(ctx, self.handle.0, "srcdoc")
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-srcdoc
     fn set_srcdoc(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
-        set_attribute_sync(ctx, self.handle.get().0, "srcdoc", &value.to_string()?)
+        set_attribute_sync(ctx, self.handle.0, "srcdoc", &value.to_string()?)
     }
 
     // https://w3c.github.io/webappsec-cspee/#dom-htmliframeelement-csp
     fn get_csp(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        host::reflect_string(ctx, self.handle.get().0, "csp")
+        host::reflect_string(ctx, self.handle.0, "csp")
     }
 
     // https://w3c.github.io/webappsec-cspee/#dom-htmliframeelement-csp
     fn set_csp(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
-        set_attribute_sync(ctx, self.handle.get().0, "csp", &value.to_string()?)
+        set_attribute_sync(ctx, self.handle.0, "csp", &value.to_string()?)
     }
 }
 
@@ -812,7 +782,7 @@ impl<'js> html_frame_element_generated::HTMLFrameElement<'js> for JsNode {
 impl JsNode {
     // https://html.spec.whatwg.org/multipage/browsers.html#dom-document-domain
     pub(super) fn domain_string(&self, ctx: &Ctx<'_>) -> String {
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         let Ok(owner) = world_for_node(ctx, id) else {
             return String::new();
         };
@@ -821,7 +791,7 @@ impl JsNode {
 
     // https://html.spec.whatwg.org/multipage/browsers.html#dom-document-domain
     pub(super) fn set_document_domain(&self, ctx: &Ctx<'_>, value: String) -> Result<()> {
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         let owner = world_for_node(ctx, id)?;
         let rejection = {
             let world = owner.borrow();
@@ -856,29 +826,23 @@ impl JsNode {
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-documentorshadowroot-activeelement
     pub(super) fn active_element<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        let tree = self.handle.get().0;
+        let tree = self.handle.0;
         let world = world(ctx)?;
-        let active = world.borrow().active_element(tree.document_id());
+        let active = world.borrow().active_element_in_document_of(tree);
         let (candidate, in_shadow_tree) = {
             let world = world.borrow();
             let Some(parsed) = world.document(tree) else {
                 return Ok(Value::new_null(ctx.clone()));
             };
-            let base = &parsed.document.base;
-            let focused = active.filter(|node| is_connected(base, node.node));
+            let base = parsed.base();
+            let focused = active.filter(|node| is_connected(base, *node));
             (
-                focused.map(|node| retargeted_focus(base, node.node, tree.node)),
-                shadow_root_host(base, tree.node).is_some(),
+                focused.map(|node| retargeted_focus(base, node, tree)),
+                shadow_root_host(base, tree).is_some(),
             )
         };
         match candidate {
-            Some(Some(node)) => wrap_node(
-                ctx,
-                NodeId {
-                    document: tree.document,
-                    node,
-                },
-            ),
+            Some(Some(node)) => wrap_node(ctx, node),
             None if !in_shadow_tree => body_or_document_element(ctx, tree),
             Some(None) | None => Ok(Value::new_null(ctx.clone())),
         }
@@ -887,10 +851,10 @@ impl JsNode {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-defaultview
     pub(super) fn default_view<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-defaultview
-        let Ok(owner) = world_for_node(ctx, self.handle.get().0) else {
+        let Ok(owner) = world_for_node(ctx, self.handle.0) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        if !owner.borrow().is_main_document(self.handle.get().0) {
+        if !owner.borrow().is_main_document(self.handle.0) {
             return Ok(Value::new_null(ctx.clone()));
         }
         Ok(realm_window(ctx, &owner)?.map_or_else(
@@ -901,9 +865,9 @@ impl JsNode {
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-document-hasfocus
     pub(super) fn has_focus(&self, ctx: &Ctx<'_>) -> bool {
-        world_for_node(ctx, self.handle.get().0).is_ok_and(|world| {
+        world_for_node(ctx, self.handle.0).is_ok_and(|world| {
             let world = world.borrow();
-            world.is_main_document(self.handle.get().0) && world.has_focus()
+            world.is_main_document(self.handle.0) && world.has_focus()
         })
     }
 
@@ -915,7 +879,7 @@ impl JsNode {
         y: f64,
     ) -> Result<Value<'js>> {
         // https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         if !world_for_node(&ctx, id)?.borrow().is_main_document(id) {
             return Ok(Value::new_null(ctx));
         }
@@ -932,7 +896,7 @@ impl JsNode {
         x: f64,
         y: f64,
     ) -> Result<Vec<Value<'js>>> {
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         let world = world_for_node(&ctx, id)?;
         if !world.borrow().is_main_document(id) {
             return Ok(Vec::new());
@@ -950,8 +914,8 @@ impl JsNode {
         ctx: Ctx<'js>,
         data: WebIdlCodeUnits,
     ) -> Result<Value<'js>> {
-        create_node(&ctx, self.handle.get().0, |parsed| {
-            parsed.document.create_text(&data.0)
+        create_node(&ctx, self.handle.0, |parsed| {
+            parsed.doc_mut().create_text(&data.0)
         })
     }
 
@@ -961,8 +925,8 @@ impl JsNode {
         ctx: Ctx<'js>,
         data: WebIdlCodeUnits,
     ) -> Result<Value<'js>> {
-        create_node(&ctx, self.handle.get().0, |parsed| {
-            parsed.document.create_comment(&data.0)
+        create_node(&ctx, self.handle.0, |parsed| {
+            parsed.doc_mut().create_comment(&data.0)
         })
     }
 
@@ -986,9 +950,9 @@ impl JsNode {
         // https://dom.spec.whatwg.org/#processinginstruction-initialize
         let text = data.0.to_string_lossy().into_owned();
         let target = target.0;
-        create_node(&ctx, self.handle.get().0, |parsed| {
+        create_node(&ctx, self.handle.0, |parsed| {
             parsed
-                .document
+                .doc_mut()
                 .create_processing_instruction(&target, &text)
         })
     }
@@ -1001,7 +965,7 @@ impl JsNode {
     ) -> Result<Value<'js>> {
         // https://dom.spec.whatwg.org/#html-document
         // https://dom.spec.whatwg.org/#dom-document-createcdatasection
-        if document_is_html_content(&ctx, self.handle.get().0) {
+        if document_is_html_content(&ctx, self.handle.0) {
             return Err(throw_dom(
                 &ctx,
                 "NotSupportedError",
@@ -1016,8 +980,8 @@ impl JsNode {
             ));
         }
         let text = data.0.to_string_lossy().into_owned();
-        create_node(&ctx, self.handle.get().0, |parsed| {
-            parsed.document.create_cdata_section(&text)
+        create_node(&ctx, self.handle.0, |parsed| {
+            parsed.doc_mut().create_cdata_section(&text)
         })
     }
 
@@ -1028,7 +992,7 @@ impl JsNode {
         name: WebIdlString,
     ) -> Result<Value<'js>> {
         // https://dom.spec.whatwg.org/#dom-document-createattribute
-        let name = if document_is_html_content(&ctx, self.handle.get().0) {
+        let name = if document_is_html_content(&ctx, self.handle.0) {
             name.0.to_ascii_lowercase()
         } else {
             name.0
@@ -1040,14 +1004,7 @@ impl JsNode {
                 "attribute name is not a valid attribute local name",
             ));
         }
-        let id = new_detached_attr(
-            &ctx,
-            self.handle.get().0,
-            String::new(),
-            None,
-            name.clone(),
-            name,
-        )?;
+        let id = new_detached_attr(&ctx, self.handle.0, String::new(), None, name.clone(), name)?;
         attr_wrapper(&ctx, id)
     }
 
@@ -1071,7 +1028,7 @@ impl JsNode {
             .map(ToString::to_string);
         let id = new_detached_attr(
             &ctx,
-            self.handle.get().0,
+            self.handle.0,
             name.ns.to_string(),
             prefix,
             name.local.to_string(),
@@ -1082,8 +1039,8 @@ impl JsNode {
 
     // https://dom.spec.whatwg.org/#dom-document-createdocumentfragment
     pub(super) fn create_document_fragment<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        create_node(&ctx, self.handle.get().0, |parsed| {
-            parsed.document.create_fragment()
+        create_node(&ctx, self.handle.0, |parsed| {
+            parsed.doc_mut().create_fragment()
         })
     }
 
@@ -1096,13 +1053,13 @@ impl JsNode {
         registry: Option<CustomElementRegistry>,
     ) -> Result<Value<'js>> {
         let depth = CloneDepth::from_subtree(deep);
-        let world_rc = world_for_node(&ctx, self.handle.get().0)?;
+        let world_rc = world_for_node(&ctx, self.handle.0)?;
         let is_document = {
             let world = world_rc.borrow();
             let Some(source) = world.document(source_id) else {
                 return Err(Exception::throw_type(&ctx, "stale node"));
             };
-            source.document.base.root_node().id == source_id.node
+            source.base().root_node().id == source_id
         };
         if is_document {
             return Err(throw_dom(
@@ -1121,15 +1078,15 @@ impl JsNode {
         }
         let registry = match registry {
             Some(registry) => registry,
-            None => custom_elements::look_up(&ctx, self.handle.get().0)?,
+            None => custom_elements::look_up(&ctx, self.handle.0)?,
         };
         let (tree, registries) = world_rc
             .borrow()
             .store()
-            .get(source_id.document)
+            .parsed_of(source_id)
             .and_then(|parsed| {
                 let tree = crate::dom::adoption::import_snapshot(
-                    &parsed.document,
+                    parsed.doc(),
                     source_id,
                     depth,
                     ShadowRoots::Clonable,
@@ -1138,16 +1095,11 @@ impl JsNode {
             })
             .ok_or_else(|| Exception::throw_type(&ctx, "stale node"))?;
         let world = world_rc.borrow();
-        let Some(mut target) = world.document_mut(self.handle.get().0) else {
+        let Some(mut target) = world.document_mut(self.handle.0) else {
             return Err(Exception::throw_type(&ctx, "no document"));
         };
-        let id = materialize_import(
-            &mut target.document,
-            self.handle.get().0.document,
-            &tree,
-            registries,
-        )
-        .map_err(|err| throw_dom_error(&ctx, err))?;
+        let id = materialize_import(&mut target.doc_mut(), &tree, registries)
+            .map_err(|err| throw_dom_error(&ctx, err))?;
         drop(target);
         drop(world);
         schedule_mutation_delivery(&ctx)?;
@@ -1160,9 +1112,12 @@ impl JsNode {
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-open
     pub(super) fn open_document<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         let world = world_for_node(&ctx, id)?;
-        if document_is_xml(&world, id.document) {
+        let Some(document) = world.borrow().owner_document(id) else {
+            return Err(Exception::throw_type(&ctx, "stale document"));
+        };
+        if document_is_xml(&world, id) {
             return Err(throw_dom(
                 &ctx,
                 "InvalidStateError",
@@ -1174,24 +1129,22 @@ impl JsNode {
             Some(entry) => entry,
             None => super::super::world(&ctx)?,
         };
-        crate::document::parser::open(&world, &entry, id.document).map_err(
-            |error| match error {
-                crate::document::parser::WriteError::InvalidState => throw_dom(
-                    &ctx,
-                    "InvalidStateError",
-                    "document.open is not allowed while a custom element constructor runs",
-                ),
-                crate::document::parser::WriteError::CrossOrigin => throw_dom(
-                    &ctx,
-                    "SecurityError",
-                    "document.open is not allowed on a document from another origin",
-                ),
-                crate::document::parser::WriteError::Overflow => Exception::throw_range(
-                    &ctx,
-                    "document.open buffered more markup than the parser can hold",
-                ),
-            },
-        )?;
+        crate::document::parser::open(&world, &entry, document).map_err(|error| match error {
+            crate::document::parser::WriteError::InvalidState => throw_dom(
+                &ctx,
+                "InvalidStateError",
+                "document.open is not allowed while a custom element constructor runs",
+            ),
+            crate::document::parser::WriteError::CrossOrigin => throw_dom(
+                &ctx,
+                "SecurityError",
+                "document.open is not allowed on a document from another origin",
+            ),
+            crate::document::parser::WriteError::Overflow => Exception::throw_range(
+                &ctx,
+                "document.open buffered more markup than the parser can hold",
+            ),
+        })?;
         wrap_node(&ctx, id)
     }
 
@@ -1199,9 +1152,12 @@ impl JsNode {
     pub(super) fn write(&self, ctx: Ctx<'_>, text: Vec<WebIdlString>) -> Result<()> {
         // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write
         let html: String = text.iter().map(|part| part.0.as_str()).collect();
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         let world = world_for_node(&ctx, id)?;
-        if document_is_xml(&world, id.document) {
+        let Some(document) = world.borrow().owner_document(id) else {
+            return Err(Exception::throw_type(&ctx, "stale document"));
+        };
+        if document_is_xml(&world, id) {
             return Err(throw_dom(
                 &ctx,
                 "InvalidStateError",
@@ -1213,8 +1169,8 @@ impl JsNode {
             Some(entry) => entry,
             None => super::super::world(&ctx)?,
         };
-        crate::document::parser::write(&world, &entry, id.document, &html).map_err(|error| {
-            match error {
+        crate::document::parser::write(&world, &entry, document, &html).map_err(
+            |error| match error {
                 crate::document::parser::WriteError::InvalidState => throw_dom(
                     &ctx,
                     "InvalidStateError",
@@ -1229,8 +1185,8 @@ impl JsNode {
                     &ctx,
                     "document.write buffered more markup than the parser can hold",
                 ),
-            }
-        })?;
+            },
+        )?;
         schedule_mutation_delivery(&ctx)
     }
 
@@ -1239,9 +1195,12 @@ impl JsNode {
         // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-writeln
         let mut html: String = text.iter().map(|part| part.0.as_str()).collect();
         html.push('\n');
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         let world = world_for_node(&ctx, id)?;
-        if document_is_xml(&world, id.document) {
+        let Some(document) = world.borrow().owner_document(id) else {
+            return Err(Exception::throw_type(&ctx, "stale document"));
+        };
+        if document_is_xml(&world, id) {
             return Err(throw_dom(
                 &ctx,
                 "InvalidStateError",
@@ -1253,8 +1212,8 @@ impl JsNode {
             Some(entry) => entry,
             None => super::super::world(&ctx)?,
         };
-        crate::document::parser::write(&world, &entry, id.document, &html).map_err(|error| {
-            match error {
+        crate::document::parser::write(&world, &entry, document, &html).map_err(
+            |error| match error {
                 crate::document::parser::WriteError::InvalidState => throw_dom(
                     &ctx,
                     "InvalidStateError",
@@ -1269,23 +1228,26 @@ impl JsNode {
                     &ctx,
                     "document.write buffered more markup than the parser can hold",
                 ),
-            }
-        })?;
+            },
+        )?;
         schedule_mutation_delivery(&ctx)
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-close
     pub(super) fn close_document(&self, ctx: Ctx<'_>) -> Result<()> {
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         let world = world_for_node(&ctx, id)?;
-        if document_is_xml(&world, id.document) {
+        let Some(document) = world.borrow().owner_document(id) else {
+            return Err(Exception::throw_type(&ctx, "stale document"));
+        };
+        if document_is_xml(&world, id) {
             return Err(throw_dom(
                 &ctx,
                 "InvalidStateError",
                 "document.close is not allowed on an XML document",
             ));
         }
-        crate::document::parser::close(&world, id.document).map_err(|_| {
+        crate::document::parser::close(&world, document).map_err(|_| {
             throw_dom(
                 &ctx,
                 "InvalidStateError",
@@ -1300,22 +1262,22 @@ impl JsNode {
         ctx: Ctx<'js>,
         id: WebIdlString,
     ) -> Result<Value<'js>> {
-        element_by_id(&ctx, self.handle.get().0, &id.0)
+        element_by_id(&ctx, self.handle.0, &id.0)
     }
 
     // https://dom.spec.whatwg.org/#dom-document-implementation
     pub(super) fn implementation<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         let world_rc = world(ctx)?;
-        if let Some(saved) = world_rc.borrow().implementation(self.handle.get().0)
+        if let Some(saved) = world_rc.borrow().implementation(self.handle.0)
             && let Some(value) = deref_weak(ctx, saved)?
         {
             return Ok(value);
         }
-        let pin = world_rc.borrow().wrappers.pin(self.handle.get().0);
+        let pin = world_rc.borrow().wrappers.pin(self.handle.0);
         let value = host::instance(
             ctx,
             JsImplementation {
-                document: self.handle.get(),
+                document: self.handle,
                 pin,
             },
         )?
@@ -1323,7 +1285,7 @@ impl JsNode {
         let weak = make_weak(ctx, value.clone())?;
         world_rc
             .borrow_mut()
-            .intern_implementation(self.handle.get().0, Persistent::save(ctx, weak));
+            .intern_implementation(self.handle.0, Persistent::save(ctx, weak));
         Ok(value)
     }
 
@@ -1332,18 +1294,17 @@ impl JsNode {
         ctx: Ctx<'js>,
         name: WebIdlString,
     ) -> Result<Value<'js>> {
-        elements_by_tag(&ctx, self.handle.get().0, &name.0)
+        elements_by_tag(&ctx, self.handle.0, &name.0)
     }
 
     // https://html.spec.whatwg.org/multipage/dom.html#the-body-element-2
     pub(super) fn body<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        document_value(ctx, self.handle.get().0, |parsed| {
+        document_value(ctx, self.handle.0, |parsed| {
             let root = document_first_child(parsed, |data| matches!(data, NodeData::Element(_)))?;
             // https://html.spec.whatwg.org/multipage/dom.html#the-body-element
             let html_root = parsed
-                .document
-                .base
-                .get_node(root.node)
+                .base()
+                .get_node(root)
                 .and_then(|node| node.data.downcast_element())
                 .is_some_and(|element| {
                     element.name.ns == html_namespace() && element.name.local.as_str() == "html"
@@ -1375,10 +1336,10 @@ impl JsNode {
         let world_rc = world(ctx)?;
         let root_element = {
             let world = world_rc.borrow();
-            let Some(parsed) = world.document(self.handle.get().0) else {
+            let Some(parsed) = world.document(self.handle.0) else {
                 return Err(Exception::throw_type(ctx, "stale node"));
             };
-            document_first_child(&parsed, |data| matches!(data, NodeData::Element(_)))
+            document_first_child(parsed.view(), |data| matches!(data, NodeData::Element(_)))
         };
         let Some(root_element) = root_element else {
             return Err(throw_dom(
@@ -1391,48 +1352,46 @@ impl JsNode {
         if current == Some(id) {
             return Ok(());
         }
-        let node = adopt_node(ctx, self.handle.get().0, id)?;
+        adopt_node(ctx, self.handle.0, id)?;
         {
             let world = world_rc.borrow();
-            let Some(parsed) = world.document(self.handle.get().0) else {
+            let Some(parsed) = world.document(self.handle.0) else {
                 return Err(Exception::throw_type(ctx, "no document"));
             };
-            if node.document == self.handle.get().0.document {
-                let base = &parsed.document.base;
-                let mut cursor = Some(root_element.node);
-                while let Some(current) = cursor {
-                    if current == node.node {
-                        return Err(throw_dom(
-                            ctx,
-                            "HierarchyRequestError",
-                            "node cannot contain itself",
-                        ));
-                    }
-                    cursor = base
-                        .get_node(current)
-                        .and_then(|candidate| candidate.parent);
+            let base = parsed.base();
+            let mut cursor = Some(root_element);
+            while let Some(current) = cursor {
+                if current == id {
+                    return Err(throw_dom(
+                        ctx,
+                        "HierarchyRequestError",
+                        "node cannot contain itself",
+                    ));
                 }
+                cursor = base
+                    .get_node(current)
+                    .and_then(|candidate| candidate.parent);
             }
         }
         {
             let world = world_rc.borrow();
-            let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+            let Some(mut parsed) = world.document_mut(self.handle.0) else {
                 return Err(Exception::throw_type(ctx, "no document"));
             };
             if let Some(current) = current {
                 drop(parsed);
                 drop(world);
-                let replacement = super::core::replace_target(ctx, root_element, node)?;
+                let replacement = super::core::replace_target(ctx, root_element, id)?;
                 let world = world_rc.borrow();
-                let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+                let Some(mut parsed) = world.document_mut(self.handle.0) else {
                     return Err(Exception::throw_type(ctx, "no document"));
                 };
-                replace_parsed(&mut parsed, root_element, current, replacement);
+                replace_parsed(&mut parsed.view_mut(), root_element, current, replacement);
                 drop(parsed);
                 drop(world);
                 fixup_focus_after_removal(ctx, current)?;
             } else {
-                insert_parsed(&mut parsed, root_element, node, None);
+                insert_parsed(&mut parsed.view_mut(), root_element, id, None);
                 drop(parsed);
                 drop(world);
             }
@@ -1442,7 +1401,7 @@ impl JsNode {
 
     // https://html.spec.whatwg.org/multipage/dom.html#dom-document-head
     pub(super) fn head<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        document_value(ctx, self.handle.get().0, |parsed| {
+        document_value(ctx, self.handle.0, |parsed| {
             let root = document_first_child(parsed, |data| matches!(data, NodeData::Element(_)))?;
             head_child(parsed, root)
         })
@@ -1452,14 +1411,18 @@ impl JsNode {
     pub(super) fn current_script<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         let world = world(ctx)?;
         let current = world.borrow().doc().state.current_script;
+        let in_this_document = |id| {
+            let world = world.borrow();
+            world.owner_document(id) == world.owner_document(self.handle.0)
+        };
         match current {
-            Some(id) if id.document_id() == self.handle.get().0.document_id() => wrap_node(ctx, id),
+            Some(id) if in_this_document(id) => wrap_node(ctx, id),
             _ => Ok(Value::new_null(ctx.clone())),
         }
     }
 
     pub(super) fn document_element<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        document_value(ctx, self.handle.get().0, |parsed| {
+        document_value(ctx, self.handle.0, |parsed| {
             document_first_child(parsed, |data| matches!(data, NodeData::Element(_)))
         })
     }
@@ -1468,40 +1431,32 @@ impl JsNode {
     pub(super) fn scrolling_element<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         let world = world(ctx)?;
         let world = world.borrow();
-        let found = world
-            .document_mut(self.handle.get().0)
-            .and_then(|mut parsed| {
-                super::scrolling::scrolling_element(&mut parsed, world.runtime.animation_seconds())
-            });
+        let found = world.document_mut(self.handle.0).and_then(|mut parsed| {
+            super::scrolling::scrolling_element(
+                &mut parsed.view_mut(),
+                world.runtime.animation_seconds(),
+            )
+        });
         child_value(ctx, found)
     }
 
     // https://dom.spec.whatwg.org/#dom-document-doctype
     pub(super) fn doctype<'js>(&self, ctx: &Ctx<'js>) -> Value<'js> {
-        let found =
-            world(ctx).ok().and_then(|world| {
-                world
-                    .borrow()
-                    .document(self.handle.get().0)
-                    .and_then(|parsed| {
-                        let root = parsed.document.base.root_node().id;
-                        let children: Vec<BlitzId> =
-                            parsed.document.base.get_node(root).map_or_default(|root| {
-                                root.children_iter(parsed.document.base.tree()).collect()
-                            });
-                        children
-                            .into_iter()
-                            .find(|child| {
-                                parsed.document.base.get_node(*child).is_some_and(|node| {
-                                    matches!(node.data, NodeData::Doctype { .. })
-                                })
-                            })
-                            .map(|node| NodeId {
-                                document: parsed.id,
-                                node,
-                            })
-                    })
-            });
+        let found = world(ctx).ok().and_then(|world| {
+            world.borrow().document(self.handle.0).and_then(|parsed| {
+                let root = parsed.base().root_node().id;
+                let children: Vec<NodeId> = parsed
+                    .base()
+                    .get_node(root)
+                    .map_or_default(|root| root.children_iter(parsed.base().tree()).collect());
+                children.into_iter().find(|child| {
+                    parsed
+                        .base()
+                        .get_node(*child)
+                        .is_some_and(|node| matches!(node.data, NodeData::Doctype { .. }))
+                })
+            })
+        });
         child_value(ctx, found).unwrap_or_else(|_| Value::new_null(ctx.clone()))
     }
 
@@ -1509,10 +1464,10 @@ impl JsNode {
     pub(super) fn ready_state(&self, ctx: &Ctx<'_>) -> Result<String> {
         let world = world(ctx)?;
         let world = world.borrow();
-        let Some(parsed) = world.document(self.handle.get().0) else {
+        let Some(parsed) = world.document(self.handle.0) else {
             return Ok(String::new());
         };
-        if parsed.document.base.root_node().id != self.handle.get().0.node {
+        if parsed.base().root_node().id != self.handle.0 {
             return Ok(String::new());
         }
         Ok(match parsed.ready_state {
@@ -1524,17 +1479,17 @@ impl JsNode {
 
     // https://dom.spec.whatwg.org/#dom-document-url
     pub(super) fn url(&self, ctx: &Ctx<'_>) -> crate::dom_string::DomString {
-        document_url_string(ctx, self.handle.get().0).into()
+        document_url_string(ctx, self.handle.0).into()
     }
 
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#dom-document-baseuri
     pub(super) fn base_uri(&self, ctx: &Ctx<'_>) -> crate::dom_string::DomString {
-        document_base_url_string(ctx, self.handle.get().0).into()
+        document_base_url_string(ctx, self.handle.0).into()
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-location
     pub(super) fn location<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        if is_main_document(ctx, self.handle.get().0) {
+        if is_main_document(ctx, self.handle.0) {
             return ctx.globals().get("location");
         }
         Ok(Value::new_null(ctx.clone()))
@@ -1542,7 +1497,7 @@ impl JsNode {
 
     // https://encoding.spec.whatwg.org/#dom-document-characterset
     pub(super) fn character_set(&self, ctx: &Ctx<'_>) -> &'static str {
-        document_character_set(ctx, self.handle.get().0)
+        document_character_set(ctx, self.handle.0)
     }
 
     // https://dom.spec.whatwg.org/#dom-document-contenttype
@@ -1550,7 +1505,7 @@ impl JsNode {
         let world_rc = world(ctx)?;
         let parsed = world_rc.borrow();
         Ok(parsed
-            .document(self.handle.get().0)
+            .document(self.handle.0)
             .map_or("text/html", |parsed| parsed.content_type))
     }
 
@@ -1559,7 +1514,7 @@ impl JsNode {
         let world = world(ctx)?;
         let parsed = world.borrow();
         let quirks = parsed
-            .document(self.handle.get().0)
+            .document(self.handle.0)
             .is_some_and(|parsed| parsed.quirks_mode == markup5ever::interface::QuirksMode::Quirks);
         Ok(if quirks { "BackCompat" } else { "CSS1Compat" }.into())
     }
@@ -1572,7 +1527,7 @@ impl JsNode {
     ) -> Result<Value<'js>> {
         live_collection(
             &ctx,
-            self.handle.get().0,
+            self.handle.0,
             CollectionKind::ElementsByName(name.0),
             None,
         )
@@ -1584,7 +1539,7 @@ impl JsNode {
         ctx: Ctx<'js>,
         init: super::element::element_generated::ShadowRootInit,
     ) -> Result<Value<'js>> {
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         let registry =
             match custom_elements::requested_or_null(&ctx, id, &init.custom_element_registry)? {
                 Some(registry) => registry,
@@ -1619,8 +1574,8 @@ impl JsNode {
             let Some(mut parsed) = world.document_mut(id) else {
                 return Err(Exception::throw_type(&ctx, "stale node"));
             };
-            let base = &mut parsed.document.base;
-            let element = base.get_node(id.node).and_then(|node| node.element_data());
+            let base = &mut parsed.base_mut();
+            let element = base.get_node(id).and_then(|node| node.element_data());
             let valid_host =
                 element.is_some_and(|element| layout::is_valid_shadow_host(&element.name));
             let current = element.and_then(layout::ElementData::shadow_root);
@@ -1634,22 +1589,15 @@ impl JsNode {
             }
             match current {
                 Some(shadow) => {
-                    let shadow_id = NodeId {
-                        document: id.document,
-                        node: shadow,
-                    };
-                    iframes = replace_all_journaled(&mut parsed, shadow_id, Vec::new());
+                    let shadow_id = shadow;
+                    iframes = replace_all_journaled(&mut parsed.view_mut(), shadow_id, Vec::new());
                     (shadow, false)
                 }
-                None => (base.mutate().attach_shadow_root(id.node, init), true),
+                None => (base.mutate().attach_shadow_root(id, init), true),
             }
         };
         drop(world);
         destroy_child_navigables(&ctx, &iframes)?;
-        let shadow = NodeId {
-            document: id.document,
-            node: shadow,
-        };
         if attached {
             custom_elements::note_attached_shadow(&ctx, id, shadow)?;
         }
@@ -1658,34 +1606,28 @@ impl JsNode {
 
     // https://dom.spec.whatwg.org/#dom-element-shadowroot
     pub(super) fn shadow_root<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         let found = world(ctx).ok().and_then(|world| {
             let world = world.borrow();
             let parsed = world.document(id)?;
-            let node = parsed.document.base.get_node(id.node)?;
+            let node = parsed.base().get_node(id)?;
             let element = node.element_data()?;
             let shadow = element.shadow_root()?;
             let closed = matches!(
-                parsed.document.base.get_node(shadow).map(|node| &node.data),
+                parsed.base().get_node(shadow).map(|node| &node.data),
                 Some(NodeData::ShadowRoot { init, .. }) if init.closed
             );
             if closed { None } else { Some(shadow) }
         });
         match found {
-            Some(shadow) => wrap_node(
-                ctx,
-                NodeId {
-                    document: id.document,
-                    node: shadow,
-                },
-            ),
+            Some(shadow) => wrap_node(ctx, shadow),
             None => Ok(Value::new_null(ctx.clone())),
         }
     }
 
     // https://dom.spec.whatwg.org/#dom-shadowroot-host
     pub(super) fn host<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        let id = self.handle.get().0;
+        let id = self.handle.0;
         let host = with_node_data(ctx, id, |data| match data {
             Some(NodeData::ShadowRoot { host, .. }) => Some(*host),
             _ => None,
@@ -1693,17 +1635,11 @@ impl JsNode {
         let Some(host) = host else {
             return Err(Exception::throw_type(ctx, "not a shadow root"));
         };
-        wrap_node(
-            ctx,
-            NodeId {
-                document: id.document,
-                node: host,
-            },
-        )
+        wrap_node(ctx, host)
     }
 
     fn shadow_root_init(&self, ctx: &Ctx<'_>) -> Result<layout::ShadowRootInit> {
-        with_node_data(ctx, self.handle.get().0, |data| match data {
+        with_node_data(ctx, self.handle.0, |data| match data {
             Some(NodeData::ShadowRoot { init, .. }) => Some(*init),
             _ => None,
         })?
@@ -1712,11 +1648,11 @@ impl JsNode {
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentdocument
     pub(super) fn content_document<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        if !iframe_frame(&ctx, self.handle.get().0)? {
+        if !iframe_frame(&ctx, self.handle.0)? {
             return Ok(Value::new_null(ctx));
         }
         let world = world(&ctx)?;
-        let root = world.borrow().frame_document(self.handle.get().0);
+        let root = world.borrow().frame_document(self.handle.0);
         match root {
             Some(root) => {
                 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentdocument
@@ -1736,12 +1672,10 @@ impl JsNode {
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentwindow
     pub(super) fn content_window<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        if !iframe_frame(&ctx, self.handle.get().0)? {
+        if !iframe_frame(&ctx, self.handle.0)? {
             return Ok(Value::new_null(ctx));
         }
-        let frame = world(&ctx)?
-            .borrow()
-            .frame_for_container(self.handle.get().0);
+        let frame = world(&ctx)?.borrow().frame_for_container(self.handle.0);
         match frame {
             Some(frame) => {
                 let proxy: Function = crate::js::bridge::object(&ctx)?.get("__tbFrameProxy")?;
@@ -1756,16 +1690,16 @@ impl JsNode {
         let world_rc = world(ctx)?;
         if let Some(saved) = world_rc
             .borrow()
-            .same_object(self.handle.get().0, SameObject::Sandbox)
+            .same_object(self.handle.0, SameObject::Sandbox)
             && let Some(value) = deref_weak(ctx, saved)?
         {
             return Ok(value);
         }
-        let pin = world_rc.borrow().wrappers.pin(self.handle.get().0);
+        let pin = world_rc.borrow().wrappers.pin(self.handle.0);
         let list = host::instance_in_world(
             ctx,
             crate::js::bindings::JsTokenList {
-                element: self.handle.get(),
+                element: self.handle,
                 attribute: markup5ever::local_name!("sandbox"),
                 pin,
             },
@@ -1773,7 +1707,7 @@ impl JsNode {
         let value = rquickjs::Class::into_value(list);
         let weak = make_weak(ctx, value.clone())?;
         world_rc.borrow_mut().intern_same_object(
-            self.handle.get().0,
+            self.handle.0,
             SameObject::Sandbox,
             Persistent::save(ctx, weak),
         );
@@ -1824,35 +1758,29 @@ pub(super) fn construct_node_in_owner<'js>(
         "Text" => {
             let data = constructor_units(ctx, first)?;
             create_node(ctx, document()?, |parsed| {
-                parsed.document.create_text(&data)
+                parsed.doc_mut().create_text(&data)
             })
         }
         "Comment" => {
             let data = constructor_units(ctx, first)?;
             create_node(ctx, document()?, |parsed| {
-                parsed.document.create_comment(&data)
+                parsed.doc_mut().create_comment(&data)
             })
         }
-        "DocumentFragment" => {
-            create_node(ctx, document()?, |parsed| parsed.document.create_fragment())
-        }
+        "DocumentFragment" => create_node(ctx, document()?, |parsed| {
+            parsed.doc_mut().create_fragment()
+        }),
         "Range" => crate::js::bindings::range::new_range(ctx, document()?),
         "StaticRange" => crate::js::bindings::range::new_static_range(ctx, first),
         "Document" => {
             // https://dom.spec.whatwg.org/#dom-document-document
-            let font_ctx = owner.borrow().runtime.font_ctx.clone();
-            let mut parsed = crate::Parsed::script("application/xml", font_ctx);
+            let mut parsed = new_script_document(owner, "application/xml");
             parsed.xml_document = false;
             wrap_new_document_in_world(ctx, parsed, owner)
         }
         "XMLDocument" => {
             // https://dom.spec.whatwg.org/#dom-xmldocument-xmldocument
-            let font_ctx = owner.borrow().runtime.font_ctx.clone();
-            wrap_new_document_in_world(
-                ctx,
-                crate::Parsed::script("application/xml", font_ctx),
-                owner,
-            )
+            wrap_new_document_in_world(ctx, new_script_document(owner, "application/xml"), owner)
         }
         other => Err(Exception::throw_type(
             ctx,
@@ -1877,7 +1805,7 @@ pub(super) fn constructor_units<'js>(
 pub(in crate::js::bindings) fn create_node<'js>(
     ctx: &Ctx<'js>,
     document: NodeId,
-    make: impl FnOnce(&mut crate::Parsed) -> BlitzId,
+    make: impl FnOnce(&mut crate::documents::ParsedMut<'_>) -> NodeId,
 ) -> Result<Value<'js>> {
     let id = create_node_id(ctx, document, make)?;
     wrap_node(ctx, id)
@@ -1886,19 +1814,15 @@ pub(in crate::js::bindings) fn create_node<'js>(
 pub(super) fn create_node_id(
     ctx: &Ctx<'_>,
     document: NodeId,
-    make: impl FnOnce(&mut crate::Parsed) -> BlitzId,
+    make: impl FnOnce(&mut crate::documents::ParsedMut<'_>) -> NodeId,
 ) -> Result<NodeId> {
     let world = world(ctx)?;
     let world = world.borrow();
     let Some(mut parsed) = world.document_mut(document) else {
         return Err(Exception::throw_type(ctx, "no document"));
     };
-    let store = parsed.id;
-    let blitz = make(&mut parsed);
-    Ok(NodeId {
-        document: store,
-        node: blitz,
-    })
+    let node = make(&mut parsed.view_mut());
+    Ok(node)
 }
 
 // https://dom.spec.whatwg.org/#flatten-element-creation-options
@@ -1963,7 +1887,7 @@ pub(in crate::js::bindings) fn html_fragment_context(name: &QualName) -> String 
 
 pub(super) fn place_adjacent_rest(
     ctx: &Ctx<'_>,
-    parsed: &mut crate::Parsed,
+    parsed: &mut crate::documents::ParsedMut<'_>,
     position: &str,
     target: NodeId,
     moved: Vec<NodeId>,
@@ -1971,36 +1895,22 @@ pub(super) fn place_adjacent_rest(
     match position {
         "afterbegin" => {
             let reference = parsed
-                .document
-                .base
-                .get_node(target.node)
-                .and_then(layout::Node::first_child_id)
-                .map(|node| NodeId {
-                    document: target.document,
-                    node,
-                });
+                .base()
+                .get_node(target)
+                .and_then(layout::Node::first_child_id);
             for child in moved {
                 place_journaled(parsed, target, child, reference);
             }
         }
         "afterend" => {
             let parent = parsed
-                .document
-                .base
-                .get_node(target.node)
+                .base()
+                .get_node(target)
                 .and_then(|node| node.parent)
-                .map(|node| NodeId {
-                    document: target.document,
-                    node,
-                })
                 .ok_or_else(|| {
                     throw_dom(ctx, "NoModificationAllowedError", "element has no parent")
                 })?;
-            let mut reference =
-                sibling(&parsed.document.base, target.node, Sibling::Next).map(|next| NodeId {
-                    document: target.document,
-                    node: next,
-                });
+            let mut reference = sibling(parsed.base(), target, Sibling::Next);
             for child in moved {
                 place_journaled(parsed, parent, child, reference);
                 reference = Some(child);
@@ -2037,7 +1947,7 @@ fn fragment_base_url(ctx: &Ctx<'_>, id: NodeId) -> (String, parley::FontContext)
 
 // https://html.spec.whatwg.org/multipage/parsing.html#scripting-flag
 fn fragment_scripting_enabled(ctx: &Ctx<'_>, context: NodeId) -> bool {
-    world(ctx).is_ok_and(|world| world.borrow().scripting_enabled_in(context.document_id()))
+    world(ctx).is_ok_and(|world| world.borrow().scripting_enabled_for(context))
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-parsing-algorithm
@@ -2051,10 +1961,7 @@ pub(in crate::js::bindings) enum DeclarativeShadowRoots {
 pub(super) fn document_node(ctx: &Ctx<'_>, node: NodeId) -> Result<NodeId> {
     world(ctx)?
         .borrow()
-        .with_document(node, |parsed| NodeId {
-            document: node.document,
-            node: parsed.document.base.root_node().id,
-        })
+        .with_document(node, |parsed| parsed.base().root_node().id)
         .ok_or_else(|| Exception::throw_type(ctx, "no document"))
 }
 
@@ -2074,7 +1981,7 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
     } else {
         custom_elements::look_up(ctx, context)?
     };
-    let mut base = layout::BaseDocument::new(layout::DocumentConfig {
+    let mut standalone = layout::StandaloneDocument::new(layout::DocumentConfig {
         base_url: Some(base_url),
         font_ctx: Some(font_ctx),
         ua_stylesheets: Vec::new(),
@@ -2082,7 +1989,10 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
         allow_declarative_shadow_roots: declarative_shadow_roots == DeclarativeShadowRoots::Allow,
         ..layout::DocumentConfig::default()
     });
-    base.set_custom_element_registry(custom_elements::document_registry(ctx, context)?);
+    standalone
+        .base
+        .set_custom_element_registry(custom_elements::document_registry(ctx, context)?);
+    let mut base = standalone.as_mut();
     let context_id = {
         let mut mutator = base.mutate();
         let context_id = mutator.create_element(context_name, Vec::new());
@@ -2094,10 +2004,15 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
         );
         context_id
     };
+    let layout::StandaloneDocument { nodes, base } = standalone;
     let scratch = crate::documents::BlitzDocument::from_base(base);
-    let children: Vec<BlitzId> =
+    let scratch = crate::documents::BlitzDocRef {
+        nodes: &nodes,
+        doc: &scratch,
+    };
+    let children: Vec<NodeId> =
         scratch
-            .base
+            .base()
             .get_node(context_id)
             .map_or_default(|node| match &node.data {
                 layout::NodeData::Element(element)
@@ -2107,27 +2022,17 @@ pub(in crate::js::bindings) fn parse_html_fragment_snapshots(
                         .template_contents()
                         .and_then(|fragment| {
                             scratch
-                                .base
+                                .base()
                                 .get_node(fragment)
-                                .map(|node| node.children_iter(scratch.base.tree()).collect())
+                                .map(|node| node.children_iter(scratch.base().tree()).collect())
                         })
                         .unwrap_or_default()
                 }
-                _ => node.children_iter(scratch.base.tree()).collect(),
+                _ => node.children_iter(scratch.base().tree()).collect(),
             });
     Ok(children
         .into_iter()
-        .filter_map(|child| {
-            import_snapshot(
-                &scratch,
-                NodeId {
-                    document: 0,
-                    node: child,
-                },
-                CloneDepth::Deep,
-                ShadowRoots::All,
-            )
-        })
+        .filter_map(|child| import_snapshot(scratch, child, CloneDepth::Deep, ShadowRoots::All))
         .collect())
 }
 
@@ -2150,10 +2055,10 @@ pub(in crate::js::bindings) fn fragment_context_name(spec: &str) -> QualName {
 
 // https://html.spec.whatwg.org/multipage/dom.html#the-body-element-2
 // https://html.spec.whatwg.org/multipage/dom.html#the-head-element-2
-pub(super) fn head_child(parsed: &crate::Parsed, root: NodeId) -> Option<NodeId> {
-    let base = &parsed.document.base;
+pub(super) fn head_child(parsed: crate::documents::ParsedRef<'_>, root: NodeId) -> Option<NodeId> {
+    let base = parsed.base();
     let html_root = base
-        .get_node(root.node)
+        .get_node(root)
         .and_then(|node| node.data.downcast_element())
         .is_some_and(|element| {
             element.name.ns == html_namespace() && element.name.local.as_str() == "html"
@@ -2161,32 +2066,26 @@ pub(super) fn head_child(parsed: &crate::Parsed, root: NodeId) -> Option<NodeId>
     if !html_root {
         return None;
     }
-    base.get_node(root.node).and_then(|candidate| {
+    base.get_node(root).and_then(|candidate| {
         candidate.children_iter(base.tree()).find_map(|child| {
             let node = base.get_node(child)?;
             let element = node.data.downcast_element()?;
             (element.name.ns == html_namespace() && element.name.local.as_str() == "head")
-                .then_some(NodeId {
-                    document: parsed.id,
-                    node: child,
-                })
+                .then_some(child)
         })
     })
 }
 
-pub(super) fn body_child(parsed: &crate::Parsed, root: NodeId) -> Option<NodeId> {
-    let base = &parsed.document.base;
-    base.get_node(root.node).and_then(|candidate| {
+pub(super) fn body_child(parsed: crate::documents::ParsedRef<'_>, root: NodeId) -> Option<NodeId> {
+    let base = parsed.base();
+    base.get_node(root).and_then(|candidate| {
         candidate.children_iter(base.tree()).find_map(|child| {
             let node = base.get_node(child)?;
             match &node.data {
                 NodeData::Element(element) => (element.name.ns == html_namespace()
                     && (element.name.local.as_str() == "body"
                         || element.name.local.as_str() == "frameset"))
-                    .then_some(NodeId {
-                        document: parsed.id,
-                        node: child,
-                    }),
+                    .then_some(child),
                 _ => None,
             }
         })
@@ -2202,35 +2101,30 @@ pub(super) fn current_body_child(
     let Some(parsed) = world.document(root) else {
         return Err(Exception::throw_type(ctx, "stale node"));
     };
-    Ok(body_child(&parsed, root))
+    Ok(body_child(parsed.view(), root))
 }
 
-pub(super) fn document_first(parsed: &crate::Parsed, selector: &str) -> Option<NodeId> {
-    let root = parsed.document.base.root_node().id;
+pub(super) fn document_first(
+    parsed: crate::documents::ParsedRef<'_>,
+    selector: &str,
+) -> Option<NodeId> {
+    let root = parsed.base().root_node().id;
     parsed
-        .document
-        .base
+        .base()
         .query_selector_in(root, selector)
         .ok()
         .flatten()
-        .map(|node| NodeId {
-            document: parsed.id,
-            node,
-        })
 }
 
 pub(super) fn document_first_child(
-    parsed: &crate::Parsed,
+    parsed: crate::documents::ParsedRef<'_>,
     want: fn(&NodeData) -> bool,
 ) -> Option<NodeId> {
-    let base = &parsed.document.base;
+    let base = parsed.base();
     base.get_node(base.root_node().id).and_then(|root| {
         root.children_iter(base.tree()).find_map(|child| {
             let node = base.get_node(child)?;
-            want(&node.data).then_some(NodeId {
-                document: parsed.id,
-                node: child,
-            })
+            want(&node.data).then_some(child)
         })
     })
 }
@@ -2254,7 +2148,7 @@ pub(super) fn element_by_id<'js>(ctx: &Ctx<'js>, root: NodeId, id: &str) -> Resu
         let Some(parsed) = owner.document(root) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        find_element_by_id(&parsed.document.base, parsed.id, root.node, id)
+        find_element_by_id(parsed.base(), root, id)
     };
     match found {
         Some(node) => wrap_node(ctx, node),
@@ -2272,10 +2166,10 @@ pub(super) fn register_inserted_iframes(ctx: &Ctx<'_>, inserted: &[NodeId]) -> R
             let Some(parsed) = world.document(*root) else {
                 continue;
             };
-            if !is_connected(&parsed.document.base, root.node) {
+            if !is_connected(parsed.base(), *root) {
                 continue;
             }
-            collect_html_insertion_steps(&parsed.document.base, *root, &mut steps);
+            collect_html_insertion_steps(parsed.base(), *root, &mut steps);
         }
     }
     for step in steps {
@@ -2324,13 +2218,10 @@ pub(super) fn apply_meta_csp(ctx: &Ctx<'_>, id: NodeId) {
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write
-fn document_is_xml(world: &Rc<RefCell<World>>, document: u32) -> bool {
+fn document_is_xml(world: &Rc<RefCell<World>>, document: NodeId) -> bool {
     world
         .borrow()
-        .document(NodeId {
-            document,
-            node: dom::NodeId::default(),
-        })
+        .document(document)
         .is_some_and(|parsed| parsed.xml_document)
 }
 
@@ -2372,10 +2263,10 @@ fn prepare_classic_script_inner(
         let Some(parsed) = world.document(id) else {
             return Ok(());
         };
-        if !already_started_by_parser && parsed.document.script_already_started(id.node) {
+        if !already_started_by_parser && parsed.document.script_already_started(id) {
             return Ok(());
         }
-        if !crate::dom::tree::is_connected(&parsed.document.base, id.node) {
+        if !crate::dom::tree::is_connected(parsed.base(), id) {
             return Ok(());
         }
         match crate::js::script_at(&world, id) {
@@ -2398,9 +2289,9 @@ fn prepare_classic_script_inner(
     }
     let owner = world_for_node(ctx, id)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
-    if !owner.borrow().scripting_enabled_in(id.document) {
+    if !owner.borrow().scripting_enabled_for(id) {
         if let Some(mut parsed) = owner.borrow().document_mut(id) {
-            parsed.document.mark_script_started(id.node);
+            parsed.document.mark_script_started(id);
         }
         return Ok(());
     }
@@ -2428,7 +2319,7 @@ fn prepare_classic_script_inner(
         let world = world(ctx)?;
         let world = world.borrow();
         if let Some(mut parsed) = world.document_mut(id) {
-            parsed.document.mark_script_started(id.node);
+            parsed.document.mark_script_started(id);
         }
     }
     let violations = check_inline_script_csp(ctx, id, &source)?;
@@ -2506,7 +2397,7 @@ fn check_inline_script_csp(
     let slot = doc.state.nonce_slots.get(&id).map(String::as_str);
     let (nonce, nonceable) = world.document(id).map_or_else(
         || (String::new(), false),
-        |parsed| crate::csp::element_nonce(&parsed.document.base, id.node, slot),
+        |parsed| crate::csp::element_nonce(parsed.base(), id, slot),
     );
     Ok(doc.policy.csp.check_inline(
         &doc.document_url,
@@ -2529,7 +2420,7 @@ pub(super) fn clear_nonce_on_connect(ctx: &Ctx<'_>, inserted: &[NodeId]) -> Resu
             let Some(parsed) = world.document(*root) else {
                 continue;
             };
-            collect_nonce_elements(&parsed.document.base, *root, &mut ids);
+            collect_nonce_elements(parsed.base(), *root, &mut ids);
         }
     }
     for id in ids {
@@ -2543,8 +2434,7 @@ pub(super) fn clear_nonce_on_connect(ctx: &Ctx<'_>, inserted: &[NodeId]) -> Resu
             .cloned()
             .or_else(|| {
                 owner.borrow().document(id).and_then(|parsed| {
-                    crate::dom::tree::attr(&parsed.document.base, id.node, "nonce")
-                        .map(str::to_owned)
+                    crate::dom::tree::attr(parsed.base(), id, "nonce").map(str::to_owned)
                 })
             });
         set_attribute_sync(ctx, id, "nonce", "")?;
@@ -2560,8 +2450,7 @@ pub(super) fn clear_nonce_on_connect(ctx: &Ctx<'_>, inserted: &[NodeId]) -> Resu
 pub(super) fn iframe_frame(ctx: &Ctx<'_>, id: NodeId) -> Result<bool> {
     let owner = world_for_node(ctx, id)?;
     Ok(owner.borrow().document(id).is_some_and(|parsed| {
-        is_html_element(&parsed.document.base, id.node, "iframe")
-            || is_html_element(&parsed.document.base, id.node, "frame")
+        is_html_element(parsed.base(), id, "iframe") || is_html_element(parsed.base(), id, "frame")
     }))
 }
 
@@ -2574,7 +2463,7 @@ pub(super) fn document_body_attr<'js>(
     let value = owner
         .borrow()
         .document(document)
-        .and_then(|parsed| document_first(&parsed, "body"))
+        .and_then(|parsed| document_first(parsed.view(), "body"))
         .and_then(|body| content_attr(ctx, body, name))
         .unwrap_or_default();
     rquickjs::String::from_str(ctx.clone(), &value)
@@ -2590,7 +2479,7 @@ pub(super) fn set_document_body_attr(
     let body = owner
         .borrow()
         .document(document)
-        .and_then(|parsed| document_first(&parsed, "body"));
+        .and_then(|parsed| document_first(parsed.view(), "body"));
     if let Some(body) = body {
         set_attribute_sync(ctx, body, name, value)?;
     }
@@ -2613,20 +2502,20 @@ impl JsNode {
         let world_rc = world(ctx)?;
         if let Some(saved) = world_rc
             .borrow()
-            .same_object(self.handle.get().0, SameObject::Scripts)
+            .same_object(self.handle.0, SameObject::Scripts)
             && let Some(value) = deref_weak(ctx, saved)?
         {
             return Ok(value);
         }
         let value = live_collection(
             ctx,
-            self.handle.get().0,
+            self.handle.0,
             CollectionKind::HtmlScripts,
             Some("HTMLCollection"),
         )?;
         let weak = make_weak(ctx, value.clone())?;
         world_rc.borrow_mut().intern_same_object(
-            self.handle.get().0,
+            self.handle.0,
             SameObject::Scripts,
             Persistent::save(ctx, weak),
         );
@@ -2638,20 +2527,20 @@ impl JsNode {
         let world_rc = world(ctx)?;
         if let Some(saved) = world_rc
             .borrow()
-            .same_object(self.handle.get().0, SameObject::Links)
+            .same_object(self.handle.0, SameObject::Links)
             && let Some(value) = deref_weak(ctx, saved)?
         {
             return Ok(value);
         }
         let value = live_collection(
             ctx,
-            self.handle.get().0,
+            self.handle.0,
             CollectionKind::HtmlLinks,
             Some("HTMLCollection"),
         )?;
         let weak = make_weak(ctx, value.clone())?;
         world_rc.borrow_mut().intern_same_object(
-            self.handle.get().0,
+            self.handle.0,
             SameObject::Links,
             Persistent::save(ctx, weak),
         );
@@ -2685,18 +2574,16 @@ impl JsNode {
         kind: CollectionKind,
     ) -> Result<Value<'js>> {
         let world_rc = world(ctx)?;
-        if let Some(saved) = world_rc.borrow().same_object(self.handle.get().0, slot)
+        if let Some(saved) = world_rc.borrow().same_object(self.handle.0, slot)
             && let Some(value) = deref_weak(ctx, saved)?
         {
             return Ok(value);
         }
-        let value = live_collection(ctx, self.handle.get().0, kind, Some("HTMLCollection"))?;
+        let value = live_collection(ctx, self.handle.0, kind, Some("HTMLCollection"))?;
         let weak = make_weak(ctx, value.clone())?;
-        world_rc.borrow_mut().intern_same_object(
-            self.handle.get().0,
-            slot,
-            Persistent::save(ctx, weak),
-        );
+        world_rc
+            .borrow_mut()
+            .intern_same_object(self.handle.0, slot, Persistent::save(ctx, weak));
         Ok(value)
     }
 
@@ -2708,21 +2595,19 @@ impl JsNode {
     ) -> Result<Value<'js>> {
         match node {
             NodeReference::Tree(id) => {
-                let adopted = adopt_into_document(&ctx, self.handle.get().0, id)?;
+                adopt_into_document(&ctx, self.handle.0, id)?;
                 schedule_mutation_delivery(&ctx)?;
-                wrap_node(&ctx, adopted)
+                wrap_node(&ctx, id)
             }
-            NodeReference::Attribute { scope, id } => {
-                import_attr(&ctx, self.handle.get().0, scope, id)
-            }
+            NodeReference::Attribute { scope, id } => import_attr(&ctx, self.handle.0, scope, id),
         }
     }
 }
 
 // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
 fn claim_declarative(
-    base: &mut layout::BaseDocument,
-    shadow: BlitzId,
+    base: &mut layout::DocMut<'_>,
+    shadow: NodeId,
     requested: layout::ShadowRootInit,
 ) -> bool {
     let Some(NodeData::ShadowRoot { init, .. }) =
@@ -2744,14 +2629,13 @@ pub(super) fn inner_html_fragment_context(ctx: &Ctx<'_>, id: NodeId) -> Result<S
     let Some(parsed) = parsed.document(id) else {
         return Err(Exception::throw_type(ctx, "no document"));
     };
-    let Some(node) = parsed.document.base.get_node(id.node) else {
+    let Some(node) = parsed.base().get_node(id) else {
         return Err(Exception::throw_type(ctx, "stale node"));
     };
     let name = match &node.data {
         NodeData::Element(element) => element.name.clone(),
         NodeData::ShadowRoot { host, .. } => parsed
-            .document
-            .base
+            .base()
             .get_node(*host)
             .and_then(|host| host.data.downcast_element())
             .map(|element| element.name.clone())
@@ -2820,8 +2704,9 @@ pub(crate) fn body_or_document_element<'js>(
         let Some(parsed) = world.document(document) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        document_first(&parsed, "body")
-            .or_else(|| document_first_child(&parsed, |data| matches!(data, NodeData::Element(_))))
+        document_first(parsed.view(), "body").or_else(|| {
+            document_first_child(parsed.view(), |data| matches!(data, NodeData::Element(_)))
+        })
     };
     match fallback {
         Some(node) => wrap_node(ctx, node),

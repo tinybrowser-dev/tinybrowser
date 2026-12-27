@@ -111,5 +111,5 @@ fn options(ctx: &Ctx<'_>, select: NodeId) -> Vec<NodeId> {
     let Some(parsed) = world.document(select) else {
         return Vec::new();
     };
-    crate::dom::forms::select_options(&parsed.document.base, select.document, select.node)
+    crate::dom::forms::select_options(parsed.base(), select)
 }

@@ -865,7 +865,7 @@ pub(crate) fn canvas_dimension(ctx: &Ctx<'_>, id: NodeId, attribute: &str, defau
         .ok()
         .and_then(|owner| {
             owner.borrow().with_document(id, |parsed| {
-                crate::dom::tree::attr(&parsed.document.base, id.node, attribute).map(str::to_owned)
+                crate::dom::tree::attr(parsed.base(), id, attribute).map(str::to_owned)
             })
         })
         .flatten()
@@ -2884,17 +2884,17 @@ fn canvas_host_image(ctx: &Ctx<'_>, host: impl CanvasHost) -> ImageLookup {
 fn source_element(
     ctx: &Ctx<'_>,
     id: NodeId,
-    parsed: &crate::Parsed,
+    parsed: crate::documents::ParsedRef<'_>,
     zero_size: bool,
     broken: bool,
     origin_clean: Option<bool>,
 ) -> Option<ImageLookup> {
-    let element = parsed.document.base.get_node(id.node)?;
+    let element = parsed.base().get_node(id)?;
     let data = element.data.downcast_element()?;
     let layout = parsed.document.base.layout();
     let zero_size = zero_size
         || matches!(
-            layout.image_data(id.node),
+            layout.image_data(id),
             Some(layout::node::ImageData::Svg(svg))
                 if svg.intrinsic_width() == Some(0.0) || svg.intrinsic_height() == Some(0.0)
         );
@@ -2919,8 +2919,8 @@ fn source_element(
             matches!(attribute.name.local.as_str(), "href" | "src")
                 && !attribute.value.as_lossy_str().trim().is_empty()
         });
-        let connected = crate::dom::tree::is_connected(&parsed.document.base, id.node);
-        return Some(match layout.raster_image_data(id.node) {
+        let connected = crate::dom::tree::is_connected(parsed.base(), id);
+        return Some(match layout.raster_image_data(id) {
             Some(raster) => ImageLookup::Decoded(SourceImage {
                 width: raster.width,
                 height: raster.height,
@@ -2943,7 +2943,7 @@ fn source_element(
         "img" => {}
         _ => return Some(ImageLookup::Unsupported),
     }
-    if let Some(layout::node::ImageData::Svg(svg)) = layout.image_data(id.node) {
+    if let Some(layout::node::ImageData::Svg(svg)) = layout.image_data(id) {
         if zero_size {
             return Some(ImageLookup::NotReady);
         }
@@ -2961,8 +2961,8 @@ fn source_element(
     let has_source = data.attrs().iter().any(|attribute| {
         attribute.name.local.as_str() == "src" && !attribute.value.as_lossy_str().trim().is_empty()
     });
-    let connected = crate::dom::tree::is_connected(&parsed.document.base, id.node);
-    match layout.raster_image_data(id.node) {
+    let connected = crate::dom::tree::is_connected(parsed.base(), id);
+    match layout.raster_image_data(id) {
         Some(raster) => Some(ImageLookup::Decoded(SourceImage {
             width: raster.width,
             height: raster.height,
@@ -4250,16 +4250,16 @@ fn computed_font(
         None => world.main_document_mut(),
     };
     let Some(mut parsed) = parsed else {
-        let base = layout::BaseDocument::new(layout::DocumentConfig {
+        let base = layout::StandaloneDocument::new(layout::DocumentConfig {
             font_ctx: Some(world.runtime.font_ctx.clone()),
             ua_stylesheets: Vec::new(),
             ..layout::DocumentConfig::default()
         });
-        return Ok(layout::computed_font(&base, None, value));
+        return Ok(layout::computed_font(base.as_ref(), None, value));
     };
-    let base = &mut parsed.document.base;
+    let base = &mut parsed.base_mut();
     base.resolve_if_needed(seconds);
-    Ok(layout::computed_font(base, source.map(|id| id.node), value))
+    Ok(layout::computed_font(base.as_ref(), source, value))
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-lang
@@ -4272,12 +4272,8 @@ fn resolved_language(ctx: &Ctx<'_>, object: &Object<'_>, lang: &str) -> Option<S
         let owner = owner.borrow();
         let parsed = owner.document(id)?;
         // https://html.spec.whatwg.org/multipage/dom.html#attr-lang
-        for ancestor in
-            crate::dom::tree::ancestor_chain(&parsed.document.base, id.document, id.node)
-        {
-            if let Some(value) =
-                crate::dom::tree::attr(&parsed.document.base, ancestor.node, "lang")
-            {
+        for ancestor in crate::dom::tree::ancestor_chain(parsed.base(), id) {
+            if let Some(value) = crate::dom::tree::attr(parsed.base(), ancestor, "lang") {
                 return (!value.trim().is_empty()).then(|| value.to_owned());
             }
         }
@@ -4287,8 +4283,8 @@ fn resolved_language(ctx: &Ctx<'_>, object: &Object<'_>, lang: &str) -> Option<S
     let world = world(ctx).ok()?;
     let owner = world.borrow();
     let parsed = owner.main_document()?;
-    let root = parsed.document.base.try_root_element()?;
-    crate::dom::tree::attr(&parsed.document.base, root.id, "lang")
+    let root = parsed.base().try_root_element()?;
+    crate::dom::tree::attr(parsed.base(), root.id, "lang")
         .filter(|value| !value.trim().is_empty())
         .map(str::to_owned)
 }
@@ -4351,7 +4347,8 @@ fn parse_canvas_color(
     current: &servo_style::color::AbsoluteColor,
 ) -> Result<Option<crate::css::color::ParsedColor>> {
     let Some(parsed) = with_canvas_document(ctx, object, |_, parsed| {
-        let device = parsed.document.base.stylist_device();
+        let mut base = parsed.base_mut();
+        let device = base.stylist_device();
         crate::css::color::parse_exact(source, Some(device), current)
     })?
     else {
@@ -4367,7 +4364,7 @@ fn parse_canvas_color(
 fn with_canvas_document<T>(
     ctx: &Ctx<'_>,
     object: &Object<'_>,
-    f: impl FnOnce(Option<NodeId>, &mut crate::Parsed) -> T,
+    f: impl FnOnce(Option<NodeId>, &mut crate::documents::ParsedMut<'_>) -> T,
 ) -> Result<Option<T>> {
     let world = world(ctx)?;
     let world = world.borrow();
@@ -4388,7 +4385,7 @@ fn with_canvas_document<T>(
         };
         (None, parsed)
     };
-    Ok(Some(f(node, &mut parsed)))
+    Ok(Some(f(node, &mut parsed.view_mut())))
 }
 
 // https://drafts.csswg.org/css-color-4/#currentcolor-color
@@ -4399,9 +4396,9 @@ fn current_color(ctx: &Ctx<'_>, object: &Object<'_>) -> Result<servo_style::colo
         .animation_seconds();
     let Some(current) = with_canvas_document(ctx, object, |node, parsed| {
         let node = node?;
-        let base = &mut parsed.document.base;
+        let base = &mut parsed.base_mut();
         base.resolve_if_needed(animation_seconds);
-        let styles = base.primary_styles(node.node)?;
+        let styles = base.primary_styles(node)?;
         Some(
             styles
                 .get_inherited_text()

@@ -48,7 +48,7 @@ pub(super) fn named_property_names<'js>(
         let Some(parsed) = world.document(document) else {
             return Ok(Vec::new());
         };
-        document_supported_names(&parsed.document.base, document.node)
+        document_supported_names(parsed.base(), document)
     };
     let mut properties = Vec::new();
     for name in names {
@@ -106,11 +106,7 @@ fn is_supported_name(ctx: &Ctx<'_>, document: NodeId, name: &str) -> Result<bool
     let Some(parsed) = world.document(document) else {
         return Ok(false);
     };
-    Ok(document_has_named_property(
-        &parsed.document.base,
-        document.node,
-        name,
-    ))
+    Ok(document_has_named_property(parsed.base(), document, name))
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
@@ -121,12 +117,7 @@ fn named_value<'js>(ctx: &Ctx<'js>, document: NodeId, name: &str) -> Result<Opti
         let Some(parsed) = world.document(document) else {
             return Ok(None);
         };
-        collect_document_named(
-            &parsed.document.base,
-            document.document,
-            document.node,
-            name,
-        )
+        collect_document_named(parsed.base(), document, name)
     };
     match elements.as_slice() {
         [] => Ok(None),
@@ -173,7 +164,7 @@ fn iframe_content_window<'js>(ctx: &Ctx<'js>, id: NodeId) -> Result<Option<Value
         let world = world.borrow();
         if !world
             .document(id)
-            .is_some_and(|parsed| is_html_element(&parsed.document.base, id.node, "iframe"))
+            .is_some_and(|parsed| is_html_element(parsed.base(), id, "iframe"))
         {
             return Ok(None);
         }

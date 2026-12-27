@@ -45,32 +45,21 @@ pub struct JsTokenList {
 
 include!(concat!(env!("OUT_DIR"), "/DOMTokenList.rs"));
 
-impl JsTokenList {
-    // https://dom.spec.whatwg.org/#concept-node-adopt
-    fn live_element(&self, ctx: &Ctx<'_>) -> Result<NodeId> {
-        Ok(world(ctx)?
-            .borrow_mut()
-            .registry()
-            .borrow_mut()
-            .live_node_id(self.element.0))
-    }
-}
-
 impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
     // https://dom.spec.whatwg.org/#dom-domtokenlist-length
     fn get_length(&self, ctx: &Ctx<'js>) -> Result<usize> {
-        Ok(token_list_tokens(ctx, self.live_element(ctx)?, &self.attribute)?.len())
+        Ok(token_list_tokens(ctx, self.element.0, &self.attribute)?.len())
     }
 
     // https://dom.spec.whatwg.org/#dom-domtokenlist-value
     fn get_value(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        let element = self.live_element(ctx)?;
+        let element = self.element.0;
         let world = world(ctx)?;
         let value = world
             .borrow()
             .document(element)
             .and_then(|parsed| {
-                crate::dom::tree::attr(&parsed.document.base, element.node, self.attribute.as_ref())
+                crate::dom::tree::attr(parsed.base(), element, self.attribute.as_ref())
                     .map(ToOwned::to_owned)
             })
             .unwrap_or_default();
@@ -78,17 +67,12 @@ impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
     }
 
     fn set_value(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
-        write_tokens(
-            ctx,
-            self.live_element(ctx)?,
-            &self.attribute,
-            &value.to_string()?,
-        )
+        write_tokens(ctx, self.element.0, &self.attribute, &value.to_string()?)
     }
 
     // https://dom.spec.whatwg.org/#dom-domtokenlist-item
     fn item(&self, ctx: Ctx<'js>, index: u32) -> Result<Option<rquickjs::String<'js>>> {
-        let tokens = token_list_tokens(&ctx, self.live_element(&ctx)?, &self.attribute)?;
+        let tokens = token_list_tokens(&ctx, self.element.0, &self.attribute)?;
         match usize::try_from(index)
             .ok()
             .and_then(|index| tokens.get(index))
@@ -102,7 +86,7 @@ impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
     fn contains(&self, ctx: Ctx<'js>, token: rquickjs::String<'js>) -> Result<bool> {
         // https://dom.spec.whatwg.org/#dom-domtokenlist-contains
         let token = token.to_string()?;
-        Ok(token_list_tokens(&ctx, self.live_element(&ctx)?, &self.attribute)?.contains(&token))
+        Ok(token_list_tokens(&ctx, self.element.0, &self.attribute)?.contains(&token))
     }
 
     // https://dom.spec.whatwg.org/#dom-domtokenlist-add
@@ -114,14 +98,14 @@ impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
         for token in &tokens {
             validate_token(&ctx, token)?;
         }
-        let mut current = token_list_tokens(&ctx, self.live_element(&ctx)?, &self.attribute)?;
+        let mut current = token_list_tokens(&ctx, self.element.0, &self.attribute)?;
         for token in tokens {
             if !current.contains(&token) {
                 current.push(token);
             }
         }
         // https://dom.spec.whatwg.org/#dom-domtokenlist-add
-        write_token_list(&ctx, self.live_element(&ctx)?, &self.attribute, &current)
+        write_token_list(&ctx, self.element.0, &self.attribute, &current)
     }
 
     // https://dom.spec.whatwg.org/#dom-domtokenlist-remove
@@ -133,11 +117,11 @@ impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
         for token in &tokens {
             validate_token(&ctx, token)?;
         }
-        let mut current = token_list_tokens(&ctx, self.live_element(&ctx)?, &self.attribute)?;
+        let mut current = token_list_tokens(&ctx, self.element.0, &self.attribute)?;
         for token in tokens {
             current.retain(|existing| existing != &token);
         }
-        write_token_list(&ctx, self.live_element(&ctx)?, &self.attribute, &current)
+        write_token_list(&ctx, self.element.0, &self.attribute, &current)
     }
 
     // https://dom.spec.whatwg.org/#dom-domtokenlist-toggle
@@ -149,7 +133,7 @@ impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
     ) -> Result<bool> {
         let token = token.to_string()?;
         validate_token(&ctx, &token)?;
-        let mut current = token_list_tokens(&ctx, self.live_element(&ctx)?, &self.attribute)?;
+        let mut current = token_list_tokens(&ctx, self.element.0, &self.attribute)?;
         let present = current.contains(&token);
         let should_be_present = force.unwrap_or(!present);
         if should_be_present != present {
@@ -158,7 +142,7 @@ impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
             } else {
                 current.retain(|existing| existing != &token);
             }
-            write_token_list(&ctx, self.live_element(&ctx)?, &self.attribute, &current)?;
+            write_token_list(&ctx, self.element.0, &self.attribute, &current)?;
         }
         Ok(should_be_present)
     }
@@ -173,7 +157,7 @@ impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
         let old = old.to_string()?;
         let new = new.to_string()?;
         validate_token_pair(&ctx, &old, &new)?;
-        let mut current = token_list_tokens(&ctx, self.live_element(&ctx)?, &self.attribute)?;
+        let mut current = token_list_tokens(&ctx, self.element.0, &self.attribute)?;
         if !current.contains(&old) {
             return Ok(false);
         }
@@ -189,7 +173,7 @@ impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
                 deduped.push(token);
             }
         }
-        write_token_list(&ctx, self.live_element(&ctx)?, &self.attribute, &deduped)?;
+        write_token_list(&ctx, self.element.0, &self.attribute, &deduped)?;
         Ok(true)
     }
 
@@ -199,15 +183,14 @@ impl<'js> dom_token_list_generated::DOMTokenList<'js> for JsTokenList {
         match self.attribute.as_ref() {
             // https://html.spec.whatwg.org/multipage/links.html#linkTypes
             "rel" => {
-                let element = self.live_element(&ctx)?;
+                let element = self.element.0;
                 let is_link = world(&ctx)?
                     .borrow()
                     .document(element)
                     .is_some_and(|parsed| {
                         parsed
-                            .document
-                            .base
-                            .get_node(element.node)
+                            .base()
+                            .get_node(element)
                             .and_then(layout::Node::element_data)
                             .is_some_and(|data| data.name.local == markup5ever::local_name!("link"))
                     });
@@ -237,8 +220,7 @@ fn token_list_tokens(ctx: &Ctx<'_>, id: NodeId, attribute: &LocalName) -> Result
     let mut tokens: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     if let Some(parsed) = world.document(id)
-        && let Some(value) =
-            crate::dom::tree::attr(&parsed.document.base, id.node, attribute.as_ref())
+        && let Some(value) = crate::dom::tree::attr(parsed.base(), id, attribute.as_ref())
     {
         for token in value.split_ascii_whitespace() {
             if seen.insert(token) {
@@ -295,7 +277,7 @@ fn write_token_list(
 ) -> Result<()> {
     if tokens.is_empty()
         && world(ctx)?.borrow().document(id).is_none_or(|parsed| {
-            crate::dom::tree::attr(&parsed.document.base, id.node, attribute.as_ref()).is_none()
+            crate::dom::tree::attr(parsed.base(), id, attribute.as_ref()).is_none()
         })
     {
         return Ok(());
@@ -623,7 +605,7 @@ impl<'object> JsAttr<'object> {
         let world = world_for_node(&ctx, owner)?;
         let world = world.borrow();
         let found = world.document(owner).and_then(|parsed| {
-            crate::dom::namespaces::locate_namespace(&parsed.document, owner, prefix.as_deref())
+            crate::dom::namespaces::locate_namespace(parsed.doc(), owner, prefix.as_deref())
         });
         match found {
             Some(namespace) => string_value(&ctx, &namespace),
@@ -647,7 +629,7 @@ impl<'object> JsAttr<'object> {
         let world = world_for_node(&ctx, owner)?;
         let world = world.borrow();
         let found = world.document(owner).and_then(|parsed| {
-            crate::dom::namespaces::locate_prefix(&parsed.document, owner, &namespace)
+            crate::dom::namespaces::locate_prefix(parsed.doc(), owner, &namespace)
         });
         match found {
             Some(prefix) => string_value(&ctx, &prefix),
@@ -998,7 +980,7 @@ impl<'js> named_node_map_generated::NamedNodeMap<'js> for JsNamedNodeMap {
 
     // https://dom.spec.whatwg.org/#interface-namednodemap
     fn supported_names(&self, ctx: &Ctx<'js>) -> Result<Vec<String>> {
-        let element = self.live_element(ctx)?;
+        let element = self.element.0;
         let html = with_node_data(ctx, element, |data| {
             data.and_then(|data| data.downcast_element())
                 .is_some_and(|element| element.name.ns == crate::dom::tree::html_namespace())
@@ -1011,8 +993,8 @@ impl<'js> named_node_map_generated::NamedNodeMap<'js> for JsNamedNodeMap {
         Ok(world
             .document(element)
             .map_or_default(|parsed| {
-                let base = &parsed.document.base;
-                base.get_node(element.node)
+                let base = parsed.base();
+                base.get_node(element)
                     .and_then(|node| node.data.downcast_element())
                     .map_or_default(|element| {
                         element
@@ -1039,34 +1021,24 @@ pub struct JsNamedNodeMap {
 include!(concat!(env!("OUT_DIR"), "/NamedNodeMap.rs"));
 
 impl JsNamedNodeMap {
-    // https://dom.spec.whatwg.org/#concept-node-adopt
-    fn live_element(&self, ctx: &Ctx<'_>) -> Result<NodeId> {
-        Ok(world(ctx)?
-            .borrow_mut()
-            .registry()
-            .borrow_mut()
-            .live_node_id(self.element.0))
-    }
-
     // https://dom.spec.whatwg.org/#dom-namednodemap-length
     fn length(&self, ctx: &Ctx<'_>) -> Result<usize> {
-        let element = self.live_element(ctx)?;
+        let element = self.element.0;
         let world = world(ctx)?;
         let parsed = world.borrow();
         let Some(parsed) = parsed.document(element) else {
             return Ok(0);
         };
         Ok(parsed
-            .document
-            .base
-            .get_node(element.node)
+            .base()
+            .get_node(element)
             .and_then(|node| node.data.downcast_element())
             .map_or(0, |element| element.attrs.len()))
     }
 
     // https://dom.spec.whatwg.org/#dom-namednodemap-item
     fn item<'js>(&self, ctx: Ctx<'js>, index: u32) -> Result<Value<'js>> {
-        let element = self.live_element(&ctx)?;
+        let element = self.element.0;
         let Some(attribute) = attribute_at(&ctx, element, i64::from(index))? else {
             return Ok(Value::new_null(ctx));
         };
@@ -1082,7 +1054,7 @@ impl JsNamedNodeMap {
         ctx: Ctx<'js>,
         name: rquickjs::String<'js>,
     ) -> Result<Value<'js>> {
-        named_item(&ctx, self.live_element(&ctx)?, &name.to_string()?)
+        named_item(&ctx, self.element.0, &name.to_string()?)
     }
 
     // https://dom.spec.whatwg.org/#dom-namednodemap-getnameditemns
@@ -1092,7 +1064,7 @@ impl JsNamedNodeMap {
         namespace: OptString,
         local: WebIdlString,
     ) -> Result<Value<'js>> {
-        let element = self.live_element(&ctx)?;
+        let element = self.element.0;
         let namespace = namespace.0.unwrap_or_default();
         match attached_attr_id(&ctx, element, &namespace, &local.0)? {
             Some(id) => attr_wrapper(&ctx, id),
@@ -1102,17 +1074,17 @@ impl JsNamedNodeMap {
 
     // https://dom.spec.whatwg.org/#dom-namednodemap-setnameditem
     fn set_named_item<'js>(&self, ctx: Ctx<'js>, attr: AttrArgument<'js>) -> Result<Value<'js>> {
-        set_attribute_node(&ctx, self.live_element(&ctx)?, &attr.into_value())
+        set_attribute_node(&ctx, self.element.0, &attr.into_value())
     }
 
     // https://dom.spec.whatwg.org/#dom-namednodemap-setnameditemns
     fn set_named_item_ns<'js>(&self, ctx: Ctx<'js>, attr: AttrArgument<'js>) -> Result<Value<'js>> {
-        set_attribute_node(&ctx, self.live_element(&ctx)?, &attr.into_value())
+        set_attribute_node(&ctx, self.element.0, &attr.into_value())
     }
 
     // https://dom.spec.whatwg.org/#dom-namednodemap-removenameditem
     fn remove_named_item<'js>(&self, ctx: Ctx<'js>, name: WebIdlString) -> Result<Value<'js>> {
-        let element = self.live_element(&ctx)?;
+        let element = self.element.0;
         let world_rc = world(&ctx)?;
         let Some((namespace, local, id)) = named_attribute_id(&ctx, &world_rc, element, &name.0)?
         else {
@@ -1130,7 +1102,7 @@ impl JsNamedNodeMap {
         namespace: OptString,
         local: WebIdlString,
     ) -> Result<Value<'js>> {
-        let element = self.live_element(&ctx)?;
+        let element = self.element.0;
         let namespace = namespace.0.unwrap_or_default();
         let value = match attached_attr_id(&ctx, element, &namespace, &local.0)? {
             Some(id) => attr_wrapper(&ctx, id)?,
@@ -1147,9 +1119,9 @@ fn attribute_at(ctx: &Ctx<'_>, element: NodeId, index: i64) -> Result<Option<(St
     let Some(parsed) = world.document(element) else {
         return Ok(None);
     };
-    let base = &parsed.document.base;
+    let base = parsed.base();
     let Some(data) = base
-        .get_node(element.node)
+        .get_node(element)
         .and_then(|node| node.data.downcast_element())
     else {
         return Ok(None);
@@ -1205,9 +1177,8 @@ fn named_attribute_id(
             return Ok(None);
         };
         parsed
-            .document
-            .base
-            .get_node(element.node)
+            .base()
+            .get_node(element)
             .and_then(|node| node.data.downcast_element())
             .and_then(|element| {
                 element
@@ -1262,13 +1233,7 @@ pub(crate) fn attr_owner(ctx: &Ctx<'_>, scope: NodeId, id: u64) -> Option<NodeId
     let world_rc = world_for_node(ctx, owner).ok()?;
     let world = world_rc.borrow();
     let parsed = world.document(owner)?;
-    element_attribute(
-        &parsed.document.base,
-        owner.node,
-        &state.namespace,
-        &state.local,
-    )
-    .map(|_| owner)
+    element_attribute(parsed.base(), owner, &state.namespace, &state.local).map(|_| owner)
 }
 
 fn attr_value(ctx: &Ctx<'_>, scope: NodeId, id: u64) -> Result<String> {
@@ -1277,12 +1242,8 @@ fn attr_value(ctx: &Ctx<'_>, scope: NodeId, id: u64) -> Result<String> {
         let world_rc = world_for_node(ctx, owner)?;
         let world = world_rc.borrow();
         if let Some(parsed) = world.document(owner)
-            && let Some(value) = attribute_ns_value(
-                &parsed.document.base,
-                owner.node,
-                &state.namespace,
-                &state.local,
-            )
+            && let Some(value) =
+                attribute_ns_value(parsed.base(), owner, &state.namespace, &state.local)
         {
             return Ok(value);
         }
@@ -1305,25 +1266,16 @@ fn set_attr_value(ctx: &Ctx<'_>, scope: NodeId, id: u64, value: String) -> Resul
         );
         let world = world_rc.borrow();
         let old_value = world.document(owner).and_then(|parsed| {
-            attribute_ns_value(
-                &parsed.document.base,
-                owner.node,
-                &snapshot.namespace,
-                &snapshot.local,
-            )
+            attribute_ns_value(parsed.base(), owner, &snapshot.namespace, &snapshot.local)
         });
         let Some(mut parsed) = world.document_mut(owner) else {
             return Err(Exception::throw_type(ctx, "stale attribute owner"));
         };
-        if parsed.document.base.get_node(owner.node).is_none() {
+        if parsed.base().get_node(owner).is_none() {
             return Err(Exception::throw_type(ctx, "stale attribute owner"));
         }
-        parsed
-            .document
-            .base
-            .mutate()
-            .set_attribute(owner.node, name, &value);
-        parsed.document.record(JournalEntry::Attributes {
+        parsed.mutate().set_attribute(owner, name, &value);
+        parsed.doc_mut().record(JournalEntry::Attributes {
             target: owner,
             // https://dom.spec.whatwg.org/#handle-attribute-changes
             name: snapshot.local.clone(),
@@ -1359,14 +1311,11 @@ pub(crate) fn attached_attr_id(
         let Some(parsed) = world.document(element) else {
             return Ok(None);
         };
-        element_attribute(&parsed.document.base, element.node, namespace, local)
+        element_attribute(parsed.base(), element, namespace, local)
     };
     let document = world
         .document(element)
-        .map(|parsed| NodeId {
-            document: element.document,
-            node: parsed.document.base.root_node().id,
-        })
+        .map(|parsed| parsed.base().root_node().id)
         .ok_or_else(|| Exception::throw_type(ctx, "stale attribute owner"))?;
     let registry = world.registry();
     drop(world);
@@ -1461,10 +1410,7 @@ pub(crate) fn new_detached_attr(
     let world = world_rc.borrow();
     let document = world
         .document(scope)
-        .map(|parsed| NodeId {
-            document: scope.document,
-            node: parsed.document.base.root_node().id,
-        })
+        .map(|parsed| parsed.base().root_node().id)
         .ok_or_else(|| Exception::throw_type(ctx, "stale attribute document"))?;
     let registry = world.registry();
     drop(world);
@@ -1516,10 +1462,10 @@ fn update_handler_attribute(ctx: &Ctx<'_>, element: NodeId, name: &str, mode: Ha
         let Some(parsed) = world.document(element) else {
             return;
         };
-        let base = &parsed.document.base;
+        let base = parsed.base();
         (
-            crate::dom::tree::is_html_element(base, element.node, "body"),
-            crate::dom::tree::is_html_element(base, element.node, "frameset"),
+            crate::dom::tree::is_html_element(base, element, "body"),
+            crate::dom::tree::is_html_element(base, element, "frameset"),
         )
     };
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
@@ -1530,7 +1476,7 @@ fn update_handler_attribute(ctx: &Ctx<'_>, element: NodeId, name: &str, mode: Ha
     }
     // https://html.spec.whatwg.org/multipage/dom.html#body-element-event-handlers
     let target = if (is_body || is_frameset) && is_window_reflecting_handler(name) {
-        if world.borrow().main_document_id() != Some(element.document_id()) {
+        if !world.borrow().is_main_document_node(element) {
             return;
         }
         None
@@ -1546,7 +1492,7 @@ fn update_handler_attribute(ctx: &Ctx<'_>, element: NodeId, name: &str, mode: Ha
         return;
     }
     let body = world.borrow().document(element).and_then(|parsed| {
-        crate::dom::tree::attr(&parsed.document.base, element.node, name).map(ToOwned::to_owned)
+        crate::dom::tree::attr(parsed.base(), element, name).map(ToOwned::to_owned)
     });
     let Some(body) = body else {
         if mode == HandlerUpdate::Set {
@@ -1585,8 +1531,8 @@ pub(crate) fn install_parsed_handlers(
         let Some(parsed) = world.document(root) else {
             return Ok(());
         };
-        let base = &parsed.document.base;
-        let mut pending = vec![root.node];
+        let base = parsed.base();
+        let mut pending = vec![root];
         while let Some(node) = pending.pop() {
             let Some(tree) = base.get_node(node) else {
                 continue;
@@ -1605,13 +1551,7 @@ pub(crate) fn install_parsed_handlers(
                 }
                 let local = attribute.name.local.as_ref();
                 if crate::dom::tree::is_handler_attribute_name(local) {
-                    found.push((
-                        NodeId {
-                            document: root.document,
-                            node,
-                        },
-                        local.to_owned(),
-                    ));
+                    found.push((node, local.to_owned()));
                 }
             }
         }
@@ -1652,20 +1592,19 @@ fn apply_input_value_attribute_change(ctx: &Ctx<'_>, element: NodeId, local: &st
         let Some(mut parsed) = world.document_mut(element) else {
             return Ok(());
         };
-        if !crate::dom::tree::is_html_element(&parsed.document.base, element.node, "input") {
+        if !crate::dom::tree::is_html_element(parsed.base(), element, "input") {
             return Ok(());
         }
         let dirty = parsed
-            .document
-            .base
-            .get_node(element.node)
+            .base()
+            .get_node(element)
             .and_then(|node| node.data.downcast_element())
             .is_some_and(|input| {
                 input
                     .form_state()
                     .is_some_and(layout::FormControlState::dirty_value)
             });
-        crate::dom::input::sync_sanitized_value(&mut parsed.document, element.node);
+        crate::dom::input::sync_sanitized_value(&mut parsed.doc_mut(), element);
         local == "value" && !dirty
     };
     // https://html.spec.whatwg.org/multipage/input.html#concept-fe-value
@@ -1683,19 +1622,19 @@ fn apply_disabled_focus_fixup(ctx: &Ctx<'_>, element: NodeId) -> Result<()> {
         let Some(parsed) = world.document(element) else {
             return Ok(());
         };
-        let base = &parsed.document.base;
-        if !crate::dom::tree::is_html_element(base, element.node, "fieldset")
-            || crate::dom::tree::attr(base, element.node, "disabled").is_none()
+        let base = parsed.base();
+        if !crate::dom::tree::is_html_element(base, element, "fieldset")
+            || crate::dom::tree::attr(base, element, "disabled").is_none()
         {
             return Ok(());
         }
-        let Some(active) = world.active_element(element.document_id()) else {
+        let Some(active) = world.active_element_in_document_of(element) else {
             return Ok(());
         };
         let mut inside = false;
-        let mut cursor = base.get_node(active.node).and_then(|tree| tree.parent);
+        let mut cursor = base.get_node(active).and_then(|tree| tree.parent);
         while let Some(current) = cursor {
-            if current == element.node {
+            if current == element {
                 inside = true;
                 break;
             }
@@ -1719,21 +1658,21 @@ fn apply_select_attribute_change(ctx: &Ctx<'_>, element: NodeId, local: &str) ->
     let Some(mut parsed) = world.document_mut(element) else {
         return Ok(());
     };
-    let base = &parsed.document.base;
-    let is_option = crate::dom::tree::is_html_element(base, element.node, "option");
-    let is_select = crate::dom::tree::is_html_element(base, element.node, "select");
+    let base = parsed.base();
+    let is_option = crate::dom::tree::is_html_element(base, element, "option");
+    let is_select = crate::dom::tree::is_html_element(base, element, "select");
     if local == "selected" && is_option {
-        crate::dom::forms::option_selected_attribute_changed(&mut parsed, element.node);
+        crate::dom::forms::option_selected_attribute_changed(&mut parsed.view_mut(), element);
         return Ok(());
     }
     if (local == "multiple" || local == "size") && is_select {
-        crate::dom::forms::select_attribute_changed(&mut parsed, element.node, local);
+        crate::dom::forms::select_attribute_changed(&mut parsed.view_mut(), element, local);
         return Ok(());
     }
     if local == "disabled"
-        && let Some(select) = crate::dom::forms::option_select_owner(base, element.node)
+        && let Some(select) = crate::dom::forms::option_select_owner(base, element)
     {
-        crate::dom::forms::select_attribute_changed(&mut parsed, select, "disabled");
+        crate::dom::forms::select_attribute_changed(&mut parsed.view_mut(), select, "disabled");
     }
     Ok(())
 }
@@ -1747,13 +1686,13 @@ fn apply_input_type_change(ctx: &Ctx<'_>, element: NodeId, previous: Option<&str
         let Some(parsed) = world.document(element) else {
             return Ok(());
         };
-        let base = &parsed.document.base;
-        let Some(new) = crate::dom::input::input_type(base, element.node) else {
+        let base = parsed.base();
+        let Some(new) = crate::dom::input::input_type(base, element) else {
             return Ok(());
         };
         (
             new,
-            crate::dom::input::raw_value(&parsed, element.node, old),
+            crate::dom::input::raw_value(parsed.view(), element, old),
         )
     };
     if old == new {
@@ -1766,10 +1705,8 @@ fn apply_input_type_change(ctx: &Ctx<'_>, element: NodeId, previous: Option<&str
             return Ok(());
         };
         parsed
-            .document
-            .base
             .mutate()
-            .set_value(element.node, store.value, store.dirtiness);
+            .set_value(element, store.value, store.dirtiness);
     }
     apply_input_selection(&world_rc, element, old, new);
     // https://html.spec.whatwg.org/multipage/input.html#the-input-element
@@ -1795,18 +1732,18 @@ fn apply_radio_group_after_type_change(
         let Some(parsed) = world.document(element) else {
             return;
         };
-        let base = &parsed.document.base;
+        let base = parsed.base();
         let checked = base
-            .get_node(element.node)
+            .get_node(element)
             .and_then(|node| node.data.downcast_element())
             .is_some_and(layout::ElementData::checkedness);
         if !checked {
             return;
         }
-        let name = crate::dom::tree::attr(base, element.node, "name")
+        let name = crate::dom::tree::attr(base, element, "name")
             .unwrap_or_default()
             .to_owned();
-        crate::dom::forms::radio_group_members(base, element.document, &name, element.node)
+        crate::dom::forms::radio_group_members(base, &name, element)
     };
     if uncheck.is_empty() {
         return;
@@ -1815,9 +1752,9 @@ fn apply_radio_group_after_type_change(
     let Some(mut parsed) = world.document_mut(element) else {
         return;
     };
-    let mut mutator = parsed.document.base.mutate();
+    let mut mutator = parsed.mutate();
     for member in uncheck {
-        mutator.set_checkedness(member.node, false, Dirtiness::Keep);
+        mutator.set_checkedness(member, false, Dirtiness::Keep);
     }
 }
 
@@ -1835,10 +1772,10 @@ fn input_type_store(
         let Some(parsed) = world.document(element) else {
             return Ok(None);
         };
-        let base = &parsed.document.base;
+        let base = parsed.base();
         (
-            crate::dom::tree::attr(base, element.node, "value").map(ToOwned::to_owned),
-            base.get_node(element.node)
+            crate::dom::tree::attr(base, element, "value").map(ToOwned::to_owned),
+            base.get_node(element)
                 .and_then(|node| node.data.downcast_element())
                 .is_some_and(|element| {
                     element
@@ -1914,12 +1851,7 @@ fn sanitize_current(
     world
         .document_mut(element)
         .map_or_else(String::new, |mut parsed| {
-            crate::dom::input::sanitize_with_device(
-                &mut parsed.document.base,
-                element.node,
-                kind,
-                value,
-            )
+            crate::dom::input::sanitize_with_device(&mut parsed.base_mut(), element, kind, value)
         })
 }
 
@@ -1930,9 +1862,10 @@ fn refresh_meta_pragmas(ctx: &Ctx<'_>, element: NodeId, local: &str) {
         return;
     }
     let is_meta = world_for_node(ctx, element).is_ok_and(|owner| {
-        owner.borrow().document(element).is_some_and(|parsed| {
-            crate::dom::tree::is_html_element(&parsed.document.base, element.node, "meta")
-        })
+        owner
+            .borrow()
+            .document(element)
+            .is_some_and(|parsed| crate::dom::tree::is_html_element(parsed.base(), element, "meta"))
     });
     if !is_meta {
         return;
@@ -1951,9 +1884,9 @@ fn apply_open_attribute_change(
     let open = {
         let world = owner.borrow();
         world.document(element).and_then(|parsed| {
-            let base = &parsed.document.base;
-            crate::dom::tree::is_html_element(base, element.node, "details")
-                .then(|| crate::dom::tree::attr(base, element.node, "open").is_some())
+            let base = parsed.base();
+            crate::dom::tree::is_html_element(base, element, "details")
+                .then(|| crate::dom::tree::attr(base, element, "open").is_some())
         })
     };
     if let Some(open) = open {
@@ -2013,7 +1946,7 @@ pub(crate) fn after_attribute_change(
     if local == "href" {
         let owner = world_for_node(ctx, element)?;
         let is_base = owner.borrow().document(element).is_some_and(|parsed| {
-            crate::dom::tree::is_html_element(&parsed.document.base, element.node, "base")
+            crate::dom::tree::is_html_element(parsed.base(), element, "base")
         });
         if is_base {
             owner.borrow_mut().apply_base_element(element);
@@ -2026,11 +1959,11 @@ pub(crate) fn after_attribute_change(
         .ok()
         .and_then(|owner| {
             owner.borrow().document(element).map(|parsed| {
-                let base = &parsed.document.base;
+                let base = parsed.base();
                 (
-                    crate::dom::tree::is_html_element(base, element.node, "iframe"),
-                    crate::dom::tree::is_html_element(base, element.node, "img"),
-                    crate::dom::tree::is_html_element(base, element.node, "script"),
+                    crate::dom::tree::is_html_element(base, element, "iframe"),
+                    crate::dom::tree::is_html_element(base, element, "img"),
+                    crate::dom::tree::is_html_element(base, element, "script"),
                 )
             })
         })
@@ -2042,12 +1975,11 @@ pub(crate) fn after_attribute_change(
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
     let srcdoc = if is_iframe && matches!(local, "srcdoc" | "src") {
         let has_srcdoc = world.borrow().document(element).is_some_and(|parsed| {
-            crate::dom::tree::attr(&parsed.document.base, element.node, "srcdoc").is_some()
+            crate::dom::tree::attr(parsed.base(), element, "srcdoc").is_some()
         });
         if local == "srcdoc" && has_srcdoc {
             world.borrow().document(element).and_then(|parsed| {
-                crate::dom::tree::attr(&parsed.document.base, element.node, "srcdoc")
-                    .map(ToOwned::to_owned)
+                crate::dom::tree::attr(parsed.base(), element, "srcdoc").map(ToOwned::to_owned)
             })
         } else if local == "src" && has_srcdoc {
             // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
@@ -2062,8 +1994,7 @@ pub(crate) fn after_attribute_change(
         .borrow()
         .document(element)
         .and_then(|parsed| {
-            crate::dom::tree::attr(&parsed.document.base, element.node, "src")
-                .map(ToOwned::to_owned)
+            crate::dom::tree::attr(parsed.base(), element, "src").map(ToOwned::to_owned)
         })
         .unwrap_or_default();
     // https://w3c.github.io/webappsec-csp/#create-violation-for-global
@@ -2077,7 +2008,7 @@ pub(crate) fn after_attribute_change(
     let connected = world
         .borrow()
         .document(element)
-        .is_some_and(|parsed| crate::dom::tree::is_connected(&parsed.document.base, element.node));
+        .is_some_and(|parsed| crate::dom::tree::is_connected(parsed.base(), element));
     if !connected {
         return Ok(());
     }
@@ -2120,7 +2051,7 @@ fn navigate_from_attribute_change(
     }
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-referrerpolicy
     let referrer_policy = world.borrow().document(element).and_then(|parsed| {
-        crate::dom::tree::attr(&parsed.document.base, element.node, "referrerpolicy")
+        crate::dom::tree::attr(parsed.base(), element, "referrerpolicy")
             .and_then(net::ReferrerPolicy::parse)
     });
     let mut navigation =
@@ -2145,9 +2076,8 @@ pub(crate) fn remove_attribute_sync(
             return Ok(());
         };
         let removed = parsed
-            .document
-            .base
-            .get_node(element.node)
+            .base()
+            .get_node(element)
             .and_then(|node| node.data.downcast_element())
             .and_then(|data| {
                 data.attrs
@@ -2170,18 +2100,14 @@ pub(crate) fn remove_attribute_sync(
         if let Some((name, value)) = removed.as_ref() {
             // https://w3c.github.io/aria/#enumerated-attribute-values-html
             // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
-            parsed.document.clear_enumerated_null(element.node, local);
+            parsed.document.clear_enumerated_null(element, local);
             parsed.document.clear_element_reference(&ReferenceKey {
-                element: element.node,
+                element,
                 source: ReferenceSource::Element,
                 attribute: local.to_owned(),
             });
-            parsed
-                .document
-                .base
-                .mutate()
-                .clear_attribute(element.node, name.clone());
-            parsed.document.record(JournalEntry::Attributes {
+            parsed.mutate().clear_attribute(element, name.clone());
+            parsed.doc_mut().record(JournalEntry::Attributes {
                 target: element,
                 // https://dom.spec.whatwg.org/#handle-attribute-changes
                 name: name.local.as_str().to_owned(),
@@ -2225,8 +2151,8 @@ pub(crate) fn remove_attribute_sync(
 }
 
 fn element_attribute(
-    base: &layout::BaseDocument,
-    id: crate::dom::tree::BlitzId,
+    base: layout::DocRef<'_>,
+    id: crate::dom::tree::NodeId,
     namespace: &str,
     local: &str,
 ) -> Option<(Option<String>, String, String)> {
@@ -2253,8 +2179,8 @@ fn element_attribute(
 }
 
 pub(super) fn attribute_ns_value(
-    base: &layout::BaseDocument,
-    id: crate::dom::tree::BlitzId,
+    base: layout::DocRef<'_>,
+    id: crate::dom::tree::NodeId,
     namespace: &str,
     local: &str,
 ) -> Option<String> {
@@ -2274,9 +2200,9 @@ pub(crate) fn set_attribute_sync(
         return Ok(());
     };
     let (name, old_value) = {
-        let base = &parsed.document.base;
+        let base = parsed.base();
         let Some(data) = base
-            .get_node(element.node)
+            .get_node(element)
             .and_then(|node| node.data.downcast_element())
         else {
             return Err(Exception::throw_type(
@@ -2300,25 +2226,21 @@ pub(crate) fn set_attribute_sync(
                 },
                 |attribute| attribute.name.clone(),
             );
-        let old_value = crate::dom::tree::attr_by_qualified_name(base, element.node, local)
-            .map(ToOwned::to_owned);
+        let old_value =
+            crate::dom::tree::attr_by_qualified_name(base, element, local).map(ToOwned::to_owned);
         (name, old_value)
     };
     let namespace = name.ns.as_str().to_owned();
-    parsed
-        .document
-        .base
-        .mutate()
-        .set_attribute(element.node, name.clone(), value);
+    parsed.mutate().set_attribute(element, name.clone(), value);
     // https://w3c.github.io/aria/#enumerated-attribute-values-html
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
-    parsed.document.clear_enumerated_null(element.node, local);
+    parsed.document.clear_enumerated_null(element, local);
     parsed.document.clear_element_reference(&ReferenceKey {
-        element: element.node,
+        element,
         source: ReferenceSource::Element,
         attribute: local.to_owned(),
     });
-    parsed.document.record(JournalEntry::Attributes {
+    parsed.doc_mut().record(JournalEntry::Attributes {
         target: element,
         // https://dom.spec.whatwg.org/#handle-attribute-changes
         name: name.local.as_str().to_owned(),
@@ -2383,17 +2305,12 @@ pub(crate) fn set_attribute_node<'js>(
         let mut parsed = world
             .document_mut(element)
             .ok_or_else(|| Exception::throw_type(ctx, "no document"))?;
-        let old_value = attribute_ns_value(
-            &parsed.document.base,
-            element.node,
-            &state.namespace,
-            &state.local,
-        );
+        let old_value = attribute_ns_value(parsed.base(), element, &state.namespace, &state.local);
         let registry = world.registry();
         let previous = registry
             .borrow_mut()
             .attributes
-            .attach(id, &mut parsed.document.base, element, value)
+            .attach(id, &mut parsed.base_mut(), element, value)
             .map_err(|err| match err {
                 AttrAttachError::Stale => Exception::throw_type(ctx, "stale attribute"),
                 AttrAttachError::InUse => throw_dom(
@@ -2407,7 +2324,7 @@ pub(crate) fn set_attribute_node<'js>(
                     "attribute target is not an element",
                 ),
             })?;
-        parsed.document.record(JournalEntry::Attributes {
+        parsed.doc_mut().record(JournalEntry::Attributes {
             target: element,
             // https://dom.spec.whatwg.org/#handle-attribute-changes
             name: state.local.clone(),

@@ -935,7 +935,7 @@ pub(crate) fn get_window_reflecting_handler<'js>(
 ) -> Result<Value<'js>> {
     let id = handler_target(&ctx, &node)?;
     match super::owning_world(&ctx, id) {
-        Some(world) if world.borrow().main_document_id() == Some(id.document_id()) => {
+        Some(world) if world.borrow().is_main_document_node(id) => {
             get_handler_in(&world, None, &name, &ctx)
         }
         _ => Ok(Value::new_null(ctx.clone())),
@@ -950,7 +950,7 @@ pub(crate) fn set_window_reflecting_handler<'js>(
 ) -> Result<()> {
     let id = handler_target(&ctx, &node)?;
     if let Some(world) = super::owning_world(&ctx, id)
-        && world.borrow().main_document_id() == Some(id.document_id())
+        && world.borrow().is_main_document_node(id)
     {
         set_handler_in(&world, None, &name, value, &ctx)?;
     }

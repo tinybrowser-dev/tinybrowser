@@ -13,13 +13,12 @@ use servo_style::selector_parser::RestyleDamage;
 use servo_style::servo_arc::Arc as ServoArc;
 use servo_style::shared_lock::{Locked, SharedRwLock};
 use servo_style::stylesheets::{CssRuleType, DocumentStyleSheet, UrlExtraData};
-use slotmap::SecondaryMap;
 
 use crate::damage::ALL_DAMAGE;
 use crate::driver::{PresentationalHints, author_parser_context};
 use crate::styled_node::{AtomicSelectorFlags, ShadowStyles};
 use crate::stylo_data::{ComputedStyleRef, StyleDataRef, StyloData};
-use dom::{Attributes, NodeData, NodeKey, NodeTree, to_id, to_key};
+use dom::{Attributes, NodeData, NodeMap, NodeTree};
 
 #[derive(Default)]
 pub struct ShadowStyleSlot {
@@ -100,10 +99,10 @@ pub struct FrameMarginHints {
 
 #[derive(Default)]
 pub struct StyleTable {
-    slots: SecondaryMap<NodeKey, StyleSlot>,
-    style_attributes: SecondaryMap<NodeKey, ServoArc<Locked<PropertyDeclarationBlock>>>,
-    element_stylesheets: SecondaryMap<NodeKey, DocumentStyleSheet>,
-    shadow_styles: SecondaryMap<NodeKey, ShadowStyleSlot>,
+    slots: NodeMap<StyleSlot>,
+    style_attributes: NodeMap<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    element_stylesheets: NodeMap<DocumentStyleSheet>,
+    shadow_styles: NodeMap<ShadowStyleSlot>,
     frame_margins: FrameMarginHints,
 }
 
@@ -125,35 +124,30 @@ impl StyleTable {
 
     #[must_use]
     pub fn contains_key(&self, id: NodeId) -> bool {
-        self.slots.contains_key(to_key(id))
+        self.slots.contains_key(id)
     }
 
     #[inline]
     #[must_use]
     pub fn get(&self, id: NodeId) -> Option<&StyleSlot> {
-        self.slots.get(to_key(id))
+        self.slots.get(id)
     }
 
     #[inline]
     pub fn get_mut(&mut self, id: NodeId) -> Option<&mut StyleSlot> {
-        self.slots.get_mut(to_key(id))
+        self.slots.get_mut(id)
     }
 
     #[inline]
     pub fn ensure(&mut self, id: NodeId) -> &mut StyleSlot {
-        let key = to_key(id);
-        if !self.slots.contains_key(key) {
-            self.slots.insert(key, StyleSlot::default());
-        }
-        &mut self.slots[key]
+        self.slots.get_or_insert_with(id, StyleSlot::default)
     }
 
     pub fn remove(&mut self, id: NodeId) -> Option<StyleSlot> {
-        let key = to_key(id);
-        self.style_attributes.remove(key);
-        self.element_stylesheets.remove(key);
-        self.shadow_styles.remove(key);
-        self.slots.remove(key)
+        self.style_attributes.remove(id);
+        self.element_stylesheets.remove(id);
+        self.shadow_styles.remove(id);
+        self.slots.remove(id)
     }
 
     pub fn clear(&mut self) {
@@ -166,7 +160,7 @@ impl StyleTable {
         &self,
         id: NodeId,
     ) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
-        self.style_attributes.get(to_key(id))
+        self.style_attributes.get(id)
     }
 
     pub fn set_style_attribute(
@@ -174,13 +168,12 @@ impl StyleTable {
         id: NodeId,
         block: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
     ) {
-        let key = to_key(id);
         match block {
             Some(block) => {
-                self.style_attributes.insert(key, block);
+                self.style_attributes.insert(id, block);
             }
             None => {
-                self.style_attributes.remove(key);
+                self.style_attributes.remove(id);
             }
         }
     }
@@ -214,8 +207,7 @@ impl StyleTable {
         id: NodeId,
         guard: &SharedRwLock,
     ) -> &ServoArc<Locked<PropertyDeclarationBlock>> {
-        let key = to_key(id);
-        let cloned = match self.style_attributes.get(key) {
+        let cloned = match self.style_attributes.get(id) {
             None => Some(PropertyDeclarationBlock::new()),
             Some(arc) => {
                 let read = guard.read();
@@ -228,9 +220,9 @@ impl StyleTable {
         };
         if let Some(block) = cloned {
             self.style_attributes
-                .insert(key, ServoArc::new(guard.wrap(block)));
+                .insert(id, ServoArc::new(guard.wrap(block)));
         }
-        self.style_attributes.get(key).unwrap()
+        self.style_attributes.get(id).unwrap()
     }
 
     pub fn set_style_property_with_importance(
@@ -292,7 +284,7 @@ impl StyleTable {
             return false;
         };
 
-        if !self.style_attributes.contains_key(to_key(id)) {
+        if !self.style_attributes.contains_key(id) {
             return false;
         }
         let style = self.mutable_style_attribute(id, guard);
@@ -309,17 +301,16 @@ impl StyleTable {
     #[inline]
     #[must_use]
     pub fn element_stylesheet(&self, id: NodeId) -> Option<&DocumentStyleSheet> {
-        self.element_stylesheets.get(to_key(id))
+        self.element_stylesheets.get(id)
     }
 
     pub fn set_element_stylesheet(&mut self, id: NodeId, sheet: Option<DocumentStyleSheet>) {
-        let key = to_key(id);
         match sheet {
             Some(sheet) => {
-                self.element_stylesheets.insert(key, sheet);
+                self.element_stylesheets.insert(id, sheet);
             }
             None => {
-                self.element_stylesheets.remove(key);
+                self.element_stylesheets.remove(id);
             }
         }
     }
@@ -327,21 +318,18 @@ impl StyleTable {
     #[inline]
     #[must_use]
     pub fn shadow_styles(&self, id: NodeId) -> Option<&ShadowStyleSlot> {
-        self.shadow_styles.get(to_key(id))
+        self.shadow_styles.get(id)
     }
 
     #[inline]
     pub fn shadow_styles_mut(&mut self, id: NodeId) -> Option<&mut ShadowStyleSlot> {
-        self.shadow_styles.get_mut(to_key(id))
+        self.shadow_styles.get_mut(id)
     }
 
     #[inline]
     pub fn ensure_shadow_styles(&mut self, id: NodeId) -> &mut ShadowStyleSlot {
-        let key = to_key(id);
-        if !self.shadow_styles.contains_key(key) {
-            self.shadow_styles.insert(key, ShadowStyleSlot::default());
-        }
-        &mut self.shadow_styles[key]
+        self.shadow_styles
+            .get_or_insert_with(id, ShadowStyleSlot::default)
     }
 
     #[inline]
@@ -585,18 +573,9 @@ impl StyleTable {
             };
             match &node.data {
                 NodeData::Document(_) | NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
-                    let key = to_key(id);
-                    if !self.slots.contains_key(key) {
-                        self.slots.insert(key, StyleSlot::default());
-                    }
-                    if let Some(slot) = self.slots.get(key) {
-                        if let Some(before) = slot.before {
-                            stack.push(before);
-                        }
-                        if let Some(after) = slot.after {
-                            stack.push(after);
-                        }
-                    }
+                    let slot = self.slots.get_or_insert_with(id, StyleSlot::default);
+                    stack.extend(slot.before);
+                    stack.extend(slot.after);
                     if let NodeData::Element(el) = &node.data
                         && let Some(shadow_root) = el.shadow_root()
                     {
@@ -631,10 +610,10 @@ impl StyleTable {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (NodeId, &StyleSlot)> {
-        self.slots.iter().map(|(key, slot)| (to_id(key), slot))
+        self.slots.iter()
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (NodeId, &mut StyleSlot)> {
-        self.slots.iter_mut().map(|(key, slot)| (to_id(key), slot))
+        self.slots.iter_mut()
     }
 }

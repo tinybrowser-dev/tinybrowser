@@ -66,6 +66,8 @@ pub struct Node {
     pub next_sibling: Option<NodeId>,
 
     pub flags: NodeFlags,
+    pub(crate) owner_document: u32,
+    pub(crate) document_index: u32,
 
     pub data: NodeData,
 }
@@ -114,6 +116,11 @@ universal_accessors! {
 impl Node {
     #[must_use]
     pub fn new(id: NodeId, data: NodeData) -> Self {
+        Self::new_in(id, 0, data)
+    }
+
+    #[must_use]
+    pub fn new_in(id: NodeId, owner_document: u32, data: NodeData) -> Self {
         Self {
             id,
             #[cfg(target_pointer_width = "32")]
@@ -124,6 +131,8 @@ impl Node {
             prev_sibling: None,
             next_sibling: None,
             flags: NodeFlags::empty(),
+            owner_document,
+            document_index: 0,
             data,
         }
     }
@@ -156,6 +165,7 @@ impl Node {
     }
 
     #[inline]
+    #[must_use]
     pub fn children_iter<'a>(&'a self, tree: &'a crate::NodeTree) -> crate::ChildIter<'a> {
         match &self.data {
             NodeData::AnonymousBlock(anon) => crate::ChildIter::Slice(anon.children.iter()),
@@ -168,6 +178,7 @@ impl Node {
     }
 
     #[inline]
+    #[must_use]
     pub fn child_count(&self, tree: &crate::NodeTree) -> usize {
         match &self.data {
             NodeData::AnonymousBlock(anon) => anon.children.len(),
@@ -176,6 +187,7 @@ impl Node {
     }
 
     #[inline]
+    #[must_use]
     pub fn child_at(&self, tree: &crate::NodeTree, index: usize) -> Option<NodeId> {
         match &self.data {
             NodeData::AnonymousBlock(anon) => anon.children.get(index).copied(),
@@ -264,6 +276,7 @@ impl Node {
     }
 
     // https://dom.spec.whatwg.org/#find-a-slot
+    #[must_use]
     pub fn assigned_slot_id(&self, tree: &crate::NodeTree) -> Option<NodeId> {
         let parent_id = self.parent?;
         let sr_id = tree[parent_id].element_data()?.shadow_root()?;
@@ -281,6 +294,7 @@ impl Node {
     }
 
     // https://dom.spec.whatwg.org/#find-slottables
+    #[must_use]
     pub fn assigned_slottables(&self, tree: &crate::NodeTree) -> Vec<NodeId> {
         if !self.is_html_slot() {
             return Vec::new();
@@ -339,6 +353,7 @@ impl Node {
     }
 
     // https://drafts.csswg.org/css-scoping-1/#flat-tree
+    #[must_use]
     pub fn flat_parent(&self, tree: &crate::NodeTree) -> Option<NodeId> {
         if let NodeData::ShadowRoot { host, .. } = self.data {
             return Some(host);
@@ -376,16 +391,26 @@ impl Node {
         self.element_data()
             .is_some_and(|data| data.element_state.contains(ElementState::ACTIVE))
     }
+    #[must_use]
     pub fn parent_node<'a>(&self, tree: &'a crate::NodeTree) -> Option<&'a Node> {
         self.parent.map(|id| &tree[id])
     }
 
+    #[must_use]
     pub fn first_element_child<'a>(&self, tree: &'a crate::NodeTree) -> Option<&'a Node> {
         self.children_iter(tree)
             .map(|id| &tree[id])
             .find(|child| child.is_element())
     }
 
+    // https://dom.spec.whatwg.org/#concept-node-document
+    #[inline]
+    #[must_use]
+    pub fn owner_document(&self) -> u32 {
+        self.owner_document
+    }
+
+    #[must_use]
     pub fn owner_doc<'a>(&'a self, tree: &'a crate::NodeTree) -> &'a Node {
         // https://dom.spec.whatwg.org/#concept-node-document
         let mut node = self;
@@ -410,15 +435,18 @@ impl Node {
         }
     }
 
+    #[must_use]
     pub fn index_of_child(&self, tree: &crate::NodeTree, child_id: NodeId) -> Option<usize> {
         self.children_iter(tree).position(|id| id == child_id)
     }
 
+    #[must_use]
     pub fn child_index(&self, tree: &crate::NodeTree) -> Option<usize> {
         let parent = self.parent?;
         tree[parent].index_of_child(tree, self.id)
     }
 
+    #[must_use]
     pub fn forward<'a>(&self, tree: &'a crate::NodeTree, n: usize) -> Option<&'a Node> {
         let mut id = self.id;
         for _ in 0..n {
@@ -427,6 +455,7 @@ impl Node {
         Some(&tree[id])
     }
 
+    #[must_use]
     pub fn backward<'a>(&self, tree: &'a crate::NodeTree, n: usize) -> Option<&'a Node> {
         let mut id = self.id;
         for _ in 0..n {
@@ -440,6 +469,7 @@ impl Node {
         matches!(self.data, NodeData::Element { .. })
     }
 
+    #[must_use]
     pub fn is_root_element(&self, tree: &crate::NodeTree) -> bool {
         self.is_element()
             && self
@@ -560,6 +590,7 @@ impl Node {
         self.element_data()?.referrer_policy()
     }
 
+    #[must_use]
     pub fn text_content(&self, tree: &crate::NodeTree) -> String {
         let mut out = String::new();
         self.write_text_content(tree, &mut out);
@@ -796,6 +827,8 @@ impl std::fmt::Debug for Node {
             .field("last_child", &self.last_child)
             .field("prev_sibling", &self.prev_sibling)
             .field("next_sibling", &self.next_sibling)
+            .field("owner_document", &self.owner_document)
+            .field("document_index", &self.document_index)
             .field("node", &self.data)
             .finish()
     }

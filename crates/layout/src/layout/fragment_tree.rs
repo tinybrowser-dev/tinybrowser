@@ -12,13 +12,12 @@ use servo_style::computed_values::visibility::T as Visibility;
 use servo_style::properties::ComputedValues;
 use servo_style::properties::generated::longhands::position::computed_value::T as Position;
 use servo_style::servo_arc::Arc as ServoArc;
-use slotmap::SecondaryMap;
 use taffy::prelude::Layout;
 
-use crate::layout::paint_tree::hoisted_child_position;
+use crate::layout::paint_tree::{HoistFrame, hoisted_child_position};
 use crate::node::HitCollector;
 use crate::{LayoutTable, Point, StyleTable};
-use dom::tree::{NodeKey, NodeTree, to_key};
+use dom::{NodeMap, NodeTree};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FragmentId(pub u32);
@@ -66,7 +65,7 @@ pub struct FragmentTree {
     scale: f64,
     viewport_scroll: Point<f64>,
     fragments: Vec<Fragment>,
-    by_node: SecondaryMap<NodeKey, FragmentId>,
+    by_node: NodeMap<FragmentId>,
     paint_children: Vec<FragmentPaintChild>,
     hoisted_children: Vec<FragmentHoistedChild>,
 }
@@ -77,6 +76,7 @@ impl FragmentTree {
         Self::default()
     }
 
+    #[must_use]
     pub fn build(
         tree: &NodeTree,
         styles: &StyleTable,
@@ -84,6 +84,7 @@ impl FragmentTree {
         root_element_id: Option<NodeId>,
         scale: f64,
         viewport_scroll: Point<f64>,
+        geometry_generation: u64,
     ) -> Self {
         let mut out = Self {
             root: None,
@@ -91,14 +92,15 @@ impl FragmentTree {
             scale,
             viewport_scroll,
             fragments: Vec::new(),
-            by_node: SecondaryMap::new(),
+            by_node: NodeMap::new(),
             paint_children: Vec::new(),
             hoisted_children: Vec::new(),
         };
         if let Some(root_id) = root_element_id
             && tree.contains_key(root_id)
         {
-            out.root = Some(out.build_node(tree, styles, layout, root_id, None));
+            out.root =
+                Some(out.build_node(tree, styles, layout, root_id, None, geometry_generation));
         }
         out
     }
@@ -115,6 +117,7 @@ impl FragmentTree {
         layout: &LayoutTable,
         node_id: NodeId,
         parent: Option<FragmentId>,
+        geometry_generation: u64,
     ) -> FragmentId {
         let id = FragmentId(self.fragments.len() as u32);
         let node = &tree[node_id];
@@ -123,9 +126,14 @@ impl FragmentTree {
         let position = style
             .as_ref()
             .map_or(Position::Static, |s| s.clone_position());
+        let hoist_frame = HoistFrame {
+            stacking_context: node_id,
+            viewport_scroll: self.viewport_scroll,
+            generation: geometry_generation,
+        };
         let hoisted_content_bbox = layout
             .stacking_context(node_id)
-            .map(|sc| sc.hoisted_content_bbox(tree, styles, layout, node_id, self.scale));
+            .map(|sc| sc.hoisted_content_bbox(tree, styles, layout, hoist_frame, self.scale));
 
         self.fragments.push(Fragment {
             id,
@@ -146,7 +154,7 @@ impl FragmentTree {
             pos_z_hoisted: 0..0,
             hoisted_content_bbox,
         });
-        self.by_node.insert(to_key(node_id), id);
+        self.by_node.insert(node_id, id);
 
         let mut neg_z = Vec::new();
         let mut pos_z = Vec::new();
@@ -155,8 +163,15 @@ impl FragmentTree {
                 if !tree.contains_key(hoisted.node_id) {
                     continue;
                 }
-                let child_frag = self.build_node(tree, styles, layout, hoisted.node_id, Some(id));
-                let pos = hoisted.position(tree, styles, layout, node_id);
+                let child_frag = self.build_node(
+                    tree,
+                    styles,
+                    layout,
+                    hoisted.node_id,
+                    Some(id),
+                    geometry_generation,
+                );
+                let pos = hoisted.position(tree, styles, layout, hoist_frame);
                 neg_z.push(FragmentHoistedChild {
                     fragment_id: child_frag,
                     node_id: hoisted.node_id,
@@ -173,7 +188,14 @@ impl FragmentTree {
                 if !tree.contains_key(child_id) {
                     continue;
                 }
-                let child_frag = self.build_node(tree, styles, layout, child_id, Some(id));
+                let child_frag = self.build_node(
+                    tree,
+                    styles,
+                    layout,
+                    child_id,
+                    Some(id),
+                    geometry_generation,
+                );
                 let child_pos = self.fragments[child_frag.0 as usize].position;
                 let is_root_fixed = is_root && child_pos == Position::Fixed;
                 let lifted_offset = if child_pos.is_absolutely_positioned() {
@@ -183,7 +205,12 @@ impl FragmentTree {
                         Some(cb) if cb == node_id => None,
                         None => None,
                         Some(_) => Some(hoisted_child_position(
-                            tree, styles, layout, node_id, child_id,
+                            tree,
+                            styles,
+                            layout,
+                            node_id,
+                            child_id,
+                            self.viewport_scroll,
                         )),
                     }
                 };
@@ -201,8 +228,15 @@ impl FragmentTree {
                 if !tree.contains_key(hoisted.node_id) {
                     continue;
                 }
-                let child_frag = self.build_node(tree, styles, layout, hoisted.node_id, Some(id));
-                let pos = hoisted.position(tree, styles, layout, node_id);
+                let child_frag = self.build_node(
+                    tree,
+                    styles,
+                    layout,
+                    hoisted.node_id,
+                    Some(id),
+                    geometry_generation,
+                );
+                let pos = hoisted.position(tree, styles, layout, hoist_frame);
                 pos_z.push(FragmentHoistedChild {
                     fragment_id: child_frag,
                     node_id: hoisted.node_id,
@@ -285,7 +319,7 @@ impl FragmentTree {
     #[inline]
     #[must_use]
     pub fn fragment_id_for_node(&self, id: NodeId) -> Option<FragmentId> {
-        self.by_node.get(to_key(id)).copied()
+        self.by_node.get(id).copied()
     }
 
     #[inline]
@@ -312,6 +346,7 @@ impl FragmentTree {
         &self.hoisted_children[frag.pos_z_hoisted.start as usize..frag.pos_z_hoisted.end as usize]
     }
 
+    #[must_use]
     pub fn hit(
         &self,
         tree: &NodeTree,

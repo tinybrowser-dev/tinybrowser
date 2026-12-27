@@ -2,7 +2,7 @@ use dom::NodeId;
 use markup5ever::{LocalName, local_name};
 
 use crate::{
-    BaseDocument, ElementData,
+    BaseDocument, DocMut, DocRef, ElementData,
     traversal::{AncestorTraverser, TreeTraverser},
 };
 use core::str::FromStr;
@@ -13,6 +13,12 @@ use style_dom::ElementState;
 pub(crate) const EMPTY_FILE_INPUT_LABEL: &str = "No File Selected";
 
 impl BaseDocument {
+    pub fn form_owner(&self, node_id: NodeId) -> Option<NodeId> {
+        self.controls_to_form.get(&node_id).copied()
+    }
+}
+
+impl DocMut<'_> {
     /// <https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#reset-the-form-owner>
     pub fn reset_form_owner(&mut self, node_id: NodeId) {
         let node = &self.nodes[node_id];
@@ -28,7 +34,7 @@ impl BaseDocument {
                     .is_some_and(|node| node.data.is_element_with_tag_name(&local_name!("form")))
             })
             .or_else(|| {
-                AncestorTraverser::new(self, node_id).find(|ancestor_id| {
+                AncestorTraverser::new(self.as_ref(), node_id).find(|ancestor_id| {
                     self.nodes[*ancestor_id]
                         .data
                         .is_element_with_tag_name(&local_name!("form"))
@@ -43,10 +49,6 @@ impl BaseDocument {
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-owner
-    pub fn form_owner(&self, node_id: NodeId) -> Option<NodeId> {
-        self.controls_to_form.get(&node_id).copied()
-    }
-
     pub fn reset_form(&mut self, form_id: NodeId) {
         if !self
             .get_node(form_id)
@@ -70,15 +72,16 @@ impl BaseDocument {
             };
             if let Some(input) = self.layout.text_input_data(id) {
                 let value = if element.name.local == local_name!("textarea") {
-                    node.text_content(&self.nodes)
+                    node.text_content(self.nodes)
                 } else {
                     element.attr(local_name!("value")).unwrap_or("").to_string()
                 };
                 if input.editor.raw_text() != value {
-                    let input = self.layout.text_input_data_mut(id).unwrap();
+                    let doc = &mut *self.doc;
+                    let input = doc.layout.text_input_data_mut(id).unwrap();
                     input.set_text(
-                        &mut self.font_ctx.lock().unwrap(),
-                        &mut self.layout_ctx,
+                        &mut doc.font_ctx.lock().unwrap(),
+                        &mut doc.layout_ctx,
                         &value,
                     );
                     self.clamp_text_input_scroll(id);
@@ -102,7 +105,7 @@ impl BaseDocument {
                 .is_some_and(|element| element.file_data().is_some())
             {
                 let label_text = self.nodes[id]
-                    .child_at(&self.nodes, 1)
+                    .child_at(self.nodes, 1)
                     .and_then(|label_id| self.nodes[label_id].first_child_id());
                 self.nodes[id].element_data_mut().unwrap().special_data =
                     crate::node::SpecialElementData::None;
@@ -119,6 +122,78 @@ impl BaseDocument {
         }
     }
 
+    pub fn sync_disabled_subtree(&mut self, node_id: NodeId) {
+        let mut stack = vec![node_id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.get_node(id) else {
+                continue;
+            };
+            stack.extend(node.children_iter(self.nodes));
+            if !node
+                .element_data()
+                .is_some_and(ElementData::can_be_disabled)
+            {
+                continue;
+            }
+            let disabled = self.as_ref().actually_disabled(id);
+            let Some(element) = self.nodes[id].element_data_mut() else {
+                continue;
+            };
+            element.element_state.set(ElementState::DISABLED, disabled);
+            element.element_state.set(ElementState::ENABLED, !disabled);
+            // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+            element.flush_is_focussable();
+            // https://html.spec.whatwg.org/multipage/semantics-other.html#selector-read-write
+            element.sync_form_selector_state();
+        }
+    }
+
+    #[must_use]
+    pub fn construct_form_entry_list(
+        &self,
+        form_id: NodeId,
+        submitter_id: Option<NodeId>,
+    ) -> FormData {
+        self.as_ref()
+            .construct_form_entry_list(form_id, submitter_id)
+    }
+
+    #[must_use]
+    pub fn plan_form_submission(
+        &self,
+        node_id: NodeId,
+        submitter_id: Option<NodeId>,
+    ) -> Option<FormPlan> {
+        self.as_ref().plan_form_submission(node_id, submitter_id)
+    }
+
+    #[must_use]
+    pub fn disabled_by_fieldset(&self, node_id: NodeId) -> bool {
+        self.as_ref().disabled_by_fieldset(node_id)
+    }
+
+    #[must_use]
+    pub fn actually_disabled(&self, node_id: NodeId) -> bool {
+        self.as_ref().actually_disabled(node_id)
+    }
+
+    #[must_use]
+    pub fn option_disabled(&self, node_id: NodeId) -> bool {
+        self.as_ref().option_disabled(node_id)
+    }
+
+    pub(crate) fn nearest_ancestor_select(
+        &self,
+        node_id: NodeId,
+        self_is_optgroup: bool,
+    ) -> Option<NodeId> {
+        self.as_ref()
+            .nearest_ancestor_select(node_id, self_is_optgroup)
+    }
+}
+
+impl DocRef<'_> {
+    #[must_use]
     pub fn construct_form_entry_list(
         &self,
         form_id: NodeId,
@@ -139,7 +214,7 @@ impl BaseDocument {
             .then_some(())?;
         let element = node.element_data()?;
         let method = get_form_attr(
-            self,
+            *self,
             element,
             local_name!("method"),
             submitter_id,
@@ -151,7 +226,7 @@ impl BaseDocument {
             return None;
         }
         let action = get_form_attr(
-            self,
+            *self,
             element,
             local_name!("action"),
             submitter_id,
@@ -160,7 +235,7 @@ impl BaseDocument {
         .unwrap_or_default();
         let action = self.resolve_url(action)?;
         let enctype = get_form_attr(
-            self,
+            *self,
             element,
             local_name!("enctype"),
             submitter_id,
@@ -169,7 +244,7 @@ impl BaseDocument {
         .and_then(|enctype| enctype.parse::<RequestContentType>().ok())
         .unwrap_or(RequestContentType::FormUrlEncoded);
         let target = get_form_attr(
-            self,
+            *self,
             element,
             local_name!("target"),
             submitter_id,
@@ -208,7 +283,7 @@ impl BaseDocument {
             clippy::items_after_statements,
             reason = "local helper item scoped near its CSS calculation"
         )]
-        fn datalist_ancestor(doc: &BaseDocument, node_id: NodeId) -> bool {
+        fn datalist_ancestor(doc: DocRef<'_>, node_id: NodeId) -> bool {
             AncestorTraverser::new(doc, node_id).any(|node_id| {
                 doc.nodes[node_id]
                     .data
@@ -216,7 +291,7 @@ impl BaseDocument {
             })
         }
 
-        for control_id in TreeTraverser::new(self) {
+        for control_id in TreeTraverser::new(*self) {
             let Some(node) = self.get_node(control_id) else {
                 continue;
             };
@@ -232,7 +307,7 @@ impl BaseDocument {
             let type_is =
                 |name: &str| element_type.is_some_and(|value| value.eq_ignore_ascii_case(name));
 
-            if datalist_ancestor(self, node.id)
+            if datalist_ancestor(*self, node.id)
                 || element.attr(local_name!("disabled")).is_some()
                 || self.disabled_by_fieldset(node.id)
                 || (element.name.local == local_name!("button") && Some(node.id) != submitter_id)
@@ -317,6 +392,7 @@ impl BaseDocument {
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled
+    #[must_use]
     pub fn disabled_by_fieldset(&self, node_id: NodeId) -> bool {
         let mut node = node_id;
         while let Some(parent) = self.get_node(node).and_then(|current| current.parent) {
@@ -335,6 +411,7 @@ impl BaseDocument {
     }
 
     // https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
+    #[must_use]
     pub fn actually_disabled(&self, node_id: NodeId) -> bool {
         let Some(element) = self.get_node(node_id).and_then(|node| node.element_data()) else {
             return false;
@@ -371,6 +448,7 @@ impl BaseDocument {
     }
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-disabled
+    #[must_use]
     pub fn option_disabled(&self, node_id: NodeId) -> bool {
         let Some(element) = self.get_node(node_id).and_then(|node| node.element_data()) else {
             return false;
@@ -434,35 +512,9 @@ impl BaseDocument {
         None
     }
 
-    pub fn sync_disabled_subtree(&mut self, node_id: NodeId) {
-        let mut stack = vec![node_id];
-        while let Some(id) = stack.pop() {
-            let Some(node) = self.get_node(id) else {
-                continue;
-            };
-            stack.extend(node.children_iter(&self.nodes));
-            if !node
-                .element_data()
-                .is_some_and(ElementData::can_be_disabled)
-            {
-                continue;
-            }
-            let disabled = self.actually_disabled(id);
-            let Some(element) = self.nodes[id].element_data_mut() else {
-                continue;
-            };
-            element.element_state.set(ElementState::DISABLED, disabled);
-            element.element_state.set(ElementState::ENABLED, !disabled);
-            // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-            element.flush_is_focussable();
-            // https://html.spec.whatwg.org/multipage/semantics-other.html#selector-read-write
-            element.sync_form_selector_state();
-        }
-    }
-
     fn inside_first_legend(&self, node_id: NodeId, fieldset: NodeId) -> bool {
         let legend = self.get_node(fieldset).and_then(|current| {
-            current.children_iter(&self.nodes).find(|child| {
+            current.children_iter(self.nodes).find(|child| {
                 self.get_node(*child)
                     .is_some_and(|node| node.data.is_element_with_tag_name(&local_name!("legend")))
             })
@@ -544,7 +596,7 @@ pub struct FormPlan {
 }
 
 fn get_form_attr<'a>(
-    doc: &'a BaseDocument,
+    doc: DocRef<'a>,
     form: &'a ElementData,
     form_local: impl PartialEq<LocalName>,
     submitter_id: Option<NodeId>,
@@ -556,7 +608,7 @@ fn get_form_attr<'a>(
 }
 
 fn get_submitter_attr(
-    doc: &BaseDocument,
+    doc: DocRef<'_>,
     submitter_id: NodeId,
     local_name: impl PartialEq<LocalName>,
 ) -> Option<&str> {

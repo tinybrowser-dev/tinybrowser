@@ -1,10 +1,10 @@
 // https://html.spec.whatwg.org/multipage/input.html#concept-fe-value
 
-use crate::{BaseDocument, Dirtiness};
+use crate::{Dirtiness, DocMut, DocRef};
 use servo_style::color::{AbsoluteColor, ColorSpace};
 use servo_style::device::Device;
 
-use crate::parsed::Parsed;
+use crate::documents::ParsedRef;
 use crate::web_dom::microsyntaxes::{
     date_value, days_from_civil, format_date, format_local_datetime_millis, format_month,
     format_number, format_time_millis, format_week, format_week_of_days, local_datetime_value,
@@ -12,7 +12,7 @@ use crate::web_dom::microsyntaxes::{
     valid_month, valid_time, valid_week, week_start_days, week_value,
 };
 use crate::web_dom::parse::parse_double;
-use crate::web_dom::tree::{BlitzId, attr};
+use crate::web_dom::tree::{NodeId, attr};
 use dom::number::{f64_to_integer, integer_to_f64};
 
 // https://html.spec.whatwg.org/multipage/input.html#the-step-attribute
@@ -378,7 +378,8 @@ impl InputType {
     }
 }
 
-pub fn input_type(base: &BaseDocument, node: BlitzId) -> Option<InputType> {
+#[must_use]
+pub fn input_type(base: DocRef<'_>, node: NodeId) -> Option<InputType> {
     let element = base.get_node(node)?.data.downcast_element()?;
     if element.name.ns != crate::web_dom::tree::html_namespace()
         || element.name.local.as_str() != "input"
@@ -389,8 +390,8 @@ pub fn input_type(base: &BaseDocument, node: BlitzId) -> Option<InputType> {
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#concept-fe-value
-pub fn raw_value(parsed: &Parsed, node: BlitzId, kind: InputType) -> String {
-    let base = &parsed.document.base;
+pub fn raw_value(parsed: ParsedRef<'_>, node: NodeId, kind: InputType) -> String {
+    let base = parsed.base();
     let Some(element) = base
         .get_node(node)
         .and_then(|target| target.data.downcast_element())
@@ -410,7 +411,7 @@ pub fn raw_value(parsed: &Parsed, node: BlitzId, kind: InputType) -> String {
         .map_or_else(String::new, |state| state.value().to_owned())
 }
 
-fn value_slot(base: &BaseDocument, node: BlitzId) -> String {
+fn value_slot(base: DocRef<'_>, node: NodeId) -> String {
     base.get_node(node)
         .and_then(|target| target.data.downcast_element())
         .and_then(crate::ElementData::form_state)
@@ -418,8 +419,8 @@ fn value_slot(base: &BaseDocument, node: BlitzId) -> String {
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-value
-pub fn current_value(parsed: &Parsed, node: BlitzId) -> String {
-    let base = &parsed.document.base;
+pub fn current_value(parsed: ParsedRef<'_>, node: NodeId) -> String {
+    let base = parsed.base();
     let Some(kind) = input_type(base, node) else {
         return String::new();
     };
@@ -438,9 +439,9 @@ pub fn current_value(parsed: &Parsed, node: BlitzId) -> String {
 
 // https://html.spec.whatwg.org/multipage/input.html#the-input-element
 pub fn sanitize(
-    base: &BaseDocument,
+    base: DocRef<'_>,
     device: &Device,
-    node: BlitzId,
+    node: NodeId,
     kind: InputType,
     raw: &str,
 ) -> String {
@@ -528,7 +529,7 @@ fn strip_newlines(value: &str) -> String {
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range
-fn sanitize_range(base: &BaseDocument, node: BlitzId, raw: &str) -> String {
+fn sanitize_range(base: DocRef<'_>, node: NodeId, raw: &str) -> String {
     let minimum = attr(base, node, "min")
         .and_then(crate::web_dom::microsyntaxes::parse_decimal)
         .unwrap_or_else(crate::web_dom::microsyntaxes::Decimal::zero);
@@ -574,7 +575,7 @@ fn sanitize_range(base: &BaseDocument, node: BlitzId, raw: &str) -> String {
     }
 }
 
-fn sanitize_range_f64(base: &BaseDocument, node: BlitzId, value: f64) -> String {
+fn sanitize_range_f64(base: DocRef<'_>, node: NodeId, value: f64) -> String {
     let minimum = attr(base, node, "min")
         .and_then(parse_double)
         .unwrap_or(0.0);
@@ -605,7 +606,7 @@ fn sanitize_range_f64(base: &BaseDocument, node: BlitzId, value: f64) -> String 
     format_number(value)
 }
 
-fn step_base_from_attributes(base: &BaseDocument, node: BlitzId) -> f64 {
+fn step_base_from_attributes(base: DocRef<'_>, node: NodeId) -> f64 {
     attr(base, node, "min")
         .and_then(parse_double)
         .or_else(|| attr(base, node, "value").and_then(parse_double))
@@ -638,7 +639,7 @@ fn step_mismatch_f64(value: f64, step: f64, step_base: f64) -> bool {
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#the-step-attribute
-pub fn step_mismatch(base: &BaseDocument, node: BlitzId) -> bool {
+pub fn step_mismatch(base: DocRef<'_>, node: NodeId) -> bool {
     let Some(kind) = input_type(base, node) else {
         return false;
     };
@@ -770,14 +771,15 @@ pub fn number_buffer_state(text: &str) -> NumberBufferState {
 }
 
 pub fn sanitize_with_device(
-    base: &mut BaseDocument,
-    node: BlitzId,
+    base: &mut DocMut<'_>,
+    node: NodeId,
     kind: InputType,
     raw: &str,
 ) -> String {
-    let _device = base.stylist_device();
-    let device = base.device();
-    sanitize(base, device, node, kind, raw)
+    base.flush_pending_device_changes();
+    let base_ref = base.as_ref();
+    let device = base_ref.doc.device();
+    sanitize(base_ref, device, node, kind, raw)
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#update-a-color-well-control-color
@@ -788,7 +790,7 @@ struct ColorWellOptions {
 }
 
 impl ColorWellOptions {
-    fn from_attributes(base: &BaseDocument, node: BlitzId) -> Self {
+    fn from_attributes(base: DocRef<'_>, node: NodeId) -> Self {
         Self {
             display_p3: attr(base, node, "colorspace")
                 .is_some_and(|space| space.eq_ignore_ascii_case("display-p3")),
@@ -808,7 +810,7 @@ impl ColorWellOptions {
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#update-a-color-well-control-color
-fn sanitize_color(base: &BaseDocument, device: &Device, node: BlitzId, raw: &str) -> String {
+fn sanitize_color(base: DocRef<'_>, device: &Device, node: NodeId, raw: &str) -> String {
     let options = ColorWellOptions::from_attributes(base, node);
     let Some(parsed) = style::css::color::parse_exact(raw, Some(device), &AbsoluteColor::BLACK)
     else {
@@ -858,8 +860,8 @@ fn serialize_color_function(space: &str, [red, green, blue]: [f32; 3], alpha: f3
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#concept-fe-value
-pub fn sync_sanitized_value(document: &mut crate::documents::BlitzDocument, node: BlitzId) {
-    let base = &document.base;
+pub fn sync_sanitized_value(document: &mut crate::documents::BlitzDocMut<'_>, node: NodeId) {
+    let base = document.base();
     let Some(kind) = input_type(base, node) else {
         return;
     };
@@ -885,9 +887,9 @@ pub fn sync_sanitized_value(document: &mut crate::documents::BlitzDocument, node
     } else {
         attr(base, node, "value").unwrap_or("").to_owned()
     };
-    let sanitized = sanitize_with_device(&mut document.base, node, kind, &raw);
-    document
-        .base
+    let mut base_mut = document.base_mut();
+    let sanitized = sanitize_with_device(&mut base_mut, node, kind, &raw);
+    base_mut
         .mutate()
         .set_value(node, sanitized, Dirtiness::Keep);
 }

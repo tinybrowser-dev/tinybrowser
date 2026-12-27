@@ -117,7 +117,7 @@ fn is_actually_disabled<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
         world
             .borrow()
             .document(node)
-            .is_some_and(|parsed| parsed.document.base.actually_disabled(node.node))
+            .is_some_and(|parsed| parsed.base().actually_disabled(node))
     })
 }
 
@@ -132,13 +132,13 @@ fn user_edited<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
 
 fn text_value(world: &World, node: NodeId) -> Option<String> {
     let parsed = world.document(node)?;
-    let base = &parsed.document.base;
-    let element = base.get_node(node.node)?.data.downcast_element()?;
+    let base = parsed.base();
+    let element = base.get_node(node)?.data.downcast_element()?;
     Some(
         if element.name.local == markup5ever::local_name!("textarea") {
-            crate::dom::forms::textarea_api_value(base, node.node)
+            crate::dom::forms::textarea_api_value(base, node)
         } else {
-            crate::dom::input::current_value(&parsed, node.node)
+            crate::dom::input::current_value(parsed.view(), node)
         },
     )
 }
@@ -385,7 +385,7 @@ fn step_mismatch_js<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<bool> {
     let Some(parsed) = world.document(id) else {
         return Ok(false);
     };
-    Ok(step_mismatch(&parsed.document.base, id.node))
+    Ok(step_mismatch(parsed.base(), id))
 }
 
 fn number_buffer_state_js(text: String) -> u8 {
@@ -462,7 +462,7 @@ fn store_option_selectedness<'js>(
     let Some(mut parsed) = world.document_mut(node) else {
         return Ok(());
     };
-    forms::set_option_selectedness(&mut parsed, node.node, selected);
+    forms::set_option_selectedness(&mut parsed.view_mut(), node, selected);
     Ok(())
 }
 
@@ -479,7 +479,7 @@ pub(super) fn form_entries<'js>(
     let is_form = world_rc
         .borrow()
         .document(id)
-        .is_some_and(|parsed| is_html_element(&parsed.document.base, id.node, "form"));
+        .is_some_and(|parsed| is_html_element(parsed.base(), id, "form"));
     if !is_form {
         return Ok(entries);
     }
@@ -489,7 +489,7 @@ pub(super) fn form_entries<'js>(
         let Some(mut parsed) = world.document_mut(id) else {
             return Ok(entries);
         };
-        crate::dom::forms::collect_pending_entries(&mut parsed, id, submitter)
+        crate::dom::forms::collect_pending_entries(&mut parsed.view_mut(), id, submitter)
     };
     for entry in pending {
         match entry {
@@ -524,19 +524,12 @@ pub(super) fn form_plan<'js>(
         return Ok(Value::new_null(ctx));
     };
     let submitter = submitter.0.and_then(|value| host_node_id(&ctx, &value));
-    let submitter = submitter.filter(|submitter| submitter.document == id.document);
-    let Some(plan) = parsed
-        .document
-        .base
-        .plan_form_submission(id.node, submitter.map(|submitter| submitter.node))
-    else {
+    let submitter =
+        submitter.filter(|submitter| world.owner_document(*submitter) == Some(parsed.id));
+    let Some(plan) = parsed.base().plan_form_submission(id, submitter) else {
         return Ok(Value::new_null(ctx.clone()));
     };
-    let target = crate::links::form_target(
-        &parsed.document.base,
-        id.node,
-        submitter.map(|submitter| submitter.node),
-    );
+    let target = crate::links::form_target(parsed.base(), id, submitter);
     let array = Array::new(ctx.clone())?;
     array.set(0, plan.action.to_string())?;
     array.set(1, plan.method.as_str())?;
@@ -721,7 +714,7 @@ pub(super) fn form_navigate<'js>(
         let rel = world
             .document(node)
             .and_then(|parsed| {
-                crate::dom::tree::attr(&parsed.document.base, node.node, "rel").map(str::to_owned)
+                crate::dom::tree::attr(parsed.base(), node, "rel").map(str::to_owned)
             })
             .unwrap_or_default();
         (url, rel)

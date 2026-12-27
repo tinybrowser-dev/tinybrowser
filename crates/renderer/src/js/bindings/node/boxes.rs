@@ -43,7 +43,7 @@ fn client_matrix<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Value<'js>> 
     let matrix = host_node_id(&ctx, &element).and_then(|id| {
         let world = active_world(&ctx, id)?;
         let world = world.borrow();
-        with_boxes(&world, id, |base| base.node_client_matrix(id.node)).flatten()
+        with_boxes(&world, id, |base| base.node_client_matrix(id)).flatten()
     });
     match matrix {
         Some(matrix) => numbers(&ctx, &matrix.as_coeffs()),
@@ -57,7 +57,7 @@ fn local_point<'js>(ctx: Ctx<'js>, element: Value<'js>, x: f64, y: f64) -> Resul
         let world = active_world(&ctx, id)?;
         let world = world.borrow();
         with_boxes(&world, id, |base| {
-            base.client_to_local(id.node, kurbo::Point::new(x, y))
+            base.client_to_local(id, kurbo::Point::new(x, y))
         })
         .flatten()
     });
@@ -72,7 +72,7 @@ fn layout_rect<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Value<'js>> {
     let rect = host_node_id(&ctx, &element).and_then(|id| {
         let world = active_world(&ctx, id)?;
         let world = world.borrow();
-        with_boxes(&world, id, |base| base.get_layout_bounding_rect(id.node)).flatten()
+        with_boxes(&world, id, |base| base.get_layout_bounding_rect(id)).flatten()
     });
     let (left, top, width, height) = rect.map_or((0.0, 0.0, 0.0, 0.0), |rect| {
         (rect.x, rect.y, rect.width, rect.height)

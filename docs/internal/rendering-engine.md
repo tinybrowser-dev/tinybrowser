@@ -12,7 +12,7 @@ crates/dom      NodeStore (SlotMap + intrusive links), DomString, ElementRareDat
                 (zero dependencies on stylo, taffy, parley, anyrender, or net)
                      │
                      ▼  borrows &NodeStore
-crates/style    DocumentStyleState, StyleTable (SecondaryMap<NodeKey, ...>),
+crates/style    DocumentStyleState, StyleTable (NodeMap<...>),
                 StyleNode<'a> view, Stylo driver, animations, CSSOM,
                 emits typed ResourceRequest (stylesheets, @font-face, style images)
                      │
@@ -32,26 +32,26 @@ crates/renderer EngineGroup (owns NodeStore, QuickJS, NodeWrappers),
 
 ## Core architectural decisions
 
-1. **Separate filing cabinets via `slotmap::SecondaryMap<NodeKey, T>`**
-   - `crates/dom` owns a single `SlotMap<NodeKey, Node>` where `Node` holds only tree structure (`parent`, `first_child`, `last_child`, `prev_sibling`, `next_sibling`, `owner_document`), flags, and compact `NodeKind`.
+1. **Separate filing cabinets via `dom::NodeMap<T>`**
+   - `crates/dom` owns a single `SlotMap` of `Node` where `Node` holds only tree structure (`parent`, `first_child`, `last_child`, `prev_sibling`, `next_sibling`, `owner_document`), flags, and compact `NodeKind`.
    - Cold DOM fields (`shadow_root`, `template_contents`, `form_state`, `custom_element`, `element_internals`, `aria_refs`, `slots`) live in sparse secondary tables (`ElementRareData`), costing zero bytes on common elements.
-   - `crates/style` and `crates/layout` attach their own `SecondaryMap<NodeKey, ...>` tables keyed by the same `NodeKey`. Inert documents (`DOMParser`, `<template>`, detached subtrees) allocate zero style or layout memory.
+   - `crates/style` and `crates/layout` attach their own `NodeMap<T>` tables keyed by the same `NodeId`. A `NodeMap` allocates pages of 32 slots only where a document has nodes. A flat `SecondaryMap` would span the whole shared store, so every new document would pay for the nodes of all the others. Inert documents (`DOMParser`, `<template>`, detached subtrees) allocate zero style or layout memory.
 
 2. **Box Tree -> Immutable Fragment Tree (Blink LayoutNG / Servo Layout 2020)**
    - **Box Tree** (long-lived, incrementally updated from the flat DOM + computed styles) stores formatting-context structure and `Arc<ComputedValues>`, with no coordinates.
-   - **Fragment Tree** (immutable layout output) stores border/padding/content geometry, overflow rects, `NodeKey`, and Parley inline layouts. One inline DOM element naturally produces `0..N` fragments across wrapped lines.
+   - **Fragment Tree** (immutable layout output) stores border/padding/content geometry, overflow rects, `NodeId`, and Parley inline layouts. One inline DOM element naturally produces `0..N` fragments across wrapped lines.
    - Layout at formatting-context boundaries caches `(BoxId, ConstraintSpace) -> FragmentSubtree`, reusing clean subtrees without fragile in-place mutation invariants.
    - Snapshots serialize DOM, scroll offsets, and form state only; style, box, and fragment trees rebuild lazily on demand. Headless workloads that never query geometry or paint never allocate layout or paint structures.
 
 3. **Shared `NodeStore` per `EngineGroup` with mark-and-sweep reclamation**
-   - All mutually reachable documents in a browsing-context group share one `NodeStore`. Adopting a node updates `owner_document` in place; its `NodeKey` and JS wrapper stay unchanged.
+   - All mutually reachable documents in a browsing-context group share one `NodeStore`. Adopting a node updates `owner_document` in place; its `NodeId` and JS wrapper stay unchanged. The store keeps a node list per document, so walking or dropping one document costs only that document's nodes.
    - Active rendering state (`StyleDocument`, `BoxTree`, `FragmentTree`, `PaintState`) is dropped immediately when a document leaves its browsing context (for example, a removed `<iframe>`), even while JS still holds nodes from it.
-   - Node reclamation hooks into the existing `NodeWrappers` QuickJS GC ring: live roots are active documents, wrapped `NodeKey`s, live `Range` endpoints, and their `owner_document` links. A mark-and-sweep over `NodeStore` runs on document detach or after JS GC releases wrappers.
+   - Node reclamation hooks into the existing `NodeWrappers` QuickJS GC ring: live roots are active documents, wrapped `NodeId`s, live `Range` endpoints, and their `owner_document` links. A mark-and-sweep over `NodeStore` runs on document detach or after JS GC releases wrappers.
 
 4. **Pointer-sized Stylo handles (`StyleNode<'a>`) with scoped `StyleView`**
    - Stylo's `StyleSharingCache` asserts `size_of::<TElement>() == size_of::<usize>()`, so `StyleNode<'a>` stays a pointer-sized `Copy` handle (`&'a Node`, 8B on 64-bit / 4B on `wasm32`) while tree and `SharedRwLock` access come from a stack-scoped `StyleView::enter` / `StyleView::enter_parallel` guard instead of storing `tree: *mut NodeTree` and `guard: Option<SharedRwLock>` on every node.
    - `StyloData` wraps `ElementDataWrapper` directly (moving into `StyleTable` in Step 5), allowing safe sequential or parallel traversal without `UnsafeCell` accessors.
-   - `OpaqueNode`/`OpaqueElement` stores `NodeKey` directly on 64-bit targets (allowing `@scope` rehydration) and a monotonic 32-bit token map on `wasm32`.
+   - `OpaqueNode`/`OpaqueElement` stores `NodeId` directly on 64-bit targets (allowing `@scope` rehydration) and a monotonic 32-bit token map on `wasm32`.
 
 5. **Native `DomString` and transport-free resource loading**
    - Text nodes and attributes store `DomString` (`Empty | Utf8 | Utf16`) directly, removing the `exact_text` and `exact_attrs` side tables.

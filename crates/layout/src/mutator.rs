@@ -15,8 +15,8 @@ use crate::stylo_driver::DeviceChanges;
 use crate::stylo_taffy::CopyStyleGetters;
 use crate::util::ImageType;
 use crate::{
-    Attribute, BaseDocument, ElementData, FormControlState, Node, NodeData, QualName, local_name,
-    nsname, qual_name,
+    Attribute, BaseDocument, DocMut, DocRef, ElementData, FormControlState, Node, NodeData,
+    QualName, local_name, nsname, qual_name,
 };
 use dom::shadow_host::is_valid_shadow_host;
 use dom::shell::Viewport;
@@ -42,7 +42,7 @@ pub enum AppendTextErr {
     NotTextNode,
 }
 
-fn node_inside_shadow(doc: &BaseDocument, node_id: NodeId) -> bool {
+fn node_inside_shadow(doc: DocRef<'_>, node_id: NodeId) -> bool {
     let mut current = doc.nodes[node_id].parent;
     while let Some(id) = current {
         if matches!(doc.nodes[id].data, NodeData::ShadowRoot { .. }) {
@@ -65,7 +65,7 @@ enum SpecialOp {
 }
 
 pub struct DocumentMutator<'doc> {
-    pub doc: &'doc mut BaseDocument,
+    pub doc: DocMut<'doc>,
 
     eager_op_queue: Vec<SpecialOp>,
 
@@ -90,8 +90,9 @@ impl Drop for DocumentMutator<'_> {
     }
 }
 
-impl DocumentMutator<'_> {
-    pub fn new(doc: &mut BaseDocument) -> DocumentMutator<'_> {
+impl<'doc> DocumentMutator<'doc> {
+    #[must_use]
+    pub fn new(doc: DocMut<'doc>) -> DocumentMutator<'doc> {
         DocumentMutator {
             doc,
             eager_op_queue: Vec::new(),
@@ -132,7 +133,7 @@ impl DocumentMutator<'_> {
     #[must_use]
     pub fn child_ids(&self, node_id: NodeId) -> ThinVec<NodeId> {
         self.doc.nodes[node_id]
-            .children_iter(&self.doc.nodes)
+            .children_iter(self.doc.nodes)
             .collect()
     }
 
@@ -146,7 +147,7 @@ impl DocumentMutator<'_> {
         let mut current = &self.doc.nodes[start_node_id];
         for i in path {
             let new_id = current
-                .child_at(&self.doc.nodes, *i as usize)
+                .child_at(self.doc.nodes, *i as usize)
                 .expect("valid child index in path");
             current = &self.doc.nodes[new_id];
         }
@@ -292,12 +293,15 @@ impl DocumentMutator<'_> {
 
         let id = self.doc.create_node(NodeData::Element(Box::new(data)));
         if let Some(element) = self.doc.nodes[id].element_data() {
-            self.doc.styles.flush_style_attribute(
+            let base = &mut *self.doc.doc;
+            let url_extra_data = base.url_extra_data.clone();
+            let quirks = base.quirks_mode();
+            base.styles.flush_style_attribute(
                 id,
                 &element.attrs,
-                &self.doc.guard,
-                &self.doc.url_extra_data.clone(),
-                self.doc.quirks_mode(),
+                &base.guard,
+                &url_extra_data,
+                quirks,
             );
         }
 
@@ -526,7 +530,7 @@ impl DocumentMutator<'_> {
                 .element_data()
                 .is_some_and(|element| element.name.local == local_name!("textarea"))
             && self.doc.nodes[node_id]
-                .text_content(&self.doc.nodes)
+                .text_content(self.doc.nodes)
                 .is_empty();
 
         let node = &mut self.doc.nodes[node_id];
@@ -620,12 +624,13 @@ impl DocumentMutator<'_> {
                 && element.name.local == local_name!("input")
             {
                 element.store_value(value.to_owned(), Dirtiness::Keep);
-                if let Some(input_data) = self.doc.layout.text_input_data_mut(node_id)
+                let base = &mut *self.doc.doc;
+                if let Some(input_data) = base.layout.text_input_data_mut(node_id)
                     && input_data.editor.raw_text() != value
                 {
                     input_data.set_text(
-                        &mut self.doc.font_ctx.lock().unwrap(),
-                        &mut self.doc.layout_ctx,
+                        &mut base.font_ctx.lock().unwrap(),
+                        &mut base.layout_ctx,
                         value,
                     );
                     if refresh_placeholder {
@@ -661,13 +666,10 @@ impl DocumentMutator<'_> {
 
         if name.expanded() == nsname!("style") {
             let attrs = &self.doc.nodes[node_id].element_data().unwrap().attrs;
-            self.doc.styles.flush_style_attribute(
-                node_id,
-                attrs,
-                &self.doc.guard,
-                &self.doc.url_extra_data.clone(),
-                quirks,
-            );
+            let base = &mut *self.doc.doc;
+            let url_extra_data = base.url_extra_data.clone();
+            base.styles
+                .flush_style_attribute(node_id, attrs, &base.guard, &url_extra_data, quirks);
             self.doc
                 .set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
             return;
@@ -777,7 +779,7 @@ impl DocumentMutator<'_> {
                 .element_data()
                 .is_some_and(|element| element.name.local == local_name!("textarea"))
             && self.doc.nodes[node_id]
-                .text_content(&self.doc.nodes)
+                .text_content(self.doc.nodes)
                 .is_empty();
 
         let node = &mut self.doc.nodes[node_id];
@@ -857,15 +859,12 @@ impl DocumentMutator<'_> {
             if !dirty_value && element.name.local == local_name!("input") {
                 element.store_value(String::new(), Dirtiness::Keep);
             }
+            let base = &mut *self.doc.doc;
             if !dirty_value
-                && let Some(input_data) = self.doc.layout.text_input_data_mut(node_id)
+                && let Some(input_data) = base.layout.text_input_data_mut(node_id)
                 && input_data.editor.raw_text() != ""
             {
-                input_data.set_text(
-                    &mut self.doc.font_ctx.lock().unwrap(),
-                    &mut self.doc.layout_ctx,
-                    "",
-                );
+                input_data.set_text(&mut base.font_ctx.lock().unwrap(), &mut base.layout_ctx, "");
             }
         }
         if refresh_placeholder {
@@ -896,13 +895,10 @@ impl DocumentMutator<'_> {
 
         if name.expanded() == nsname!("style") {
             let attrs = &self.doc.nodes[node_id].element_data().unwrap().attrs;
-            self.doc.styles.flush_style_attribute(
-                node_id,
-                attrs,
-                &self.doc.guard,
-                &self.doc.url_extra_data.clone(),
-                quirks,
-            );
+            let base = &mut *self.doc.doc;
+            let url_extra_data = base.url_extra_data.clone();
+            base.styles
+                .flush_style_attribute(node_id, attrs, &base.guard, &url_extra_data, quirks);
             self.doc
                 .set_restyle_hint(node_id, RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
         } else if (tag, attr) == tag_and_attr!("input", "checked") {
@@ -946,10 +942,11 @@ impl DocumentMutator<'_> {
     )]
     pub fn set_value(&mut self, node_id: NodeId, value: String, dirtiness: Dirtiness) {
         // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range
-        if let Some(input_data) = self.doc.layout.text_input_data_mut(node_id) {
+        let base = &mut *self.doc.doc;
+        if let Some(input_data) = base.layout.text_input_data_mut(node_id) {
             input_data.set_text(
-                &mut self.doc.font_ctx.lock().unwrap(),
-                &mut self.doc.layout_ctx,
+                &mut base.font_ctx.lock().unwrap(),
+                &mut base.layout_ctx,
                 &value,
             );
         }
@@ -1059,7 +1056,7 @@ impl DocumentMutator<'_> {
 
     pub fn reset_control(&mut self, node_id: NodeId) {
         let text_empty = self.doc.nodes[node_id]
-            .text_content(&self.doc.nodes)
+            .text_content(self.doc.nodes)
             .is_empty();
         self.doc.snapshot_node_and(
             node_id,
@@ -1280,7 +1277,7 @@ impl DocumentMutator<'_> {
             ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS
                 | ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR,
         ) {
-            first_element_at_or_before(&self.doc.nodes, before)
+            first_element_at_or_before(self.doc.nodes, before)
         } else {
             None
         };
@@ -1305,7 +1302,7 @@ impl DocumentMutator<'_> {
                 }
             }
             if flags.contains(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) {
-                let later_element = first_element_at_or_after(&self.doc.nodes, after);
+                let later_element = first_element_at_or_after(self.doc.nodes, after);
                 if earlier_element.is_none()
                     && let Some(id) = later_element
                 {
@@ -1539,7 +1536,7 @@ impl DocumentMutator<'_> {
             return;
         }
         let text_empty = self.doc.nodes[node_id]
-            .text_content(&self.doc.nodes)
+            .text_content(self.doc.nodes)
             .is_empty();
         self.doc
             .snapshot_node_and(node_id, ElementState::PLACEHOLDER_SHOWN, |node| {
@@ -1677,7 +1674,7 @@ pub(crate) enum ImageMutation {
     LazyTrigger,
 }
 
-impl BaseDocument {
+impl DocMut<'_> {
     // https://html.spec.whatwg.org/multipage/images.html#lazy-loading
     pub(crate) fn load_deferred_images(&mut self) {
         let deferred: Vec<NodeId> = self
@@ -1690,7 +1687,7 @@ impl BaseDocument {
             return;
         }
 
-        let mut mutator = DocumentMutator::new(self);
+        let mut mutator = DocumentMutator::new(self.reborrow());
         for node_id in deferred {
             let Some(node) = mutator.doc.nodes.get(node_id) else {
                 mutator.doc.image_requests.remove(&node_id);
@@ -1710,14 +1707,17 @@ impl BaseDocument {
     }
 }
 
-impl BaseDocument {
+impl DocMut<'_> {
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element
     pub(crate) fn determine_objects(&mut self) {
         loop {
-            let nodes = &self.nodes;
-            self.object_elements
-                .retain(|node, _| nodes.contains_key(*node));
+            let doc_id = self.doc.doc_id;
+            let nodes = &*self.nodes;
+            self.doc
+                .object_elements
+                .retain(|node, _| nodes.owner_document(*node) == Some(doc_id));
             let stale: Vec<NodeId> = self
+                .doc
                 .object_elements
                 .iter()
                 .filter(|(node, determined)| **determined != Some(self.is_being_rendered(**node)))
@@ -1726,7 +1726,7 @@ impl BaseDocument {
             if stale.is_empty() {
                 return;
             }
-            let mut mutator = DocumentMutator::new(self);
+            let mut mutator = DocumentMutator::new(self.reborrow());
             for node_id in stale {
                 match mutator.doc.object_elements.get(&node_id) {
                     Some(None) => {
@@ -1764,7 +1764,7 @@ impl BaseDocument {
                 return false;
             }
             current = node
-                .flat_parent(&self.nodes)
+                .flat_parent(self.nodes)
                 .map(|parent| &self.nodes[parent]);
         }
         true
@@ -1827,7 +1827,7 @@ impl DocumentMutator<'_> {
                 doc.add_to_id_map(&id_attr, node_id);
             }
 
-            let in_shadow = node_inside_shadow(doc, node_id);
+            let in_shadow = node_inside_shadow(doc.as_ref(), node_id);
             let node = &mut doc.nodes[node_id];
             // https://www.w3.org/TR/xml-stylesheet/
             if let NodeData::ProcessingInstruction { target, .. } = &node.data
@@ -1916,7 +1916,7 @@ impl DocumentMutator<'_> {
                 self.eager_op_queue.push(SpecialOp::LoadObject(node_id));
             }
 
-            if doc.styles.element_stylesheet(node_id).is_some() {
+            if doc.doc.styles.element_stylesheet(node_id).is_some() {
                 self.eager_op_queue
                     .push(SpecialOp::UnloadStylesheet(node_id));
             }
@@ -1950,7 +1950,7 @@ impl DocumentMutator<'_> {
             {
                 found.push(shadow);
             }
-            stack.extend(self.doc.nodes[id].children_iter(&self.doc.nodes));
+            stack.extend(self.doc.nodes[id].children_iter(self.doc.nodes));
         }
         found
     }
@@ -2211,8 +2211,9 @@ impl DocumentMutator<'_> {
         self.doc.styles.set_element_stylesheet(node_id, None);
 
         if let Some((shadow_id, old_sheet)) = self.doc.shadow_nodes_to_stylesheet.remove(&node_id) {
-            if let Some(slot) = self.doc.styles.shadow_styles_mut(shadow_id) {
-                let guard = self.doc.guard.read();
+            let base = &mut *self.doc.doc;
+            if let Some(slot) = base.styles.shadow_styles_mut(shadow_id) {
+                let guard = base.guard.read();
                 slot.author_styles.0.stylesheets.remove_stylesheet(
                     None,
                     slot.author_styles.0.data.custom_media_map(),
@@ -2227,13 +2228,13 @@ impl DocumentMutator<'_> {
             return;
         }
 
-        let guard = self.doc.guard.read();
-        self.doc.stylist.remove_stylesheet(stylesheet, &guard);
-        self.doc
-            .stylist
+        let base = &mut *self.doc.doc;
+        let guard = base.guard.read();
+        base.stylist.remove_stylesheet(stylesheet, &guard);
+        base.stylist
             .force_stylesheet_origins_dirty(OriginSet::all());
         drop(guard);
-        self.doc.has_changes = true;
+        base.has_changes = true;
 
         self.doc.nodes_to_stylesheet.remove(&node_id);
         // https://drafts.csswg.org/cssom/#remove-a-css-style-sheet
@@ -2249,8 +2250,9 @@ impl DocumentMutator<'_> {
         };
 
         if let Some((shadow_id, old_sheet)) = self.doc.shadow_nodes_to_stylesheet.remove(&node_id) {
-            if let Some(slot) = self.doc.styles.shadow_styles_mut(shadow_id) {
-                let guard = self.doc.guard.read();
+            let base = &mut *self.doc.doc;
+            if let Some(slot) = base.styles.shadow_styles_mut(shadow_id) {
+                let guard = base.guard.read();
                 slot.author_styles.0.stylesheets.remove_stylesheet(
                     None,
                     slot.author_styles.0.data.custom_media_map(),
@@ -2265,13 +2267,13 @@ impl DocumentMutator<'_> {
             return;
         }
 
-        let guard = self.doc.guard.read();
-        self.doc.stylist.remove_stylesheet(stylesheet, &guard);
-        self.doc
-            .stylist
+        let base = &mut *self.doc.doc;
+        let guard = base.guard.read();
+        base.stylist.remove_stylesheet(stylesheet, &guard);
+        base.stylist
             .force_stylesheet_origins_dirty(OriginSet::all());
         drop(guard);
-        self.doc.has_changes = true;
+        base.has_changes = true;
 
         self.doc.detach_cssom_sheet(node_id);
         self.doc.stylesheet_generation += 1;
@@ -2299,7 +2301,7 @@ impl DocumentMutator<'_> {
                 self.doc.get_node(parent).is_some_and(|parent| {
                     parent.element_data().is_some_and(|element| {
                         element.name.local == local_name!("picture")
-                            && parent.children_iter(&self.doc.nodes).any(|child| {
+                            && parent.children_iter(self.doc.nodes).any(|child| {
                                 self.doc.get_node(child).is_some_and(|child| {
                                     child.element_data().is_some_and(|element| {
                                         element.name.local == local_name!("source")
@@ -2418,9 +2420,10 @@ impl DocumentMutator<'_> {
 
         // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
         let Some(src) = src else {
+            let generation = self.doc.image_request_generation;
             self.doc
                 .pending_image_failures
-                .push((target_id, self.doc.image_request_generation));
+                .push((target_id, generation));
             return;
         };
         if let Some(cached) = self
@@ -2687,7 +2690,7 @@ impl DocumentMutator<'_> {
         let mut stack: Vec<NodeId> = self.doc.nodes.children(ancestor_id).collect();
         while let Some(id) = stack.pop() {
             let node = &self.doc.nodes[id];
-            stack.extend(node.children_iter(&self.doc.nodes));
+            stack.extend(node.children_iter(self.doc.nodes));
             if node
                 .element_data()
                 .is_some_and(|element| element.name.expanded() == nsname!(html:"object"))

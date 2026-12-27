@@ -1,7 +1,7 @@
 use rquickjs::{Ctx, Result, Value};
 
 use super::{host_node_id, throw_dom, world_for_node, wrap_node};
-use crate::documents::{ActivePointer, BlitzDocument};
+use crate::documents::ActivePointer;
 use crate::dom::tree::{NodeId, is_connected};
 
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
@@ -23,13 +23,13 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
 fn with_document_of<T>(
     ctx: &Ctx<'_>,
     node: NodeId,
-    update: impl FnOnce(&mut BlitzDocument) -> T,
+    update: impl FnOnce(&mut crate::documents::BlitzDocMut<'_>) -> T,
 ) -> Result<Option<T>> {
     let world = world_for_node(ctx, node)?;
     let world = world.borrow();
     Ok(world
         .document_mut(node)
-        .map(|mut parsed| update(&mut parsed.document)))
+        .map(|mut parsed| update(&mut parsed.doc_mut())))
 }
 
 // https://w3c.github.io/pointerevents/#dfn-active-pointer
@@ -78,7 +78,7 @@ fn pending_capture<'js>(
     };
     let target = with_document_of(&ctx, node, |document| {
         let target = document.side.pointers.get(&pointer_id)?.pending_capture?;
-        if is_connected(&document.base, target) {
+        if is_connected(document.base(), target) {
             return Some(target);
         }
         // https://w3c.github.io/pointerevents/#implicit-release-of-pointer-capture
@@ -87,13 +87,7 @@ fn pending_capture<'js>(
     })?
     .flatten();
     match target {
-        Some(target) => wrap_node(
-            &ctx,
-            NodeId {
-                document: node.document,
-                node: target,
-            },
-        ),
+        Some(target) => wrap_node(&ctx, target),
         None => Ok(Value::new_null(ctx)),
     }
 }
@@ -107,7 +101,7 @@ fn set_pending_capture<'js>(
     let Some(node) = host_node_id(&ctx, &document) else {
         return Ok(());
     };
-    let target = host_node_id(&ctx, &target).map(|target| target.node);
+    let target = host_node_id(&ctx, &target);
     with_document_of(&ctx, node, |document| {
         if let Some(pointer) = document.side.pointers.get_mut(&pointer_id) {
             pointer.pending_capture = target;
@@ -120,9 +114,9 @@ fn set_hover_override<'js>(ctx: Ctx<'js>, document: Value<'js>, target: Value<'j
     let Some(node) = host_node_id(&ctx, &document) else {
         return Ok(());
     };
-    let target = host_node_id(&ctx, &target).map(|target| target.node);
+    let target = host_node_id(&ctx, &target);
     with_document_of(&ctx, node, |document| {
-        document.base.set_hover_override(target);
+        document.base_mut().set_hover_override(target);
     })?;
     Ok(())
 }
@@ -130,10 +124,10 @@ fn set_hover_override<'js>(ctx: Ctx<'js>, document: Value<'js>, target: Value<'j
 // https://w3c.github.io/pointerevents/#dom-element-setpointercapture
 pub(super) fn capture(ctx: &Ctx<'_>, element: NodeId, pointer_id: i32) -> Result<()> {
     let found = with_document_of(ctx, element, |document| {
-        let connected = is_connected(&document.base, element.node);
+        let connected = is_connected(document.base(), element);
         let pointer = document.side.pointers.get_mut(&pointer_id)?;
         if connected && pointer.buttons_down {
-            pointer.pending_capture = Some(element.node);
+            pointer.pending_capture = Some(element);
         }
         Some(connected)
     })?
@@ -167,7 +161,7 @@ pub(super) fn capture(ctx: &Ctx<'_>, element: NodeId, pointer_id: i32) -> Result
 pub(super) fn release(ctx: &Ctx<'_>, element: NodeId, pointer_id: i32) -> Result<()> {
     let found = with_document_of(ctx, element, |document| {
         let pointer = document.side.pointers.get_mut(&pointer_id)?;
-        if pointer.pending_capture == Some(element.node) {
+        if pointer.pending_capture == Some(element) {
             pointer.pending_capture = None;
         }
         Some(())
@@ -183,7 +177,7 @@ pub(super) fn has_capture(ctx: &Ctx<'_>, element: NodeId, pointer_id: i32) -> Re
             .side
             .pointers
             .get(&pointer_id)
-            .is_some_and(|pointer| pointer.pending_capture == Some(element.node))
+            .is_some_and(|pointer| pointer.pending_capture == Some(element))
     })?;
     Ok(captured == Some(true))
 }

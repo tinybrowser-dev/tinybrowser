@@ -4,21 +4,21 @@ use crate::LayoutNodeExt;
 use std::collections::HashSet;
 use std::ops::Range;
 
-use crate::{BaseDocument, BoundingRect};
+use crate::{BoundingRect, DocRef};
 
 use crate::web_dom::caret::character_data;
 use crate::web_dom::range::{BoundaryPoint, nodes_in_range};
-use crate::web_dom::tree::BlitzId;
+use crate::web_dom::tree::NodeId;
 
 // https://drafts.csswg.org/cssom-view/#dom-range-getclientrects — Chromium and Firefox also take an element whose selected parent has no box, as under `display: contents`
 #[must_use]
 pub fn range_client_rects(
-    base: &BaseDocument,
+    base: DocRef<'_>,
     start: BoundaryPoint,
     end: BoundaryPoint,
 ) -> Vec<BoundingRect> {
-    let (start_node, end_node) = (start.node.node, end.node.node);
-    let partially_selected: HashSet<BlitzId> = [start_node, end_node]
+    let (start_node, end_node) = (start.node, end.node);
+    let partially_selected: HashSet<NodeId> = [start_node, end_node]
         .into_iter()
         .flat_map(|container| inclusive_ancestors(base, container))
         .collect();
@@ -52,8 +52,8 @@ pub fn range_client_rects(
     rects
 }
 
-fn inclusive_ancestors(base: &BaseDocument, id: BlitzId) -> impl Iterator<Item = BlitzId> {
-    std::iter::successors(Some(id), |&id| base.get_node(id)?.parent)
+fn inclusive_ancestors(base: DocRef<'_>, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    std::iter::successors(Some(id), move |&id| base.get_node(id)?.parent)
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-range-getclientrects — an offset inside a surrogate pair takes the whole character

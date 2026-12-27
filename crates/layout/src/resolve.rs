@@ -8,7 +8,7 @@ use kurbo::{Affine, Rect};
 use taffy::AvailableSpace;
 
 use crate::{
-    BaseDocument,
+    DocMut,
     document::DocumentFlags,
     layout::{
         LayoutPassState,
@@ -21,7 +21,7 @@ use crate::{
     },
 };
 
-impl BaseDocument {
+impl DocMut<'_> {
     pub fn resolve_frame(&mut self, now: Timestamp) {
         self.set_frame_time(now);
         self.resolve_at_frame_time();
@@ -38,7 +38,7 @@ impl BaseDocument {
 
     pub fn resolve_at_frame_time(&mut self) {
         let current_time_for_animations = self.animation_time();
-        if self.root_node().first_element_child(&self.nodes).is_none() {
+        if self.root_node().first_element_child(self.nodes).is_none() {
             self.has_changes = false;
             self.fragment_tree.clear();
             self.scroll_animations.clear();
@@ -93,7 +93,7 @@ impl BaseDocument {
         self.clamp_viewport_scroll();
         self.clamp_scroll_animation();
         self.queue_scrollend_events();
-        self.nodes.bump_geometry_generation();
+        self.doc.bump_geometry_generation();
 
         let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
         self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
@@ -210,7 +210,7 @@ impl BaseDocument {
             clippy::items_after_statements,
             reason = "local helper item scoped near its CSS calculation"
         )]
-        fn resolve_layout_children_recursive(doc: &mut BaseDocument, node_id: NodeId) {
+        fn resolve_layout_children_recursive(doc: &mut DocMut<'_>, node_id: NodeId) {
             if doc.nodes.get(node_id).is_none() {
                 return;
             }
@@ -266,7 +266,7 @@ impl BaseDocument {
     fn assert_layout_parents_consistent(&self) {
         use crate::node::NodeFlags;
 
-        for (parent_id, node) in self.nodes.iter() {
+        for (parent_id, node) in self.nodes.iter_document(self.doc.doc_id) {
             if !node.flags.contains(NodeFlags::IS_IN_DOCUMENT) {
                 continue;
             }
@@ -297,17 +297,18 @@ impl BaseDocument {
             .into_iter()
             .map(|task: ConstructionTask| match task.data {
                 ConstructionTaskData::InlineLayout(mut layout) => {
-                    let layout_ctx_mut = &mut self.layout_ctx;
-                    let inline_scratch_mut = &mut self.inline_scratch;
-                    let font_ctx_mut = &mut *self.font_ctx.lock().unwrap();
+                    let doc = &mut *self.doc;
+                    let layout_ctx_mut = &mut doc.layout_ctx;
+                    let inline_scratch_mut = &mut doc.inline_scratch;
+                    let font_ctx_mut = &mut *doc.font_ctx.lock().unwrap();
 
                     layout.content_widths = None;
                     build_inline_layout_into(
                         InlineBuildInputs {
-                            nodes: &self.nodes,
-                            styles: &self.styles,
-                            layout: &self.layout,
-                            scale: self.viewport.scale(),
+                            nodes: self.nodes,
+                            styles: &doc.styles,
+                            layout: &doc.layout,
+                            scale: doc.viewport.scale(),
                         },
                         layout_ctx_mut,
                         font_ctx_mut,
@@ -347,7 +348,7 @@ impl BaseDocument {
 
         let root_element_id = crate::taffy_node_id(self.root_element().id);
 
-        let mut state = LayoutPassState::new(self);
+        let mut state = LayoutPassState::new(self.reborrow());
         let available_space = {
             state.layout_wm = state.layout_wm_of(crate::dom_node_id(root_element_id));
             if state.layout_wm.is_vertical() {

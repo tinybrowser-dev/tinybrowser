@@ -50,7 +50,7 @@ impl Engine {
             let Some(scene) = self.paint_sub_document_scene(child, child_scale, &scenes) else {
                 continue;
             };
-            scenes.insert((parent, container.node), scene);
+            scenes.insert((parent, container), scene);
         }
         SubDocumentScenes { scenes }
     }
@@ -104,16 +104,16 @@ impl Engine {
         let world = world.borrow();
         let mut parsed = world.main_document_mut()?;
         crate::render::resolve_until_settled(
-            &mut parsed.document.base,
+            &mut parsed.base_mut(),
             world.runtime.animation_seconds(),
         );
-        parsed.document.sync_highlights();
+        parsed.doc_mut().sync_highlights();
         let provider = SubDocuments { frame, scenes };
         let mut scene = Scene::new();
         let visual_zoom = scale / parsed.document.base.viewport().scale_f64();
         paint::paint_scene_with_sub_documents(
             &mut scene,
-            &mut parsed.document.base,
+            parsed.base(),
             paint::PaintViewport {
                 visual_zoom,
                 width,

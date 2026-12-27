@@ -43,7 +43,7 @@ impl<'js> html_form_element_generated::HTMLFormElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/forms.html#dom-form-reset
     fn reset(&self, ctx: Ctx<'js>) -> Result<()> {
-        reset_form(&ctx, self.handle.get().0)
+        reset_form(&ctx, self.handle.0)
     }
 }
 
@@ -113,10 +113,7 @@ impl<'js> html_input_element_generated::HTMLInputElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-size
     fn get_size(&self, ctx: &Ctx<'js>) -> Result<usize> {
-        let value = reflect_ulong(
-            content_attr(ctx, self.handle.get().0, "size").as_deref(),
-            20,
-        );
+        let value = reflect_ulong(content_attr(ctx, self.handle.0, "size").as_deref(), 20);
         Ok(usize::try_from(if value == 0 { 20 } else { value }).unwrap_or(usize::MAX))
     }
 
@@ -125,34 +122,34 @@ impl<'js> html_input_element_generated::HTMLInputElement<'js> for JsNode {
         if value == 0 {
             return Err(throw_dom(ctx, "IndexSizeError", "input size is zero"));
         }
-        host::reflect_set_ulong_defaulting(ctx, self.handle.get().0, "size", value, 20)
+        host::reflect_set_ulong_defaulting(ctx, self.handle.0, "size", value, 20)
     }
 
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-width
     fn get_width(&self, ctx: &Ctx<'js>) -> Result<u32> {
-        if !is_image_input(ctx, self.handle.get().0) {
+        if !is_image_input(ctx, self.handle.0) {
             return Ok(0);
         }
         Ok(reflect_ulong(
-            content_attr(ctx, self.handle.get().0, "width").as_deref(),
+            content_attr(ctx, self.handle.0, "width").as_deref(),
             0,
         ))
     }
 
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-height
     fn get_height(&self, ctx: &Ctx<'js>) -> Result<u32> {
-        if !is_image_input(ctx, self.handle.get().0) {
+        if !is_image_input(ctx, self.handle.0) {
             return Ok(0);
         }
         Ok(reflect_ulong(
-            content_attr(ctx, self.handle.get().0, "height").as_deref(),
+            content_attr(ctx, self.handle.0, "height").as_deref(),
             0,
         ))
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fe-autocomplete
     fn get_autocomplete(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        host::reflect_string(ctx, self.handle.get().0, "autocomplete")
+        host::reflect_string(ctx, self.handle.0, "autocomplete")
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
@@ -161,14 +158,14 @@ impl<'js> html_input_element_generated::HTMLInputElement<'js> for JsNode {
     fn get_selection_start(&self, ctx: &Ctx<'js>) -> Result<Option<u32>> {
         let world = world(ctx)?;
         let parsed = world.borrow();
-        let Some(parsed) = parsed.document(self.handle.get().0) else {
+        let Some(parsed) = parsed.document(self.handle.0) else {
             return Ok(None);
         };
-        if !crate::dom::forms::selection_applies(&parsed.document.base, self.handle.get().0.node) {
+        if !crate::dom::forms::selection_applies(parsed.base(), self.handle.0) {
             return Ok(None);
         }
         drop(parsed);
-        Ok(Some(selection_start_of(ctx, self.handle.get().0)?))
+        Ok(Some(selection_start_of(ctx, self.handle.0)?))
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionstart
@@ -180,14 +177,14 @@ impl<'js> html_input_element_generated::HTMLInputElement<'js> for JsNode {
     fn get_selection_end(&self, ctx: &Ctx<'js>) -> Result<Option<u32>> {
         let world = world(ctx)?;
         let parsed = world.borrow();
-        let Some(parsed) = parsed.document(self.handle.get().0) else {
+        let Some(parsed) = parsed.document(self.handle.0) else {
             return Ok(None);
         };
-        if !crate::dom::forms::selection_applies(&parsed.document.base, self.handle.get().0.node) {
+        if !crate::dom::forms::selection_applies(parsed.base(), self.handle.0) {
             return Ok(None);
         }
         drop(parsed);
-        Ok(Some(selection_end_of(ctx, self.handle.get().0)?))
+        Ok(Some(selection_end_of(ctx, self.handle.0)?))
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionend
@@ -199,14 +196,14 @@ impl<'js> html_input_element_generated::HTMLInputElement<'js> for JsNode {
     fn get_selection_direction(&self, ctx: &Ctx<'js>) -> Result<Option<rquickjs::String<'js>>> {
         let world = world(ctx)?;
         let parsed = world.borrow();
-        let Some(parsed) = parsed.document(self.handle.get().0) else {
+        let Some(parsed) = parsed.document(self.handle.0) else {
             return Ok(None);
         };
-        if !crate::dom::forms::selection_applies(&parsed.document.base, self.handle.get().0.node) {
+        if !crate::dom::forms::selection_applies(parsed.base(), self.handle.0) {
             return Ok(None);
         }
         drop(parsed);
-        let direction = selection_direction_of(ctx, self.handle.get().0)?;
+        let direction = selection_direction_of(ctx, self.handle.0)?;
         rquickjs::String::from_str(ctx.clone(), direction.as_str()).map(Some)
     }
 
@@ -256,7 +253,7 @@ impl<'js> html_text_area_element_generated::HTMLTextAreaElement<'js> for JsNode 
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionstart
     fn get_selection_start(&self, ctx: &Ctx<'js>) -> Result<usize> {
-        Ok(selection_start_of(ctx, self.handle.get().0)? as usize)
+        Ok(selection_start_of(ctx, self.handle.0)? as usize)
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionstart
@@ -266,7 +263,7 @@ impl<'js> html_text_area_element_generated::HTMLTextAreaElement<'js> for JsNode 
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionend
     fn get_selection_end(&self, ctx: &Ctx<'js>) -> Result<usize> {
-        Ok(selection_end_of(ctx, self.handle.get().0)? as usize)
+        Ok(selection_end_of(ctx, self.handle.0)? as usize)
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionend
@@ -276,7 +273,7 @@ impl<'js> html_text_area_element_generated::HTMLTextAreaElement<'js> for JsNode 
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectiondirection
     fn get_selection_direction(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        let direction = selection_direction_of(ctx, self.handle.get().0)?;
+        let direction = selection_direction_of(ctx, self.handle.0)?;
         rquickjs::String::from_str(ctx.clone(), direction.as_str())
     }
 
@@ -292,7 +289,7 @@ impl<'js> html_text_area_element_generated::HTMLTextAreaElement<'js> for JsNode 
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fe-autocomplete
     fn get_autocomplete(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        host::reflect_string(ctx, self.handle.get().0, "autocomplete")
+        host::reflect_string(ctx, self.handle.0, "autocomplete")
     }
 }
 
@@ -335,7 +332,7 @@ impl<'js> html_select_element_generated::HTMLSelectElement<'js> for JsNode {
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fe-autocomplete
     fn get_autocomplete(&self, ctx: &Ctx<'js>) -> Result<rquickjs::String<'js>> {
-        host::reflect_string(ctx, self.handle.get().0, "autocomplete")
+        host::reflect_string(ctx, self.handle.0, "autocomplete")
     }
 }
 
@@ -392,7 +389,7 @@ impl<'js> html_data_list_element_generated::HTMLDataListElement<'js> for JsNode 
     fn get_options(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         live_collection(
             ctx,
-            self.handle.get().0,
+            self.handle.0,
             CollectionKind::DataListOptions,
             Some("HTMLCollection"),
         )
@@ -457,11 +454,10 @@ impl JsNode {
     pub(super) fn value(&self, ctx: Ctx<'_>) -> Result<String> {
         let world = world(&ctx)?;
         let world = world.borrow();
-        let local = world.document(self.handle.get().0).and_then(|parsed| {
+        let local = world.document(self.handle.0).and_then(|parsed| {
             parsed
-                .document
-                .base
-                .get_node(self.handle.get().0.node)
+                .base()
+                .get_node(self.handle.0)
                 .and_then(|node| node.data.downcast_element())
                 .filter(|element| element.name.ns == html_namespace())
                 .map(|element| element.name.local.to_string())
@@ -470,24 +466,24 @@ impl JsNode {
             return Ok(String::new());
         };
         if local == "select" {
-            let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+            let Some(mut parsed) = world.document_mut(self.handle.0) else {
                 return Err(Exception::throw_type(&ctx, "no document"));
             };
             return Ok(crate::dom::forms::select_value(
-                &mut parsed,
-                self.handle.get().0.node,
+                &mut parsed.view_mut(),
+                self.handle.0,
             ));
         }
-        let Some(parsed) = world.document(self.handle.get().0) else {
+        let Some(parsed) = world.document(self.handle.0) else {
             return Err(Exception::throw_type(&ctx, "no document"));
         };
-        let base = &parsed.document.base;
+        let base = parsed.base();
         Ok(match local.as_str() {
-            "textarea" => crate::dom::forms::textarea_api_value(base, self.handle.get().0.node),
-            "option" => crate::dom::forms::option_value(base, self.handle.get().0.node),
-            "input" => crate::dom::input::current_value(&parsed, self.handle.get().0.node),
+            "textarea" => crate::dom::forms::textarea_api_value(base, self.handle.0),
+            "option" => crate::dom::forms::option_value(base, self.handle.0),
+            "input" => crate::dom::input::current_value(parsed.view(), self.handle.0),
             // https://html.spec.whatwg.org/multipage/form-elements.html#dom-button-value
-            _ => attr(base, self.handle.get().0.node, "value")
+            _ => attr(base, self.handle.0, "value")
                 .unwrap_or_default()
                 .to_owned(),
         })
@@ -495,7 +491,7 @@ impl JsNode {
 
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-value
     pub(super) fn set_value(&self, ctx: Ctx<'_>, value: LegacyNullString) -> Result<()> {
-        let local = with_node_data(&ctx, self.handle.get().0, |data| {
+        let local = with_node_data(&ctx, self.handle.0, |data| {
             data.and_then(|data| data.downcast_element())
                 .filter(|element| element.name.ns == html_namespace())
                 .map(|element| element.name.local.to_string())
@@ -510,23 +506,23 @@ impl JsNode {
                 let world_rc = world(&ctx)?;
                 let (kind, sanitized, previous) = {
                     let world = world_rc.borrow();
-                    let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+                    let Some(mut parsed) = world.document_mut(self.handle.0) else {
                         return Ok(());
                     };
-                    let base = &mut parsed.document.base;
-                    let Some(kind) = crate::dom::input::input_type(base, self.handle.get().0.node)
+                    let base = &mut parsed.base_mut();
+                    let Some(kind) = crate::dom::input::input_type(base.as_ref(), self.handle.0)
                     else {
                         return Ok(());
                     };
                     if kind.value_mode() == crate::dom::input::ValueMode::Current {
                         let sanitized = crate::dom::input::sanitize_with_device(
                             base,
-                            self.handle.get().0.node,
+                            self.handle.0,
                             kind,
                             &value.0,
                         );
                         let previous =
-                            crate::dom::input::current_value(&parsed, self.handle.get().0.node);
+                            crate::dom::input::current_value(parsed.view(), self.handle.0);
                         (kind, Some(sanitized), Some(previous))
                     } else {
                         (kind, None, None)
@@ -540,7 +536,7 @@ impl JsNode {
                     ),
                     crate::dom::input::ValueMode::Default
                     | crate::dom::input::ValueMode::DefaultOn => {
-                        set_attribute_sync(&ctx, self.handle.get().0, "value", &value.0)
+                        set_attribute_sync(&ctx, self.handle.0, "value", &value.0)
                     }
                     crate::dom::input::ValueMode::Filename => {
                         if !value.0.is_empty() {
@@ -552,20 +548,18 @@ impl JsNode {
                         }
                         world_rc
                             .borrow_mut()
-                            .set_input_files(self.handle.get().0, Vec::new());
+                            .set_input_files(self.handle.0, Vec::new());
                         Ok(())
                     }
                 }
             }
-            _ => set_attribute_sync(&ctx, self.handle.get().0, "value", &value.0),
+            _ => set_attribute_sync(&ctx, self.handle.0, "value", &value.0),
         };
         // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-too-long
         if result.is_ok()
             && let Ok(world) = world(&ctx)
         {
-            world
-                .borrow_mut()
-                .clear_control_edit_state(self.handle.get().0);
+            world.borrow_mut().clear_control_edit_state(self.handle.0);
         }
         result
     }
@@ -590,27 +584,22 @@ impl JsNode {
         let world_rc = world(ctx)?;
         let applies = {
             let world = world_rc.borrow();
-            world.document(self.handle.get().0).is_some_and(|parsed| {
-                crate::dom::forms::selection_applies(
-                    &parsed.document.base,
-                    self.handle.get().0.node,
-                )
+            world.document(self.handle.0).is_some_and(|parsed| {
+                crate::dom::forms::selection_applies(parsed.base(), self.handle.0)
             })
         };
         {
             let world = world_rc.borrow();
-            let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+            let Some(mut parsed) = world.document_mut(self.handle.0) else {
                 return Ok(());
             };
-            parsed.document.base.mutate().set_value(
-                self.handle.get().0.node,
-                value,
-                Dirtiness::Set,
-            );
+            parsed
+                .mutate()
+                .set_value(self.handle.0, value, Dirtiness::Set);
         }
         if changed && applies {
             world_rc.borrow_mut().set_selection(
-                self.handle.get().0,
+                self.handle.0,
                 collapsed,
                 collapsed,
                 crate::documents::SelectionDirection::Directionless,
@@ -622,19 +611,16 @@ impl JsNode {
     pub(super) fn set_textarea_default_value(&self, ctx: &Ctx<'_>, value: String) -> Result<()> {
         let world = world(ctx)?;
         let world = world.borrow();
-        let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+        let Some(mut parsed) = world.document_mut(self.handle.0) else {
             return Err(Exception::throw_type(ctx, "no document"));
         };
         let added = if value.is_empty() {
             Vec::new()
         } else {
-            let text = parsed.document.base.mutate().create_text_node(&value);
-            vec![NodeId {
-                document: parsed.id,
-                node: text,
-            }]
+            let text = parsed.mutate().create_text_node(&value);
+            vec![text]
         };
-        let iframes = replace_all_journaled(&mut parsed, self.handle.get().0, added);
+        let iframes = replace_all_journaled(&mut parsed.view_mut(), self.handle.0, added);
         drop(parsed);
         drop(world);
         destroy_child_navigables(ctx, &iframes)?;
@@ -644,12 +630,12 @@ impl JsNode {
     pub(super) fn set_select_value(&self, ctx: &Ctx<'_>, value: String) -> Result<()> {
         let world = world(ctx)?;
         let world = world.borrow();
-        let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+        let Some(mut parsed) = world.document_mut(self.handle.0) else {
             return Err(Exception::throw_type(ctx, "no document"));
         };
         crate::dom::forms::set_select_value_selectedness(
-            &mut parsed,
-            self.handle.get().0.node,
+            &mut parsed.view_mut(),
+            self.handle.0,
             &value,
         );
         Ok(())
@@ -659,13 +645,13 @@ impl JsNode {
     pub(super) fn default_value(&self, ctx: Ctx<'_>) -> Result<String> {
         let world = world(&ctx)?;
         let world = world.borrow();
-        let Some(parsed) = world.document(self.handle.get().0) else {
+        let Some(parsed) = world.document(self.handle.0) else {
             return Err(Exception::throw_type(&ctx, "no document"));
         };
         // https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-defaultvalue
         Ok(crate::dom::text::child_text_content(
-            &parsed.document.base,
-            self.handle.get().0.node,
+            parsed.base(),
+            self.handle.0,
         ))
     }
 
@@ -678,13 +664,13 @@ impl JsNode {
     pub(super) fn text_length(&self, ctx: Ctx<'_>) -> Result<u32> {
         let world = world(&ctx)?;
         let world = world.borrow();
-        let Some(parsed) = world.document(self.handle.get().0) else {
+        let Some(parsed) = world.document(self.handle.0) else {
             return Ok(0);
         };
         // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-textlength
         Ok(u32::try_from(crate::dom::forms::control_value_len(
-            &parsed,
-            self.handle.get().0.node,
+            parsed.view(),
+            self.handle.0,
         ))
         .unwrap_or(u32::MAX))
     }
@@ -695,8 +681,8 @@ impl JsNode {
         ctx: Ctx<'_>,
         value: WebIdlUnsignedLong,
     ) -> Result<()> {
-        let id = self.handle.get().0;
-        require_selection(&ctx, self.handle.get().0, "selectionStart")?;
+        let id = self.handle.0;
+        require_selection(&ctx, self.handle.0, "selectionStart")?;
         let current = world(&ctx)?.borrow().selection_of(id);
         // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionstart
         set_selection_range(
@@ -710,15 +696,15 @@ impl JsNode {
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionend
     pub(super) fn set_selection_end(&self, ctx: Ctx<'_>, value: WebIdlUnsignedLong) -> Result<()> {
-        let id = self.handle.get().0;
-        require_selection(&ctx, self.handle.get().0, "selectionEnd")?;
+        let id = self.handle.0;
+        require_selection(&ctx, self.handle.0, "selectionEnd")?;
         let current = world(&ctx)?.borrow().selection_of(id);
         set_selection_range(&ctx, id, current.start, value.0, current.direction)
     }
 
     pub(super) fn set_selection_direction(&self, ctx: Ctx<'_>, value: WebIdlString) -> Result<()> {
-        let id = self.handle.get().0;
-        require_selection(&ctx, self.handle.get().0, "selectionDirection")?;
+        let id = self.handle.0;
+        require_selection(&ctx, self.handle.0, "selectionDirection")?;
         let current = world(&ctx)?.borrow().selection_of(id);
         set_selection_range(
             &ctx,
@@ -734,12 +720,9 @@ impl JsNode {
         let world_rc = world(&ctx)?;
         let raw = world_rc
             .borrow()
-            .document(self.handle.get().0)
-            .and_then(|parsed| {
-                attr(&parsed.document.base, self.handle.get().0.node, "action")
-                    .map(ToOwned::to_owned)
-            });
-        let base = document_base_url_string(&ctx, self.handle.get().0);
+            .document(self.handle.0)
+            .and_then(|parsed| attr(parsed.base(), self.handle.0, "action").map(ToOwned::to_owned));
+        let base = document_base_url_string(&ctx, self.handle.0);
         let Some(raw) = raw else {
             return Ok(base);
         };
@@ -752,18 +735,10 @@ impl JsNode {
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-formaction
     pub(super) fn form_action(&self, ctx: Ctx<'_>) -> Result<String> {
         let world = world(&ctx)?;
-        let raw = world
-            .borrow()
-            .document(self.handle.get().0)
-            .and_then(|parsed| {
-                attr(
-                    &parsed.document.base,
-                    self.handle.get().0.node,
-                    "formaction",
-                )
-                .map(ToOwned::to_owned)
-            });
-        let base = document_base_url_string(&ctx, self.handle.get().0);
+        let raw = world.borrow().document(self.handle.0).and_then(|parsed| {
+            attr(parsed.base(), self.handle.0, "formaction").map(ToOwned::to_owned)
+        });
+        let base = document_base_url_string(&ctx, self.handle.0);
         let Some(raw) = raw else {
             return Ok(base);
         };
@@ -776,7 +751,7 @@ impl JsNode {
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-formmethod
     pub(super) fn form_method(&self, ctx: Ctx<'_>) -> &'static str {
         // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#limited-to-only-known-values
-        match content_attr(&ctx, self.handle.get().0, "formmethod") {
+        match content_attr(&ctx, self.handle.0, "formmethod") {
             None => "",
             Some(raw) => layout::form::FormMethod::from_str(&raw)
                 .unwrap_or(layout::form::FormMethod::Get)
@@ -791,7 +766,7 @@ impl JsNode {
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-formenctype
     pub(super) fn form_enctype(&self, ctx: Ctx<'_>) -> &'static str {
         // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#limited-to-only-known-values
-        match content_attr(&ctx, self.handle.get().0, "formenctype") {
+        match content_attr(&ctx, self.handle.0, "formenctype") {
             None => "",
             Some(raw) => layout::form::RequestContentType::from_str(&raw)
                 .unwrap_or(layout::form::RequestContentType::FormUrlEncoded)
@@ -808,11 +783,10 @@ impl JsNode {
         let form = {
             let world = world(&ctx)?;
             let world = world.borrow();
-            world.document(self.handle.get().0).and_then(|parsed| {
-                let id = self.handle.get().0;
-                let select =
-                    crate::dom::forms::option_select_owner(&parsed.document.base, id.node)?;
-                form_owner_of(&parsed.document.base, id.document, select)
+            world.document(self.handle.0).and_then(|parsed| {
+                let id = self.handle.0;
+                let select = crate::dom::forms::option_select_owner(parsed.base(), id)?;
+                form_owner_of(parsed.base(), select)
             })
         };
         match form {
@@ -826,13 +800,9 @@ impl JsNode {
         let form = {
             let world = world(&ctx)?;
             let world = world.borrow();
-            world.document(self.handle.get().0).and_then(|parsed| {
-                form_owner_of(
-                    &parsed.document.base,
-                    self.handle.get().0.document,
-                    self.handle.get().0.node,
-                )
-            })
+            world
+                .document(self.handle.0)
+                .and_then(|parsed| form_owner_of(parsed.base(), self.handle.0))
         };
         match form {
             Some(form) => wrap_node(&ctx, form),
@@ -844,11 +814,10 @@ impl JsNode {
     pub(super) fn checked(&self, ctx: Ctx<'_>) -> Result<bool> {
         let world = world(&ctx)?;
         let world = world.borrow();
-        Ok(world.document(self.handle.get().0).is_some_and(|parsed| {
+        Ok(world.document(self.handle.0).is_some_and(|parsed| {
             parsed
-                .document
-                .base
-                .get_node(self.handle.get().0.node)
+                .base()
+                .get_node(self.handle.0)
                 .and_then(|node| node.data.downcast_element())
                 .is_some_and(layout::ElementData::checkedness)
         }))
@@ -859,31 +828,26 @@ impl JsNode {
         let group = if value {
             let world = world(&ctx)?;
             let world = world.borrow();
-            let Some(parsed) = world.document(self.handle.get().0) else {
+            let Some(parsed) = world.document(self.handle.0) else {
                 return Ok(());
             };
-            let base = &parsed.document.base;
+            let base = parsed.base();
             let is_radio = base
-                .get_node(self.handle.get().0.node)
+                .get_node(self.handle.0)
                 .and_then(|node| node.data.downcast_element())
                 .is_some_and(|element| {
                     element.name.ns == html_namespace()
                         && element.name.local.as_str() == "input"
-                        && attr(base, self.handle.get().0.node, "type")
+                        && attr(base, self.handle.0, "type")
                             .unwrap_or("text")
                             .trim()
                             .eq_ignore_ascii_case("radio")
                 });
             if is_radio {
-                let name = attr(base, self.handle.get().0.node, "name")
+                let name = attr(base, self.handle.0, "name")
                     .unwrap_or_default()
                     .to_owned();
-                crate::dom::forms::radio_group_members(
-                    base,
-                    self.handle.get().0.document,
-                    &name,
-                    self.handle.get().0.node,
-                )
+                crate::dom::forms::radio_group_members(base, &name, self.handle.0)
             } else {
                 Vec::new()
             }
@@ -892,15 +856,15 @@ impl JsNode {
         };
         let world = world(&ctx)?;
         let world = world.borrow();
-        let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+        let Some(mut parsed) = world.document_mut(self.handle.0) else {
             return Ok(());
         };
-        let mut mutator = parsed.document.base.mutate();
+        let mut mutator = parsed.mutate();
         for member in group {
-            mutator.set_checkedness(member.node, false, Dirtiness::Keep);
+            mutator.set_checkedness(member, false, Dirtiness::Keep);
         }
         // https://html.spec.whatwg.org/multipage/input.html#dom-input-checked
-        mutator.set_checkedness(self.handle.get().0.node, value, Dirtiness::Set);
+        mutator.set_checkedness(self.handle.0, value, Dirtiness::Set);
         Ok(())
     }
 
@@ -908,11 +872,10 @@ impl JsNode {
     pub(super) fn indeterminate_flag(&self, ctx: Ctx<'_>) -> Result<bool> {
         let world = world(&ctx)?;
         let world = world.borrow();
-        Ok(world.document(self.handle.get().0).is_some_and(|parsed| {
+        Ok(world.document(self.handle.0).is_some_and(|parsed| {
             parsed
-                .document
-                .base
-                .get_node(self.handle.get().0.node)
+                .base()
+                .get_node(self.handle.0)
                 .and_then(|node| node.data.downcast_element())
                 .is_some_and(|element| {
                     element
@@ -925,14 +888,10 @@ impl JsNode {
     pub(super) fn set_indeterminate_flag(&self, ctx: Ctx<'_>, value: bool) -> Result<()> {
         let world = world(&ctx)?;
         let world = world.borrow();
-        let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+        let Some(mut parsed) = world.document_mut(self.handle.0) else {
             return Ok(());
         };
-        parsed
-            .document
-            .base
-            .mutate()
-            .set_indeterminate(self.handle.get().0.node, value);
+        parsed.mutate().set_indeterminate(self.handle.0, value);
         Ok(())
     }
 
@@ -940,22 +899,22 @@ impl JsNode {
     pub(super) fn selected(&self, ctx: Ctx<'_>) -> Result<bool> {
         let world = world(&ctx)?;
         let world = world.borrow();
-        let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+        let Some(mut parsed) = world.document_mut(self.handle.0) else {
             return Ok(false);
         };
         Ok(crate::dom::forms::option_effective_selected(
-            &mut parsed,
-            self.handle.get().0.node,
+            &mut parsed.view_mut(),
+            self.handle.0,
         ))
     }
 
     pub(super) fn set_selected(&self, ctx: Ctx<'_>, value: bool) -> Result<()> {
         let world = world(&ctx)?;
         let world = world.borrow();
-        let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+        let Some(mut parsed) = world.document_mut(self.handle.0) else {
             return Ok(());
         };
-        crate::dom::forms::set_option_selected(&mut parsed, self.handle.get().0.node, value);
+        crate::dom::forms::set_option_selected(&mut parsed.view_mut(), self.handle.0, value);
         Ok(())
     }
 
@@ -964,11 +923,11 @@ impl JsNode {
         let world = world(&ctx)?;
         let world = world.borrow();
         Ok(world
-            .document(self.handle.get().0)
+            .document(self.handle.0)
             .map_or_else(String::new, |parsed| {
-                let base = &parsed.document.base;
-                crate::dom::tree::attr(base, self.handle.get().0.node, "label").map_or_else(
-                    || crate::dom::forms::option_text(base, self.handle.get().0.node),
+                let base = parsed.base();
+                crate::dom::tree::attr(base, self.handle.0, "label").map_or_else(
+                    || crate::dom::forms::option_text(base, self.handle.0),
                     str::to_owned,
                 )
             }))
@@ -979,9 +938,9 @@ impl JsNode {
         let world = world(&ctx)?;
         let world = world.borrow();
         Ok(world
-            .document(self.handle.get().0)
+            .document(self.handle.0)
             .map_or_else(String::new, |parsed| {
-                crate::dom::forms::option_text(&parsed.document.base, self.handle.get().0.node)
+                crate::dom::forms::option_text(parsed.base(), self.handle.0)
             }))
     }
 
@@ -990,19 +949,16 @@ impl JsNode {
         let text = value.0.to_string_lossy().into_owned();
         let world = world(&ctx)?;
         let world = world.borrow();
-        let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+        let Some(mut parsed) = world.document_mut(self.handle.0) else {
             return Ok(());
         };
         let added = if text.is_empty() {
             Vec::new()
         } else {
-            let text = parsed.document.base.mutate().create_text_node(&text);
-            vec![NodeId {
-                document: parsed.id,
-                node: text,
-            }]
+            let text = parsed.mutate().create_text_node(&text);
+            vec![text]
         };
-        let iframes = replace_all_journaled(&mut parsed, self.handle.get().0, added);
+        let iframes = replace_all_journaled(&mut parsed.view_mut(), self.handle.0, added);
         drop(parsed);
         drop(world);
         destroy_child_navigables(&ctx, &iframes)?;
@@ -1013,24 +969,18 @@ impl JsNode {
     pub(super) fn index(&self, ctx: Ctx<'_>) -> Result<i32> {
         let world = world(&ctx)?;
         let world = world.borrow();
-        let Some(parsed) = world.document(self.handle.get().0) else {
+        let Some(parsed) = world.document(self.handle.0) else {
             return Ok(0);
         };
-        let base = &parsed.document.base;
-        let Some(select) = crate::dom::forms::option_select_owner(base, self.handle.get().0.node)
-            .map(|node| NodeId {
-                document: self.handle.get().0.document,
-                node,
-            })
-        else {
+        let base = parsed.base();
+        let Some(select) = crate::dom::forms::option_select_owner(base, self.handle.0) else {
             return Ok(0);
         };
-        for (index, option) in
-            crate::dom::forms::select_options(base, self.handle.get().0.document, select.node)
-                .into_iter()
-                .enumerate()
+        for (index, option) in crate::dom::forms::select_options(base, select)
+            .into_iter()
+            .enumerate()
         {
-            if option == self.handle.get().0 {
+            if option == self.handle.0 {
                 return Ok(i32::try_from(index).unwrap_or(i32::MAX));
             }
         }
@@ -1041,24 +991,24 @@ impl JsNode {
     pub(super) fn selected_index(&self, ctx: Ctx<'_>) -> Result<i32> {
         let world = world(&ctx)?;
         let world = world.borrow();
-        let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+        let Some(mut parsed) = world.document_mut(self.handle.0) else {
             return Ok(-1);
         };
         Ok(crate::dom::forms::selected_index_of(
-            &mut parsed,
-            self.handle.get().0.node,
+            &mut parsed.view_mut(),
+            self.handle.0,
         ))
     }
 
     pub(super) fn set_selected_index(&self, ctx: Ctx<'_>, value: i32) -> Result<()> {
         let world = world(&ctx)?;
         let world = world.borrow();
-        let Some(mut parsed) = world.document_mut(self.handle.get().0) else {
+        let Some(mut parsed) = world.document_mut(self.handle.0) else {
             return Ok(());
         };
         crate::dom::forms::set_select_selected_index_value(
-            &mut parsed,
-            self.handle.get().0.node,
+            &mut parsed.view_mut(),
+            self.handle.0,
             value,
         );
         Ok(())
@@ -1067,7 +1017,7 @@ impl JsNode {
     pub(super) fn options<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         live_collection(
             &ctx,
-            self.handle.get().0,
+            self.handle.0,
             CollectionKind::SelectOptions,
             Some("HTMLOptionsCollection"),
         )
@@ -1077,7 +1027,7 @@ impl JsNode {
     pub(super) fn selected_options<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         live_collection(
             &ctx,
-            self.handle.get().0,
+            self.handle.0,
             CollectionKind::SelectedOptions,
             Some("HTMLCollection"),
         )
@@ -1087,33 +1037,31 @@ impl JsNode {
 // https://html.spec.whatwg.org/multipage/input.html#radio-button-group
 pub(super) fn fixup_controls_on_insert(
     ctx: &Ctx<'_>,
-    document: u32,
+    parent: NodeId,
     roots: &[NodeId],
 ) -> Result<()> {
     let world_rc = world(ctx)?;
     let world = world_rc.borrow();
-    let Some(mut parsed) = world.document_mut_by_id(document) else {
+    let Some(mut parsed) = world.document_mut(parent) else {
         return Ok(());
     };
     let controls: Vec<NodeId> = roots
         .iter()
-        .flat_map(|root| {
-            crate::dom::forms::descendant_controls(&parsed.document.base, document, root.node)
-        })
+        .flat_map(|root| crate::dom::forms::descendant_controls(parsed.base(), *root))
         .collect();
-    crate::dom::forms::select_descendants_inserted(&mut parsed, &controls);
+    crate::dom::forms::select_descendants_inserted(&mut parsed.view_mut(), &controls);
     let mut radios = Vec::new();
     for id in &controls {
-        let group = crate::dom::forms::radios_to_uncheck(&parsed.document.base, document, id.node);
+        let group = crate::dom::forms::radios_to_uncheck(parsed.base(), *id);
         if !group.is_empty() {
-            radios.push((id.node, group));
+            radios.push((id, group));
         }
     }
     for (id, group) in radios {
-        let mut mutator = parsed.document.base.mutate();
-        mutator.set_checkedness(id, true, Dirtiness::Keep);
+        let mut mutator = parsed.mutate();
+        mutator.set_checkedness(*id, true, Dirtiness::Keep);
         for member in group {
-            mutator.set_checkedness(member.node, false, Dirtiness::Keep);
+            mutator.set_checkedness(member, false, Dirtiness::Keep);
         }
     }
     Ok(())
@@ -1125,9 +1073,9 @@ pub(super) fn selection_start_of(ctx: &rquickjs::Ctx<'_>, id: NodeId) -> rquickj
     let Some(parsed) = world.document(id) else {
         return Ok(0);
     };
-    let current = parsed.document.text_selection(id.node);
+    let current = parsed.document.text_selection(id);
     Ok(current.start.min(
-        u32::try_from(crate::dom::forms::control_value_len(&parsed, id.node)).unwrap_or(u32::MAX),
+        u32::try_from(crate::dom::forms::control_value_len(parsed.view(), id)).unwrap_or(u32::MAX),
     ))
 }
 
@@ -1137,9 +1085,9 @@ pub(super) fn selection_end_of(ctx: &rquickjs::Ctx<'_>, id: NodeId) -> rquickjs:
     let Some(parsed) = world.document(id) else {
         return Ok(0);
     };
-    let current = parsed.document.text_selection(id.node);
+    let current = parsed.document.text_selection(id);
     Ok(current.end.min(
-        u32::try_from(crate::dom::forms::control_value_len(&parsed, id.node)).unwrap_or(u32::MAX),
+        u32::try_from(crate::dom::forms::control_value_len(parsed.view(), id)).unwrap_or(u32::MAX),
     ))
 }
 
@@ -1152,10 +1100,10 @@ pub(super) fn selection_direction_of(
     let Some(parsed) = world.document(id) else {
         return Ok(crate::documents::SelectionDirection::Directionless);
     };
-    if !crate::dom::forms::selection_applies(&parsed.document.base, id.node) {
+    if !crate::dom::forms::selection_applies(parsed.base(), id) {
         return Ok(crate::documents::SelectionDirection::Directionless);
     }
-    Ok(parsed.document.text_selection(id.node).direction)
+    Ok(parsed.document.text_selection(id).direction)
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#do-not-apply
@@ -1165,7 +1113,7 @@ fn require_selection(ctx: &Ctx<'_>, id: NodeId, name: &str) -> Result<()> {
     let Some(parsed) = world.document(id) else {
         return Ok(());
     };
-    if crate::dom::forms::selection_applies(&parsed.document.base, id.node) {
+    if crate::dom::forms::selection_applies(parsed.base(), id) {
         return Ok(());
     }
     Err(throw_dom(
@@ -1189,7 +1137,7 @@ fn set_selection_range(
         let Some(parsed) = world.document(node) else {
             return Ok(());
         };
-        u32::try_from(crate::dom::forms::control_value_len(&parsed, node.node)).unwrap_or(u32::MAX)
+        u32::try_from(crate::dom::forms::control_value_len(parsed.view(), node)).unwrap_or(u32::MAX)
     };
     let start = start.min(length);
     let end = end.min(length);
@@ -1261,12 +1209,12 @@ pub(crate) fn set_relevant_value_host<'js>(
     let Some(mut parsed) = world.document_mut(id) else {
         return Ok(());
     };
-    let base = &mut parsed.document.base;
-    let value = match crate::dom::input::input_type(base, id.node) {
-        Some(kind) => crate::dom::input::sanitize_with_device(base, id.node, kind, &value),
+    let base = &mut parsed.base_mut();
+    let value = match crate::dom::input::input_type(base.as_ref(), id) {
+        Some(kind) => crate::dom::input::sanitize_with_device(base, id, kind, &value),
         None => crate::dom::text::normalize_newlines(&value),
     };
-    base.mutate().set_value(id.node, value, Dirtiness::Set);
+    base.mutate().set_value(id, value, Dirtiness::Set);
     drop(parsed);
     drop(world);
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-too-long
@@ -1279,7 +1227,7 @@ fn restore_outputs(
     ctx: &Ctx<'_>,
     world_rc: &std::rc::Rc<std::cell::RefCell<crate::js::World>>,
     document: u32,
-    outputs: Vec<(dom::NodeId, crate::dom_string::DomString)>,
+    outputs: Vec<(NodeId, crate::dom_string::DomString)>,
 ) -> Result<()> {
     let iframes = {
         let world = world_rc.borrow();
@@ -1292,15 +1240,12 @@ fn restore_outputs(
             let added = if text.is_empty() {
                 Vec::new()
             } else {
-                let node = parsed.document.create_text(text);
-                vec![NodeId { document, node }]
+                let node = parsed.doc_mut().create_text(text);
+                vec![node]
             };
             iframes.extend(replace_all_journaled(
-                &mut parsed,
-                NodeId {
-                    document,
-                    node: *control,
-                },
+                &mut parsed.view_mut(),
+                *control,
                 added,
             ));
         }
@@ -1313,9 +1258,10 @@ fn restore_outputs(
 // https://html.spec.whatwg.org/multipage/forms.html#dom-form-reset
 pub(in crate::js::bindings) fn reset_form(ctx: &Ctx<'_>, form: NodeId) -> Result<()> {
     let owner = world_for_node(ctx, form)?;
-    let is_form = owner.borrow().document(form).is_some_and(|parsed| {
-        crate::dom::tree::is_html_element(&parsed.document.base, form.node, "form")
-    });
+    let is_form = owner
+        .borrow()
+        .document(form)
+        .is_some_and(|parsed| crate::dom::tree::is_html_element(parsed.base(), form, "form"));
     if !is_form {
         return Err(throw_dom(
             ctx,
@@ -1339,25 +1285,22 @@ pub(in crate::js::bindings) fn reset_form(ctx: &Ctx<'_>, form: NodeId) -> Result
         let Some(mut parsed) = world.document_mut(form) else {
             return Ok(());
         };
-        let controls = form_controls(&parsed.document.base, parsed.id, form.node);
+        let controls = form_controls(parsed.base(), form);
         {
-            let mut mutator = parsed.document.base.mutate();
+            let mut mutator = parsed.mutate();
             for control in &controls {
                 mutator.reset_control(*control);
             }
         }
         let mut outputs = Vec::new();
         for control in &controls {
-            if crate::dom::tree::is_html_element(&parsed.document.base, *control, "input") {
-                crate::dom::input::sync_sanitized_value(&mut parsed.document, *control);
-            } else if crate::dom::tree::is_html_element(&parsed.document.base, *control, "select") {
-                crate::dom::forms::reset_select_selectedness(&mut parsed, *control);
-            } else if crate::dom::tree::is_html_element(&parsed.document.base, *control, "output") {
+            if crate::dom::tree::is_html_element(parsed.base(), *control, "input") {
+                crate::dom::input::sync_sanitized_value(&mut parsed.doc_mut(), *control);
+            } else if crate::dom::tree::is_html_element(parsed.base(), *control, "select") {
+                crate::dom::forms::reset_select_selectedness(&mut parsed.view_mut(), *control);
+            } else if crate::dom::tree::is_html_element(parsed.base(), *control, "output") {
                 // https://html.spec.whatwg.org/multipage/form-elements.html#the-output-element
-                let id = NodeId {
-                    document: parsed.id,
-                    node: *control,
-                };
+                let id = *control;
                 let frozen = world
                     .with_control_state(id, |state| {
                         state
@@ -1367,7 +1310,7 @@ pub(in crate::js::bindings) fn reset_form(ctx: &Ctx<'_>, form: NodeId) -> Result
                     })
                     .flatten();
                 let text = frozen.map_or_else(
-                    || parsed.document.descendant_dom_text(*control),
+                    || parsed.doc().descendant_dom_text(*control),
                     |units| crate::dom_string::DomString::from(units.as_slice()),
                 );
                 outputs.push((*control, text));
@@ -1379,10 +1322,7 @@ pub(in crate::js::bindings) fn reset_form(ctx: &Ctx<'_>, form: NodeId) -> Result
     {
         let mut world = world_rc.borrow_mut();
         for control in controls {
-            let id = NodeId {
-                document,
-                node: control,
-            };
+            let id = control;
             world.clear_control_edit_state(id);
             if outputs.iter().any(|(output, _)| *output == control) {
                 // https://html.spec.whatwg.org/multipage/form-elements.html#the-output-element
@@ -1404,15 +1344,8 @@ pub(in crate::js::bindings) fn reset_form(ctx: &Ctx<'_>, form: NodeId) -> Result
         .call((form,))
 }
 
-fn form_controls(
-    base: &layout::BaseDocument,
-    document: u32,
-    form: dom::NodeId,
-) -> Vec<dom::NodeId> {
-    let form_id = NodeId {
-        document,
-        node: form,
-    };
+fn form_controls(base: layout::DocRef<'_>, form: NodeId) -> Vec<NodeId> {
+    let form_id = form;
     let mut root = form;
     while let Some(parent) = base.get_node(root).and_then(|node| node.parent) {
         root = parent;
@@ -1437,7 +1370,7 @@ fn form_controls(
             continue;
         }
         let owned = element.name.local.as_str() == "option"
-            || form_owner_of(base, document, current) == Some(form_id);
+            || form_owner_of(base, current) == Some(form_id);
         if owned {
             controls.push(current);
         }

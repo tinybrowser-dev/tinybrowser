@@ -37,26 +37,26 @@ fn node_of<'js>(ctx: &Ctx<'js>, element: &Value<'js>) -> Result<NodeId> {
 fn read<'js, R>(
     ctx: &Ctx<'js>,
     element: &Value<'js>,
-    f: impl FnOnce(&crate::Parsed, NodeId) -> R,
+    f: impl FnOnce(crate::documents::ParsedRef<'_>, NodeId) -> R,
 ) -> Result<Option<R>> {
     let node = node_of(ctx, element)?;
     let Some(world) = owning_world(ctx, node) else {
         return Ok(None);
     };
     let world = world.borrow();
-    Ok(world.document(node).map(|parsed| f(&parsed, node)))
+    Ok(world.document(node).map(|parsed| f(parsed.view(), node)))
 }
 
 fn write<'js>(
     ctx: &Ctx<'js>,
     element: &Value<'js>,
-    f: impl FnOnce(&mut crate::Parsed, NodeId),
+    f: impl FnOnce(&mut crate::documents::ParsedMut<'_>, NodeId),
 ) -> Result<()> {
     let node = node_of(ctx, element)?;
     if let Some(world) = owning_world(ctx, node)
         && let Some(mut parsed) = world.borrow().document_mut(node)
     {
-        f(&mut parsed, node);
+        f(&mut parsed.view_mut(), node);
     }
     Ok(())
 }
@@ -64,17 +64,13 @@ fn write<'js>(
 // https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
 fn set_form_associated<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
     write(&ctx, &element, |parsed, node| {
-        parsed
-            .document
-            .base
-            .mutate()
-            .set_form_associated_custom(node.node);
+        parsed.mutate().set_form_associated_custom(node);
     })
 }
 
 fn is_form_associated<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<bool> {
     let found = read(&ctx, &element, |parsed, node| {
-        forms::is_form_associated_custom(&parsed.document.base, node.node)
+        forms::is_form_associated_custom(parsed.base(), node)
     })?;
     Ok(found.unwrap_or(false))
 }
@@ -87,11 +83,7 @@ fn set_custom_state<'js>(
     present: bool,
 ) -> Result<()> {
     write(&ctx, &element, |parsed, node| {
-        parsed
-            .document
-            .base
-            .mutate()
-            .set_custom_state(node.node, &state, present);
+        parsed.mutate().set_custom_state(node, &state, present);
     })
 }
 
@@ -103,10 +95,9 @@ fn set_internals_semantic<'js>(
     value: Option<String>,
 ) -> Result<()> {
     write(&ctx, &element, |parsed, node| {
-        let Some(element) = parsed
-            .document
-            .base
-            .get_node_mut(node.node)
+        let mut base = parsed.base_mut();
+        let Some(element) = base
+            .get_node_mut(node)
             .and_then(layout::Node::element_data_mut)
         else {
             return;
@@ -168,7 +159,7 @@ fn set_internals_elements<'js>(
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-owner
 fn form_owner<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Value<'js>> {
     let owner = read(&ctx, &element, |parsed, node| {
-        form_owner_of(&parsed.document.base, node.document, node.node)
+        form_owner_of(parsed.base(), node)
     })?;
     match owner.flatten() {
         Some(owner) => wrap_node(&ctx, owner),
@@ -179,7 +170,7 @@ fn form_owner<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Value<'js>> {
 // https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
 fn form_elements<'js>(ctx: Ctx<'js>, form: Value<'js>) -> Result<Array<'js>> {
     let elements = read(&ctx, &form, |parsed, form| {
-        forms::form_listed_elements(&parsed.document.base, form)
+        forms::form_listed_elements(parsed.base(), form)
     })?;
     wrap_nodes(&ctx, elements)
 }
@@ -187,7 +178,7 @@ fn form_elements<'js>(ctx: Ctx<'js>, form: Value<'js>) -> Result<Array<'js>> {
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-fieldset-elements
 fn fieldset_elements<'js>(ctx: Ctx<'js>, fieldset: Value<'js>) -> Result<Array<'js>> {
     let elements = read(&ctx, &fieldset, |parsed, fieldset| {
-        forms::listed_elements(&parsed.document.base, fieldset.document, fieldset.node)
+        forms::listed_elements(parsed.base(), fieldset)
     })?;
     wrap_nodes(&ctx, elements)
 }

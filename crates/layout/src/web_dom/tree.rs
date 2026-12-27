@@ -1,53 +1,9 @@
 use crate::NodeData;
-use dom::NodeId as BlitzNodeId;
-pub use dom::NodeId as BlitzId;
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct NodeId {
-    pub document: u32,
-    pub node: BlitzNodeId,
-}
-
-impl NodeId {
-    #[must_use]
-    pub fn document_id(self) -> u32 {
-        self.document
-    }
-
-    #[must_use]
-    pub fn to_raw(self) -> (u32, u64) {
-        (self.document, self.node.as_u64())
-    }
-
-    #[must_use]
-    pub fn from_raw((document, node): (u32, u64)) -> Self {
-        Self {
-            document,
-            node: BlitzNodeId::from_u64(node),
-        }
-    }
-}
-
-impl std::fmt::Debug for NodeId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "NodeId({}.{})", self.document, self.node.as_u64())
-    }
-}
-
-impl PartialOrd for NodeId {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for NodeId {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.document, self.node.as_u64()).cmp(&(other.document, other.node.as_u64()))
-    }
-}
+pub use dom::NodeId;
 
 // https://dom.spec.whatwg.org/#concept-shadow-including-parent
-pub fn shadow_including_parent(base: &crate::BaseDocument, id: BlitzNodeId) -> Option<BlitzNodeId> {
+#[must_use]
+pub fn shadow_including_parent(base: crate::DocRef<'_>, id: NodeId) -> Option<NodeId> {
     let node = base.get_node(id)?;
     if let Some(parent) = node.parent {
         return Some(parent);
@@ -57,13 +13,10 @@ pub fn shadow_including_parent(base: &crate::BaseDocument, id: BlitzNodeId) -> O
 
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
 #[must_use]
-pub fn in_reflection_scope(base: &crate::BaseDocument, element: NodeId, candidate: NodeId) -> bool {
-    if element.document != candidate.document {
-        return false;
-    }
-    let mut ancestor = shadow_including_parent(base, element.node);
+pub fn in_reflection_scope(base: crate::DocRef<'_>, element: NodeId, candidate: NodeId) -> bool {
+    let mut ancestor = shadow_including_parent(base, element);
     while let Some(id) = ancestor {
-        if is_inclusive_descendant(base, id, candidate.node) {
+        if is_inclusive_descendant(base, id, candidate) {
             return true;
         }
         ancestor = shadow_including_parent(base, id);
@@ -71,7 +24,7 @@ pub fn in_reflection_scope(base: &crate::BaseDocument, element: NodeId, candidat
     false
 }
 
-fn is_inclusive_descendant(base: &crate::BaseDocument, ancestor: BlitzId, node: BlitzId) -> bool {
+fn is_inclusive_descendant(base: crate::DocRef<'_>, ancestor: NodeId, node: NodeId) -> bool {
     let mut current = Some(node);
     while let Some(id) = current {
         if id == ancestor {
@@ -84,8 +37,8 @@ fn is_inclusive_descendant(base: &crate::BaseDocument, ancestor: BlitzId, node: 
 
 // https://dom.spec.whatwg.org/#concept-shadow-including-tree-order
 pub fn shadow_including_inclusive_descendants(
-    base: &crate::BaseDocument,
-    root: BlitzNodeId,
+    base: crate::DocRef<'_>,
+    root: NodeId,
 ) -> impl Iterator<Item = &crate::Node> {
     let mut pending = vec![root];
     std::iter::from_fn(move || {
@@ -105,12 +58,14 @@ pub fn shadow_including_inclusive_descendants(
 }
 
 // https://dom.spec.whatwg.org/#concept-element-shadow-root
-pub fn shadow_root(base: &crate::BaseDocument, host: BlitzNodeId) -> Option<BlitzNodeId> {
+#[must_use]
+pub fn shadow_root(base: crate::DocRef<'_>, host: NodeId) -> Option<NodeId> {
     base.get_node(host)?.element_data()?.shadow_root()
 }
 
 // https://dom.spec.whatwg.org/#concept-shadow-root
-pub fn shadow_root_host(base: &crate::BaseDocument, id: BlitzNodeId) -> Option<BlitzNodeId> {
+#[must_use]
+pub fn shadow_root_host(base: crate::DocRef<'_>, id: NodeId) -> Option<NodeId> {
     match &base.get_node(id)?.data {
         crate::NodeData::ShadowRoot { host, .. } => Some(*host),
         _ => None,
@@ -119,16 +74,17 @@ pub fn shadow_root_host(base: &crate::BaseDocument, id: BlitzNodeId) -> Option<B
 
 // https://dom.spec.whatwg.org/#concept-shadow-including-parent
 pub fn shadow_including_ancestors(
-    base: &crate::BaseDocument,
-    start: Option<BlitzNodeId>,
+    base: crate::DocRef<'_>,
+    start: Option<NodeId>,
 ) -> impl Iterator<Item = &crate::Node> + '_ {
-    std::iter::successors(start.and_then(|id| base.get_node(id)), |node| {
+    std::iter::successors(start.and_then(|id| base.get_node(id)), move |node| {
         shadow_including_parent(base, node.id).and_then(|parent| base.get_node(parent))
     })
 }
 
 // https://dom.spec.whatwg.org/#concept-shadow-including-root
-pub fn shadow_including_root(base: &crate::BaseDocument, id: BlitzNodeId) -> BlitzNodeId {
+#[must_use]
+pub fn shadow_including_root(base: crate::DocRef<'_>, id: NodeId) -> NodeId {
     let mut root = id;
     while let Some(parent) = shadow_including_parent(base, root) {
         root = parent;
@@ -137,12 +93,14 @@ pub fn shadow_including_root(base: &crate::BaseDocument, id: BlitzNodeId) -> Bli
 }
 
 // https://dom.spec.whatwg.org/#connected
-pub fn is_connected(base: &crate::BaseDocument, id: BlitzNodeId) -> bool {
+#[must_use]
+pub fn is_connected(base: crate::DocRef<'_>, id: NodeId) -> bool {
     shadow_including_root(base, id) == base.root_node().id
 }
 
 // https://drafts.csswg.org/css-scoping-1/#flat-tree
-pub fn is_in_flat_tree(base: &crate::BaseDocument, id: BlitzNodeId) -> bool {
+#[must_use]
+pub fn is_in_flat_tree(base: crate::DocRef<'_>, id: NodeId) -> bool {
     let mut current = base.get_node(id);
     while let Some(node) = current {
         let Some(parent_id) = node.parent else {
@@ -170,7 +128,8 @@ pub fn is_in_flat_tree(base: &crate::BaseDocument, id: BlitzNodeId) -> bool {
     true
 }
 
-pub fn is_child_navigable_container(base: &crate::BaseDocument, id: BlitzNodeId) -> bool {
+#[must_use]
+pub fn is_child_navigable_container(base: crate::DocRef<'_>, id: NodeId) -> bool {
     base.get_node(id).is_some_and(|node| {
         let crate::NodeData::Element(element) = &node.data else {
             return false;
@@ -182,7 +141,8 @@ pub fn is_child_navigable_container(base: &crate::BaseDocument, id: BlitzNodeId)
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
-pub fn is_stylesheet_link(base: &crate::BaseDocument, id: BlitzNodeId) -> bool {
+#[must_use]
+pub fn is_stylesheet_link(base: crate::DocRef<'_>, id: NodeId) -> bool {
     is_html_element(base, id, "link")
         && attr(base, id, "rel").is_some_and(|rel| {
             rel.split_ascii_whitespace()
@@ -190,20 +150,15 @@ pub fn is_stylesheet_link(base: &crate::BaseDocument, id: BlitzNodeId) -> bool {
         })
 }
 
-pub fn child_ids(base: &crate::BaseDocument, document: u32, id: BlitzNodeId) -> Vec<NodeId> {
-    base.get_node(id).map_or_else(Vec::new, |node| {
-        node.children_iter(base.tree())
-            .map(|child| NodeId {
-                document,
-                node: child,
-            })
-            .collect()
-    })
+#[must_use]
+pub fn child_ids(base: crate::DocRef<'_>, id: NodeId) -> Vec<NodeId> {
+    base.get_node(id)
+        .map_or_default(|node| node.children_iter(base.tree()).collect())
 }
 
 fn attr_find(
-    base: &crate::BaseDocument,
-    id: BlitzNodeId,
+    base: crate::DocRef<'_>,
+    id: NodeId,
     match_name: impl Fn(&markup5ever::QualName) -> bool,
 ) -> Option<&str> {
     base.get_node(id)?
@@ -216,7 +171,8 @@ fn attr_find(
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name
-pub fn attr<'a>(base: &'a crate::BaseDocument, id: BlitzNodeId, name: &str) -> Option<&'a str> {
+#[must_use]
+pub fn attr<'a>(base: crate::DocRef<'a>, id: NodeId, name: &str) -> Option<&'a str> {
     let local = markup5ever::LocalName::from(name);
     attr_find(base, id, |qualified| {
         qualified.local == local && qualified.ns == markup5ever::ns!()
@@ -224,9 +180,10 @@ pub fn attr<'a>(base: &'a crate::BaseDocument, id: BlitzNodeId, name: &str) -> O
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name
+#[must_use]
 pub fn attr_by_qualified_name<'a>(
-    base: &'a crate::BaseDocument,
-    id: BlitzNodeId,
+    base: crate::DocRef<'a>,
+    id: NodeId,
     qualified: &str,
 ) -> Option<&'a str> {
     attr_find(base, id, |name| {
@@ -275,7 +232,7 @@ pub fn is_template_tag(name: &markup5ever::QualName) -> bool {
     name.ns == html_namespace() && name.local.as_str() == "template"
 }
 
-pub fn template_contents(base: &crate::BaseDocument, id: BlitzNodeId) -> Option<BlitzNodeId> {
+pub fn template_contents(base: crate::DocRef<'_>, id: NodeId) -> Option<NodeId> {
     base.get_node(id)?
         .data
         .downcast_element()
@@ -283,7 +240,8 @@ pub fn template_contents(base: &crate::BaseDocument, id: BlitzNodeId) -> Option<
         .and_then(crate::ElementData::template_contents)
 }
 
-pub fn is_html_element(base: &crate::BaseDocument, id: BlitzNodeId, local: &str) -> bool {
+#[must_use]
+pub fn is_html_element(base: crate::DocRef<'_>, id: NodeId, local: &str) -> bool {
     base.get_node(id)
         .is_some_and(|node| is_html_tag(Some(&node.data), local))
 }
@@ -291,12 +249,8 @@ pub fn is_html_element(base: &crate::BaseDocument, id: BlitzNodeId, local: &str)
 // https://dom.spec.whatwg.org/#concept-id
 // https://dom.spec.whatwg.org/#dom-nonelementparentnode-getelementbyid
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-owner
-pub fn first_element_with_id(
-    base: &crate::BaseDocument,
-    document: u32,
-    root: BlitzNodeId,
-    id: &str,
-) -> Option<NodeId> {
+#[must_use]
+pub fn first_element_with_id(base: crate::DocRef<'_>, root: NodeId, id: &str) -> Option<NodeId> {
     if id.is_empty() {
         return None;
     }
@@ -312,10 +266,7 @@ pub fn first_element_with_id(
                     && attribute.value == id
             })
         }) {
-            return Some(NodeId {
-                document,
-                node: current,
-            });
+            return Some(current);
         }
         stack.extend(node.children_iter(base.tree()).rev());
     }
@@ -323,12 +274,13 @@ pub fn first_element_with_id(
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#reset-the-form-owner
-pub fn form_owner_of(base: &crate::BaseDocument, document: u32, node: BlitzId) -> Option<NodeId> {
+#[must_use]
+pub fn form_owner_of(base: crate::DocRef<'_>, node: NodeId) -> Option<NodeId> {
     if let Some(form_id) = attr(base, node, "form")
         && is_connected(base, node)
     {
-        if let Some(found) = first_element_with_id(base, document, root_of(base, node), form_id)
-            && is_html_element(base, found.node, "form")
+        if let Some(found) = first_element_with_id(base, root_of(base, node), form_id)
+            && is_html_element(base, found, "form")
         {
             return Some(found);
         }
@@ -337,10 +289,7 @@ pub fn form_owner_of(base: &crate::BaseDocument, document: u32, node: BlitzId) -
     let mut cursor = base.get_node(node).and_then(|target| target.parent);
     while let Some(current) = cursor {
         if is_html_element(base, current, "form") {
-            return Some(NodeId {
-                document,
-                node: current,
-            });
+            return Some(current);
         }
         cursor = base.get_node(current).and_then(|target| target.parent);
     }
@@ -403,7 +352,8 @@ pub fn node_type(data: Option<&NodeData>) -> Option<u16> {
 
 // https://dom.spec.whatwg.org/#dom-node-nodename
 // https://dom.spec.whatwg.org/#concept-element-html-uppercased-qualified-name
-pub fn node_name(base: &crate::BaseDocument, id: BlitzId, case: NameCase) -> Option<String> {
+#[must_use]
+pub fn node_name(base: crate::DocRef<'_>, id: NodeId, case: NameCase) -> Option<String> {
     let data = base.get_node(id).map(|node| &node.data);
     match data {
         Some(NodeData::Element(element)) => Some(element_node_name(&element.name, case)),
@@ -428,7 +378,8 @@ pub enum Sibling {
 
 // https://dom.spec.whatwg.org/#concept-tree-next-sibling
 // https://dom.spec.whatwg.org/#concept-tree-previous-sibling
-pub fn sibling(base: &crate::BaseDocument, id: BlitzId, direction: Sibling) -> Option<BlitzId> {
+#[must_use]
+pub fn sibling(base: crate::DocRef<'_>, id: NodeId, direction: Sibling) -> Option<NodeId> {
     let node = base.get_node(id)?;
     match direction {
         Sibling::Next => node.next_sibling,
@@ -436,12 +387,14 @@ pub fn sibling(base: &crate::BaseDocument, id: BlitzId, direction: Sibling) -> O
     }
 }
 
-pub fn is_element(base: &crate::BaseDocument, id: BlitzId) -> bool {
+#[must_use]
+pub fn is_element(base: crate::DocRef<'_>, id: NodeId) -> bool {
     base.get_node(id)
         .is_some_and(|node| matches!(node.data, NodeData::Element(_)))
 }
 
-pub fn root_of(base: &crate::BaseDocument, id: BlitzId) -> BlitzId {
+#[must_use]
+pub fn root_of(base: crate::DocRef<'_>, id: NodeId) -> NodeId {
     let mut root = id;
     while let Some(parent) = base.get_node(root).and_then(|node| node.parent) {
         root = parent;
@@ -449,29 +402,23 @@ pub fn root_of(base: &crate::BaseDocument, id: BlitzId) -> BlitzId {
     root
 }
 
-pub fn ancestor_chain(base: &crate::BaseDocument, document: u32, id: BlitzId) -> Vec<NodeId> {
-    let mut chain = vec![NodeId { document, node: id }];
+#[must_use]
+pub fn ancestor_chain(base: crate::DocRef<'_>, id: NodeId) -> Vec<NodeId> {
+    let mut chain = vec![id];
     let mut cursor = id;
     while let Some(parent) = base.get_node(cursor).and_then(|node| node.parent) {
-        chain.push(NodeId {
-            document,
-            node: parent,
-        });
+        chain.push(parent);
         cursor = parent;
     }
     chain
 }
 
 // https://dom.spec.whatwg.org/#concept-tree-order
-pub fn tree_order(
-    base: &crate::BaseDocument,
-    document: u32,
-    a: BlitzId,
-    b: BlitzId,
-) -> std::cmp::Ordering {
+#[must_use]
+pub fn tree_order(base: crate::DocRef<'_>, a: NodeId, b: NodeId) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let chain_a = ancestor_chain(base, document, a);
-    let chain_b = ancestor_chain(base, document, b);
+    let chain_a = ancestor_chain(base, a);
+    let chain_b = ancestor_chain(base, b);
     let mut common = 0;
     while common < chain_a.len()
         && common < chain_b.len()
@@ -494,8 +441,8 @@ pub fn tree_order(
     };
     let child_a = chain_a[chain_a.len() - 1 - common];
     let child_b = chain_b[chain_b.len() - 1 - common];
-    let parent_node = base.get_node(parent.node);
-    let position_a = parent_node.and_then(|node| node.index_of_child(base.tree(), child_a.node));
-    let position_b = parent_node.and_then(|node| node.index_of_child(base.tree(), child_b.node));
+    let parent_node = base.get_node(*parent);
+    let position_a = parent_node.and_then(|node| node.index_of_child(base.tree(), child_a));
+    let position_b = parent_node.and_then(|node| node.index_of_child(base.tree(), child_b));
     position_a.cmp(&position_b)
 }

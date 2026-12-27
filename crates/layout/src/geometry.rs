@@ -6,7 +6,7 @@ use taffy::ResolveOrZero as _;
 
 use crate::document::snap_to_layout_unit;
 use crate::layout::resolve_calc_value;
-use crate::{BaseDocument, BoundingRect, Node};
+use crate::{BoundingRect, DocRef, Node};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClientQuad(pub [Point; 4]);
@@ -71,7 +71,7 @@ fn snapped_corners(rect: Rect) -> [Point; 4] {
     ]
 }
 
-impl BaseDocument {
+impl DocRef<'_> {
     pub(crate) fn physical_unrounded_geometry(
         &self,
         node_id: NodeId,
@@ -126,15 +126,15 @@ impl BaseDocument {
         let node = self.get_node(node_id)?;
 
         if let Some(text) = node.text_data() {
-            let inline_root = node.text_inline_root(&self.nodes, &self.layout)?;
+            let inline_root = node.text_inline_root(self.nodes, &self.layout)?;
             let fragments =
-                node.text_fragment_boxes(&self.nodes, &self.layout, 0..text.content.len());
+                node.text_fragment_boxes(self.nodes, &self.layout, 0..text.content.len());
             return Some((inline_root, fragments.into_iter().map(local_rect).collect()));
         }
 
-        if let Some(fragments) = node.inline_fragment_boxes(&self.nodes, &self.styles, &self.layout)
+        if let Some(fragments) = node.inline_fragment_boxes(self.nodes, &self.styles, &self.layout)
         {
-            let inline_root = node.inline_root_ancestor(&self.nodes, &self.layout)?;
+            let inline_root = node.inline_root_ancestor(self.nodes, &self.layout)?;
             let fragments: Vec<_> = fragments.map(local_rect).collect();
             let count = fragments.len();
             let [border, padding, margin] = match area {
@@ -204,6 +204,7 @@ impl BaseDocument {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-getclientrects>
+    #[must_use]
     pub fn node_client_quads(&self, node_id: NodeId, area: BoxArea) -> Vec<ClientQuad> {
         self.boxes(node_id, area, true).into_vec()
     }
@@ -228,6 +229,7 @@ impl BaseDocument {
             .reduce(BoundingRect::union)
     }
 
+    #[must_use]
     pub fn node_client_matrix(&self, node_id: NodeId) -> Option<Affine> {
         let (node, rects) = self.box_rects(node_id, BoxArea::Border)?;
         let mapping = self.client_mapping(node, true);
@@ -239,11 +241,13 @@ impl BaseDocument {
         Some(mapping.matrix() * Affine::translate((first.x0 - scroll.x, first.y0 - scroll.y)))
     }
 
+    #[must_use]
     pub fn client_to_local(&self, node_id: NodeId, point: Point) -> Option<Point> {
         let local = self.node_client_matrix(node_id)?.inverse() * point;
         local.is_finite().then_some(local)
     }
 
+    #[must_use]
     pub fn text_client_rects(
         &self,
         node_id: NodeId,
@@ -252,12 +256,12 @@ impl BaseDocument {
         let Some(node) = self.get_node(node_id) else {
             return Vec::new();
         };
-        let Some(inline_root) = node.text_inline_root(&self.nodes, &self.layout) else {
+        let Some(inline_root) = node.text_inline_root(self.nodes, &self.layout) else {
             return Vec::new();
         };
         self.inline_boxes_to_client(
             inline_root,
-            node.text_fragment_boxes(&self.nodes, &self.layout, source)
+            node.text_fragment_boxes(self.nodes, &self.layout, source)
                 .into_iter(),
         )
         .collect()

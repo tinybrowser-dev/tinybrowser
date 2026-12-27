@@ -9,7 +9,7 @@ use servo_style::{
 };
 
 use crate::{
-    BaseDocument,
+    DocMut,
     node::{ListItemLayout, ListItemLayoutPosition, Marker},
     text::parley::stylo_to_parley,
 };
@@ -17,7 +17,7 @@ use crate::{
 pub(super) const BULLET_FONT_FAMILY: &str = "Bullet, monospace, sans-serif";
 
 pub(super) fn collect_list_item_children(
-    doc: &mut BaseDocument,
+    doc: &mut DocMut<'_>,
     index: &mut usize,
     reversed: bool,
     node_id: NodeId,
@@ -38,7 +38,7 @@ pub(super) fn collect_list_item_children(
 }
 
 fn node_list_item_child(
-    doc: &mut BaseDocument,
+    doc: &mut DocMut<'_>,
     child_id: NodeId,
     index: usize,
 ) -> Option<ListItemLayout> {
@@ -75,7 +75,9 @@ fn node_list_item_child(
             if let Some(font_family) = font_for_bullet_style(list_style_type) {
                 parley_style.font_family = font_family;
             }
+            drop(styles);
 
+            let doc = &mut *doc.doc;
             let mut font_ctx = doc.font_ctx.lock().unwrap();
             let runs = doc
                 .layout_ctx

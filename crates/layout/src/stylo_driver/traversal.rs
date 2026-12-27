@@ -33,7 +33,7 @@ use style::{StyleNode, StyleView};
 
 static PARALLEL_TRAVERSAL_LOCK: SyncMutex<()> = SyncMutex::new(());
 
-impl crate::document::BaseDocument {
+impl crate::document::DocMut<'_> {
     #[expect(
         clippy::too_many_lines,
         reason = "Stylo cascade, animation tick, and traversal pass"
@@ -41,16 +41,21 @@ impl crate::document::BaseDocument {
     pub fn resolve_stylist(&mut self, now: f64) {
         servo_style::thread_state::enter(ThreadState::LAYOUT);
 
-        self.shadow_roots.retain(|id| self.nodes.contains_key(*id));
-        let shadow_ids = self.shadow_roots.clone();
+        let nodes = &*self.nodes;
+        let doc_id = self.doc.doc_id;
+        self.doc
+            .shadow_roots
+            .retain(|id| nodes.owner_document(*id) == Some(doc_id));
+        let shadow_ids = self.doc.shadow_roots.clone();
         let mut flushed_shadows = Vec::new();
         {
-            let author_guard = self.guard.read();
+            let doc = &mut *self.doc;
+            let author_guard = doc.guard.read();
             for shadow_id in shadow_ids {
-                if let Some(slot) = self.styles.shadow_styles_mut(shadow_id)
+                if let Some(slot) = doc.styles.shadow_styles_mut(shadow_id)
                     && slot.author_styles.0.stylesheets.dirty()
                 {
-                    slot.author_styles.0.flush(&mut self.stylist, &author_guard);
+                    slot.author_styles.0.flush(&mut doc.stylist, &author_guard);
                     flushed_shadows.push(shadow_id);
                 }
             }
@@ -59,94 +64,125 @@ impl crate::document::BaseDocument {
             self.mark_shadow_tree_dirty(shadow_id);
         }
 
-        let layout = &self.layout;
-        self.styles
-            .ensure_slots_for_tree(&self.nodes, self.root_node_id, |id| {
-                layout.anonymous_blocks(id)
-            });
+        {
+            let doc = &mut *self.doc;
+            let layout = &doc.layout;
+            doc.styles
+                .ensure_slots_for_tree(self.nodes, doc.root_node_id, |id| {
+                    layout.anonymous_blocks(id)
+                });
+        }
 
-        let guard = &self.guard;
-        let author = guard.read();
-        let ua_or_user = guard.read();
-        let guards = StylesheetGuards {
-            author: &author,
-            ua_or_user: &ua_or_user,
-        };
-
-        let root_el_id = self.nodes[self.root_node_id]
-            .first_element_child(&self.nodes)
+        let root_el_id = self.nodes[self.doc.root_node_id]
+            .first_element_child(self.nodes)
             .unwrap()
             .id;
-        StyleView::enter(&self.nodes, Some(&self.styles), guard, |view| {
-            let root = view.node(root_el_id);
-            self.stylist
-                .flush(&guards)
-                .process_style(root, Some(&self.snapshots));
-        });
+        let quirks_mode = self.doc.quirks_mode();
+        {
+            let doc = &mut *self.doc;
+            let author = doc.guard.read();
+            let ua_or_user = doc.guard.read();
+            let guards = StylesheetGuards {
+                author: &author,
+                ua_or_user: &ua_or_user,
+            };
+            StyleView::enter(
+                self.nodes,
+                Some(&doc.styles),
+                &doc.guard,
+                quirks_mode,
+                |view| {
+                    let root = view.node(root_el_id);
+                    doc.stylist
+                        .flush(&guards)
+                        .process_style(root, Some(&doc.snapshots));
+                },
+            );
+        }
 
         let mut animation_driver = AnimationDriver::new(now);
-        animation_driver.advance(&self.animations, &mut self.nodes, &mut self.styles);
+        animation_driver.advance(&self.doc.animations, self.nodes, &mut self.doc.styles);
 
-        let context = SharedStyleContext {
-            traversal_flags: TraversalFlags::empty(),
-            stylist: &self.stylist,
-            options: GLOBAL_STYLE_DATA.options.clone(),
-            guards,
-            visited_styles_enabled: false,
-            animations: self.animations.clone(),
-            current_time_for_animations: now,
-            snapshot_map: &self.snapshots,
-            registered_speculative_painters: &RegisteredPaintersImpl,
-        };
+        let (nodes_needing_style_image_flush, newly_hidden_nodes) = {
+            let doc = &*self.doc;
+            let author = doc.guard.read();
+            let ua_or_user = doc.guard.read();
+            let guards = StylesheetGuards {
+                author: &author,
+                ua_or_user: &ua_or_user,
+            };
+            let context = SharedStyleContext {
+                traversal_flags: TraversalFlags::empty(),
+                stylist: &doc.stylist,
+                options: GLOBAL_STYLE_DATA.options.clone(),
+                guards,
+                visited_styles_enabled: false,
+                animations: doc.animations.clone(),
+                current_time_for_animations: now,
+                snapshot_map: &doc.snapshots,
+                registered_speculative_painters: &RegisteredPaintersImpl,
+            };
 
-        let parallel = matches!(self.style_threading, StyleThreading::Parallel);
-        let root_id = self.root_element().id;
-        let style_images = self.layout.style_images();
-        let run_traverse = |view: &StyleView<'_>| {
-            let root = view.node(root_id);
-            let token = RecalcStyle::pre_traverse(root, &context);
-            if !token.should_traverse() {
-                return (Vec::new(), Vec::new());
+            let parallel = matches!(doc.style_threading, StyleThreading::Parallel);
+            let style_images = doc.layout.style_images();
+            let run_traverse = |view: &StyleView<'_>| {
+                let root = view.node(root_el_id);
+                let token = RecalcStyle::pre_traverse(root, &context);
+                if !token.should_traverse() {
+                    return (Vec::new(), Vec::new());
+                }
+                let mut traverser = RecalcStyle::new(context, style_images);
+                let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
+                let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
+                servo_style::driver::traverse_dom(&traverser, token, rayon_pool);
+                let image_flush =
+                    std::mem::take(traverser.nodes_needing_style_image_flush.get_mut());
+                let hidden = traverser.newly_hidden_nodes.into_inner();
+                (image_flush, hidden)
+            };
+            if parallel {
+                let _traversal_lock = PARALLEL_TRAVERSAL_LOCK.lock();
+                StyleView::enter_parallel(
+                    self.nodes,
+                    &doc.styles,
+                    &doc.guard,
+                    quirks_mode,
+                    run_traverse,
+                )
+            } else {
+                StyleView::enter(
+                    self.nodes,
+                    Some(&doc.styles),
+                    &doc.guard,
+                    quirks_mode,
+                    run_traverse,
+                )
             }
-            let mut traverser = RecalcStyle::new(context, style_images);
-            let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
-            let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
-            servo_style::driver::traverse_dom(&traverser, token, rayon_pool);
-            let image_flush = std::mem::take(traverser.nodes_needing_style_image_flush.get_mut());
-            let hidden = traverser.newly_hidden_nodes.into_inner();
-            (image_flush, hidden)
         };
-        let (nodes_needing_style_image_flush, newly_hidden_nodes) = if parallel {
-            let _traversal_lock = PARALLEL_TRAVERSAL_LOCK.lock();
-            StyleView::enter_parallel(&self.nodes, &self.styles, &self.guard, run_traverse)
-        } else {
-            StyleView::enter(&self.nodes, Some(&self.styles), &self.guard, run_traverse)
-        };
+
+        let doc = &mut *self.doc;
         for node_id in newly_hidden_nodes {
-            self.layout
-                .clear_subtree_hoisted_children(&self.nodes, &self.styles, node_id);
+            doc.layout
+                .clear_subtree_hoisted_children(self.nodes, &doc.styles, node_id);
         }
-        self.pending_style_image_nodes
+        doc.pending_style_image_nodes
             .extend(nodes_needing_style_image_flush);
 
-        for opaque in self.snapshots.keys() {
-            let Some(id) = node_for_opaque(&self.nodes, *opaque) else {
+        for opaque in doc.snapshots.keys() {
+            let Some(id) = node_for_opaque(self.nodes, *opaque) else {
                 continue;
             };
-            self.styles.set_has_snapshot(id, false);
+            doc.styles.set_has_snapshot(id, false);
         }
-        self.snapshots.clear();
-        drop(ua_or_user);
-        drop(author);
+        doc.snapshots.clear();
 
-        self.pending_animation_events
-            .extend(
-                animation_driver.finish(&self.animations, &self.nodes, &self.styles, |id| {
-                    self.tree_path(id)
-                }),
-            );
-        let sets = self.animations.sets.read();
-        self.has_active_animations = sets
+        let view = crate::DocRef::new(self.nodes, doc);
+        let events = animation_driver.finish(&doc.animations, self.nodes, &doc.styles, |id| {
+            view.tree_path(id)
+        });
+        doc.pending_animation_events.extend(events);
+        let sets = doc.animations.sets.read();
+        doc.has_active_animations = sets
             .values()
             .any(servo_style::animation::ElementAnimationSet::needs_animation_ticks);
         drop(sets);
@@ -157,19 +193,23 @@ impl crate::document::BaseDocument {
         )]
         // SAFETY: maybe_gc runs on the rule tree root with exclusive &mut BaseDocument after traverse_dom returns.
         unsafe {
-            self.stylist.rule_tree().root().maybe_gc();
+            doc.stylist.rule_tree().root().maybe_gc();
         };
 
         servo_style::thread_state::exit(ThreadState::LAYOUT);
     }
+}
 
-    pub fn resolve_undisplayed_style(&self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
+impl crate::document::DocRef<'_> {
+    #[must_use]
+    pub fn resolve_undisplayed_style(self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
         self.resolve_undisplayed_styles(node_id)?
             .get_primary()
             .cloned()
     }
 
     // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
+    #[must_use]
     pub fn resolve_undisplayed_pseudo_style(
         &self,
         node_id: NodeId,
@@ -212,6 +252,7 @@ impl crate::document::BaseDocument {
         })
     }
 
+    #[must_use]
     pub fn lazy_pseudo_style(
         &self,
         node_id: NodeId,
@@ -299,7 +340,7 @@ impl crate::document::BaseDocument {
         let guard = &self.guard;
         let fallback_hints = style::driver::presentational_hints::compute_for_missing_ancestors(
             node_id,
-            &self.nodes,
+            self.nodes,
             &self.styles,
             guard,
         );
@@ -319,15 +360,21 @@ impl crate::document::BaseDocument {
             snapshot_map: &self.snapshots,
             registered_speculative_painters: &RegisteredPaintersImpl,
         };
-        let result =
-            StyleView::enter_with_hints(&self.nodes, Some(&self.styles), fallback, guard, |view| {
+        let result = StyleView::enter_with_hints(
+            self.nodes,
+            Some(&self.doc.styles),
+            fallback,
+            guard,
+            self.doc.quirks_mode(),
+            |view| {
                 let mut thread_local = ThreadLocalStyleContext::new();
                 let mut context = StyleContext {
                     shared: &shared,
                     thread_local: &mut thread_local,
                 };
                 f(&mut context, view)
-            });
+            },
+        );
 
         servo_style::thread_state::exit(ThreadState::LAYOUT);
 

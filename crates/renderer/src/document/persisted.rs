@@ -38,9 +38,9 @@ impl Document {
             let Some(mut parsed) = world.main_document_mut() else {
                 return;
             };
-            parsed.document.base.resolve_if_needed(seconds);
-            scroll_position::viewport_offset(&parsed) != ScrollOffset::default()
-                || scroll_position::restore(&mut parsed, &data, attempt)
+            parsed.base_mut().resolve_if_needed(seconds);
+            scroll_position::viewport_offset(parsed.view()) != ScrollOffset::default()
+                || scroll_position::restore(&mut parsed.view_mut(), &data, attempt)
         };
         if done {
             world.doc_mut().scroll_restore = None;
@@ -62,7 +62,7 @@ impl Document {
         let world = self.world.borrow();
         world
             .main_document()
-            .map(|parsed| scroll_position::viewport_offset(&parsed))
+            .map(|parsed| scroll_position::viewport_offset(parsed.view()))
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data — a scroll made since the traversal began wins.
@@ -83,9 +83,9 @@ impl Document {
         let Some(mut parsed) = world.main_document_mut() else {
             return;
         };
-        parsed.document.base.resolve_if_needed(seconds);
+        parsed.base_mut().resolve_if_needed(seconds);
         let mut data: ScrollPositionData = data.clone();
-        for current in scroll_position::capture(&parsed).elements {
+        for current in scroll_position::capture(parsed.view()).elements {
             if !data.elements.iter().any(|saved| saved.path == current.path) {
                 data.elements.push(crate::protocol::ElementScroll {
                     offset: ScrollOffset::default(),
@@ -93,6 +93,6 @@ impl Document {
                 });
             }
         }
-        scroll_position::restore(&mut parsed, &data, RestoreAttempt::Final);
+        scroll_position::restore(&mut parsed.view_mut(), &data, RestoreAttempt::Final);
     }
 }

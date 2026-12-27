@@ -5,8 +5,8 @@ mod eval;
 mod functions;
 pub use dom::xpath::{XPathError, lexer, parser};
 
-use crate::BaseDocument;
-use dom::NodeId as BlitzId;
+use crate::DocRef;
+use dom::NodeId;
 
 use eval::{EvalContext, build_doc_order, eval_expr, tree_root};
 use parser::{Expr, NodeTest, Step, parse_expr};
@@ -15,9 +15,9 @@ pub use functions::{to_boolean, to_number, to_string};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum XPathNode {
-    Tree(BlitzId),
+    Tree(NodeId),
     Attr {
-        owner: BlitzId,
+        owner: NodeId,
         attr_index: usize,
         ns: String,
         local: String,
@@ -63,7 +63,7 @@ impl CompiledExpr {
     // https://dom.spec.whatwg.org/#dom-xpathexpression-evaluate
     pub fn evaluate(
         &self,
-        base: &BaseDocument,
+        base: DocRef<'_>,
         is_html: bool,
         context_node: XPathNode,
     ) -> Result<XPathValue, XPathError> {

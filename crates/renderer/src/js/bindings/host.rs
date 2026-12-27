@@ -487,7 +487,7 @@ pub(crate) fn reflect_string<'js>(
     let parsed = world.document(element);
     let value = parsed
         .as_ref()
-        .and_then(|parsed| crate::dom::tree::attr(&parsed.document.base, element.node, name))
+        .and_then(|parsed| crate::dom::tree::attr(parsed.base(), element, name))
         .unwrap_or("");
     rquickjs::String::from_str(ctx.clone(), value)
 }
@@ -505,8 +505,8 @@ fn reflect_string_checked<'js>(
     let parsed = owner
         .document(element)
         .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
-    check_node_interface(ctx, &parsed, element, interface)?;
-    let value = crate::dom::tree::attr(&parsed.document.base, element.node, name).unwrap_or("");
+    check_node_interface(ctx, parsed.view(), element, interface)?;
+    let value = crate::dom::tree::attr(parsed.base(), element, name).unwrap_or("");
     rquickjs::String::from_str(ctx.clone(), value)
 }
 
@@ -523,8 +523,8 @@ fn reflect_bool_checked(
     let parsed = owner
         .document(element)
         .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
-    check_node_interface(ctx, &parsed, element, interface)?;
-    Ok(crate::dom::tree::attr(&parsed.document.base, element.node, name).is_some())
+    check_node_interface(ctx, parsed.view(), element, interface)?;
+    Ok(crate::dom::tree::attr(parsed.base(), element, name).is_some())
 }
 
 enum ReflectWrite<'js> {
@@ -696,9 +696,9 @@ fn reflect_enumerated_value<'js>(
     let parsed = owner
         .document(element)
         .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
-    check_node_interface(ctx, &parsed, element, interface)?;
-    let raw = crate::dom::tree::attr(&parsed.document.base, element.node, name);
-    if spec.nullable && raw.is_none() && parsed.document.is_enumerated_null(element.node, name) {
+    check_node_interface(ctx, parsed.view(), element, interface)?;
+    let raw = crate::dom::tree::attr(parsed.base(), element, name);
+    if spec.nullable && raw.is_none() && parsed.document.is_enumerated_null(element, name) {
         return Ok(Value::new_null(ctx.clone()));
     }
     let resolved = crate::js::bindings::enumerated::reflect_enumerated_keywords(
@@ -727,7 +727,7 @@ fn reflect_set_enumerated_nullable(
         super::remove_attribute_sync(ctx, element, "", name, false)?;
         let world = super::world_for_node(ctx, element)?;
         if let Some(mut parsed) = world.borrow().document_mut(element) {
-            parsed.document.mark_enumerated_null(element.node, name);
+            parsed.document.mark_enumerated_null(element, name);
         }
         Ok(())
     }
@@ -988,8 +988,7 @@ pub(crate) fn reflect_url_string(
         let Some(parsed) = world.document(id) else {
             return Ok(crate::dom_string::DomString::default());
         };
-        let raw =
-            crate::dom::tree::attr(&parsed.document.base, id.node, content).map(str::to_owned);
+        let raw = crate::dom::tree::attr(parsed.base(), id, content).map(str::to_owned);
         let encoding = parsed.character_set;
         (raw, encoding)
     };
@@ -1012,9 +1011,8 @@ fn reflect_url_string_checked(
         let parsed = owner
             .document(id)
             .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
-        check_node_interface(ctx, &parsed, id, interface)?;
-        let raw =
-            crate::dom::tree::attr(&parsed.document.base, id.node, content).map(str::to_owned);
+        check_node_interface(ctx, parsed.view(), id, interface)?;
+        let raw = crate::dom::tree::attr(parsed.base(), id, content).map(str::to_owned);
         let encoding = parsed.character_set;
         (raw, encoding)
     };
@@ -1155,17 +1153,13 @@ fn html_element_interface_matches(data: Option<&layout::NodeData>, interface: &s
 
 fn check_node_interface(
     ctx: &Ctx<'_>,
-    document: &crate::Parsed,
+    document: crate::documents::ParsedRef<'_>,
     id: NodeId,
     interface: &str,
 ) -> Result<()> {
     // https://webidl.spec.whatwg.org/#es-attributes
     // https://webidl.spec.whatwg.org/#es-operations
-    let data = document
-        .document
-        .base
-        .get_node(id.node)
-        .map(|node| &node.data);
+    let data = document.base().get_node(id).map(|node| &node.data);
     match node_interface_matches(
         data,
         document.xml_document,
@@ -1186,7 +1180,7 @@ pub(crate) fn require_node_interface(ctx: &Ctx<'_>, id: NodeId, interface: &str)
     let document = owner
         .document(id)
         .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
-    check_node_interface(ctx, &document, id, interface)
+    check_node_interface(ctx, document.view(), id, interface)
 }
 
 pub(crate) fn is_interface<'js>(ctx: &Ctx<'js>, value: &Value<'js>, interface: &str) -> bool {
@@ -1200,11 +1194,7 @@ pub(crate) fn is_interface<'js>(ctx: &Ctx<'js>, value: &Value<'js>, interface: &
     let Some(document) = owner.document(id) else {
         return false;
     };
-    let data = document
-        .document
-        .base
-        .get_node(id.node)
-        .map(|node| &node.data);
+    let data = document.base().get_node(id).map(|node| &node.data);
     node_interface_matches(
         data,
         document.xml_document,
@@ -1334,9 +1324,8 @@ pub(crate) fn document_type_argument<'js>(
     let is_doctype = super::world_for_node(ctx, id).is_ok_and(|owner| {
         owner.borrow().document(id).is_some_and(|parsed| {
             parsed
-                .document
-                .base
-                .get_node(id.node)
+                .base()
+                .get_node(id)
                 .is_some_and(|node| matches!(node.data, layout::NodeData::Doctype { .. }))
         })
     });

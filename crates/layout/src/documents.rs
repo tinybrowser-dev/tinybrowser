@@ -1,13 +1,14 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::dom_string::DomString;
 use crate::parsed::Parsed;
+use crate::web_dom::range::RangeTable;
 use crate::web_dom::tree::NodeId;
-
-use crate::NodeData;
+use crate::{DocMut, DocRef, NodeData, NodeStore};
 
 static NEXT_JOURNAL_POSITION: AtomicU64 = AtomicU64::new(0);
 
@@ -20,56 +21,281 @@ pub struct BlitzDocument {
     selectedcontent_queued: Rc<Cell<bool>>,
     // https://dom.spec.whatwg.org/#signal-slot-list
     pub(crate) slots_signaled: Rc<Cell<bool>>,
+    // https://dom.spec.whatwg.org/#live-range
+    pub ranges: Rc<RefCell<RangeTable>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct BlitzDocRef<'a> {
+    pub nodes: &'a NodeStore,
+    pub doc: &'a BlitzDocument,
+}
+
+pub struct BlitzDocMut<'a> {
+    pub nodes: &'a mut NodeStore,
+    pub doc: &'a mut BlitzDocument,
+}
+
+#[derive(Clone, Copy)]
+pub struct ParsedRef<'a> {
+    pub nodes: &'a NodeStore,
+    pub parsed: &'a Parsed,
+}
+
+pub struct ParsedMut<'a> {
+    pub nodes: &'a mut NodeStore,
+    pub parsed: &'a mut Parsed,
+}
+
+impl Deref for BlitzDocRef<'_> {
+    type Target = BlitzDocument;
+
+    #[inline]
+    fn deref(&self) -> &BlitzDocument {
+        self.doc
+    }
+}
+
+impl Deref for BlitzDocMut<'_> {
+    type Target = BlitzDocument;
+
+    #[inline]
+    fn deref(&self) -> &BlitzDocument {
+        self.doc
+    }
+}
+
+impl DerefMut for BlitzDocMut<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut BlitzDocument {
+        self.doc
+    }
+}
+
+impl<'a> BlitzDocRef<'a> {
+    #[inline]
+    #[must_use]
+    pub fn base(self) -> DocRef<'a> {
+        DocRef::new(self.nodes, &self.doc.base)
+    }
+}
+
+impl BlitzDocMut<'_> {
+    #[inline]
+    #[must_use]
+    pub fn as_ref(&self) -> BlitzDocRef<'_> {
+        BlitzDocRef {
+            nodes: self.nodes,
+            doc: self.doc,
+        }
+    }
+
+    #[inline]
+    pub fn reborrow(&mut self) -> BlitzDocMut<'_> {
+        BlitzDocMut {
+            nodes: self.nodes,
+            doc: self.doc,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn base(&self) -> DocRef<'_> {
+        DocRef::new(self.nodes, &self.doc.base)
+    }
+
+    #[inline]
+    pub fn base_mut(&mut self) -> DocMut<'_> {
+        DocMut::new(self.nodes, &mut self.doc.base)
+    }
+
+    #[inline]
+    pub fn mutate(&mut self) -> crate::DocumentMutator<'_> {
+        crate::DocumentMutator::new(self.base_mut())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_fragment(&self, id: NodeId) -> bool {
+        self.as_ref().is_fragment(id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn character_data(&self, id: NodeId) -> DomString {
+        self.as_ref().character_data(id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn descendant_dom_text(&self, id: NodeId) -> DomString {
+        self.as_ref().descendant_dom_text(id)
+    }
+}
+
+impl Deref for ParsedRef<'_> {
+    type Target = Parsed;
+
+    #[inline]
+    fn deref(&self) -> &Parsed {
+        self.parsed
+    }
+}
+
+impl Deref for ParsedMut<'_> {
+    type Target = Parsed;
+
+    #[inline]
+    fn deref(&self) -> &Parsed {
+        self.parsed
+    }
+}
+
+impl DerefMut for ParsedMut<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Parsed {
+        self.parsed
+    }
+}
+
+impl<'a> ParsedRef<'a> {
+    #[inline]
+    #[must_use]
+    pub fn base(self) -> DocRef<'a> {
+        DocRef::new(self.nodes, &self.parsed.document.base)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn doc(self) -> BlitzDocRef<'a> {
+        BlitzDocRef {
+            nodes: self.nodes,
+            doc: &self.parsed.document,
+        }
+    }
+}
+
+impl ParsedMut<'_> {
+    #[inline]
+    #[must_use]
+    pub fn as_ref(&self) -> ParsedRef<'_> {
+        ParsedRef {
+            nodes: self.nodes,
+            parsed: self.parsed,
+        }
+    }
+
+    #[inline]
+    pub fn reborrow(&mut self) -> ParsedMut<'_> {
+        ParsedMut {
+            nodes: self.nodes,
+            parsed: self.parsed,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn base(&self) -> DocRef<'_> {
+        DocRef::new(self.nodes, &self.parsed.document.base)
+    }
+
+    #[inline]
+    pub fn base_mut(&mut self) -> DocMut<'_> {
+        DocMut::new(self.nodes, &mut self.parsed.document.base)
+    }
+
+    #[inline]
+    pub fn mutate(&mut self) -> crate::DocumentMutator<'_> {
+        crate::DocumentMutator::new(self.base_mut())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn doc(&self) -> BlitzDocRef<'_> {
+        BlitzDocRef {
+            nodes: self.nodes,
+            doc: &self.parsed.document,
+        }
+    }
+
+    #[inline]
+    pub fn doc_mut(&mut self) -> BlitzDocMut<'_> {
+        BlitzDocMut {
+            nodes: self.nodes,
+            doc: &mut self.parsed.document,
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct SideTables {
     pub journal: Vec<(u64, JournalEntry)>,
-    recording: bool,
+    pub(crate) recording: bool,
     // https://dom.spec.whatwg.org/#dom-xpathresult-invaliditeratorstate
     pub mutation_generation: u64,
     // https://dom.spec.whatwg.org/#concept-tree
     pub tree_generation: u64,
-    pub added_roots: Vec<dom::NodeId>,
-    pub removed_roots: Vec<dom::NodeId>,
+    pub added_roots: Vec<NodeId>,
+    pub removed_roots: Vec<NodeId>,
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
-    pub tracked_images: HashSet<dom::NodeId>,
+    pub tracked_images: HashSet<NodeId>,
     pub tree_roots_initialized: bool,
     // https://html.spec.whatwg.org/multipage/scripting.html#already-started
-    started_scripts: HashSet<dom::NodeId>,
+    pub(crate) started_scripts: HashSet<NodeId>,
     // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
-    settled_selects: HashMap<dom::NodeId, Selectedness>,
+    pub(crate) settled_selects: HashMap<NodeId, Selectedness>,
     // https://html.spec.whatwg.org/multipage/form-elements.html#pending-selectedcontent-update
-    pending_selectedcontent: Vec<dom::NodeId>,
-    pub ranges: crate::web_dom::range::RangeTable,
+    pending_selectedcontent: Vec<NodeId>,
     // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
-    template_owners: HashMap<dom::NodeId, (u32, dom::NodeId)>,
+    pub(crate) template_owners: HashMap<NodeId, NodeId>,
     // https://w3c.github.io/aria/#enumerated-attribute-values-html
-    enumerated_nulls: HashSet<(dom::NodeId, String)>,
+    pub(crate) enumerated_nulls: HashSet<(NodeId, String)>,
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
     element_references: HashMap<ReferenceKey, ElementReference>,
     // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
-    template_host: Option<(u32, dom::NodeId)>,
+    template_host: Option<NodeId>,
     // https://html.spec.whatwg.org/multipage/interaction.html#activation
-    key_press: Option<dom::NodeId>,
+    key_press: Option<NodeId>,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
-    text_selections: HashMap<dom::NodeId, TextSelection>,
+    pub(crate) text_selections: HashMap<NodeId, TextSelection>,
     // https://w3c.github.io/selection-api/#selection-interface
     selection: Option<DocumentSelection>,
     // https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
-    scheduled_selectionchange: HashSet<dom::NodeId>,
-    selectionchange_targets: Vec<dom::NodeId>,
+    scheduled_selectionchange: HashSet<NodeId>,
+    selectionchange_targets: Vec<NodeId>,
     // https://dom.spec.whatwg.org/#shadow-tree-slots
     pub(crate) slots: crate::web_dom::slots::SlotTable,
     // https://w3c.github.io/pointerevents/#dfn-active-pointer
     pub pointers: HashMap<i32, ActivePointer>,
 }
 
+impl SideTables {
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps — the removed nodes keep their own state, because scripts can still hold them.
+    pub(crate) fn reopen(&mut self) {
+        let previous = std::mem::take(self);
+        *self = Self {
+            journal: previous.journal,
+            recording: previous.recording,
+            mutation_generation: previous.mutation_generation.wrapping_add(1),
+            tree_generation: previous.tree_generation.wrapping_add(1),
+            started_scripts: previous.started_scripts,
+            settled_selects: previous.settled_selects,
+            template_owners: previous.template_owners,
+            template_host: previous.template_host,
+            enumerated_nulls: previous.enumerated_nulls,
+            element_references: previous.element_references,
+            text_selections: previous.text_selections,
+            slots: previous.slots,
+            ..Self::default()
+        };
+    }
+}
+
 // https://w3c.github.io/pointerevents/#dfn-pending-pointer-capture-target-override
 #[derive(Clone, Copy, Debug)]
 pub struct ActivePointer {
     pub buttons_down: bool,
-    pub pending_capture: Option<dom::NodeId>,
+    pub pending_capture: Option<NodeId>,
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
@@ -134,7 +360,7 @@ pub enum ReferenceSource {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ReferenceKey {
-    pub element: dom::NodeId,
+    pub element: NodeId,
     pub source: ReferenceSource,
     pub attribute: String,
 }
@@ -144,31 +370,10 @@ pub enum ElementReference {
     Elements(Vec<NodeId>),
 }
 
-impl ElementReference {
-    fn retargeted(self, adopted: &[(NodeId, NodeId)]) -> Self {
-        match self {
-            Self::Element(node) => Self::Element(retarget_node(node, adopted)),
-            Self::Elements(nodes) => Self::Elements(
-                nodes
-                    .into_iter()
-                    .map(|node| retarget_node(node, adopted))
-                    .collect(),
-            ),
-        }
-    }
-}
-
-fn retarget_node(node: NodeId, adopted: &[(NodeId, NodeId)]) -> NodeId {
-    adopted
-        .iter()
-        .find(|(from, _)| *from == node)
-        .map_or(node, |(_, to)| *to)
-}
-
 impl BlitzDocument {
     #[must_use]
-    pub fn new(config: crate::DocumentConfig) -> Self {
-        Self::from_base(crate::BaseDocument::new(config))
+    pub fn new_in(nodes: &mut NodeStore, doc_id: u32, config: crate::DocumentConfig) -> Self {
+        Self::from_base(crate::BaseDocument::new_in(nodes, doc_id, config))
     }
 
     pub fn from_base(base: crate::BaseDocument) -> Self {
@@ -178,30 +383,31 @@ impl BlitzDocument {
             without_browsing_context: false,
             selectedcontent_queued: Rc::default(),
             slots_signaled: Rc::default(),
+            ranges: Rc::default(),
         }
     }
 
     #[must_use]
-    pub fn settled_selectedness(&self, select: dom::NodeId) -> Option<Selectedness> {
+    pub fn settled_selectedness(&self, select: NodeId) -> Option<Selectedness> {
         self.side.settled_selects.get(&select).copied()
     }
 
-    pub fn settle_selectedness(&mut self, select: dom::NodeId, selectedness: Selectedness) {
+    pub fn settle_selectedness(&mut self, select: NodeId, selectedness: Selectedness) {
         self.side.settled_selects.insert(select, selectedness);
     }
 
-    pub fn invalidate_selectedness(&mut self, select: dom::NodeId) {
+    pub fn invalidate_selectedness(&mut self, select: NodeId) {
         self.side.settled_selects.remove(&select);
     }
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#pending-selectedcontent-update
     #[must_use]
-    pub fn selectedcontent_update_pending(&self, select: dom::NodeId) -> bool {
+    pub fn selectedcontent_update_pending(&self, select: NodeId) -> bool {
         self.side.pending_selectedcontent.contains(&select)
     }
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#pending-selectedcontent-update
-    pub fn set_selectedcontent_update_pending(&mut self, select: dom::NodeId, pending: bool) {
+    pub fn set_selectedcontent_update_pending(&mut self, select: NodeId, pending: bool) {
         self.side
             .pending_selectedcontent
             .retain(|other| *other != select);
@@ -212,26 +418,8 @@ impl BlitzDocument {
     }
 
     #[must_use]
-    pub fn pending_selectedcontent_updates(&self) -> Vec<dom::NodeId> {
+    pub fn pending_selectedcontent_updates(&self) -> Vec<NodeId> {
         self.side.pending_selectedcontent.clone()
-    }
-
-    pub fn record(&mut self, entry: JournalEntry) {
-        // https://dom.spec.whatwg.org/#dom-xpathresult-invaliditeratorstate
-        self.side.mutation_generation = self.side.mutation_generation.wrapping_add(1);
-        if let JournalEntry::ChildList { added, removed, .. } = &entry {
-            self.side.tree_generation = self.side.tree_generation.wrapping_add(1);
-            if self.side.tree_roots_initialized {
-                self.side
-                    .added_roots
-                    .extend(added.iter().map(|node| node.node));
-                self.side
-                    .removed_roots
-                    .extend(removed.iter().map(|node| node.node));
-            }
-        }
-        self.run_slot_steps(&entry);
-        self.journal(entry);
     }
 
     fn journal(&mut self, entry: JournalEntry) {
@@ -244,14 +432,111 @@ impl BlitzDocument {
 
     // https://dom.spec.whatwg.org/#concept-node-adopt
     pub(crate) fn journal_adoption(&mut self, node: NodeId, old_document: NodeId) {
-        self.journal(JournalEntry::Adopted { node, old_document });
+        self.journal(JournalEntry::Adopted {
+            node,
+            old_document,
+            new_document: self.base.root_node_id(),
+        });
+    }
+
+    pub fn set_recording(&mut self, recording: bool) {
+        self.side.recording = recording;
+    }
+
+    // https://dom.spec.whatwg.org/#concept-tree
+    pub fn take_tree_changes(&mut self) -> (Vec<NodeId>, Vec<NodeId>) {
+        let mut added = std::mem::take(&mut self.side.added_roots);
+        let removed = std::mem::take(&mut self.side.removed_roots);
+        if !self.side.tree_roots_initialized {
+            self.side.tree_roots_initialized = true;
+            added.push(self.base.root_node_id());
+        }
+        (added, removed)
+    }
+}
+
+impl BlitzDocRef<'_> {
+    fn recorded_position(self, node: NodeId) -> Option<(NodeId, Option<NodeId>, Option<NodeId>)> {
+        if !self.doc.side.recording {
+            return None;
+        }
+        let tree = self.base().get_node(node)?;
+        let parent = tree.parent?;
+        Some((parent, tree.prev_sibling, tree.next_sibling))
+    }
+
+    // https://dom.spec.whatwg.org/#interface-documentfragment
+    // https://dom.spec.whatwg.org/#interface-shadowroot
+    #[must_use]
+    pub fn is_fragment(self, id: NodeId) -> bool {
+        self.base().get_node(id).is_some_and(|node| {
+            matches!(
+                node.data,
+                NodeData::Fragment { .. } | NodeData::ShadowRoot { .. }
+            )
+        })
+    }
+
+    // https://dom.spec.whatwg.org/#characterdata
+    #[must_use]
+    pub fn character_data(self, id: NodeId) -> DomString {
+        match self.base().get_node(id).map(|node| &node.data) {
+            Some(NodeData::Text(text)) => text.content.clone(),
+            Some(
+                NodeData::Comment { contents }
+                | NodeData::ProcessingInstruction { contents, .. }
+                | NodeData::CDataSection { contents },
+            ) => contents.clone(),
+            _ => DomString::default(),
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#concept-descendant-text-content
+    #[must_use]
+    pub fn descendant_dom_text(self, id: NodeId) -> DomString {
+        let mut text = DomString::default();
+        let mut stack = self
+            .base()
+            .get_node(id)
+            .map_or_default(|node| node.children_iter(self.nodes).rev().collect::<Vec<_>>());
+        while let Some(current) = stack.pop() {
+            let Some(node) = self.base().get_node(current) else {
+                continue;
+            };
+            match &node.data {
+                NodeData::Text(_) | NodeData::CDataSection { .. } => {
+                    text.push_dom(&self.character_data(current));
+                }
+                NodeData::Element(_) => {
+                    stack.extend(node.children_iter(self.nodes).rev());
+                }
+                _ => {}
+            }
+        }
+        text
+    }
+}
+
+impl BlitzDocMut<'_> {
+    pub fn record(&mut self, entry: JournalEntry) {
+        // https://dom.spec.whatwg.org/#dom-xpathresult-invaliditeratorstate
+        self.doc.side.mutation_generation = self.doc.side.mutation_generation.wrapping_add(1);
+        if let JournalEntry::ChildList { added, removed, .. } = &entry {
+            self.doc.side.tree_generation = self.doc.side.tree_generation.wrapping_add(1);
+            if self.doc.side.tree_roots_initialized {
+                self.doc.side.added_roots.extend(added.iter());
+                self.doc.side.removed_roots.extend(removed.iter());
+            }
+        }
+        self.run_slot_steps(&entry);
+        self.doc.journal(entry);
     }
 
     // https://dom.spec.whatwg.org/#concept-node-insert
     pub fn journal_parser_insertion(&mut self, node: NodeId) {
-        self.slot_insertion_steps(node.node);
-        if let Some((target, previous, next)) = self.recorded_position(node) {
-            self.journal(JournalEntry::ChildList {
+        self.slot_insertion_steps(node);
+        if let Some((target, previous, next)) = self.as_ref().recorded_position(node) {
+            self.doc.journal(JournalEntry::ChildList {
                 target,
                 added: vec![node],
                 removed: Vec::new(),
@@ -263,8 +548,8 @@ impl BlitzDocument {
 
     // https://dom.spec.whatwg.org/#concept-node-remove
     pub fn journal_parser_removal(&mut self, node: NodeId) {
-        if let Some((target, previous, next)) = self.recorded_position(node) {
-            self.journal(JournalEntry::ChildList {
+        if let Some((target, previous, next)) = self.as_ref().recorded_position(node) {
+            self.doc.journal(JournalEntry::ChildList {
                 target,
                 added: Vec::new(),
                 removed: vec![node],
@@ -281,24 +566,24 @@ impl BlitzDocument {
         new_parent: NodeId,
         children: &[NodeId],
     ) {
-        for child in children {
-            self.slot_insertion_steps(child.node);
+        for &child in children {
+            self.slot_insertion_steps(child);
         }
         let Some(&first) = children.first() else {
             return;
         };
-        let Some((_, mut last, _)) = self.recorded_position(first) else {
+        let Some((_, mut last, _)) = self.as_ref().recorded_position(first) else {
             return;
         };
         for (index, &child) in children.iter().enumerate() {
-            self.journal(JournalEntry::ChildList {
+            self.doc.journal(JournalEntry::ChildList {
                 target: old_parent,
                 added: Vec::new(),
                 removed: vec![child],
                 previous: None,
                 next: children.get(index + 1).copied(),
             });
-            self.journal(JournalEntry::ChildList {
+            self.doc.journal(JournalEntry::ChildList {
                 target: new_parent,
                 added: vec![child],
                 removed: Vec::new(),
@@ -309,49 +594,195 @@ impl BlitzDocument {
         }
     }
 
-    fn recorded_position(&self, node: NodeId) -> Option<(NodeId, Option<NodeId>, Option<NodeId>)> {
-        if !self.side.recording {
-            return None;
+    // https://dom.spec.whatwg.org/#dom-document-createdocumentfragment
+    pub fn create_fragment(&mut self) -> NodeId {
+        self.base_mut().mutate().create_fragment_node()
+    }
+
+    // https://dom.spec.whatwg.org/#dom-domimplementation-createdocumenttype
+    pub fn create_doctype(&mut self, name: &str, public_id: &str, system_id: &str) -> NodeId {
+        self.base_mut()
+            .mutate()
+            .create_doctype_node(name, public_id, system_id)
+    }
+
+    // https://dom.spec.whatwg.org/#create-a-processing-instruction-node
+    pub fn create_processing_instruction(&mut self, target: &str, data: &str) -> NodeId {
+        self.base_mut()
+            .mutate()
+            .create_processing_instruction_node(target, data)
+    }
+
+    // https://dom.spec.whatwg.org/#update-data-from-attributes
+    pub fn create_processing_instruction_with_attributes(
+        &mut self,
+        target: &str,
+        data: &str,
+        attributes: Vec<(String, String)>,
+    ) -> NodeId {
+        self.base_mut()
+            .mutate()
+            .create_processing_instruction_node_with_attributes(target, data, attributes)
+    }
+
+    // https://dom.spec.whatwg.org/#dom-document-createcdatasection
+    pub fn create_cdata_section(&mut self, data: &str) -> NodeId {
+        self.base_mut().mutate().create_cdata_section_node(data)
+    }
+
+    // https://dom.spec.whatwg.org/#create-a-text-node
+    pub fn create_text(&mut self, data: &DomString) -> NodeId {
+        self.base_mut().mutate().create_text_node_dom(data.clone())
+    }
+
+    // https://dom.spec.whatwg.org/#create-a-comment-node
+    pub fn create_comment(&mut self, data: &DomString) -> NodeId {
+        self.base_mut()
+            .mutate()
+            .create_comment_node_dom(data.clone())
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    pub fn drop_rendering_state(&mut self) {
+        self.base_mut().drop_rendering_state();
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn prune_dead_nodes(&mut self) {
+        let base = DocRef::new(self.nodes, &self.doc.base);
+        self.doc
+            .side
+            .tracked_images
+            .retain(|id| base.get_node(*id).is_some());
+        self.doc
+            .side
+            .started_scripts
+            .retain(|id| base.get_node(*id).is_some());
+        self.doc
+            .side
+            .settled_selects
+            .retain(|id, _| base.get_node(*id).is_some());
+        self.doc
+            .side
+            .enumerated_nulls
+            .retain(|(id, _)| base.get_node(*id).is_some());
+        self.doc
+            .side
+            .text_selections
+            .retain(|id, _| base.get_node(*id).is_some());
+        self.doc
+            .side
+            .scheduled_selectionchange
+            .retain(|id| base.get_node(*id).is_some());
+        self.doc
+            .side
+            .element_references
+            .retain(|key, _| base.get_node(key.element).is_some());
+        self.doc
+            .side
+            .template_owners
+            .retain(|template, _| base.get_node(*template).is_some());
+        self.doc.side.slots.prune(|id| base.get_node(id).is_some());
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
+    // https://drafts.csswg.org/selectors-4/#the-focus-pseudo
+    pub fn set_active_element(&mut self, node: Option<NodeId>) {
+        if self.doc.side.key_press.is_some() && self.doc.side.key_press != node {
+            self.doc.side.key_press = None;
+            self.base_mut().unactive_node();
         }
-        let tree = self.base.get_node(node.node)?;
-        let parent = tree.parent?;
-        let id = |id: dom::NodeId| NodeId {
-            document: node.document,
-            node: id,
-        };
-        Some((
-            id(parent),
-            tree.prev_sibling.map(id),
-            tree.next_sibling.map(id),
-        ))
-    }
-
-    pub fn set_recording(&mut self, recording: bool) {
-        self.side.recording = recording;
-    }
-
-    // https://dom.spec.whatwg.org/#concept-tree
-    pub fn take_tree_changes(&mut self, document: u32) -> (Vec<NodeId>, Vec<NodeId>) {
-        let mut added: Vec<NodeId> = std::mem::take(&mut self.side.added_roots)
-            .into_iter()
-            .map(|node| NodeId { document, node })
-            .collect();
-        let removed: Vec<NodeId> = std::mem::take(&mut self.side.removed_roots)
-            .into_iter()
-            .map(|node| NodeId { document, node })
-            .collect();
-        if !self.side.tree_roots_initialized {
-            self.side.tree_roots_initialized = true;
-            added.push(NodeId {
-                document,
-                node: self.base.root_node().id,
-            });
+        match node {
+            Some(focused) => {
+                self.base_mut().set_focus_to(focused);
+            }
+            None => self.base_mut().clear_focus(),
         }
-        (added, removed)
     }
 
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-parsehtmlunsafe
+    pub fn mark_all_scripts_started(&mut self) {
+        let mut stack = vec![self.doc.base.root_node_id()];
+        let mut scripts = Vec::new();
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.base().get_node(id) else {
+                continue;
+            };
+            if node
+                .element_data()
+                .is_some_and(|el| el.name.local == markup5ever::local_name!("script"))
+            {
+                scripts.push(id);
+            }
+            stack.extend(node.children_iter(self.nodes));
+        }
+        self.doc.side.started_scripts.extend(scripts);
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:cloning-steps
+    pub fn copy_script_started(&mut self, from: NodeId, to: NodeId) {
+        if self.doc.side.started_scripts.is_empty() {
+            return;
+        }
+        let mut stack = vec![(from, to)];
+        while let Some((from, to)) = stack.pop() {
+            if self.doc.side.started_scripts.contains(&from) {
+                self.doc.side.started_scripts.insert(to);
+            }
+            let base = DocRef::new(self.nodes, &self.doc.base);
+            stack.extend(crate::web_dom::adoption::lockstep_children(
+                base, from, base, to,
+            ));
+        }
+    }
+}
+
+impl BlitzDocument {
     pub fn tree_generation(&self) -> u64 {
         self.side.tree_generation
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    pub(crate) fn move_queued_node_work(&mut self, target: &mut Self, adopted: &HashSet<NodeId>) {
+        target.side.enumerated_nulls.extend(
+            self.side
+                .enumerated_nulls
+                .extract_if(|(id, _)| adopted.contains(id)),
+        );
+        target.side.element_references.extend(
+            self.side
+                .element_references
+                .extract_if(|key, _| adopted.contains(&key.element)),
+        );
+        for select in self
+            .side
+            .pending_selectedcontent
+            .extract_if(.., |id| adopted.contains(id))
+        {
+            target.set_selectedcontent_update_pending(select, true);
+        }
+        self.side
+            .selectionchange_targets
+            .retain(|id| !adopted.contains(id));
+        for id in self
+            .side
+            .scheduled_selectionchange
+            .extract_if(|id| adopted.contains(id))
+        {
+            target.schedule_selectionchange(id);
+        }
+        if self.side.key_press.is_some_and(|id| adopted.contains(&id)) {
+            self.side.key_press = None;
+        }
+        // https://w3c.github.io/pointerevents/#implicit-release-of-pointer-capture
+        for pointer in self.side.pointers.values_mut() {
+            if pointer
+                .pending_capture
+                .is_some_and(|id| adopted.contains(&id))
+            {
+                pointer.pending_capture = None;
+            }
+        }
     }
 
     pub fn invalidate_tree_tracking(&mut self) {
@@ -361,15 +792,15 @@ impl BlitzDocument {
         self.side.tracked_images.clear();
     }
 
-    pub fn mark_enumerated_null(&mut self, id: dom::NodeId, name: &str) {
+    pub fn mark_enumerated_null(&mut self, id: NodeId, name: &str) {
         self.side.enumerated_nulls.insert((id, name.to_owned()));
     }
 
-    pub fn clear_enumerated_null(&mut self, id: dom::NodeId, name: &str) {
+    pub fn clear_enumerated_null(&mut self, id: NodeId, name: &str) {
         self.side.enumerated_nulls.remove(&(id, name.to_owned()));
     }
 
-    pub fn is_enumerated_null(&self, id: dom::NodeId, name: &str) -> bool {
+    pub fn is_enumerated_null(&self, id: NodeId, name: &str) -> bool {
         self.side.enumerated_nulls.contains(&(id, name.to_owned()))
     }
 
@@ -392,83 +823,19 @@ impl BlitzDocument {
             .collect()
     }
 
-    // https://dom.spec.whatwg.org/#interface-documentfragment
-    // https://dom.spec.whatwg.org/#interface-shadowroot
-    pub fn is_fragment(&self, id: dom::NodeId) -> bool {
-        self.base.get_node(id).is_some_and(|node| {
-            matches!(
-                node.data,
-                NodeData::Fragment { .. } | NodeData::ShadowRoot { .. }
-            )
-        })
+    pub fn set_template_owner(&mut self, template: NodeId, fragment: NodeId) {
+        self.side.template_owners.insert(template, fragment);
     }
 
-    // https://dom.spec.whatwg.org/#dom-document-createdocumentfragment
-    pub fn create_fragment(&mut self) -> dom::NodeId {
-        self.base.mutate().create_fragment_node()
-    }
-
-    // https://dom.spec.whatwg.org/#dom-domimplementation-createdocumenttype
-    pub fn create_doctype(&mut self, name: &str, public_id: &str, system_id: &str) -> dom::NodeId {
-        self.base
-            .mutate()
-            .create_doctype_node(name, public_id, system_id)
-    }
-
-    // https://dom.spec.whatwg.org/#create-a-processing-instruction-node
-    pub fn create_processing_instruction(&mut self, target: &str, data: &str) -> dom::NodeId {
-        self.base
-            .mutate()
-            .create_processing_instruction_node(target, data)
-    }
-
-    // https://dom.spec.whatwg.org/#update-data-from-attributes
-    pub fn create_processing_instruction_with_attributes(
-        &mut self,
-        target: &str,
-        data: &str,
-        attributes: Vec<(String, String)>,
-    ) -> dom::NodeId {
-        self.base
-            .mutate()
-            .create_processing_instruction_node_with_attributes(target, data, attributes)
-    }
-
-    // https://dom.spec.whatwg.org/#dom-document-createcdatasection
-    pub fn create_cdata_section(&mut self, data: &str) -> dom::NodeId {
-        self.base.mutate().create_cdata_section_node(data)
-    }
-
-    // https://dom.spec.whatwg.org/#create-a-text-node
-    pub fn create_text(&mut self, data: &DomString) -> dom::NodeId {
-        self.base.mutate().create_text_node_dom(data.clone())
-    }
-
-    // https://dom.spec.whatwg.org/#create-a-comment-node
-    pub fn create_comment(&mut self, data: &DomString) -> dom::NodeId {
-        self.base.mutate().create_comment_node_dom(data.clone())
-    }
-
-    pub fn set_template_owner(
-        &mut self,
-        template: dom::NodeId,
-        document: u32,
-        fragment: dom::NodeId,
-    ) {
-        self.side
-            .template_owners
-            .insert(template, (document, fragment));
-    }
-
-    pub fn template_owner(&self, template: dom::NodeId) -> Option<(u32, dom::NodeId)> {
+    pub fn template_owner(&self, template: NodeId) -> Option<NodeId> {
         self.side.template_owners.get(&template).copied()
     }
 
-    pub fn set_template_host(&mut self, document: u32, template: dom::NodeId) {
-        self.side.template_host = Some((document, template));
+    pub fn set_template_host(&mut self, template: NodeId) {
+        self.side.template_host = Some(template);
     }
 
-    pub fn template_host(&self) -> Option<(u32, dom::NodeId)> {
+    pub fn template_host(&self) -> Option<NodeId> {
         self.side.template_host
     }
 
@@ -478,23 +845,16 @@ impl BlitzDocument {
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
-    pub fn drop_rendering_state(&mut self) {
-        self.base.drop_rendering_state();
-    }
-
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
     #[must_use]
     pub fn is_without_browsing_context(&self) -> bool {
         self.without_browsing_context
     }
 
     // https://dom.spec.whatwg.org/#garbage-collection
-    pub(crate) fn collect_internal_roots(&self, document: u32, out: &mut Vec<NodeId>) {
-        let local = |node| NodeId { document, node };
+    pub(crate) fn collect_internal_roots(&self, out: &mut Vec<NodeId>) {
         if !self.without_browsing_context {
-            out.push(local(self.base.root_node().id));
+            out.push(self.base.root_node_id());
         }
-        self.side.ranges.live_nodes(out);
         for (_, entry) in &self.side.journal {
             match entry {
                 JournalEntry::ChildList {
@@ -516,91 +876,47 @@ impl BlitzDocument {
                 }
                 JournalEntry::Attributes { target, .. }
                 | JournalEntry::CharacterData { target, .. } => out.push(*target),
-                JournalEntry::Adopted { node, old_document } => {
-                    out.push(*node);
-                    out.push(*old_document);
-                }
+                JournalEntry::Adopted {
+                    node,
+                    old_document,
+                    new_document,
+                } => out.extend([*node, *old_document, *new_document]),
             }
         }
-        out.extend(self.side.added_roots.iter().copied().map(local));
-        out.extend(self.side.removed_roots.iter().copied().map(local));
-        out.extend(self.side.pending_selectedcontent.iter().copied().map(local));
+        out.extend(self.side.added_roots.iter().copied());
+        out.extend(self.side.removed_roots.iter().copied());
+        out.extend(self.side.pending_selectedcontent.iter().copied());
         if let Some(key_press) = self.side.key_press {
-            out.push(local(key_press));
+            out.push(key_press);
         }
         for pointer in self.side.pointers.values() {
             if let Some(capture) = pointer.pending_capture {
-                out.push(local(capture));
+                out.push(capture);
             }
         }
-        out.extend(self.side.selectionchange_targets.iter().copied().map(local));
-        out.extend(self.side.slots.signal_nodes().iter().copied().map(local));
-    }
-
-    // https://dom.spec.whatwg.org/#garbage-collection
-    pub(crate) fn prune_dead_nodes(&mut self) {
-        let base = &self.base;
-        self.side
-            .tracked_images
-            .retain(|id| base.get_node(*id).is_some());
-        self.side
-            .started_scripts
-            .retain(|id| base.get_node(*id).is_some());
-        self.side
-            .settled_selects
-            .retain(|id, _| base.get_node(*id).is_some());
-        self.side
-            .enumerated_nulls
-            .retain(|(id, _)| base.get_node(*id).is_some());
-        self.side
-            .text_selections
-            .retain(|id, _| base.get_node(*id).is_some());
-        self.side
-            .scheduled_selectionchange
-            .retain(|id| base.get_node(*id).is_some());
-        self.side
-            .element_references
-            .retain(|key, _| base.get_node(key.element).is_some());
-        self.side
-            .template_owners
-            .retain(|template, _| base.get_node(*template).is_some());
-        self.side.slots.prune(|id| base.get_node(id).is_some());
+        out.extend(self.side.selectionchange_targets.iter().copied());
+        out.extend(self.side.slots.signal_nodes().iter().copied());
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     #[must_use]
-    pub fn active_element(&self) -> Option<dom::NodeId> {
+    pub fn active_element(&self) -> Option<NodeId> {
         self.base.get_focussed_node_id()
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#activation
-    pub fn arm_key_press(&mut self, node: dom::NodeId) {
+    pub fn arm_key_press(&mut self, node: NodeId) {
         self.side.key_press = Some(node);
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#activation
-    pub fn take_key_press(&mut self) -> Option<dom::NodeId> {
+    pub fn take_key_press(&mut self) -> Option<NodeId> {
         self.side.key_press.take()
-    }
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
-    // https://drafts.csswg.org/selectors-4/#the-focus-pseudo
-    pub fn set_active_element(&mut self, node: Option<dom::NodeId>) {
-        if self.side.key_press.is_some() && self.side.key_press != node {
-            self.side.key_press = None;
-            self.base.unactive_node();
-        }
-        match node {
-            Some(focused) => {
-                self.base.set_focus_to(focused);
-            }
-            None => self.base.clear_focus(),
-        }
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
     #[must_use]
-    pub fn text_selection(&self, id: dom::NodeId) -> TextSelection {
+    pub fn text_selection(&self, id: NodeId) -> TextSelection {
         self.side
             .text_selections
             .get(&id)
@@ -610,12 +926,12 @@ impl BlitzDocument {
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
     #[must_use]
-    pub fn recorded_text_selection(&self, id: dom::NodeId) -> Option<TextSelection> {
+    pub fn recorded_text_selection(&self, id: NodeId) -> Option<TextSelection> {
         self.side.text_selections.get(&id).copied()
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
-    pub fn set_text_selection(&mut self, id: dom::NodeId, selection: TextSelection) {
+    pub fn set_text_selection(&mut self, id: NodeId, selection: TextSelection) {
         let previous = self.side.text_selections.insert(id, selection);
         if previous.unwrap_or_default() != selection {
             self.schedule_selectionchange(id);
@@ -623,7 +939,7 @@ impl BlitzDocument {
     }
 
     // https://w3c.github.io/selection-api/#dfn-schedule-a-selectionchange-event
-    fn schedule_selectionchange(&mut self, target: dom::NodeId) {
+    fn schedule_selectionchange(&mut self, target: NodeId) {
         if self.side.scheduled_selectionchange.insert(target) {
             self.side.selectionchange_targets.push(target);
         }
@@ -631,42 +947,44 @@ impl BlitzDocument {
 
     // https://w3c.github.io/selection-api/#selectionchange-event
     fn replace_selection(&mut self, selection: Option<DocumentSelection>) {
-        let boundaries = |document: &Self| {
-            document
-                .side
-                .selection
-                .and_then(|selection| document.side.ranges.get(selection.range_slot))
-        };
-        let before = boundaries(self);
-        let moved = self.side.ranges.take_watched_move();
+        let mut ranges = self.ranges.borrow_mut();
         let previous = std::mem::replace(&mut self.side.selection, selection);
-        let after = boundaries(self);
-        self.side
-            .ranges
-            .watch(selection.map(|selection| selection.range_slot));
+        let before = previous.and_then(|previous| ranges.get(previous.range_slot));
+        let after = selection.and_then(|selection| ranges.get(selection.range_slot));
+        let moved = previous.is_some_and(|previous| ranges.take_watched_move(previous.range_slot));
+        if let Some(previous) = previous {
+            ranges.unwatch(previous.range_slot);
+            ranges.free(previous.range_slot);
+        }
+        if let Some(selection) = selection {
+            ranges.watch(selection.range_slot);
+        }
+        drop(ranges);
         let unchanged = match (before, after) {
             (Some(before), Some(after)) => before.same_boundaries(&after),
             (before, after) => before.is_none() && after.is_none(),
         };
         if moved || !unchanged {
-            self.schedule_selectionchange(self.base.root_node().id);
-        }
-        if let Some(previous) = previous {
-            self.side.ranges.free(previous.range_slot);
+            self.schedule_selectionchange(self.base.root_node_id());
         }
     }
 
     // https://w3c.github.io/selection-api/#dfn-schedule-a-selectionchange-event
     #[must_use]
-    pub fn take_selectionchange_targets(&mut self) -> Vec<dom::NodeId> {
-        if self.side.ranges.take_watched_move() {
-            self.schedule_selectionchange(self.base.root_node().id);
+    pub fn take_selectionchange_targets(&mut self) -> Vec<NodeId> {
+        let moved = self.side.selection.is_some_and(|selection| {
+            self.ranges
+                .borrow_mut()
+                .take_watched_move(selection.range_slot)
+        });
+        if moved {
+            self.schedule_selectionchange(self.base.root_node_id());
         }
         std::mem::take(&mut self.side.selectionchange_targets)
     }
 
     // https://w3c.github.io/selection-api/#dfn-fire-a-selectionchange-event
-    pub fn unschedule_selectionchange(&mut self, target: dom::NodeId) {
+    pub fn unschedule_selectionchange(&mut self, target: NodeId) {
         self.side.scheduled_selectionchange.remove(&target);
     }
 
@@ -692,7 +1010,7 @@ impl BlitzDocument {
             });
             return true;
         }
-        if !self.side.ranges.retain(range_slot) {
+        if !self.ranges.borrow_mut().retain(range_slot) {
             return false;
         }
         self.replace_selection(Some(DocumentSelection {
@@ -709,7 +1027,7 @@ impl BlitzDocument {
         state: crate::web_dom::range::RangeState,
         direction: SelectionDirection,
     ) -> usize {
-        let range_slot = self.side.ranges.alloc(state);
+        let range_slot = self.ranges.borrow_mut().alloc(state);
         self.replace_selection(Some(DocumentSelection {
             range_slot,
             direction,
@@ -730,92 +1048,74 @@ impl BlitzDocument {
         self.replace_selection(None);
     }
 
-    // https://dom.spec.whatwg.org/#characterdata
-    pub fn character_data(&self, id: dom::NodeId) -> DomString {
-        match self.base.get_node(id).map(|node| &node.data) {
-            Some(NodeData::Text(text)) => text.content.clone(),
-            Some(
-                NodeData::Comment { contents }
-                | NodeData::ProcessingInstruction { contents, .. }
-                | NodeData::CDataSection { contents },
-            ) => contents.clone(),
-            _ => DomString::default(),
-        }
-    }
-
-    // https://dom.spec.whatwg.org/#concept-descendant-text-content
-    pub fn descendant_dom_text(&self, id: dom::NodeId) -> DomString {
-        let mut text = DomString::default();
-        let mut stack = self.base.get_node(id).map_or_default(|node| {
-            node.children_iter(self.base.tree())
-                .rev()
-                .collect::<Vec<_>>()
-        });
-        while let Some(current) = stack.pop() {
-            let Some(node) = self.base.get_node(current) else {
-                continue;
-            };
-            match &node.data {
-                NodeData::Text(_) | NodeData::CDataSection { .. } => {
-                    text.push_dom(&self.character_data(current));
-                }
-                NodeData::Element(_) => {
-                    stack.extend(node.children_iter(self.base.tree()).rev());
-                }
-                _ => {}
-            }
-        }
-        text
-    }
-
     // https://html.spec.whatwg.org/multipage/scripting.html#already-started
-    pub fn script_already_started(&self, id: dom::NodeId) -> bool {
+    pub fn script_already_started(&self, id: NodeId) -> bool {
         self.side.started_scripts.contains(&id)
     }
 
-    pub fn mark_script_started(&mut self, id: dom::NodeId) -> bool {
+    pub fn mark_script_started(&mut self, id: NodeId) -> bool {
         self.side.started_scripts.insert(id)
     }
+}
 
-    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-parsehtmlunsafe
-    pub fn mark_all_scripts_started(&mut self) {
-        let mut stack = vec![self.base.root_node().id];
-        let mut scripts = Vec::new();
-        while let Some(id) = stack.pop() {
-            let Some(node) = self.base.get_node(id) else {
-                continue;
-            };
-            if node
-                .element_data()
-                .is_some_and(|el| el.name.local == markup5ever::local_name!("script"))
-            {
-                scripts.push(id);
-            }
-            stack.extend(node.children_iter(self.base.tree()));
-        }
-        self.side.started_scripts.extend(scripts);
+#[derive(Default)]
+pub struct DocumentTable {
+    slots: Vec<Option<Parsed>>,
+}
+
+impl DocumentTable {
+    fn index(id: u32) -> Option<usize> {
+        usize::try_from(id).ok().filter(|index| *index != 0)
     }
 
-    // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:cloning-steps
-    pub fn copy_script_started(&mut self, from: dom::NodeId, to: dom::NodeId) {
-        if self.side.started_scripts.is_empty() {
+    #[must_use]
+    pub fn get(&self, id: u32) -> Option<&Parsed> {
+        self.slots.get(Self::index(id)?)?.as_ref()
+    }
+
+    pub fn get_mut(&mut self, id: u32) -> Option<&mut Parsed> {
+        self.slots.get_mut(Self::index(id)?)?.as_mut()
+    }
+
+    fn get_two_mut(&mut self, first: u32, second: u32) -> Option<(&mut Parsed, &mut Parsed)> {
+        let [first, second] = self
+            .slots
+            .get_disjoint_mut([Self::index(first)?, Self::index(second)?])
+            .ok()?;
+        Some((first.as_mut()?, second.as_mut()?))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Parsed> {
+        self.slots.iter().flatten()
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut Parsed> {
+        self.slots.iter_mut().flatten()
+    }
+
+    fn insert(&mut self, id: u32, parsed: Parsed) {
+        let Some(index) = Self::index(id) else {
             return;
+        };
+        if self.slots.len() <= index {
+            self.slots.resize_with(index + 1, || None);
         }
-        let mut stack = vec![(from, to)];
-        while let Some((from, to)) = stack.pop() {
-            if self.side.started_scripts.contains(&from) {
-                self.side.started_scripts.insert(to);
-            }
-            stack.extend(crate::web_dom::adoption::lockstep_children(
-                &self.base, from, &self.base, to,
-            ));
+        self.slots[index] = Some(parsed);
+    }
+
+    fn remove(&mut self, id: u32) -> Option<Parsed> {
+        let removed = self.slots.get_mut(Self::index(id)?)?.take();
+        while self.slots.last().is_some_and(Option::is_none) {
+            self.slots.pop();
         }
+        removed
     }
 }
 
 #[derive(Default)]
 pub struct DocumentStore {
-    documents: Vec<Option<Parsed>>,
+    pub(crate) nodes: NodeStore,
+    documents: DocumentTable,
     next_id: u32,
     // https://html.spec.whatwg.org/multipage/form-elements.html#queue-an-update-of-a-select's-descendant-selectedcontent-elements
     selectedcontent_queued: Rc<Cell<bool>>,
@@ -824,17 +1124,157 @@ pub struct DocumentStore {
     recording_all: bool,
     // https://dom.spec.whatwg.org/#signal-slot-list
     pub(crate) slots_signaled: Rc<Cell<bool>>,
+    // https://dom.spec.whatwg.org/#live-range
+    ranges: Rc<RefCell<RangeTable>>,
     // https://html.spec.whatwg.org/multipage/scripting.html#manually-assigned-nodes
     pub(crate) manual_slots: crate::web_dom::slots::ManualSlots,
 }
 
 impl DocumentStore {
+    #[inline]
+    #[must_use]
+    pub fn nodes(&self) -> &NodeStore {
+        &self.nodes
+    }
+
+    #[inline]
+    pub fn nodes_mut(&mut self) -> &mut NodeStore {
+        &mut self.nodes
+    }
+
+    #[inline]
+    pub fn view_mut<'a>(&'a mut self, parsed: &'a mut Parsed) -> ParsedMut<'a> {
+        ParsedMut {
+            nodes: &mut self.nodes,
+            parsed,
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#live-range
+    #[must_use]
+    pub fn ranges(&self) -> &Rc<RefCell<RangeTable>> {
+        &self.ranges
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn split(&self) -> (&NodeStore, &DocumentTable) {
+        (&self.nodes, &self.documents)
+    }
+
+    #[inline]
+    pub fn split_mut(&mut self) -> (&mut NodeStore, &mut DocumentTable) {
+        (&mut self.nodes, &mut self.documents)
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        loop {
+            self.next_id = self.next_id.wrapping_add(1);
+            if self.next_id != 0 {
+                return self.next_id;
+            }
+        }
+    }
+
+    pub fn create_script(
+        &mut self,
+        content_type: &'static str,
+        font_ctx: parley::FontContext,
+    ) -> Parsed {
+        let id = self.alloc_id();
+        Parsed::script_in(&mut self.nodes, id, content_type, font_ctx)
+    }
+
+    pub fn create_empty_html(&mut self, config: crate::DocumentConfig) -> Parsed {
+        let id = self.alloc_id();
+        Parsed::empty_html_in(&mut self.nodes, id, config)
+    }
+
+    pub fn parse_html(&mut self, input: &str, config: crate::DocumentConfig) -> Parsed {
+        let id = self.alloc_id();
+        crate::parsed::parse_html_in(&mut self.nodes, id, input, config)
+    }
+
+    pub fn parse_xml_document(
+        &mut self,
+        input: &str,
+        content_type: &'static str,
+        base_url: String,
+        font_ctx: parley::FontContext,
+    ) -> Parsed {
+        let id = self.alloc_id();
+        crate::xml::parse_document_in(&mut self.nodes, id, input, content_type, base_url, font_ctx)
+    }
+
+    pub fn parse_xml_navigated(
+        &mut self,
+        input: &str,
+        content_type: &'static str,
+        config: crate::DocumentConfig,
+    ) -> Parsed {
+        let id = self.alloc_id();
+        crate::xml::parse_navigated_in(&mut self.nodes, id, input, content_type, config)
+    }
+
+    #[must_use]
+    pub fn parsed_ref(&self, id: u32) -> Option<ParsedRef<'_>> {
+        let parsed = self.get(id)?;
+        Some(ParsedRef {
+            nodes: &self.nodes,
+            parsed,
+        })
+    }
+
+    pub fn parsed_mut(&mut self, id: u32) -> Option<ParsedMut<'_>> {
+        let parsed = self.documents.get_mut(id)?;
+        Some(ParsedMut {
+            nodes: &mut self.nodes,
+            parsed,
+        })
+    }
+
+    #[must_use]
+    pub fn doc_ref(&self, id: u32) -> Option<DocRef<'_>> {
+        let parsed = self.get(id)?;
+        Some(DocRef::new(&self.nodes, &parsed.document.base))
+    }
+
+    pub fn doc_mut(&mut self, id: u32) -> Option<DocMut<'_>> {
+        let parsed = self.documents.get_mut(id)?;
+        Some(DocMut::new(&mut self.nodes, &mut parsed.document.base))
+    }
+
+    #[must_use]
+    pub fn blitz_ref(&self, id: u32) -> Option<BlitzDocRef<'_>> {
+        let parsed = self.get(id)?;
+        Some(BlitzDocRef {
+            nodes: &self.nodes,
+            doc: &parsed.document,
+        })
+    }
+
+    pub fn blitz_mut(&mut self, id: u32) -> Option<BlitzDocMut<'_>> {
+        let parsed = self.documents.get_mut(id)?;
+        Some(BlitzDocMut {
+            nodes: &mut self.nodes,
+            doc: &mut parsed.document,
+        })
+    }
+
+    pub(crate) fn split_two_mut(
+        &mut self,
+        first: u32,
+        second: u32,
+    ) -> Option<(&mut NodeStore, &mut Parsed, &mut Parsed)> {
+        let (a, b) = self.documents.get_two_mut(first, second)?;
+        Some((&mut self.nodes, a, b))
+    }
+
     // https://w3c.github.io/pointerevents/#dfn-active-pointer
     #[must_use]
     pub fn has_active_pointer(&self, pointer_id: i32) -> bool {
         self.documents
             .iter()
-            .flatten()
             .any(|parsed| parsed.document.side.pointers.contains_key(&pointer_id))
     }
 
@@ -849,9 +1289,15 @@ impl DocumentStore {
     pub fn finish_selectedcontent_microtask(&mut self) {
         self.selectedcontent_microtask = false;
         self.selectedcontent_queued.set(false);
-        for parsed in self.values_mut() {
-            for select in parsed.document.pending_selectedcontent_updates() {
-                crate::web_dom::forms::perform_selectedcontent_update(parsed, select);
+        let ids: Vec<u32> = self.documents.iter().map(|parsed| parsed.id).collect();
+        for id in ids {
+            let pending = self
+                .get(id)
+                .map_or_default(|parsed| parsed.document.pending_selectedcontent_updates());
+            if let Some(mut parsed) = self.parsed_mut(id) {
+                for select in pending {
+                    crate::web_dom::forms::perform_selectedcontent_update(&mut parsed, select);
+                }
             }
         }
     }
@@ -861,71 +1307,19 @@ impl DocumentStore {
         self.recording_all = recording;
     }
 
-    fn index(id: u32) -> Option<usize> {
-        usize::try_from(id).ok().filter(|index| *index != 0)
-    }
-
-    fn slot_mut(&mut self, id: u32) -> Option<&mut Option<Parsed>> {
-        let index = Self::index(id)?;
-        if self.documents.len() <= index {
-            self.documents.resize_with(index + 1, || None);
-        }
-        self.documents.get_mut(index)
-    }
-
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Parsed> {
-        self.documents.iter_mut().flatten()
+        self.documents.iter_mut()
     }
 
     #[must_use]
     pub fn mutation_epoch(&self) -> u64 {
         self.documents
             .iter()
-            .flatten()
             .map(|parsed| parsed.document.side.mutation_generation)
             .fold(0, u64::wrapping_add)
     }
 
-    // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:element
-    pub fn retarget_element_references(&mut self, adopted: &[(NodeId, NodeId)]) {
-        let mut entries = Vec::new();
-        for parsed in self.documents.iter_mut().flatten() {
-            let document = parsed.id;
-            for (key, reference) in parsed.document.take_element_references() {
-                entries.push((document, key, reference));
-            }
-        }
-        for (document, key, reference) in entries {
-            let element = retarget_node(
-                NodeId {
-                    document,
-                    node: key.element,
-                },
-                adopted,
-            );
-            let reference = reference.retargeted(adopted);
-            if let Some(parsed) = self.get_mut(element.document) {
-                parsed.document.set_element_reference(
-                    ReferenceKey {
-                        element: element.node,
-                        ..key
-                    },
-                    reference,
-                );
-            }
-        }
-    }
-
     pub fn insert(&mut self, mut parsed: Parsed) -> u32 {
-        if parsed.id == 0 {
-            loop {
-                self.next_id = self.next_id.wrapping_add(1);
-                if self.next_id != 0 {
-                    break;
-                }
-            }
-            parsed.id = self.next_id;
-        }
         let id = parsed.id;
         if !parsed.document.side.pending_selectedcontent.is_empty() {
             self.selectedcontent_queued.set(true);
@@ -935,46 +1329,58 @@ impl DocumentStore {
             self.slots_signaled.set(true);
         }
         parsed.document.slots_signaled = Rc::clone(&self.slots_signaled);
+        parsed.document.ranges = Rc::clone(&self.ranges);
         parsed.document.side.recording |= self.recording_all;
-        if let Some(slot) = self.slot_mut(id) {
-            *slot = Some(parsed);
-        }
+        self.documents.insert(id, parsed);
         id
     }
 
     #[must_use]
     pub fn get(&self, id: u32) -> Option<&Parsed> {
-        let index = Self::index(id)?;
-        self.documents.get(index)?.as_ref()
+        self.documents.get(id)
     }
 
     pub fn get_mut(&mut self, id: u32) -> Option<&mut Parsed> {
-        let index = Self::index(id)?;
-        self.documents.get_mut(index)?.as_mut()
+        self.documents.get_mut(id)
     }
 
     pub fn remove(&mut self, id: u32) -> Option<Parsed> {
-        let index = Self::index(id)?;
-        let removed = self.documents.get_mut(index)?.take();
-        while self.documents.last().is_some_and(Option::is_none) {
-            self.documents.pop();
-        }
-        removed
+        let mut removed = self.documents.remove(id)?;
+        removed.document.clear_document_selection();
+        self.nodes.remove_document_nodes(id);
+        Some(removed)
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-document
+    #[must_use]
+    pub fn owner_document(&self, id: NodeId) -> Option<u32> {
+        self.nodes.owner_document(id)
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-document
+    #[must_use]
+    pub fn parsed_of(&self, id: NodeId) -> Option<ParsedRef<'_>> {
+        self.parsed_ref(self.owner_document(id)?)
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-document
+    pub fn parsed_of_mut(&mut self, id: NodeId) -> Option<ParsedMut<'_>> {
+        self.parsed_mut(self.owner_document(id)?)
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-document
+    pub(crate) fn blitz_of_mut(&mut self, id: NodeId) -> Option<BlitzDocMut<'_>> {
+        self.blitz_mut(self.owner_document(id)?)
     }
 
     #[must_use]
     pub fn contains_node(&self, id: NodeId) -> bool {
-        self.get(id.document)
-            .is_some_and(|parsed| parsed.document.base.get_node(id.node).is_some())
+        self.nodes.get(id).is_some()
     }
 
     #[must_use]
     pub fn total_nodes(&self) -> usize {
-        self.documents
-            .iter()
-            .flatten()
-            .map(|parsed| parsed.document.base.node_count())
-            .sum()
+        self.nodes.len()
     }
 
     // https://dom.spec.whatwg.org/#garbage-collection
@@ -983,37 +1389,27 @@ impl DocumentStore {
         external_roots: &[NodeId],
         directed_edges: &[(NodeId, NodeId)],
     ) -> usize {
-        let mut live_by_doc: HashMap<u32, HashSet<dom::NodeId>> = HashMap::new();
-        let mut pending = Vec::with_capacity(external_roots.len());
-        pending.extend_from_slice(external_roots);
-        for parsed in self.documents.iter().flatten() {
-            parsed
-                .document
-                .collect_internal_roots(parsed.id, &mut pending);
+        let mut pending = external_roots.to_vec();
+        self.ranges.borrow().live_nodes(&mut pending);
+        for parsed in self.documents.iter() {
+            parsed.document.collect_internal_roots(&mut pending);
         }
-        self.propagate_live_nodes(&mut live_by_doc, &mut pending, directed_edges);
-        let empty = HashSet::new();
+        let live = self.propagate_live_nodes(pending, directed_edges);
         let mut swept = 0usize;
-        for parsed in self.documents.iter_mut().flatten() {
-            let live = live_by_doc.get(&parsed.id).unwrap_or(&empty);
-            let removed = parsed.document.base.sweep_unreachable(live);
+        let nodes = &mut self.nodes;
+        for parsed in self.documents.iter_mut() {
+            let removed = DocMut::new(nodes, &mut parsed.document.base).sweep_unreachable(&live);
             if removed > 0 {
-                parsed.document.prune_dead_nodes();
+                BlitzDocMut {
+                    nodes,
+                    doc: &mut parsed.document,
+                }
+                .prune_dead_nodes();
                 swept += removed;
             }
         }
         if swept > 0 {
-            let live_ref = &live_by_doc;
-            let docs = &self.documents;
-            self.manual_slots.prune(|id| {
-                live_ref
-                    .get(&id.document)
-                    .is_some_and(|set| set.contains(&id.node))
-                    && Self::index(id.document)
-                        .and_then(|idx| docs.get(idx))
-                        .and_then(Option::as_ref)
-                        .is_some_and(|parsed| parsed.document.base.get_node(id.node).is_some())
-            });
+            self.manual_slots.prune(|id| live.contains(&id));
         }
         swept
     }
@@ -1021,109 +1417,81 @@ impl DocumentStore {
     // https://dom.spec.whatwg.org/#garbage-collection
     fn propagate_live_nodes(
         &self,
-        live_by_doc: &mut HashMap<u32, HashSet<dom::NodeId>>,
-        pending: &mut Vec<NodeId>,
+        mut pending: Vec<NodeId>,
         directed_edges: &[(NodeId, NodeId)],
-    ) {
-        let mut by_doc: HashMap<u32, Vec<dom::NodeId>> = HashMap::new();
+    ) -> HashSet<NodeId> {
+        let mut live = HashSet::new();
+        let mut live_documents = HashSet::new();
+        let mut by_document: HashMap<u32, Vec<NodeId>> = HashMap::new();
         while !pending.is_empty() {
-            by_doc.clear();
+            by_document.clear();
             for id in pending.drain(..) {
-                by_doc.entry(id.document).or_default().push(id.node);
+                if let Some(document) = self.owner_document(id) {
+                    by_document.entry(document).or_default().push(id);
+                }
             }
-            for (doc_id, roots) in &by_doc {
-                let Some(parsed) = self.get(*doc_id) else {
-                    continue;
-                };
-                let live = live_by_doc.entry(*doc_id).or_default();
-                parsed.document.base.mark_live_nodes(roots, live);
+            for (&document, roots) in &by_document {
+                if let Some(base) = self.doc_ref(document) {
+                    base.mark_live_nodes(roots, &mut live);
+                    live_documents.insert(document);
+                }
             }
-            self.enqueue_cross_document_edges(live_by_doc, pending, directed_edges);
+            self.enqueue_cross_document_edges(&live, &live_documents, &mut pending, directed_edges);
         }
+        live
     }
 
     // https://dom.spec.whatwg.org/#garbage-collection
     // https://dom.spec.whatwg.org/#concept-node-document
     fn enqueue_cross_document_edges(
         &self,
-        live_by_doc: &HashMap<u32, HashSet<dom::NodeId>>,
+        live: &HashSet<NodeId>,
+        live_documents: &HashSet<u32>,
         pending: &mut Vec<NodeId>,
         directed_edges: &[(NodeId, NodeId)],
     ) {
-        let is_live = |id: NodeId| {
-            live_by_doc
-                .get(&id.document)
-                .is_some_and(|set| set.contains(&id.node))
+        let is_live = |id: NodeId| live.contains(&id);
+        let mut mark = |id: NodeId| {
+            if self.contains_node(id) && !is_live(id) {
+                pending.push(id);
+            }
         };
         for &(src, dst) in directed_edges {
-            if is_live(src) && !is_live(dst) {
-                pending.push(dst);
+            if is_live(src) {
+                mark(dst);
             }
         }
         for (slot, nodes) in self.manual_slots.entries() {
             if is_live(slot) {
                 for &node in nodes {
-                    if !is_live(node) {
-                        pending.push(node);
-                    }
+                    mark(node);
                 }
             }
         }
-        for parsed in self.documents.iter().flatten() {
-            let doc_id = parsed.id;
-            let live = live_by_doc.get(&doc_id);
-            let doc_has_live = live.is_some_and(|set| !set.is_empty());
-            let root = parsed.document.base.root_node().id;
-            if doc_has_live && !live.is_some_and(|set| set.contains(&root)) {
-                pending.push(NodeId {
-                    document: doc_id,
-                    node: root,
-                });
-            }
-            if doc_has_live && let Some((host_doc, host_node)) = parsed.document.side.template_host
-            {
-                let host = NodeId {
-                    document: host_doc,
-                    node: host_node,
-                };
-                if !is_live(host) {
-                    pending.push(host);
+        for parsed in self.documents.iter() {
+            if live_documents.contains(&parsed.id) {
+                mark(parsed.document.base.root_node_id());
+                if let Some(host) = parsed.document.side.template_host {
+                    mark(host);
                 }
             }
-            for (&template, &(target_doc, fragment)) in &parsed.document.side.template_owners {
-                let template_id = NodeId {
-                    document: doc_id,
-                    node: template,
-                };
-                let fragment_id = NodeId {
-                    document: target_doc,
-                    node: fragment,
-                };
-                match (is_live(template_id), is_live(fragment_id)) {
-                    (true, false) => pending.push(fragment_id),
-                    (false, true) => pending.push(template_id),
-                    _ => {}
+            for (&template, &fragment) in &parsed.document.side.template_owners {
+                if is_live(template) {
+                    mark(fragment);
+                }
+                if is_live(fragment) {
+                    mark(template);
                 }
             }
             for (key, reference) in &parsed.document.side.element_references {
-                let owner = NodeId {
-                    document: doc_id,
-                    node: key.element,
-                };
-                if !is_live(owner) {
+                if !is_live(key.element) {
                     continue;
                 }
                 match reference {
-                    ElementReference::Element(target) => {
-                        if !is_live(*target) {
-                            pending.push(*target);
-                        }
-                    }
+                    ElementReference::Element(target) => mark(*target),
                     ElementReference::Elements(targets) => {
                         for &target in targets {
-                            if !is_live(target) {
-                                pending.push(target);
-                            }
+                            mark(target);
                         }
                     }
                 }
@@ -1155,5 +1523,6 @@ pub enum JournalEntry {
     Adopted {
         node: NodeId,
         old_document: NodeId,
+        new_document: NodeId,
     },
 }

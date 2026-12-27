@@ -52,19 +52,6 @@ impl CustomElementReactions {
         reaction
     }
 
-    // https://dom.spec.whatwg.org/#concept-node-adopt
-    pub(crate) fn rekey(&mut self, from: NodeId, to: NodeId) {
-        let Some(reactions) = self.element_reactions.remove(&from) else {
-            return;
-        };
-        self.element_reactions.insert(to, reactions);
-        for queue in self.stack.iter_mut().chain([&mut self.backup]) {
-            for element in queue.iter_mut().filter(|element| **element == from) {
-                *element = to;
-            }
-        }
-    }
-
     // https://dom.spec.whatwg.org/#garbage-collection
     pub(crate) fn collect_roots(&self, out: &mut Vec<NodeId>) {
         out.extend(self.element_reactions.keys().copied());
@@ -163,11 +150,7 @@ fn pop(ctx: &Ctx<'_>) -> Result<()> {
 fn invoke(ctx: &Ctx<'_>, registry: &Rc<RefCell<RealmRegistry>>, queue: Vec<NodeId>) {
     for element in queue {
         loop {
-            let reaction = {
-                let mut registry = registry.borrow_mut();
-                let element = registry.live_node_id(element);
-                registry.reactions.next(element)
-            };
+            let reaction = { registry.borrow_mut().reactions.next(element) };
             let Some(reaction) = reaction else { break };
             let result: Result<()> = (|| {
                 let home = reaction.callback.clone().restore(ctx)?.realm()?;

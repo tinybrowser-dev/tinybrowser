@@ -10,7 +10,7 @@ use servo_style::selector_parser::PseudoElement;
 use style_dom::ElementState;
 
 use crate::text::parley::{TextBrush, stylo_to_parley};
-use crate::{BaseDocument, NodeId};
+use crate::{DocRef, NodeId};
 
 pub struct PlaceholderText {
     pub layout: parley::Layout<TextBrush>,
@@ -18,7 +18,8 @@ pub struct PlaceholderText {
     pub opacity: f32,
 }
 
-impl BaseDocument {
+impl DocRef<'_> {
+    #[must_use]
     pub fn placeholder_text(&self, node_id: NodeId, width: f32) -> Option<PlaceholderText> {
         let element = self.get_node(node_id)?.element_data()?;
         let input = self.layout.text_input_data(node_id)?;

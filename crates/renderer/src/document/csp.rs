@@ -81,7 +81,7 @@ impl Document {
         for violation in violations {
             let target = violation
                 .element
-                .map(crate::dom::tree::NodeId::from_raw)
+                .map(crate::dom::tree::NodeId::from_u64)
                 .filter(|element| self.csp_element_target(*element, document))
                 .unwrap_or(document);
             self.fire_js(|js| js.fire_csp_violations(target, std::slice::from_ref(violation)));
@@ -95,12 +95,10 @@ impl Document {
         element: crate::dom::tree::NodeId,
         document: crate::dom::tree::NodeId,
     ) -> bool {
-        if element.document != document.document {
-            return false;
-        }
-        self.world.borrow().document(element).is_some_and(|parsed| {
-            crate::dom::tree::is_connected(&parsed.document.base, element.node)
-        })
+        self.world
+            .borrow()
+            .document(document)
+            .is_some_and(|parsed| crate::dom::tree::is_connected(parsed.base(), element))
     }
 
     // https://w3c.github.io/webappsec-csp/#should-navigation-response-to-navigation-request-of-type-in-target-be-blocked-by-content-security-policy

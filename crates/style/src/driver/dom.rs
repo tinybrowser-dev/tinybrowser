@@ -4,7 +4,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::damage::compute_layout_damage;
-use crate::styled_node::{StyledNodeExt, to_style_quirks_mode};
+use crate::styled_node::StyledNodeExt;
 use crate::{StyleSlot, StyleTable};
 use dom::{FlatChildren, Node, NodeData, NodeId, NodeTree};
 use markup5ever::{LocalName, LocalNameStaticSet, Namespace, NamespaceStaticSet, local_name, ns};
@@ -41,6 +41,7 @@ pub struct StyleView<'a> {
     pub styles: Option<&'a StyleTable>,
     pub fallback_hints: Option<&'a HashMap<NodeId, super::PresentationalHints>>,
     pub guard: &'a SharedRwLock,
+    pub quirks_mode: QuirksMode,
 }
 
 thread_local! {
@@ -72,9 +73,10 @@ impl<'a> StyleView<'a> {
         tree: &NodeTree,
         styles: Option<&StyleTable>,
         guard: &SharedRwLock,
+        quirks_mode: QuirksMode,
         f: impl for<'view> FnOnce(&'view StyleView<'view>) -> R,
     ) -> R {
-        Self::enter_with_hints(tree, styles, None, guard, f)
+        Self::enter_with_hints(tree, styles, None, guard, quirks_mode, f)
     }
 
     pub fn enter_with_hints<R>(
@@ -82,6 +84,7 @@ impl<'a> StyleView<'a> {
         styles: Option<&StyleTable>,
         fallback_hints: Option<&HashMap<NodeId, super::PresentationalHints>>,
         guard: &SharedRwLock,
+        quirks_mode: QuirksMode,
         f: impl for<'view> FnOnce(&'view StyleView<'view>) -> R,
     ) -> R {
         let view = StyleView {
@@ -89,6 +92,7 @@ impl<'a> StyleView<'a> {
             styles,
             fallback_hints,
             guard,
+            quirks_mode,
         };
         let ptr = (&raw const view).cast::<StyleView<'static>>();
         let previous = CURRENT_STYLE_VIEW.with(|slot| slot.replace(ptr));
@@ -100,6 +104,7 @@ impl<'a> StyleView<'a> {
         tree: &NodeTree,
         styles: &StyleTable,
         guard: &SharedRwLock,
+        quirks_mode: QuirksMode,
         f: impl for<'view> FnOnce(&'view StyleView<'view>) -> R,
     ) -> R {
         let view = StyleView {
@@ -107,6 +112,7 @@ impl<'a> StyleView<'a> {
             styles: Some(styles),
             fallback_hints: None,
             guard,
+            quirks_mode,
         };
         let ptr = (&raw const view).cast::<StyleView<'static>>();
         let previous = CURRENT_STYLE_VIEW.with(|slot| slot.replace(ptr));
@@ -236,7 +242,7 @@ impl<'a> TDocument for StyleNode<'a> {
     }
 
     fn quirks_mode(&self) -> QuirksMode {
-        to_style_quirks_mode(self.tree().quirks_mode())
+        Self::view().quirks_mode
     }
 
     fn shared_lock(&self) -> &SharedRwLock {
@@ -685,9 +691,13 @@ impl<'a> TElement for StyleNode<'a> {
                 if unslotted.is_empty() {
                     FlatChildren::Iter(tree[sr_id].children_iter(tree))
                 } else {
-                    let mut combined: Vec<NodeId> = tree[sr_id].children_iter(tree).collect();
-                    combined.extend(unslotted);
-                    FlatChildren::Owned(combined.into_iter())
+                    FlatChildren::Owned(
+                        tree[sr_id]
+                            .children_iter(tree)
+                            .chain(unslotted)
+                            .collect::<Vec<_>>()
+                            .into_iter(),
+                    )
                 }
             } else {
                 self.node().flat_children(tree)

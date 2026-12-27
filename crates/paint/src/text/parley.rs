@@ -3,7 +3,7 @@ use kurbo::{Affine, Rect, Vec2};
 use layout::CopyStyleGetters;
 use layout::LayoutNodeExt;
 use layout::{
-    BaseDocument, NodeId,
+    DocRef, NodeId,
     node::{Node, TextBrush, TextLayout, VerticalLines},
 };
 use parley::{
@@ -60,7 +60,7 @@ impl<'a> LineTransforms<'a> {
         }
     }
 
-    fn relative_offset(&self, doc: &BaseDocument, node_id: NodeId) -> Vec2 {
+    fn relative_offset(&self, doc: DocRef<'_>, node_id: NodeId) -> Vec2 {
         let (Some(text_layout), Some(node)) = (self.text_layout, doc.get_node(node_id)) else {
             return Vec2::ZERO;
         };
@@ -97,7 +97,7 @@ impl<'a> LineTransforms<'a> {
 pub(crate) fn draw_inline_backgrounds<'a>(
     scene: &mut impl PaintScene,
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
-    doc: &BaseDocument,
+    doc: DocRef<'_>,
     transforms: LineTransforms<'_>,
     inline_root_id: NodeId,
 ) {
@@ -177,7 +177,7 @@ pub(crate) struct TextPaintOptions {
 pub(crate) fn stroke_text<'a>(
     scene: &mut impl PaintScene,
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
-    doc: &BaseDocument,
+    doc: DocRef<'_>,
     transforms: LineTransforms<'_>,
     options: TextPaintOptions,
     inline_root_id: NodeId,
@@ -436,7 +436,7 @@ pub(crate) fn glyph_run_rect(glyph_run: &GlyphRun<'_, TextBrush>) -> Rect {
 
 pub(crate) fn text_selection_rects(
     layout: &Layout<TextBrush>,
-    doc: &BaseDocument,
+    doc: DocRef<'_>,
     transforms: LineTransforms<'_>,
     selection_start: usize,
     selection_end: usize,

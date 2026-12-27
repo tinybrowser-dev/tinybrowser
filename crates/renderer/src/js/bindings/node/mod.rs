@@ -47,7 +47,7 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
 #[derive(rquickjs::JsLifetime)]
 #[rquickjs::class(rename = "Node", exotic)]
 pub(crate) struct JsNode {
-    pub(crate) handle: Cell<Handle>,
+    pub(crate) handle: Handle,
     pub(crate) legacy: Cell<LegacyShape>,
     pub(crate) slot: WrapperSlot,
 }
@@ -91,13 +91,13 @@ impl super::host::SharedClass for JsNode {
     // https://webidl.spec.whatwg.org/#es-attributes
     // https://webidl.spec.whatwg.org/#es-operations
     fn require_interface(&self, ctx: &Ctx<'_>, interface: &str) -> Result<()> {
-        super::host::require_node_interface(ctx, self.handle.get().0, interface)
+        super::host::require_node_interface(ctx, self.handle.0, interface)
     }
 }
 
 impl JsNode {
     pub(crate) fn node_id(&self) -> NodeId {
-        self.handle.get().0
+        self.handle.0
     }
 }
 
@@ -121,13 +121,9 @@ impl JsNode {
         object: Value<'js>,
     ) -> Result<Option<PropertyDescriptor<'js>>> {
         match self.legacy.get() {
-            LegacyShape::Form => {
-                form_named::named_property(ctx, self.handle.get().0, &atom, &object)
-            }
-            LegacyShape::Select => select_props::indexed_property(ctx, self.handle.get().0, &atom),
-            LegacyShape::Document => {
-                named::named_property(ctx, self.handle.get().0, &atom, &object)
-            }
+            LegacyShape::Form => form_named::named_property(ctx, self.handle.0, &atom, &object),
+            LegacyShape::Select => select_props::indexed_property(ctx, self.handle.0, &atom),
+            LegacyShape::Document => named::named_property(ctx, self.handle.0, &atom, &object),
             LegacyShape::None => Ok(None),
         }
     }
@@ -140,9 +136,9 @@ impl JsNode {
         object: Value<'js>,
     ) -> Result<Vec<PropertyName<'js>>> {
         match self.legacy.get() {
-            LegacyShape::Form => form_named::named_property_names(ctx, self.handle.get().0),
-            LegacyShape::Select => select_props::indexed_property_names(ctx, self.handle.get().0),
-            LegacyShape::Document => named::named_property_names(ctx, self.handle.get().0, &object),
+            LegacyShape::Form => form_named::named_property_names(ctx, self.handle.0),
+            LegacyShape::Select => select_props::indexed_property_names(ctx, self.handle.0),
+            LegacyShape::Document => named::named_property_names(ctx, self.handle.0, &object),
             LegacyShape::None => Ok(Vec::new()),
         }
     }
@@ -160,11 +156,11 @@ impl JsNode {
         // https://webidl.spec.whatwg.org/#legacy-platform-object-set
         match self.legacy.get() {
             LegacyShape::Form => {
-                form_named::set_named_property(ctx, self.handle.get().0, &atom, &object, &receiver)
+                form_named::set_named_property(ctx, self.handle.0, &atom, &object, &receiver)
             }
             LegacyShape::Select => Ok(select_props::set_indexed_property(
                 ctx,
-                self.handle.get().0,
+                self.handle.0,
                 &atom,
                 &object,
                 &receiver,
@@ -173,7 +169,7 @@ impl JsNode {
                 if object != receiver {
                     return Ok(ExoticSetResult::Fallthrough);
                 }
-                named::set_named_property(ctx, self.handle.get().0, &atom, &object, value)
+                named::set_named_property(ctx, self.handle.0, &atom, &object, value)
             }
             LegacyShape::None => Ok(ExoticSetResult::Fallthrough),
         }
@@ -189,15 +185,15 @@ impl JsNode {
     ) -> Result<bool> {
         match self.legacy.get() {
             LegacyShape::Form => {
-                form_named::delete_named_property(ctx, self.handle.get().0, &atom, &object)
+                form_named::delete_named_property(ctx, self.handle.0, &atom, &object)
             }
             LegacyShape::Select => Ok(select_props::delete_indexed_property(
                 ctx,
-                self.handle.get().0,
+                self.handle.0,
                 &atom,
             )),
             LegacyShape::Document => {
-                named::delete_named_property(ctx, self.handle.get().0, &atom, &object)
+                named::delete_named_property(ctx, self.handle.0, &atom, &object)
             }
             LegacyShape::None => Ok(true),
         }
@@ -213,11 +209,11 @@ impl JsNode {
     ) -> Result<ExoticDefineResult> {
         match self.legacy.get() {
             LegacyShape::Form => {
-                form_named::define_named_property(ctx, self.handle.get().0, &atom, descriptor)
+                form_named::define_named_property(ctx, self.handle.0, &atom, descriptor)
             }
             LegacyShape::Select => Ok(select_props::define_indexed_property(
                 ctx,
-                self.handle.get().0,
+                self.handle.0,
                 &atom,
             )),
             LegacyShape::Document | LegacyShape::None => Ok(ExoticDefineResult::Fallthrough),

@@ -129,7 +129,7 @@ impl<'js> x_path_result_generated::XPathResult<'js> for JsXPathResult {
             ));
         }
         match self.nodes.first() {
-            Some(node) => wrap_xpath_node(ctx, self.doc_id, node),
+            Some(node) => wrap_xpath_node(ctx, node),
             None => Ok(Value::new_null(ctx.clone())),
         }
     }
@@ -170,7 +170,7 @@ impl<'js> x_path_result_generated::XPathResult<'js> for JsXPathResult {
             return Ok(Value::new_null(ctx));
         };
         self.iterator_index.set(idx + 1);
-        wrap_xpath_node(&ctx, self.doc_id, node)
+        wrap_xpath_node(&ctx, node)
     }
 
     // https://dom.spec.whatwg.org/#dom-xpathresult-snapshotitem
@@ -183,7 +183,7 @@ impl<'js> x_path_result_generated::XPathResult<'js> for JsXPathResult {
         }
         let idx = usize::try_from(index).unwrap_or(usize::MAX);
         match self.nodes.get(idx) {
-            Some(node) => wrap_xpath_node(&ctx, self.doc_id, node),
+            Some(node) => wrap_xpath_node(&ctx, node),
             None => Ok(Value::new_null(ctx)),
         }
     }
@@ -412,15 +412,17 @@ fn validate_result_arg(ctx: &Ctx<'_>, result: &Value<'_>) -> Result<()> {
     Ok(())
 }
 
-fn context_node_to_xpath(ctx: &Ctx<'_>, context_node: NodeReference) -> Result<(u32, XPathNode)> {
+fn context_node_to_xpath(
+    ctx: &Ctx<'_>,
+    context_node: NodeReference,
+) -> Result<(NodeId, XPathNode)> {
     match context_node {
         NodeReference::Tree(id) => {
             let owner = world_for_node(ctx, id)?;
             let is_doctype = owner.borrow().document(id).is_some_and(|parsed| {
                 parsed
-                    .document
-                    .base
-                    .get_node(id.node)
+                    .base()
+                    .get_node(id)
                     .is_some_and(|n| matches!(n.data, NodeData::Doctype { .. }))
             });
             if is_doctype {
@@ -430,7 +432,7 @@ fn context_node_to_xpath(ctx: &Ctx<'_>, context_node: NodeReference) -> Result<(
                     "DocumentType is not a valid XPath context node",
                 ));
             }
-            Ok((id.document, XPathNode::Tree(id.node)))
+            Ok((id, XPathNode::Tree(id)))
         }
         NodeReference::Attribute { scope, id: attr_id } => {
             let Some(owner_node) = attr_owner(ctx, scope, attr_id) else {
@@ -447,9 +449,8 @@ fn context_node_to_xpath(ctx: &Ctx<'_>, context_node: NodeReference) -> Result<(
                 .document(owner_node)
                 .and_then(|parsed| {
                     let el = parsed
-                        .document
-                        .base
-                        .get_node(owner_node.node)?
+                        .base()
+                        .get_node(owner_node)?
                         .data
                         .downcast_element()?;
                     el.attrs
@@ -458,9 +459,9 @@ fn context_node_to_xpath(ctx: &Ctx<'_>, context_node: NodeReference) -> Result<(
                 })
                 .unwrap_or(0);
             Ok((
-                owner_node.document,
+                owner_node,
                 XPathNode::Attr {
-                    owner: owner_node.node,
+                    owner: owner_node,
                     attr_index,
                     ns: state.namespace,
                     local: state.local,
@@ -487,7 +488,7 @@ fn evaluate_compiled<'js>(
             "unsupported XPathResult type",
         ));
     }
-    let (doc_id, xpath_node) = context_node_to_xpath(ctx, context_node)?;
+    let (context, xpath_node) = context_node_to_xpath(ctx, context_node)?;
     let world_rc = match context_node {
         NodeReference::Tree(id) => world_for_node(ctx, id)?,
         NodeReference::Attribute { scope, id } => match attr_owner(ctx, scope, id) {
@@ -497,19 +498,19 @@ fn evaluate_compiled<'js>(
     };
     let borrowed = world_rc.borrow();
     let store = borrowed.store();
-    let Some(parsed) = store.get(doc_id) else {
+    let Some(parsed) = store.parsed_of(context) else {
         return Err(throw_dom(ctx, "InvalidStateError", "stale document"));
     };
     let is_html = !parsed.xml_document;
     let snapshot_generation = parsed.document.side.mutation_generation;
     let value = compiled
-        .evaluate(&parsed.document.base, is_html, xpath_node)
+        .evaluate(parsed.base(), is_html, xpath_node)
         .map_err(|err| xpath_error_to_js(ctx, err))?;
     let js_result = build_result(
         ctx,
         &borrowed.wrappers,
-        &parsed.document.base,
-        doc_id,
+        parsed.base(),
+        parsed.id,
         snapshot_generation,
         requested_type,
         value,
@@ -522,7 +523,7 @@ fn evaluate_compiled<'js>(
 fn build_result(
     ctx: &Ctx<'_>,
     wrappers: &std::rc::Rc<crate::js::node_wrappers::NodeWrappers>,
-    base: &layout::BaseDocument,
+    base: layout::DocRef<'_>,
     doc_id: u32,
     snapshot_generation: u64,
     requested_type: u16,
@@ -565,10 +566,7 @@ fn build_result(
                     let blitz_id = match node {
                         XPathNode::Tree(id) | XPathNode::Attr { owner: id, .. } => *id,
                     };
-                    wrappers.pin(NodeId {
-                        document: doc_id,
-                        node: blitz_id,
-                    })
+                    wrappers.pin(blitz_id)
                 })
                 .collect();
             result_nodes = nodes;
@@ -594,22 +592,13 @@ fn build_result(
     })
 }
 
-fn wrap_xpath_node<'js>(ctx: &Ctx<'js>, doc_id: u32, node: &XPathNode) -> Result<Value<'js>> {
+fn wrap_xpath_node<'js>(ctx: &Ctx<'js>, node: &XPathNode) -> Result<Value<'js>> {
     match node {
-        XPathNode::Tree(id) => wrap_node(
-            ctx,
-            NodeId {
-                document: doc_id,
-                node: *id,
-            },
-        ),
+        XPathNode::Tree(id) => wrap_node(ctx, *id),
         XPathNode::Attr {
             owner, ns, local, ..
         } => {
-            let owner_id = NodeId {
-                document: doc_id,
-                node: *owner,
-            };
+            let owner_id = *owner;
             match attached_attr_id(ctx, owner_id, ns, local)? {
                 Some(id) => attr_wrapper(ctx, id),
                 None => Ok(Value::new_null(ctx.clone())),

@@ -3,28 +3,27 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::{BaseDocument, NodeData};
-use dom::NodeId as BlitzNodeId;
+use crate::{DocRef, NodeData};
 
-use crate::documents::{BlitzDocument, DocumentStore, JournalEntry};
+use crate::documents::{BlitzDocMut, BlitzDocument, DocumentStore, JournalEntry};
 use crate::web_dom::tree::{NodeId, attr, shadow_root};
 
 #[derive(Default)]
 pub struct SlotTable {
     // https://dom.spec.whatwg.org/#slot-assigned-nodes
-    assigned: HashMap<BlitzNodeId, Vec<BlitzNodeId>>,
+    assigned: HashMap<NodeId, Vec<NodeId>>,
     // https://dom.spec.whatwg.org/#slotable-assigned-slot
-    slot_of: HashMap<BlitzNodeId, BlitzNodeId>,
+    slot_of: HashMap<NodeId, NodeId>,
     // https://dom.spec.whatwg.org/#signal-slot-list
-    signals: Vec<BlitzNodeId>,
+    signals: Vec<NodeId>,
 }
 
 impl SlotTable {
-    fn assigned(&self, slot: BlitzNodeId) -> &[BlitzNodeId] {
+    fn assigned(&self, slot: NodeId) -> &[NodeId] {
         self.assigned.get(&slot).map_or(&[], Vec::as_slice)
     }
 
-    fn assign(&mut self, slot: BlitzNodeId, nodes: Vec<BlitzNodeId>) {
+    fn assign(&mut self, slot: NodeId, nodes: Vec<NodeId>) {
         for node in self.assigned.remove(&slot).unwrap_or_default() {
             if self.slot_of.get(&node) == Some(&slot) {
                 self.slot_of.remove(&node);
@@ -38,7 +37,7 @@ impl SlotTable {
         }
     }
 
-    fn signal(&mut self, slot: BlitzNodeId) {
+    fn signal(&mut self, slot: NodeId) {
         if !self.signals.contains(&slot) {
             self.signals.push(slot);
         }
@@ -50,12 +49,12 @@ impl SlotTable {
     }
 
     // https://dom.spec.whatwg.org/#garbage-collection
-    pub(crate) fn signal_nodes(&self) -> &[BlitzNodeId] {
+    pub(crate) fn signal_nodes(&self) -> &[NodeId] {
         &self.signals
     }
 
     // https://dom.spec.whatwg.org/#garbage-collection
-    pub(crate) fn prune(&mut self, mut keep: impl FnMut(BlitzNodeId) -> bool) {
+    pub(crate) fn prune(&mut self, mut keep: impl FnMut(NodeId) -> bool) {
         self.assigned.retain(|slot, nodes| {
             if !keep(*slot) {
                 return false;
@@ -97,18 +96,19 @@ impl ManualSlots {
     }
 }
 
-fn is_slot(base: &BaseDocument, id: BlitzNodeId) -> bool {
+fn is_slot(base: DocRef<'_>, id: NodeId) -> bool {
     base.get_node(id).is_some_and(crate::Node::is_html_slot)
 }
 
 // https://dom.spec.whatwg.org/#concept-slotable
-pub fn is_slottable(base: &BaseDocument, id: BlitzNodeId) -> bool {
+#[must_use]
+pub fn is_slottable(base: DocRef<'_>, id: NodeId) -> bool {
     base.get_node(id)
         .is_some_and(|node| matches!(node.data, NodeData::Element(_) | NodeData::Text(_)))
 }
 
 // https://dom.spec.whatwg.org/#concept-tree-order
-fn slots_in_tree(base: &BaseDocument, root: BlitzNodeId) -> Vec<BlitzNodeId> {
+fn slots_in_tree(base: DocRef<'_>, root: NodeId) -> Vec<NodeId> {
     let mut slots = Vec::new();
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
@@ -124,7 +124,7 @@ fn slots_in_tree(base: &BaseDocument, root: BlitzNodeId) -> Vec<BlitzNodeId> {
 }
 
 // https://dom.spec.whatwg.org/#concept-tree-root
-fn shadow_tree_root(base: &BaseDocument, id: BlitzNodeId) -> Option<BlitzNodeId> {
+fn shadow_tree_root(base: DocRef<'_>, id: NodeId) -> Option<NodeId> {
     let mut node = base.get_node(id)?;
     while let Some(parent) = node.parent {
         node = base.get_node(parent)?;
@@ -134,7 +134,8 @@ fn shadow_tree_root(base: &BaseDocument, id: BlitzNodeId) -> Option<BlitzNodeId>
 
 // https://dom.spec.whatwg.org/#dom-slotable-assignedslot
 // https://dom.spec.whatwg.org/#find-a-slot
-pub fn open_assigned_slot(base: &BaseDocument, id: BlitzNodeId) -> Option<BlitzNodeId> {
+#[must_use]
+pub fn open_assigned_slot(base: DocRef<'_>, id: NodeId) -> Option<NodeId> {
     let slot = base.get_node(id)?.assigned_slot_id(base.tree())?;
     let root = shadow_tree_root(base, slot)?;
     match &base.get_node(root)?.data {
@@ -144,12 +145,13 @@ pub fn open_assigned_slot(base: &BaseDocument, id: BlitzNodeId) -> Option<BlitzN
 }
 
 // https://dom.spec.whatwg.org/#find-flattened-slotables
-pub fn flattened_slottables(base: &BaseDocument, slot: BlitzNodeId) -> Vec<BlitzNodeId> {
+#[must_use]
+pub fn flattened_slottables(base: DocRef<'_>, slot: NodeId) -> Vec<NodeId> {
     let mut result = Vec::new();
     if shadow_tree_root(base, slot).is_none() {
         return result;
     }
-    let slottables = |slot: BlitzNodeId| -> Vec<BlitzNodeId> {
+    let slottables = |slot: NodeId| -> Vec<NodeId> {
         let Some(node) = base.get_node(slot) else {
             return Vec::new();
         };
@@ -175,90 +177,107 @@ pub fn flattened_slottables(base: &BaseDocument, slot: BlitzNodeId) -> Vec<Blitz
 }
 
 impl BlitzDocument {
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    #[must_use]
+    pub(crate) fn move_slot_state(&mut self, target: &mut Self, slot: NodeId) -> bool {
+        let slots = &mut self.side.slots;
+        if let Some(nodes) = slots.assigned.get(&slot).cloned() {
+            slots.assign(slot, Vec::new());
+            target.side.slots.assign(slot, nodes);
+        }
+        let signaled = slots.signals.contains(&slot);
+        slots.signals.retain(|signal| *signal != slot);
+        signaled
+    }
+
     // https://dom.spec.whatwg.org/#signal-a-slot-change
-    fn signal_slot_change(&mut self, slot: BlitzNodeId) {
+    pub(crate) fn signal_slot_change(&mut self, slot: NodeId) {
         self.side.slots.signal(slot);
         self.slots_signaled.set(true);
     }
+}
 
+impl BlitzDocMut<'_> {
     // https://dom.spec.whatwg.org/#assign-slotables
-    fn assign_slottables(&mut self, slot: BlitzNodeId) {
+    fn assign_slottables(&mut self, slot: NodeId) {
         let slottables = self
-            .base
+            .base()
             .get_node(slot)
-            .map_or_default(|node| node.assigned_slottables(self.base.tree()));
-        let previous = self.side.slots.assigned(slot);
+            .map_or_default(|node| node.assigned_slottables(self.nodes));
+        let previous = self.doc.side.slots.assigned(slot);
         if previous == slottables {
             return;
         }
         let before: HashSet<_> = previous.iter().copied().collect();
         let after: HashSet<_> = slottables.iter().copied().collect();
         let moved: Vec<_> = before.symmetric_difference(&after).copied().collect();
-        self.signal_slot_change(slot);
-        self.side.slots.assign(slot, slottables);
-        self.base.mutate().slot_assignment_changed(slot, &moved);
+        self.doc.signal_slot_change(slot);
+        self.doc.side.slots.assign(slot, slottables);
+        self.base_mut()
+            .mutate()
+            .slot_assignment_changed(slot, &moved);
     }
 
     // https://dom.spec.whatwg.org/#assign-slotables-for-a-tree
-    pub(crate) fn assign_slottables_for_tree(&mut self, root: BlitzNodeId) {
-        for slot in slots_in_tree(&self.base, root) {
+    pub(crate) fn assign_slottables_for_tree(&mut self, root: NodeId) {
+        for slot in slots_in_tree(self.base(), root) {
             self.assign_slottables(slot);
         }
     }
 
     // https://dom.spec.whatwg.org/#assign-a-slot
-    fn assign_slot(&mut self, slottable: BlitzNodeId) {
+    fn assign_slot(&mut self, slottable: NodeId) {
         let slot = self
-            .base
+            .base()
             .get_node(slottable)
-            .and_then(|node| node.assigned_slot_id(self.base.tree()));
+            .and_then(|node| node.assigned_slot_id(self.nodes));
         if let Some(slot) = slot {
             self.assign_slottables(slot);
         }
     }
 
     // https://dom.spec.whatwg.org/#concept-node-insert
-    pub(crate) fn slot_insertion_steps(&mut self, node: BlitzNodeId) {
-        if !self.base.has_shadow_roots() {
+    pub(crate) fn slot_insertion_steps(&mut self, node: NodeId) {
+        if !self.doc.base.has_shadow_roots() {
             return;
         }
         // https://dom.spec.whatwg.org/#concept-node-remove
-        if let Some(&slot) = self.side.slots.slot_of.get(&node) {
+        if let Some(&slot) = self.doc.side.slots.slot_of.get(&node) {
             self.assign_slottables(slot);
         }
-        let Some(parent) = self.base.get_node(node).and_then(|node| node.parent) else {
+        let Some(parent) = self.base().get_node(node).and_then(|node| node.parent) else {
             return;
         };
-        let named = shadow_root(&self.base, parent)
-            .and_then(|shadow| self.base.get_node(shadow))
+        let named = shadow_root(self.base(), parent)
+            .and_then(|shadow| self.base().get_node(shadow))
             .is_some_and(|shadow| {
                 matches!(&shadow.data, NodeData::ShadowRoot { init, .. } if !init.manual_slot_assignment)
             });
-        if named && is_slottable(&self.base, node) {
+        if named && is_slottable(self.base(), node) {
             self.assign_slot(node);
         }
-        let Some(root) = shadow_tree_root(&self.base, parent) else {
+        let Some(root) = shadow_tree_root(self.base(), parent) else {
             return;
         };
         self.signal_fallback_change(parent);
-        if !slots_in_tree(&self.base, node).is_empty() {
+        if !slots_in_tree(self.base(), node).is_empty() {
             self.assign_slottables_for_tree(root);
         }
     }
 
     // https://dom.spec.whatwg.org/#concept-node-remove
-    fn slot_removing_steps(&mut self, node: BlitzNodeId, parent: BlitzNodeId) {
-        if !self.base.has_shadow_roots() {
+    fn slot_removing_steps(&mut self, node: NodeId, parent: NodeId) {
+        if !self.doc.base.has_shadow_roots() {
             return;
         }
-        if let Some(&slot) = self.side.slots.slot_of.get(&node) {
+        if let Some(&slot) = self.doc.side.slots.slot_of.get(&node) {
             self.assign_slottables(slot);
         }
-        let Some(root) = shadow_tree_root(&self.base, parent) else {
+        let Some(root) = shadow_tree_root(self.base(), parent) else {
             return;
         };
         self.signal_fallback_change(parent);
-        if !slots_in_tree(&self.base, node).is_empty() {
+        if !slots_in_tree(self.base(), node).is_empty() {
             self.assign_slottables_for_tree(root);
             self.assign_slottables_for_tree(node);
         }
@@ -266,28 +285,28 @@ impl BlitzDocument {
 
     // https://dom.spec.whatwg.org/#concept-node-insert
     // https://dom.spec.whatwg.org/#concept-node-remove
-    fn signal_fallback_change(&mut self, parent: BlitzNodeId) {
-        if is_slot(&self.base, parent) && self.side.slots.assigned(parent).is_empty() {
-            self.signal_slot_change(parent);
+    fn signal_fallback_change(&mut self, parent: NodeId) {
+        if is_slot(self.base(), parent) && self.doc.side.slots.assigned(parent).is_empty() {
+            self.doc.signal_slot_change(parent);
         }
     }
 
     // https://dom.spec.whatwg.org/#shadow-tree-slots
     // https://dom.spec.whatwg.org/#light-tree-slotables
-    fn slot_attribute_steps(&mut self, element: BlitzNodeId, name: &str, old: Option<&str>) {
-        if !self.base.has_shadow_roots()
-            || attr(&self.base, element, name).unwrap_or("") == old.unwrap_or("")
+    fn slot_attribute_steps(&mut self, element: NodeId, name: &str, old: Option<&str>) {
+        if !self.doc.base.has_shadow_roots()
+            || attr(self.base(), element, name).unwrap_or("") == old.unwrap_or("")
         {
             return;
         }
         if name == "slot" {
-            if let Some(&slot) = self.side.slots.slot_of.get(&element) {
+            if let Some(&slot) = self.doc.side.slots.slot_of.get(&element) {
                 self.assign_slottables(slot);
             }
             self.assign_slot(element);
         } else if name == "name"
-            && is_slot(&self.base, element)
-            && let Some(root) = shadow_tree_root(&self.base, element)
+            && is_slot(self.base(), element)
+            && let Some(root) = shadow_tree_root(self.base(), element)
         {
             self.assign_slottables_for_tree(root);
         }
@@ -301,11 +320,11 @@ impl BlitzDocument {
                 removed,
                 ..
             } => {
-                for node in removed {
-                    self.slot_removing_steps(node.node, target.node);
+                for &node in removed {
+                    self.slot_removing_steps(node, *target);
                 }
-                for node in added {
-                    self.slot_insertion_steps(node.node);
+                for &node in added {
+                    self.slot_insertion_steps(node);
                 }
             }
             JournalEntry::Attributes {
@@ -314,16 +333,18 @@ impl BlitzDocument {
                 namespace,
                 old_value,
             } if namespace.is_empty() => {
-                self.slot_attribute_steps(target.node, name, old_value.as_deref());
+                self.slot_attribute_steps(*target, name, old_value.as_deref());
             }
             JournalEntry::Attributes { .. }
             | JournalEntry::CharacterData { .. }
             | JournalEntry::Adopted { .. } => {}
         }
     }
+}
 
+impl BlitzDocument {
     // https://dom.spec.whatwg.org/#notify-mutation-observers
-    pub(crate) fn take_slot_signals(&mut self) -> Vec<BlitzNodeId> {
+    pub(crate) fn take_slot_signals(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.side.slots.signals)
     }
 }
@@ -336,14 +357,7 @@ impl DocumentStore {
             return Vec::new();
         }
         self.values_mut()
-            .flat_map(|parsed| {
-                let document = parsed.id;
-                parsed
-                    .document
-                    .take_slot_signals()
-                    .into_iter()
-                    .map(move |node| NodeId { document, node })
-            })
+            .flat_map(|parsed| parsed.document.take_slot_signals())
             .collect()
     }
 
@@ -376,94 +390,52 @@ impl DocumentStore {
         }
         self.manual_slots.nodes.insert(slot, assigned);
         self.sync_manual_slot(slot);
-        if let Some(parsed) = self.get_mut(slot.document)
-            && let Some(root) = shadow_tree_root(&parsed.document.base, slot.node)
+        if let Some(mut doc) = self.blitz_of_mut(slot)
+            && let Some(root) = shadow_tree_root(doc.base(), slot)
         {
-            parsed.document.assign_slottables_for_tree(root);
+            doc.assign_slottables_for_tree(root);
         }
         // https://html.spec.whatwg.org/multipage/scripting.html#dom-slot-assign — the losing slot fires too in WPT imperative-slot-api-cross-shadow-root.html
         for slot in robbed {
-            if let Some(parsed) = self.get_mut(slot.document) {
-                parsed.document.assign_slottables(slot.node);
+            if let Some(mut doc) = self.blitz_of_mut(slot) {
+                doc.assign_slottables(slot);
             }
         }
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#manually-assigned-nodes
     fn sync_manual_slot(&mut self, slot: NodeId) {
+        let owner = self.owner_document(slot);
         let nodes = self.manual_slots.nodes.get(&slot).map_or_default(|nodes| {
             nodes
                 .iter()
-                .filter(|node| node.document == slot.document)
-                .map(|node| node.node)
+                .copied()
+                .filter(|&node| self.owner_document(node) == owner)
                 .collect()
         });
-        if let Some(parsed) = self.get_mut(slot.document)
-            && parsed.document.base.get_node(slot.node).is_some()
+        if let Some(mut doc) = self.blitz_of_mut(slot)
+            && doc.base().get_node(slot).is_some()
         {
-            parsed
-                .document
-                .base
+            doc.base_mut()
                 .mutate()
-                .set_manually_assigned_nodes(slot.node, nodes);
+                .set_manually_assigned_nodes(slot, nodes);
         }
-    }
-
-    // https://dom.spec.whatwg.org/#concept-node-adopt
-    pub fn retarget_slots(&mut self, adopted: &[(NodeId, NodeId)]) {
-        let targets: HashMap<NodeId, NodeId> = adopted.iter().copied().collect();
-        for &(from, to) in adopted {
-            let Some(source) = self.get_mut(from.document) else {
-                continue;
-            };
-            let nodes = source.document.side.slots.assigned(from.node).to_vec();
-            source.document.side.slots.assign(from.node, Vec::new());
-            let signals = &mut source.document.side.slots.signals;
-            let signaled = signals.contains(&from.node);
-            signals.retain(|slot| *slot != from.node);
-            let nodes = nodes
-                .into_iter()
-                .filter_map(|node| {
-                    targets.get(&NodeId {
-                        document: from.document,
-                        node,
-                    })
-                })
-                .map(|node| node.node)
-                .collect();
-            let Some(target) = self.get_mut(to.document) else {
-                continue;
-            };
-            let slots = &mut target.document.side.slots;
-            slots.assign(to.node, nodes);
-            slots.signals.retain(|slot| *slot != to.node);
-            if signaled {
-                target.document.signal_slot_change(to.node);
-            }
-        }
-        self.retarget_manual_slots(&targets);
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#manually-assigned-nodes
-    fn retarget_manual_slots(&mut self, targets: &HashMap<NodeId, NodeId>) {
-        if self.manual_slots.nodes.is_empty() {
-            return;
-        }
-        let retarget = |node: NodeId| targets.get(&node).copied().unwrap_or(node);
-        let previous = std::mem::take(&mut self.manual_slots);
-        let mut changed = Vec::new();
-        for (slot, nodes) in previous.nodes {
-            let next = retarget(slot);
-            if next != slot || nodes.iter().any(|node| targets.contains_key(node)) {
-                changed.push(next);
-            }
-            let nodes: Vec<_> = nodes.into_iter().map(retarget).collect();
-            for &node in &nodes {
-                self.manual_slots.slot_of.insert(node, next);
-            }
-            self.manual_slots.nodes.insert(next, nodes);
-        }
-        for slot in changed {
+    // https://dom.spec.whatwg.org/#concept-node-adopt
+    pub(crate) fn sync_adopted_manual_slots(&mut self, adopted: &[NodeId]) {
+        let slots: HashSet<NodeId> = adopted
+            .iter()
+            .filter_map(|id| {
+                if self.manual_slots.nodes.contains_key(id) {
+                    Some(*id)
+                } else {
+                    self.manual_slots.slot_of.get(id).copied()
+                }
+            })
+            .collect();
+        for slot in slots {
             self.sync_manual_slot(slot);
         }
     }

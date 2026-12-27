@@ -10,7 +10,7 @@ use rquickjs::{
 };
 
 use crate::dom::forms::form_listed_elements;
-use crate::dom::tree::{self, BlitzId, NodeId};
+use crate::dom::tree::{self, NodeId};
 
 use super::super::{array_index, atom_name, owning_world, wrap_node};
 
@@ -60,7 +60,7 @@ pub(super) fn named_property_names<'js>(
         let Some(parsed) = world.document(form) else {
             return Ok(Vec::new());
         };
-        let base = &parsed.document.base;
+        let base = parsed.base();
         let count = form_listed_elements(base, form).len();
         let names = supported_names(
             base,
@@ -146,7 +146,7 @@ fn supports_property(ctx: &Ctx<'_>, form: NodeId, name: &str) -> Result<bool> {
     let Some(parsed) = world.document(form) else {
         return Ok(false);
     };
-    let base = &parsed.document.base;
+    let base = parsed.base();
     let doc = world.doc();
     Ok(
         supported_names(base, form, &mut doc.state.form_past_names.borrow_mut())
@@ -164,7 +164,7 @@ fn indexed_element<'js>(ctx: &Ctx<'js>, form: NodeId, index: u32) -> Result<Opti
         let Some(parsed) = world.document(form) else {
             return Ok(None);
         };
-        form_listed_elements(&parsed.document.base, form)
+        form_listed_elements(parsed.base(), form)
             .get(usize::try_from(index).unwrap_or(usize::MAX))
             .copied()
     };
@@ -181,7 +181,7 @@ fn named_value<'js>(ctx: &Ctx<'js>, form: NodeId, name: &str) -> Result<Option<V
         let Some(parsed) = world.document(form) else {
             return Ok(None);
         };
-        named_matches(&parsed.document.base, form, name)
+        named_matches(parsed.base(), form, name)
     };
     match matches.as_slice() {
         [] => past_name(ctx, form, name)
@@ -219,12 +219,12 @@ fn named_value<'js>(ctx: &Ctx<'js>, form: NodeId, name: &str) -> Result<Option<V
 }
 
 // https://html.spec.whatwg.org/multipage/forms.html#dom-form-nameditem
-fn named_matches(base: &layout::BaseDocument, form: NodeId, name: &str) -> Vec<NodeId> {
+fn named_matches(base: layout::DocRef<'_>, form: NodeId, name: &str) -> Vec<NodeId> {
     let candidates = named_candidates(base, form);
     let listed = candidates
         .iter()
-        .filter(|element| !tree::is_html_element(base, element.node, "img"))
-        .filter(|element| matches_name(base, element.node, name))
+        .filter(|element| !tree::is_html_element(base, **element, "img"))
+        .filter(|element| matches_name(base, **element, name))
         .copied()
         .collect::<Vec<_>>();
     if !listed.is_empty() {
@@ -232,33 +232,30 @@ fn named_matches(base: &layout::BaseDocument, form: NodeId, name: &str) -> Vec<N
     }
     candidates
         .into_iter()
-        .filter(|element| tree::is_html_element(base, element.node, "img"))
-        .filter(|element| matches_name(base, element.node, name))
+        .filter(|element| tree::is_html_element(base, *element, "img"))
+        .filter(|element| matches_name(base, *element, name))
         .collect()
 }
 
-fn named_candidates(base: &layout::BaseDocument, form: NodeId) -> Vec<NodeId> {
+fn named_candidates(base: layout::DocRef<'_>, form: NodeId) -> Vec<NodeId> {
     let mut candidates = form_listed_elements(base, form);
     candidates.extend(tree_elements(base, form).into_iter().filter(|element| {
-        tree::is_html_element(base, element.node, "img")
-            && tree::form_owner_of(base, form.document, element.node) == Some(form)
+        tree::is_html_element(base, *element, "img")
+            && tree::form_owner_of(base, *element) == Some(form)
     }));
-    candidates.sort_by(|a, b| tree::tree_order(base, form.document, a.node, b.node));
+    candidates.sort_by(|a, b| tree::tree_order(base, *a, *b));
     candidates
 }
 
-fn tree_elements(base: &layout::BaseDocument, form: NodeId) -> Vec<NodeId> {
+fn tree_elements(base: layout::DocRef<'_>, form: NodeId) -> Vec<NodeId> {
     let mut elements = Vec::new();
-    let mut stack: Vec<BlitzId> = base
-        .get_node(tree::root_of(base, form.node))
+    let mut stack: Vec<NodeId> = base
+        .get_node(tree::root_of(base, form))
         .map_or_default(|node| node.children_iter(base.tree()).rev().collect());
     while let Some(node) = stack.pop() {
         if let Some(tree) = base.get_node(node) {
             if tree.data.downcast_element().is_some() {
-                elements.push(NodeId {
-                    document: form.document,
-                    node,
-                });
+                elements.push(node);
             }
             stack.extend(tree.children_iter(base.tree()).rev());
         }
@@ -266,20 +263,20 @@ fn tree_elements(base: &layout::BaseDocument, form: NodeId) -> Vec<NodeId> {
     elements
 }
 
-fn matches_name(base: &layout::BaseDocument, node: BlitzId, name: &str) -> bool {
+fn matches_name(base: layout::DocRef<'_>, node: NodeId, name: &str) -> bool {
     tree::attr(base, node, "id").is_some_and(|value| value == name)
         || tree::attr(base, node, "name").is_some_and(|value| value == name)
 }
 
 // https://html.spec.whatwg.org/multipage/forms.html#dom-form-nameditem
 fn supported_names(
-    base: &layout::BaseDocument,
+    base: layout::DocRef<'_>,
     form: NodeId,
     past_names: &mut std::collections::HashMap<NodeId, Vec<(String, NodeId)>>,
 ) -> Vec<String> {
     let mut sourced = Vec::new();
     for element in named_candidates(base, form) {
-        if let Some(id) = tree::attr(base, element.node, "id").filter(|id| !id.is_empty()) {
+        if let Some(id) = tree::attr(base, element, "id").filter(|id| !id.is_empty()) {
             sourced.push(SourcedName {
                 name: id.to_owned(),
                 element,
@@ -287,7 +284,7 @@ fn supported_names(
                 age: 0,
             });
         }
-        if let Some(name) = tree::attr(base, element.node, "name").filter(|name| !name.is_empty()) {
+        if let Some(name) = tree::attr(base, element, "name").filter(|name| !name.is_empty()) {
             sourced.push(SourcedName {
                 name: name.to_owned(),
                 element,
@@ -298,8 +295,7 @@ fn supported_names(
     }
     if let Some(past) = past_names.get_mut(&form) {
         past.retain(|(_, element)| {
-            tree::form_owner_of(base, form.document, element.node) == Some(form)
-                && tree::is_connected(base, element.node)
+            tree::form_owner_of(base, *element) == Some(form) && tree::is_connected(base, *element)
         });
         for (age, (name, element)) in past.iter().enumerate() {
             sourced.push(SourcedName {
@@ -314,7 +310,7 @@ fn supported_names(
         if a.element == b.element {
             a.source.cmp(&b.source).then(a.age.cmp(&b.age))
         } else {
-            tree::tree_order(base, form.document, a.element.node, b.element.node)
+            tree::tree_order(base, a.element, b.element)
         }
     });
     let mut names: Vec<String> = Vec::with_capacity(sourced.len());
@@ -344,7 +340,7 @@ fn past_name(ctx: &Ctx<'_>, form: NodeId, name: &str) -> Option<NodeId> {
     let world = owning_world(ctx, form)?;
     let world = world.borrow();
     let parsed = world.document(form)?;
-    let base = &parsed.document.base;
+    let base = parsed.base();
     let doc = world.doc();
     let mut map = doc.state.form_past_names.borrow_mut();
     let past = map.get_mut(&form)?;
@@ -353,8 +349,7 @@ fn past_name(ctx: &Ctx<'_>, form: NodeId, name: &str) -> Option<NodeId> {
         if existing != name {
             return true;
         }
-        if tree::form_owner_of(base, form.document, element.node) != Some(form)
-            || !tree::is_connected(base, element.node)
+        if tree::form_owner_of(base, *element) != Some(form) || !tree::is_connected(base, *element)
         {
             return false;
         }

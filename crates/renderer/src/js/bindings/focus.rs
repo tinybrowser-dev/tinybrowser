@@ -17,7 +17,7 @@ use crate::documents::{JournalEntry, SelectionDirection};
 use crate::dom::input::InputType;
 use crate::dom::range::{BoundaryPoint, RangeState};
 use crate::dom::tree::{
-    BlitzId, NodeId, attr, form_owner_of, html_namespace, is_connected, shadow_root_host,
+    NodeId, attr, form_owner_of, html_namespace, is_connected, shadow_root_host,
 };
 use crate::js::World;
 use crate::js::world::EventTargetKey;
@@ -26,12 +26,14 @@ use crate::protocol::FrameId;
 // https://html.spec.whatwg.org/multipage/dom.html#node-remove-focus-fixup
 pub(crate) fn fixup_focus_after_removal(ctx: &Ctx<'_>, removed: NodeId) -> Result<()> {
     let world = world_for_node(ctx, removed)?;
-    let document = removed.document_id();
+    let Some(document) = world.borrow().owner_document(removed) else {
+        return Ok(());
+    };
     let Some(active) = world.borrow().active_element(document) else {
         return Ok(());
     };
     let inside = world.borrow().document(removed).is_some_and(|parsed| {
-        is_shadow_including_inclusive_ancestor(&parsed.document.base, removed.node, active.node)
+        is_shadow_including_inclusive_ancestor(parsed.base(), removed, active)
     });
     if inside {
         world.borrow_mut().set_active_element(document, None);
@@ -41,9 +43,9 @@ pub(crate) fn fixup_focus_after_removal(ctx: &Ctx<'_>, removed: NodeId) -> Resul
 
 // https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-ancestor
 fn is_shadow_including_inclusive_ancestor(
-    base: &layout::BaseDocument,
-    ancestor: BlitzId,
-    node: BlitzId,
+    base: layout::DocRef<'_>,
+    ancestor: NodeId,
+    node: NodeId,
 ) -> bool {
     let mut cursor = Some(node);
     while let Some(current) = cursor {
@@ -57,7 +59,7 @@ fn is_shadow_including_inclusive_ancestor(
 }
 
 // https://dom.spec.whatwg.org/#concept-tree-root
-fn tree_root(base: &layout::BaseDocument, node: BlitzId) -> BlitzId {
+fn tree_root(base: layout::DocRef<'_>, node: NodeId) -> NodeId {
     let mut root = node;
     while let Some(parent) = base.get_node(root).and_then(|node| node.parent) {
         root = parent;
@@ -66,7 +68,7 @@ fn tree_root(base: &layout::BaseDocument, node: BlitzId) -> BlitzId {
 }
 
 // https://dom.spec.whatwg.org/#retarget
-fn retarget(base: &layout::BaseDocument, node: BlitzId, against: BlitzId) -> BlitzId {
+fn retarget(base: layout::DocRef<'_>, node: NodeId, against: NodeId) -> NodeId {
     let mut current = node;
     loop {
         let root = tree_root(base, current);
@@ -81,16 +83,16 @@ fn retarget(base: &layout::BaseDocument, node: BlitzId, against: BlitzId) -> Bli
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-documentorshadowroot-activeelement
 pub(crate) fn retargeted_focus(
-    base: &layout::BaseDocument,
-    focused: BlitzId,
-    tree: BlitzId,
-) -> Option<BlitzId> {
+    base: layout::DocRef<'_>,
+    focused: NodeId,
+    tree: NodeId,
+) -> Option<NodeId> {
     let candidate = retarget(base, focused, tree);
     (tree_root(base, candidate) == tree).then_some(candidate)
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled — a disabled fieldset, optgroup or option is no form control
-pub(crate) fn is_disabled_form_control(base: &layout::BaseDocument, node: BlitzId) -> bool {
+pub(crate) fn is_disabled_form_control(base: layout::DocRef<'_>, node: NodeId) -> bool {
     base.actually_disabled(node)
         && !matches!(
             node_local_name(base, node).as_deref(),
@@ -105,10 +107,10 @@ pub(crate) fn is_focusable(ctx: &Ctx<'_>, node: NodeId) -> Result<bool> {
     let Some(parsed) = world.document(node) else {
         return Ok(false);
     };
-    Ok(is_focusable_in(&parsed.document.base, node.node))
+    Ok(is_focusable_in(parsed.base(), node))
 }
 
-pub(crate) fn is_focusable_in(base: &layout::BaseDocument, node: BlitzId) -> bool {
+pub(crate) fn is_focusable_in(base: layout::DocRef<'_>, node: NodeId) -> bool {
     let Some(tree) = base.get_node(node) else {
         return false;
     };
@@ -154,7 +156,7 @@ pub(crate) fn is_focusable_in(base: &layout::BaseDocument, node: BlitzId) -> boo
 }
 
 // https://drafts.csswg.org/css-display-3/#valdef-display-none
-fn is_rendered(base: &layout::BaseDocument, node: BlitzId) -> bool {
+fn is_rendered(base: layout::DocRef<'_>, node: NodeId) -> bool {
     let mut cursor = Some(node);
     while let Some(current) = cursor {
         let display = base.resolved_style_value(current, "display");
@@ -166,11 +168,11 @@ fn is_rendered(base: &layout::BaseDocument, node: BlitzId) -> bool {
     true
 }
 
-fn is_hidden_input(base: &layout::BaseDocument, node: BlitzId) -> bool {
+fn is_hidden_input(base: layout::DocRef<'_>, node: NodeId) -> bool {
     attr(base, node, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"))
 }
 
-fn node_local_name(base: &layout::BaseDocument, node: BlitzId) -> Option<String> {
+fn node_local_name(base: layout::DocRef<'_>, node: NodeId) -> Option<String> {
     base.get_node(node)
         .and_then(|tree| tree.data.downcast_element())
         .and_then(|element| {
@@ -178,10 +180,15 @@ fn node_local_name(base: &layout::BaseDocument, node: BlitzId) -> Option<String>
         })
 }
 
-fn write_attr(parsed: &mut crate::Parsed, node: NodeId, local: &str, value: Option<&str>) {
+fn write_attr(
+    parsed: &mut crate::documents::ParsedMut<'_>,
+    node: NodeId,
+    local: &str,
+    value: Option<&str>,
+) {
     let (name, old_value) = {
-        let base = &parsed.document.base;
-        let Some(tree) = base.get_node(node.node) else {
+        let base = parsed.base();
+        let Some(tree) = base.get_node(node) else {
             return;
         };
         let Some(element) = tree.data.downcast_element() else {
@@ -195,28 +202,20 @@ fn write_attr(parsed: &mut crate::Parsed, node: NodeId, local: &str, value: Opti
                 || QualName::new(None, Namespace::from(""), LocalName::from(local)),
                 |attribute| attribute.name.clone(),
             );
-        (name, attr(base, node.node, local).map(str::to_owned))
+        (name, attr(base, node, local).map(str::to_owned))
     };
     if old_value.as_deref() == value {
         return;
     }
     match value {
         Some(value) => {
-            parsed
-                .document
-                .base
-                .mutate()
-                .set_attribute(node.node, name, value);
+            parsed.mutate().set_attribute(node, name, value);
         }
         None => {
-            parsed
-                .document
-                .base
-                .mutate()
-                .clear_attribute(node.node, name);
+            parsed.mutate().clear_attribute(node, name);
         }
     }
-    parsed.document.record(JournalEntry::Attributes {
+    parsed.doc_mut().record(JournalEntry::Attributes {
         target: node,
         name: local.to_owned(),
         namespace: String::new(),
@@ -225,29 +224,25 @@ fn write_attr(parsed: &mut crate::Parsed, node: NodeId, local: &str, value: Opti
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#radio-button-group
-fn radio_group_checked(
-    base: &layout::BaseDocument,
-    document: u32,
-    node: BlitzId,
-) -> Option<NodeId> {
+fn radio_group_checked(base: layout::DocRef<'_>, node: NodeId) -> Option<NodeId> {
     if checkedness(base, node) {
-        return Some(NodeId { document, node });
+        return Some(node);
     }
     let name = attr(base, node, "name").unwrap_or_default();
-    crate::dom::forms::radio_group_members(base, document, name, node)
+    crate::dom::forms::radio_group_members(base, name, node)
         .into_iter()
-        .find(|member| checkedness(base, member.node))
+        .find(|member| checkedness(base, *member))
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#concept-input-checked
-fn checkedness(base: &layout::BaseDocument, node: BlitzId) -> bool {
+fn checkedness(base: layout::DocRef<'_>, node: NodeId) -> bool {
     base.get_node(node)
         .and_then(|target| target.data.downcast_element())
         .is_some_and(layout::ElementData::checkedness)
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-indeterminate
-fn indeterminate(base: &layout::BaseDocument, node: BlitzId) -> bool {
+fn indeterminate(base: layout::DocRef<'_>, node: NodeId) -> bool {
     base.get_node(node)
         .and_then(|target| target.data.downcast_element())
         .is_some_and(|element| {
@@ -268,14 +263,11 @@ pub(crate) fn activation_target(
     let Some(parsed) = world.document(target) else {
         return Ok(None);
     };
-    let base = &parsed.document.base;
-    let mut cursor = Some(target.node);
+    let base = parsed.base();
+    let mut cursor = Some(target);
     while let Some(current) = cursor {
         if has_activation(base, current) {
-            return Ok(Some(NodeId {
-                document: target.document,
-                node: current,
-            }));
+            return Ok(Some(current));
         }
         if !bubbles {
             break;
@@ -285,7 +277,7 @@ pub(crate) fn activation_target(
     Ok(None)
 }
 
-fn has_activation(base: &layout::BaseDocument, node: BlitzId) -> bool {
+fn has_activation(base: layout::DocRef<'_>, node: NodeId) -> bool {
     let Some(tree) = base.get_node(node) else {
         return false;
     };
@@ -344,7 +336,9 @@ fn update_focus(ctx: &Ctx<'_>, target: NodeId, selection: SelectionOnFocus) -> R
         focus_frame_of(ctx, node)?;
     }
     let world = world_for_node(ctx, node)?;
-    let document = node.document_id();
+    let Some(document) = world.borrow().owner_document(node) else {
+        return Ok(());
+    };
     let previous = world.borrow().active_element(document);
     if previous == Some(node) {
         return Ok(());
@@ -408,14 +402,16 @@ pub(crate) fn blur_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
     if let Some(parent) = holding {
         return focus_frame(ctx, &world, parent);
     }
-    let document = target.document_id();
+    let Some(document) = world.borrow().owner_document(target) else {
+        return Ok(());
+    };
     let Some(node) = world.borrow().active_element(document) else {
         return Ok(());
     };
     let delegated = world.borrow().document(target).is_some_and(|parsed| {
-        let base = &parsed.document.base;
-        delegating_shadow_root(base, target.node)
-            .is_some_and(|shadow| is_shadow_including_inclusive_ancestor(base, shadow, node.node))
+        let base = parsed.base();
+        delegating_shadow_root(base, target)
+            .is_some_and(|shadow| is_shadow_including_inclusive_ancestor(base, shadow, node))
     });
     if node != target && !delegated {
         return Ok(());
@@ -428,40 +424,37 @@ pub(crate) fn blur_node(ctx: &Ctx<'_>, target: NodeId) -> Result<()> {
 }
 
 enum MouseFocus {
-    Area(BlitzId),
-    NavigableContainer(BlitzId),
+    Area(NodeId),
+    NavigableContainer(NodeId),
     Viewport,
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-focus — as in Chromium, focusing an editing host that does not hold the selection puts the caret at its start
 fn select_start_of_editing_host(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     let world = world_for_node(ctx, node)?;
-    {
+    let document = {
         let world = world.borrow();
         let Some(mut parsed) = world.document_mut(node) else {
             return Ok(());
         };
-        let base = &parsed.document.base;
-        if attr(base, node.node, "contenteditable").is_none()
-            || !crate::accessibility::is_editing_host(base, node.node)
+        let base = parsed.base();
+        if attr(base, node, "contenteditable").is_none()
+            || !crate::accessibility::is_editing_host(base, node)
         {
             return Ok(());
         }
         let held = parsed
             .document
             .document_selection()
-            .and_then(|selection| parsed.document.side.ranges.get(selection.range_slot))
+            .and_then(|selection| parsed.document.ranges.borrow().get(selection.range_slot))
             .is_some_and(|range| {
-                is_shadow_including_inclusive_ancestor(base, node.node, range.start.node.node)
+                is_shadow_including_inclusive_ancestor(base, node, range.start.node)
             });
         if held {
             return Ok(());
         }
         let start = BoundaryPoint {
-            node: NodeId {
-                document: node.document,
-                node: first_caret_container(base, node.node),
-            },
+            node: first_caret_container(base, node),
             offset: 0,
         };
         parsed.document.set_document_selection_range(
@@ -472,18 +465,19 @@ fn select_start_of_editing_host(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
             },
             SelectionDirection::Directionless,
         );
-    }
+        parsed.id
+    };
     world
         .borrow_mut()
         .handles
         .caches
         .selection_range
-        .remove(&node.document);
+        .remove(&document);
     Ok(())
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#editing-host — the first position that shows a caret: the leading text, else inside the leading element that can hold one
-fn first_caret_container(base: &layout::BaseDocument, host: BlitzId) -> BlitzId {
+fn first_caret_container(base: layout::DocRef<'_>, host: NodeId) -> NodeId {
     let mut container = host;
     loop {
         let first = base.get_node(container).and_then(|node| {
@@ -518,11 +512,7 @@ fn first_caret_container(base: &layout::BaseDocument, host: BlitzId) -> BlitzId 
 
 // https://w3c.github.io/uievents/#event-type-mousedown
 // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-fn mouse_focus_of(
-    base: &layout::BaseDocument,
-    target: BlitzId,
-    focused: Option<BlitzId>,
-) -> MouseFocus {
+fn mouse_focus_of(base: layout::DocRef<'_>, target: NodeId, focused: Option<NodeId>) -> MouseFocus {
     let mut cursor = Some(target);
     while let Some(current) = cursor {
         if delegating_shadow_root(base, current).is_some() {
@@ -545,7 +535,7 @@ fn mouse_focus_of(
     MouseFocus::Viewport
 }
 
-fn delegating_shadow_root(base: &layout::BaseDocument, node: BlitzId) -> Option<BlitzId> {
+fn delegating_shadow_root(base: layout::DocRef<'_>, node: NodeId) -> Option<NodeId> {
     let shadow = base.get_node(node)?.element_data()?.shadow_root()?;
     matches!(
         &base.get_node(shadow)?.data,
@@ -556,10 +546,10 @@ fn delegating_shadow_root(base: &layout::BaseDocument, node: BlitzId) -> Option<
 
 // https://html.spec.whatwg.org/multipage/interaction.html#get-the-focusable-area
 pub(crate) fn focusable_area(
-    base: &layout::BaseDocument,
-    target: BlitzId,
-    focused: Option<BlitzId>,
-) -> Option<BlitzId> {
+    base: layout::DocRef<'_>,
+    target: NodeId,
+    focused: Option<NodeId>,
+) -> Option<NodeId> {
     if delegating_shadow_root(base, target).is_none() {
         return is_focusable_in(base, target).then_some(target);
     }
@@ -571,23 +561,15 @@ pub(crate) fn focusable_area(
 pub(crate) fn focusable_area_of(ctx: &Ctx<'_>, target: NodeId) -> Result<Option<NodeId>> {
     let world = world_for_node(ctx, target)?;
     let world = world.borrow();
-    let focused = world.active_element(target.document_id());
+    let focused = world.active_element_in_document_of(target);
     let Some(parsed) = world.document(target) else {
         return Ok(None);
     };
-    Ok(focusable_area(
-        &parsed.document.base,
-        target.node,
-        focused.map(|focused| focused.node),
-    )
-    .map(|node| NodeId {
-        document: target.document,
-        node,
-    }))
+    Ok(focusable_area(parsed.base(), target, focused))
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#focus-delegate
-fn focus_delegate(base: &layout::BaseDocument, target: BlitzId) -> Option<BlitzId> {
+fn focus_delegate(base: layout::DocRef<'_>, target: NodeId) -> Option<NodeId> {
     let root = delegating_shadow_root(base, target)?;
     let mut descendants = Vec::new();
     let mut stack = vec![root];
@@ -599,7 +581,7 @@ fn focus_delegate(base: &layout::BaseDocument, target: BlitzId) -> Option<BlitzI
             stack.extend(node.children_iter(base.tree()).rev());
         }
     }
-    let area = |node: BlitzId| focusable_area(base, node, None);
+    let area = |node: NodeId| focusable_area(base, node, None);
     // https://html.spec.whatwg.org/multipage/interaction.html#autofocus-delegate
     descendants
         .iter()
@@ -674,7 +656,7 @@ pub(crate) fn focus_container(ctx: &Ctx<'_>, container: NodeId) -> Result<bool> 
         let world = world.borrow();
         let rendered = world
             .document(container)
-            .is_some_and(|parsed| is_rendered(&parsed.document.base, container.node));
+            .is_some_and(|parsed| is_rendered(parsed.base(), container));
         world.frame_for_container(container).filter(|_| rendered)
     };
     let Some(child) = child else {
@@ -689,7 +671,7 @@ fn focus_frame_of(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     let world = world_for_node(ctx, node)?;
     let frame = {
         let world = world.borrow();
-        if world.main_document_id() != Some(node.document) {
+        if !world.is_main_document_node(node) {
             return Ok(());
         }
         world.frame()
@@ -707,33 +689,20 @@ fn mouse_focus<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
     };
     focus_frame_of(&ctx, node)?;
     let world = world_for_node(&ctx, node)?;
-    let document = node.document_id();
+    let Some(document) = world.borrow().owner_document(node) else {
+        return Ok(());
+    };
     let active = world.borrow().active_element(document);
     let focus = {
         let world = world.borrow();
         let Some(parsed) = world.document(node) else {
             return Ok(());
         };
-        mouse_focus_of(
-            &parsed.document.base,
-            node.node,
-            active.map(|active| active.node),
-        )
+        mouse_focus_of(parsed.base(), node, active)
     };
     match focus {
-        MouseFocus::Area(area) => update_focus(
-            &ctx,
-            NodeId {
-                document,
-                node: area,
-            },
-            SelectionOnFocus::Unchanged,
-        ),
+        MouseFocus::Area(area) => update_focus(&ctx, area, SelectionOnFocus::Unchanged),
         MouseFocus::NavigableContainer(container) => {
-            let container = NodeId {
-                document,
-                node: container,
-            };
             let child = world.borrow().frame_for_container(container);
             if let Some(child) = child {
                 return focus_frame(&ctx, &world, child);
@@ -774,12 +743,12 @@ fn focused_element<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Value<'js
         return Ok(Value::new_null(ctx));
     };
     let world = world(&ctx)?;
-    let focused = world.borrow().active_element(document.document_id());
+    let focused = world.borrow().active_element_in_document_of(document);
     if let Some(node) = focused
         && world
             .borrow()
             .document(node)
-            .is_some_and(|parsed| is_connected(&parsed.document.base, node.node))
+            .is_some_and(|parsed| is_connected(parsed.base(), node))
     {
         return wrap_node(&ctx, node);
     }
@@ -793,7 +762,7 @@ fn arm_key_press<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<()> {
     };
     let world = world_for_node(&ctx, node)?;
     if let Some(mut parsed) = world.borrow().document_mut(node) {
-        parsed.document.arm_key_press(node.node);
+        parsed.document.arm_key_press(node);
     }
     Ok(())
 }
@@ -807,7 +776,7 @@ fn take_key_press<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<bool> {
     let world = world.borrow();
     Ok(world
         .document_mut(node)
-        .is_some_and(|mut parsed| parsed.document.take_key_press() == Some(node.node)))
+        .is_some_and(|mut parsed| parsed.document.take_key_press() == Some(node)))
 }
 
 // https://dom.spec.whatwg.org/#connected
@@ -819,7 +788,7 @@ fn node_is_connected<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
         world
             .borrow()
             .document(node)
-            .is_some_and(|parsed| is_connected(&parsed.document.base, node.node))
+            .is_some_and(|parsed| is_connected(parsed.base(), node))
     })
 }
 
@@ -830,18 +799,11 @@ fn flat_parent<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Value<'js>> {
     };
     let world = world_for_node(&ctx, node)?;
     let parent = world.borrow().document(node).and_then(|parsed| {
-        let base = &parsed.document.base;
-        base.get_node(node.node)
-            .and_then(|n| n.flat_parent(base.tree()))
+        let base = parsed.base();
+        base.get_node(node).and_then(|n| n.flat_parent(base.tree()))
     });
     match parent {
-        Some(parent) => wrap_node(
-            &ctx,
-            NodeId {
-                document: node.document,
-                node: parent,
-            },
-        ),
+        Some(parent) => wrap_node(&ctx, parent),
         None => Ok(Value::new_null(ctx)),
     }
 }
@@ -854,9 +816,7 @@ pub(crate) fn element_click(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
         let Some(parsed) = world.document(node) else {
             return Ok(());
         };
-        if is_disabled_form_control(&parsed.document.base, node.node)
-            || world.click_in_progress(node)
-        {
+        if is_disabled_form_control(parsed.base(), node) || world.click_in_progress(node) {
             return Ok(());
         }
     }
@@ -891,8 +851,8 @@ pub(crate) fn legacy_pre_activation(ctx: &Ctx<'_>, node: NodeId) -> Result<PreAc
         return Ok(PreActivation::None);
     };
     let type_attr = {
-        let base = &parsed.document.base;
-        let Some(tree) = base.get_node(node.node) else {
+        let base = parsed.base();
+        let Some(tree) = base.get_node(node) else {
             return Ok(PreActivation::None);
         };
         let Some(element) = tree.data.downcast_element() else {
@@ -901,41 +861,36 @@ pub(crate) fn legacy_pre_activation(ctx: &Ctx<'_>, node: NodeId) -> Result<PreAc
         if element.name.ns != html_namespace() || element.name.local.as_str() != "input" {
             return Ok(PreActivation::None);
         }
-        crate::dom::input::input_type(base, node.node).unwrap_or(InputType::Text)
+        crate::dom::input::input_type(base, node).unwrap_or(InputType::Text)
     };
     Ok(match type_attr {
         InputType::Checkbox => {
-            let checked = checkedness(&parsed.document.base, node.node);
-            let indeterminate = indeterminate(&parsed.document.base, node.node);
+            let checked = checkedness(parsed.base(), node);
+            let indeterminate = indeterminate(parsed.base(), node);
             let previous = PreActivation::Checkbox {
                 checked,
                 indeterminate,
             };
-            let mut mutator = parsed.document.base.mutate();
-            mutator.set_checkedness(node.node, !checked, Dirtiness::Set);
+            let mut mutator = parsed.mutate();
+            mutator.set_checkedness(node, !checked, Dirtiness::Set);
             // https://html.spec.whatwg.org/multipage/input.html#checkbox-state-(type=checkbox
-            mutator.set_indeterminate(node.node, false);
+            mutator.set_indeterminate(node, false);
             previous
         }
         InputType::Radio => {
             // https://html.spec.whatwg.org/multipage/input.html#radio-button-state-(type=radio
-            if checkedness(&parsed.document.base, node.node) {
+            if checkedness(parsed.base(), node) {
                 PreActivation::None
             } else {
-                let previous = radio_group_checked(&parsed.document.base, node.document, node.node);
-                let name = attr(&parsed.document.base, node.node, "name").unwrap_or_default();
-                let members = crate::dom::forms::radio_group_members(
-                    &parsed.document.base,
-                    node.document,
-                    name,
-                    node.node,
-                );
-                let mut mutator = parsed.document.base.mutate();
+                let previous = radio_group_checked(parsed.base(), node);
+                let name = attr(parsed.base(), node, "name").unwrap_or_default();
+                let members = crate::dom::forms::radio_group_members(parsed.base(), name, node);
+                let mut mutator = parsed.mutate();
                 for member in members {
-                    mutator.set_checkedness(member.node, false, Dirtiness::Keep);
+                    mutator.set_checkedness(member, false, Dirtiness::Keep);
                 }
-                mutator.set_checkedness(node.node, true, Dirtiness::Set);
-                mutator.set_indeterminate(node.node, false);
+                mutator.set_checkedness(node, true, Dirtiness::Set);
+                mutator.set_indeterminate(node, false);
                 PreActivation::Radio(previous)
             }
         }
@@ -958,22 +913,18 @@ pub(crate) fn legacy_canceled_activation(
             checked,
             indeterminate,
         } => {
-            let mut mutator = parsed.document.base.mutate();
-            mutator.set_checkedness(node.node, *checked, Dirtiness::Set);
+            let mut mutator = parsed.mutate();
+            mutator.set_checkedness(node, *checked, Dirtiness::Set);
             // https://html.spec.whatwg.org/multipage/input.html#canceled-activation-steps
-            mutator.set_indeterminate(node.node, *indeterminate);
+            mutator.set_indeterminate(node, *indeterminate);
         }
         PreActivation::Radio(Some(other)) => {
-            let mut mutator = parsed.document.base.mutate();
-            mutator.set_checkedness(node.node, false, Dirtiness::Set);
-            mutator.set_checkedness(other.node, true, Dirtiness::Keep);
+            let mut mutator = parsed.mutate();
+            mutator.set_checkedness(node, false, Dirtiness::Set);
+            mutator.set_checkedness(*other, true, Dirtiness::Keep);
         }
         PreActivation::Radio(None) => {
-            parsed
-                .document
-                .base
-                .mutate()
-                .set_checkedness(node.node, false, Dirtiness::Set);
+            parsed.mutate().set_checkedness(node, false, Dirtiness::Set);
         }
         PreActivation::None => {}
     }
@@ -992,7 +943,7 @@ pub(crate) fn complete_activation(
         let world = world.borrow();
         world.document(node).is_some_and(|parsed| {
             matches!(
-                crate::dom::input::input_type(&parsed.document.base, node.node),
+                crate::dom::input::input_type(parsed.base(), node),
                 Some(InputType::Checkbox | InputType::Radio)
             )
         })
@@ -1014,7 +965,7 @@ fn fire_checkable_events(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     let connected = world_for_node(ctx, node)?
         .borrow()
         .document(node)
-        .is_some_and(|parsed| crate::dom::tree::is_connected(&parsed.document.base, node.node));
+        .is_some_and(|parsed| crate::dom::tree::is_connected(parsed.base(), node));
     if !connected {
         return Ok(());
     }
@@ -1047,8 +998,8 @@ fn toggle_checkedness(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
             return Ok(());
         };
         let type_attr = {
-            let base = &parsed.document.base;
-            let Some(tree) = base.get_node(node.node) else {
+            let base = parsed.base();
+            let Some(tree) = base.get_node(node) else {
                 return Ok(());
             };
             let Some(element) = tree.data.downcast_element() else {
@@ -1057,36 +1008,32 @@ fn toggle_checkedness(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
             if element.name.ns != html_namespace() || element.name.local.as_str() != "input" {
                 return Ok(());
             }
-            crate::dom::input::input_type(base, node.node).unwrap_or(InputType::Text)
+            crate::dom::input::input_type(base, node).unwrap_or(InputType::Text)
         };
         match type_attr {
             InputType::Checkbox => {
-                let checked = checkedness(&parsed.document.base, node.node);
-                let mut mutator = parsed.document.base.mutate();
-                mutator.set_checkedness(node.node, !checked, Dirtiness::Set);
-                mutator.set_indeterminate(node.node, false);
+                let checked = checkedness(parsed.base(), node);
+                let mut mutator = parsed.mutate();
+                mutator.set_checkedness(node, !checked, Dirtiness::Set);
+                mutator.set_indeterminate(node, false);
                 true
             }
             InputType::Radio => {
-                if checkedness(&parsed.document.base, node.node) {
+                if checkedness(parsed.base(), node) {
                     false
                 } else {
                     // https://html.spec.whatwg.org/multipage/input.html#radio-button-state
-                    let name = attr(&parsed.document.base, node.node, "name")
+                    let name = attr(parsed.base(), node, "name")
                         .unwrap_or_default()
                         .to_owned();
-                    let members = crate::dom::forms::radio_group_members(
-                        &parsed.document.base,
-                        node.document,
-                        &name,
-                        node.node,
-                    );
-                    let mut mutator = parsed.document.base.mutate();
+                    let members =
+                        crate::dom::forms::radio_group_members(parsed.base(), &name, node);
+                    let mut mutator = parsed.mutate();
                     for member in members {
-                        mutator.set_checkedness(member.node, false, Dirtiness::Keep);
+                        mutator.set_checkedness(member, false, Dirtiness::Keep);
                     }
-                    mutator.set_checkedness(node.node, true, Dirtiness::Set);
-                    mutator.set_indeterminate(node.node, false);
+                    mutator.set_checkedness(node, true, Dirtiness::Set);
+                    mutator.set_indeterminate(node, false);
                     true
                 }
             }
@@ -1107,15 +1054,15 @@ pub(super) fn cannot_navigate(world: &World, node: NodeId) -> bool {
     let Some(parsed) = world.document(node) else {
         return true;
     };
-    let base = &parsed.document.base;
-    let anchor = node_local_name(base, node.node).as_deref() == Some("a");
-    !anchor && !is_connected(base, node.node)
+    let base = parsed.base();
+    let anchor = node_local_name(base, node).as_deref() == Some("a");
+    !anchor && !is_connected(base, node)
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#hyperlink-referrer-policy
 fn hyperlink_referrer_policy(
-    base: &layout::BaseDocument,
-    node: BlitzId,
+    base: layout::DocRef<'_>,
+    node: NodeId,
 ) -> Option<net::ReferrerPolicy> {
     if attr(base, node, "rel")
         .unwrap_or_default()
@@ -1135,10 +1082,10 @@ fn run_label_activation(ctx: &Ctx<'_>, label: NodeId, event_target: NodeId) -> R
         let Some(parsed) = world.document(label) else {
             return Ok(());
         };
-        let base = &parsed.document.base;
-        let mut cursor = Some(event_target.node);
+        let base = parsed.base();
+        let mut cursor = Some(event_target);
         while let Some(current) = cursor {
-            if current == label.node {
+            if current == label {
                 break;
             }
             if is_interactive_content(base, current) {
@@ -1160,15 +1107,15 @@ fn run_label_activation(ctx: &Ctx<'_>, label: NodeId, event_target: NodeId) -> R
             let Some(parsed) = world.document(label) else {
                 return Ok(());
             };
-            let base = &parsed.document.base;
-            let mut cursor = Some(event_target.node);
+            let base = parsed.base();
+            let mut cursor = Some(event_target);
             let mut inside = false;
             while let Some(current) = cursor {
-                if current == control.node {
+                if current == control {
                     inside = true;
                     break;
                 }
-                if current == label.node {
+                if current == label {
                     break;
                 }
                 cursor = base.get_node(current).and_then(|target| target.parent);
@@ -1194,22 +1141,19 @@ fn toggle_details(ctx: &Ctx<'_>, summary: NodeId) -> Result<()> {
         let Some(parsed) = world.document(summary) else {
             return Ok(());
         };
-        let base = &parsed.document.base;
-        let Some(parent) = base.get_node(summary.node).and_then(|tree| tree.parent) else {
+        let base = parsed.base();
+        let Some(parent) = base.get_node(summary).and_then(|tree| tree.parent) else {
             return Ok(());
         };
-        if !is_first_summary_child(base, parent, summary.node) {
+        if !is_first_summary_child(base, parent, summary) {
             return Ok(());
         }
-        NodeId {
-            document: summary.document,
-            node: parent,
-        }
+        parent
     };
     let open = world
         .borrow()
         .document(details)
-        .is_some_and(|parsed| attr(&parsed.document.base, details.node, "open").is_some());
+        .is_some_and(|parsed| attr(parsed.base(), details, "open").is_some());
     if open {
         super::remove_attribute_sync(ctx, details, "", "open", false)?;
     } else {
@@ -1219,7 +1163,7 @@ fn toggle_details(ctx: &Ctx<'_>, summary: NodeId) -> Result<()> {
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#interactive-content
-fn is_interactive_content(base: &layout::BaseDocument, node: BlitzId) -> bool {
+fn is_interactive_content(base: layout::DocRef<'_>, node: NodeId) -> bool {
     let Some(target) = base.get_node(node) else {
         return false;
     };
@@ -1244,8 +1188,8 @@ fn is_interactive_content(base: &layout::BaseDocument, node: BlitzId) -> bool {
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-button-element:activation-behavior
 fn activation_behavior(world: &World, node: NodeId) -> Option<(Activation, Option<NodeId>, bool)> {
     let parsed = world.document(node)?;
-    let base = &parsed.document.base;
-    let tree = base.get_node(node.node)?;
+    let base = parsed.base();
+    let tree = base.get_node(node)?;
     let element = tree.data.downcast_element()?;
     // https://svgwg.org/svg2-draft/interact.html#SVGLinkElementEventHandling
     let svg_anchor =
@@ -1256,7 +1200,7 @@ fn activation_behavior(world: &World, node: NodeId) -> Option<(Activation, Optio
     let mut consumes_activation = false;
     let activation = match element.name.local.as_str() {
         "input" => {
-            let kind = crate::dom::input::input_type(base, node.node).unwrap_or(InputType::Text);
+            let kind = crate::dom::input::input_type(base, node).unwrap_or(InputType::Text);
             // https://html.spec.whatwg.org/multipage/input.html#input-activation-behavior
             consumes_activation = matches!(
                 kind,
@@ -1274,15 +1218,15 @@ fn activation_behavior(world: &World, node: NodeId) -> Option<(Activation, Optio
                 InputType::Reset => Activation::Reset,
                 InputType::Checkbox | InputType::Radio => Activation::ToggleCheckedness,
                 // https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
-                InputType::File if !base.actually_disabled(node.node) => Activation::FilePicker,
+                InputType::File if !base.actually_disabled(node) => Activation::FilePicker,
                 _ => Activation::None,
             }
         }
         "button" => {
             // https://html.spec.whatwg.org/multipage/form-elements.html#the-button-element:activation-behavior
-            let explicit = attr(base, node.node, "type");
-            let has_command = attr(base, node.node, "command").is_some()
-                || attr(base, node.node, "commandfor").is_some();
+            let explicit = attr(base, node, "type");
+            let has_command =
+                attr(base, node, "command").is_some() || attr(base, node, "commandfor").is_some();
             if explicit.is_none() && has_command {
                 Activation::None
             } else {
@@ -1296,8 +1240,8 @@ fn activation_behavior(world: &World, node: NodeId) -> Option<(Activation, Optio
         }
         // https://html.spec.whatwg.org/multipage/links.html#links-created-by-a-and-area-elements — editable links are unspecified; Chromium's IsLiveLink does not follow them.
         "a" | "area"
-            if attr(base, node.node, "href").is_some()
-                && !crate::accessibility::is_editing_host(base, node.node) =>
+            if attr(base, node, "href").is_some()
+                && !crate::accessibility::is_editing_host(base, node) =>
         {
             Activation::Link
         }
@@ -1306,7 +1250,7 @@ fn activation_behavior(world: &World, node: NodeId) -> Option<(Activation, Optio
         "summary" => Activation::Summary,
         _ => Activation::None,
     };
-    let form = form_owner_of(base, node.document, node.node);
+    let form = form_owner_of(base, node);
     Some((activation, form, consumes_activation))
 }
 
@@ -1337,7 +1281,7 @@ fn run_activation(ctx: &Ctx<'_>, node: NodeId, event_target: NodeId) -> Result<(
             let disabled = world
                 .borrow()
                 .document(node)
-                .is_some_and(|parsed| parsed.document.base.actually_disabled(node.node));
+                .is_some_and(|parsed| parsed.base().actually_disabled(node));
             if disabled {
                 return Ok(());
             }
@@ -1385,7 +1329,7 @@ fn show_file_picker(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     let multiple = world
         .borrow()
         .document(node)
-        .is_some_and(|parsed| attr(&parsed.document.base, node.node, "multiple").is_some());
+        .is_some_and(|parsed| attr(parsed.base(), node, "multiple").is_some());
     let picker = world.borrow_mut().track_file_picker(node);
     let outbox = std::rc::Rc::clone(&world.borrow().outbox);
     outbox
@@ -1425,17 +1369,17 @@ fn follow_link(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
         let Some(parsed) = world.document(node) else {
             return Ok(());
         };
-        let base = &parsed.document.base;
-        let spec = crate::dom::tree::attr(base, node.node, "href").map(str::to_owned);
+        let base = parsed.base();
+        let spec = crate::dom::tree::attr(base, node, "href").map(str::to_owned);
         let target = crate::links::resolve_target(
-            crate::dom::tree::attr(base, node.node, "target"),
+            crate::dom::tree::attr(base, node, "target"),
             crate::links::document_base_target(base).as_deref(),
         );
-        let rel = crate::dom::tree::attr(base, node.node, "rel")
+        let rel = crate::dom::tree::attr(base, node, "rel")
             .unwrap_or_default()
             .to_owned();
-        let referrer_policy = hyperlink_referrer_policy(base, node.node);
-        let download = crate::dom::tree::attr(base, node.node, "download").map(str::to_owned);
+        let referrer_policy = hyperlink_referrer_policy(base, node);
+        let download = crate::dom::tree::attr(base, node, "download").map(str::to_owned);
         let url = spec
             .as_deref()
             .and_then(|spec| world.resolve_relative(spec));
@@ -1592,8 +1536,8 @@ fn frame_container(ctx: Ctx<'_>, frame: f64) -> Result<Value<'_>> {
         return Ok(Value::new_null(ctx));
     };
     let connected = world.borrow().document(node).is_some_and(|parsed| {
-        let base = &parsed.document.base;
-        is_connected(base, node.node) && base.get_node(node.node).is_some()
+        let base = parsed.base();
+        is_connected(base, node) && base.get_node(node).is_some()
     });
     if !connected {
         return Ok(Value::new_null(ctx));
@@ -1607,22 +1551,12 @@ fn webdriver_shadow_root<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Valu
         return Ok(Value::new_null(ctx));
     };
     let world = world_for_node(&ctx, node)?;
-    let shadow = world.borrow().document(node).and_then(|parsed| {
-        parsed
-            .document
-            .base
-            .get_node(node.node)?
-            .element_data()?
-            .shadow_root()
-    });
+    let shadow = world
+        .borrow()
+        .document(node)
+        .and_then(|parsed| parsed.base().get_node(node)?.element_data()?.shadow_root());
     match shadow {
-        Some(shadow) => wrap_node(
-            &ctx,
-            NodeId {
-                document: node.document,
-                node: shadow,
-            },
-        ),
+        Some(shadow) => wrap_node(&ctx, shadow),
         None => Ok(Value::new_null(ctx)),
     }
 }
@@ -1633,15 +1567,16 @@ fn webdriver_set_active_element<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Resu
         return Ok(());
     };
     let world = world_for_node(&ctx, node)?;
-    world
-        .borrow_mut()
-        .set_active_element(node.document_id(), Some(node));
+    let document = world.borrow().owner_document(node);
+    if let Some(document) = document {
+        world.borrow_mut().set_active_element(document, Some(node));
+    }
     Ok(())
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute
 // https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-order — as in Chromium and Firefox, a slot takes focus() but is never a stop of its own
-fn sequential_tabindex(base: &layout::BaseDocument, node: BlitzId) -> Option<i64> {
+fn sequential_tabindex(base: layout::DocRef<'_>, node: NodeId) -> Option<i64> {
     if !is_focusable_in(base, node) || node_local_name(base, node).as_deref() == Some("slot") {
         return None;
     }
@@ -1660,9 +1595,8 @@ struct Position {
 
 struct NavigationOrder<'a> {
     world: &'a World,
-    base: &'a layout::BaseDocument,
-    document: u32,
-    tree_positions: HashMap<BlitzId, usize>,
+    base: layout::DocRef<'a>,
+    tree_positions: HashMap<NodeId, usize>,
     representative_of: &'a mut HashMap<NodeId, NodeId>,
 }
 
@@ -1673,7 +1607,7 @@ fn sequential_order(
     let Some(parsed) = world.main_document() else {
         return Vec::new();
     };
-    let base = &parsed.document.base;
+    let base = parsed.base();
     let mut tree_positions = HashMap::new();
     let mut stack = vec![base.root_node().id];
     while let Some(id) = stack.pop() {
@@ -1689,7 +1623,6 @@ fn sequential_order(
     let mut order = NavigationOrder {
         world,
         base,
-        document: parsed.id,
         tree_positions,
         representative_of,
     };
@@ -1698,10 +1631,10 @@ fn sequential_order(
 
 impl NavigationOrder<'_> {
     // https://html.spec.whatwg.org/multipage/interaction.html#tabindex-ordered-focus-navigation-scope — a shadow tree, a slot and a child navigable each order their own contents, and stand where their owner does
-    fn scope(&mut self, roots: &[BlitzId]) -> Vec<Position> {
+    fn scope(&mut self, roots: &[NodeId]) -> Vec<Position> {
         let base = self.base;
         let mut entries: Vec<((bool, i64), Vec<Position>)> = Vec::new();
-        let mut stack: Vec<BlitzId> = roots.iter().rev().copied().collect();
+        let mut stack: Vec<NodeId> = roots.iter().rev().copied().collect();
         while let Some(id) = stack.pop() {
             let Some(tree) = base.get_node(id) else {
                 continue;
@@ -1710,10 +1643,7 @@ impl NavigationOrder<'_> {
                 stack.extend(tree.children_iter(base.tree()).rev());
                 continue;
             };
-            let node = NodeId {
-                document: self.document,
-                node: id,
-            };
+            let node = id;
             let child = self.world.frame_for_container(node);
             let slot = element.name.ns == html_namespace()
                 && element.name.local.as_str() == "slot"
@@ -1764,18 +1694,17 @@ impl NavigationOrder<'_> {
     // https://html.spec.whatwg.org/multipage/input.html#radio-button-group — the group has one stop, the checked button or its first focusable one
     fn represents_group(&mut self, node: NodeId) -> bool {
         let base = self.base;
-        if crate::dom::input::input_type(base, node.node) != Some(InputType::Radio) {
+        if crate::dom::input::input_type(base, node) != Some(InputType::Radio) {
             return true;
         }
-        let name = attr(base, node.node, "name").unwrap_or_default();
-        let mut group =
-            crate::dom::forms::radio_group_members(base, self.document, name, node.node);
+        let name = attr(base, node, "name").unwrap_or_default();
+        let mut group = crate::dom::forms::radio_group_members(base, name, node);
         group.push(node);
-        group.sort_by_key(|member| self.tree_positions.get(&member.node).copied());
-        let focusable = |member: &NodeId| sequential_tabindex(base, member.node).is_some();
+        group.sort_by_key(|member| self.tree_positions.get(member).copied());
+        let focusable = |member: &NodeId| sequential_tabindex(base, *member).is_some();
         let representative = group
             .iter()
-            .find(|member| checkedness(base, member.node))
+            .find(|member| checkedness(base, **member))
             .copied()
             .filter(focusable)
             .or_else(|| group.iter().copied().find(focusable));
@@ -1878,7 +1807,7 @@ fn set_hover<'js>(ctx: Ctx<'js>, document: Value<'js>, x: f64, y: f64) -> Result
 fn with_document_of<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
-    update: impl FnOnce(&mut layout::BaseDocument, BlitzId),
+    update: impl FnOnce(&mut layout::DocMut<'_>, NodeId),
 ) -> Result<()> {
     let Some(node) = host_node_id(ctx, value) else {
         return Ok(());
@@ -1886,7 +1815,7 @@ fn with_document_of<'js>(
     let world_rc = world_for_node(ctx, node)?;
     let world = world_rc.borrow_mut();
     if let Some(mut parsed) = world.document_mut(node) {
-        update(&mut parsed.document.base, node.node);
+        update(&mut parsed.base_mut(), node);
     }
     Ok(())
 }
@@ -1924,49 +1853,39 @@ fn set_native_value<'a>(ctx: Ctx<'a>, element: Value<'a>, value: LegacyNullStrin
         return Err(Exception::throw_type(&ctx, "no document"));
     };
     if parsed
-        .document
-        .base
-        .get_node(node.node)
+        .base()
+        .get_node(node)
         .is_none_or(|tree| tree.data.downcast_element().is_none())
     {
         return Err(Exception::throw_type(&ctx, "argument is not an element"));
     }
     let local = parsed
-        .document
-        .base
-        .get_node(node.node)
+        .base()
+        .get_node(node)
         .and_then(|tree| tree.data.downcast_element())
         .filter(|element| element.name.ns == crate::dom::tree::html_namespace())
         .map(|element| element.name.local.to_string());
     match local.as_deref() {
         Some("input") => {
-            let Some(kind) = crate::dom::input::input_type(&parsed.document.base, node.node) else {
+            let Some(kind) = crate::dom::input::input_type(parsed.base(), node) else {
                 return Ok(());
             };
             if kind.value_mode() == crate::dom::input::ValueMode::Current {
                 let sanitized = crate::dom::input::sanitize_with_device(
-                    &mut parsed.document.base,
-                    node.node,
+                    &mut parsed.base_mut(),
+                    node,
                     kind,
                     &value.0,
                 );
-                parsed
-                    .document
-                    .base
-                    .mutate()
-                    .set_value(node.node, sanitized, Dirtiness::Set);
+                parsed.mutate().set_value(node, sanitized, Dirtiness::Set);
             } else {
-                write_attr(&mut parsed, node, "value", Some(&value.0));
+                write_attr(&mut parsed.view_mut(), node, "value", Some(&value.0));
             }
         }
         Some("textarea") => {
-            parsed
-                .document
-                .base
-                .mutate()
-                .set_value(node.node, value.0, Dirtiness::Set);
+            parsed.mutate().set_value(node, value.0, Dirtiness::Set);
         }
-        _ => write_attr(&mut parsed, node, "value", Some(&value.0)),
+        _ => write_attr(&mut parsed.view_mut(), node, "value", Some(&value.0)),
     }
     Ok(())
 }

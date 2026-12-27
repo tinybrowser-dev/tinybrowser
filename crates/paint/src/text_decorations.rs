@@ -2,7 +2,7 @@ use anyrender::filters::{Filter, FilterEffect};
 use anyrender::{AntiAliasing, PaintScene};
 use kurbo::{Affine, BezPath, Cap, Circle, Rect, Stroke, Vec2};
 use layout::CopyStyleGetters;
-use layout::{BaseDocument, NodeId, node::TextBrush, util::ToColorColor};
+use layout::{DocRef, NodeId, node::TextBrush, util::ToColorColor};
 use parley::Line;
 use peniko::{Fill, Mix};
 use servo_style::properties::generated::longhands::text_decoration_style::computed_value::T as TextDecorationStyle;
@@ -103,7 +103,7 @@ impl ResolvedTextShadow {
 }
 
 pub(crate) fn resolve_decoration_entry(
-    doc: &BaseDocument,
+    doc: DocRef<'_>,
     node_id: NodeId,
     parent: Option<&DecorationStackEntry>,
     scale: f64,

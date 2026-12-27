@@ -108,7 +108,7 @@ impl Engine {
             };
             generations.push((
                 frame,
-                parsed.document.base.tree().geometry_generation(),
+                parsed.document.base.geometry_generation(),
                 world.canvas_generation(),
                 parsed.document.highlight_key(),
             ));

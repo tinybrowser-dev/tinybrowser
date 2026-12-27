@@ -59,7 +59,7 @@ pub struct Violation {
     // https://w3c.github.io/webappsec-csp/#directive-report-to
     pub report_to: Vec<String>,
     // https://w3c.github.io/webappsec-csp/#report-violation
-    pub element: Option<(u32, u64)>,
+    pub element: Option<u64>,
 }
 
 impl Violation {
