@@ -38,8 +38,8 @@ pub use csp::{CspHeaders, RedirectGate, RequestCheck, integrity_verifies};
 pub use disposition::ContentDisposition;
 pub use error::{NetError, TimeoutKind, TransportError};
 pub use fetch::{
-    AddressSpace, BodyDelivery, CorsMode, CorsRequest, Destination, DialFailure, DialKind,
-    DialOutcome, DialRequest, ExecutionTarget, FrameId, HeaderModification,
+    AddressSpace, BodyDelivery, BodyPart, CorsMode, CorsRequest, Destination, DialFailure,
+    DialKind, DialOutcome, DialRequest, ExecutionTarget, FrameId, HeaderModification,
     HeaderModificationOperation, ImageInitiator, MAX_RESPONSE_BODY_BYTES, Navigation,
     ReferrerRequest, RequestCache, RequestInitiator, RequestPolicy, RequestTimeout, ResponseBody,
     SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, WorkerId, classify_ip,

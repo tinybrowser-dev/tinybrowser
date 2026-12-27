@@ -48,19 +48,31 @@ impl NavigationTask {
             return Err(DialFailure::Cancelled);
         }
         if self.frame == FrameId::MAIN {
-            self.settle_main(result).await
-        } else {
-            let settled = match result {
-                Ok(response) => self.settle_child(response).await,
-                Err(failure) => Err(failure),
-            };
-            if let Err(failure) = settled
-                && failure != DialFailure::Cancelled
-            {
-                self.commit_child_error()?;
-            }
-            settled
+            return self.settle_main(result);
         }
+        let settled = match result {
+            Ok(response) => self.settle_child(response).await,
+            Err(failure) => Err(failure),
+        };
+        if let Err(failure) = settled
+            && failure != DialFailure::Cancelled
+        {
+            self.commit_child_error()?;
+        }
+        settled
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-html
+    fn deliver(&self, response: NavigationResponse) -> Result<DialOutcome, DialFailure> {
+        let outcome = Ok(response.into_stream(
+            &self.dial.network,
+            self.dial.assignment,
+            self.dial.request.policy.kind(),
+        ));
+        if self.dial.registry.resolve(self.dial.assignment).is_none() {
+            self.dial.cancel_streamed(&outcome);
+        }
+        outcome
     }
 
     async fn fetch(&mut self) -> Result<NavigationResponse, DialFailure> {
@@ -113,8 +125,8 @@ impl NavigationTask {
     }
 
     // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a page's renderer installs only documents of its own site; the tab settles every other response.
-    async fn settle_main(
-        mut self,
+    fn settle_main(
+        &self,
         result: Result<NavigationResponse, DialFailure>,
     ) -> Result<DialOutcome, DialFailure> {
         let response = match result {
@@ -124,26 +136,19 @@ impl NavigationTask {
                 return Err(DialFailure::Cancelled);
             }
         };
-        let outcome = match self.read(response).await {
-            Ok(outcome) => outcome,
-            Err(failure) => {
-                if !self.dial.is_stopped() {
-                    self.settle_in_tab(Err(failure));
-                }
-                return Err(DialFailure::Cancelled);
-            }
-        };
-        self.dial
-            .tabs
-            .commit_main_document(
-                self.tab,
-                &outcome.final_url,
-                crate::frames::MainSpace::Set(outcome.address_space),
-                Some(self.dial.assignment),
-            )
-            .map_err(|_| DialFailure::Cancelled)?;
-        self.record_document(&outcome, dnr::ResourceType::MainFrame);
-        Ok(outcome)
+        let head = &response.outcome;
+        let committed = self.dial.tabs.commit_main_document(
+            self.tab,
+            &head.final_url,
+            crate::frames::MainSpace::Set(head.address_space),
+            Some(self.dial.assignment),
+        );
+        if committed.is_err() {
+            response.abort("net::ERR_ABORTED");
+            return Err(DialFailure::Cancelled);
+        }
+        self.record_document(head, dnr::ResourceType::MainFrame);
+        self.deliver(response)
     }
 
     fn settle_in_tab(&self, result: Result<NavigationResponse, DialFailure>) {
@@ -192,28 +197,28 @@ impl NavigationTask {
             Box::pin(self.download(response)).await;
             return Err(DialFailure::Cancelled);
         }
-        let keeps_document = keeps_document(head.status);
-        let outcome = self.read(response).await?;
-        if keeps_document {
+        if keeps_document(head.status) {
+            self.read(response).await?;
             return Err(DialFailure::Cancelled);
         }
         // https://w3c.github.io/webappsec-csp/#sandbox
         // https://wicg.github.io/private-network-access/#integration-with-html
-        self.dial
-            .tabs
-            .commit_child_frame(
-                self.tab,
-                self.frame,
-                &outcome.final_url,
-                renderer::SandboxFlags::from_csp_headers(&outcome.headers),
-                outcome.address_space,
-            )
-            .map_err(|_| DialFailure::Cancelled)?;
+        let committed = self.dial.tabs.commit_child_frame(
+            self.tab,
+            self.frame,
+            &head.final_url,
+            renderer::SandboxFlags::from_csp_headers(&head.headers),
+            head.address_space,
+        );
+        if committed.is_err() {
+            response.abort("net::ERR_ABORTED");
+            return Err(DialFailure::Cancelled);
+        }
         if let Some(assignment) = self.dial.registry.resolve(self.dial.assignment) {
             assignment.refresh_grants(&self.dial.tabs);
         }
-        self.record_document(&outcome, dnr::ResourceType::SubFrame);
-        Ok(outcome)
+        self.record_document(head, dnr::ResourceType::SubFrame);
+        self.deliver(response)
     }
 
     // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download

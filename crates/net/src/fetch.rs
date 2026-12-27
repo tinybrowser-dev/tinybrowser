@@ -1055,6 +1055,14 @@ pub enum UploadPart {
     Abort,
 }
 
+// https://fetch.spec.whatwg.org/#concept-body-stream — the bytes that arrived since the last read, and whether they are the last ones.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BodyPart {
+    #[serde(with = "crate::wire_bytes::vec_u8")]
+    pub bytes: Vec<u8>,
+    pub ended: bool,
+}
+
 // https://fetch.spec.whatwg.org/#concept-response-body
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ResponseBody {

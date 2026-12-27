@@ -25,11 +25,10 @@ use crate::site::Site;
 use crate::storage::SessionStorage;
 use crate::window::WindowId;
 use crate::wire::{
-    BodyChunk, BrowserCall, BrowsingContextCall, FromRenderer, HostNotice, MessagingCall,
-    NetworkCall, RendererAssignmentId, RendererCall, RendererNotice, RendererReply,
-    RendererRequest, ReplyMismatch, ReplyPayload, ResponseStart, ServiceCall, ServicePayload,
-    ServiceWorkerCall, ServiceWorkerNotice, ServiceWorkerTarget, StorageCall, WebSocketCall,
-    command,
+    BrowserCall, BrowsingContextCall, FromRenderer, HostNotice, MessagingCall, NetworkCall,
+    RendererAssignmentId, RendererCall, RendererNotice, RendererReply, RendererRequest,
+    ReplyMismatch, ReplyPayload, ResponseStart, ServiceCall, ServicePayload, ServiceWorkerCall,
+    ServiceWorkerNotice, ServiceWorkerTarget, StorageCall, WebSocketCall, command,
     service::{
         ContentScripts, Extension, browsing, messaging, network, storage, websocket, worker,
     },
@@ -1264,10 +1263,7 @@ fn route_body_read(
 ) {
     let network = assignment.network.clone();
     reply_in_parallel::<network::ReadBody>(context, id, async move {
-        network
-            .read_stream(assignment_id, stream)
-            .await
-            .map(|chunk| chunk.map(BodyChunk::new))
+        network.read_stream(assignment_id, stream).await
     });
 }
 

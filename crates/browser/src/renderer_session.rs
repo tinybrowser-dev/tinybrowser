@@ -19,10 +19,9 @@ use crate::extension::ExtensionApiReplyExt;
 use crate::wire::MAX_BODY_CHUNK_BYTES;
 use crate::wire::service::{self, browsing, messaging, network, storage, websocket, worker};
 use crate::wire::{
-    AssignmentReleased, BodyChunk, BrowserCall, Command, FromRenderer, HostNotice,
-    RendererAssignmentId, RendererCall, RendererNotice, RendererReply, RendererRequest,
-    ReplyMismatch, ReplyPayload, ResponseStart, ServiceCall, ServicePayload, ServiceRequest,
-    ToRenderer, command,
+    AssignmentReleased, BrowserCall, Command, FromRenderer, HostNotice, RendererAssignmentId,
+    RendererCall, RendererNotice, RendererReply, RendererRequest, ReplyMismatch, ReplyPayload,
+    ResponseStart, ServiceCall, ServicePayload, ServiceRequest, ToRenderer, command,
 };
 use renderer::{OpenerPolicy, WindowId};
 
@@ -199,9 +198,10 @@ impl NetworkHost for HostServices {
             self.assignment,
             network::ReadBody { id: stream }.into(),
             Box::new(move |reply| {
-                let read =
-                    or_unavailable(service_reply::<network::ReadBody>(reply), dial_unavailable);
-                completion(read.map(|chunk| chunk.map(BodyChunk::into_bytes)));
+                completion(or_unavailable(
+                    service_reply::<network::ReadBody>(reply),
+                    dial_unavailable,
+                ));
             }),
         );
     }

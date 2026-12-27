@@ -1864,6 +1864,8 @@ pub(crate) struct NewTab {
     pub(crate) opener_frame: Option<renderer::FrameId>,
     // https://w3c.github.io/webdriver-bidi/#original-opener
     pub(crate) original_opener: Option<(TabId, renderer::FrameId)>,
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-closable
+    pub(crate) script_created: bool,
     // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
     pub(crate) popup_sandbox: renderer::SandboxFlags,
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
@@ -1885,6 +1887,7 @@ impl NewTab {
             opener: None,
             opener_frame: None,
             original_opener: None,
+            script_created: false,
             popup_sandbox: renderer::SandboxFlags::empty(),
             document_origin: url::Origin::new_opaque(),
             creator_secure_context: None,
@@ -2108,6 +2111,7 @@ impl Tab {
                 id: Some(id.window()),
                 name: initial_name.clone(),
                 auxiliary_with_opener: tabs.opener(id).is_some(),
+                script_created: tab.script_created,
                 popup_sandbox: tab.popup_sandbox,
                 secure_context: tab.creator_secure_context,
                 // https://w3c.github.io/webdriver-bidi/#command-emulation-setTimezoneOverride
@@ -3183,6 +3187,7 @@ impl Tab {
             id: Some(self.id.window()),
             name: self.tabs.name(self.id),
             auxiliary_with_opener: self.auxiliary_with_opener(),
+            script_created: self.tabs.is_script_created(self.id),
             popup_sandbox: self.popup_sandbox,
             secure_context: None,
             time_zone: self.time_zone(),

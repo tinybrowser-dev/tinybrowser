@@ -3,16 +3,18 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 use super::modules::{ModuleContinuation, ModuleRoot};
+use super::state::DocumentBody;
 use super::{
-    CompletedDial, DialContext, Document, FailedDial, MAX_PENDING_JS_FETCHES, QueuedDial, Task,
+    CompletedDial, DialContext, Document, FailedDial, FrameBody, MAX_PENDING_JS_FETCHES,
+    QueuedDial, Task,
 };
 use crate::body_streams::BodyEvent;
 use crate::document::dials::AdoptedDials;
 use crate::dom::tree::NodeId;
 use crate::js::{JsFetchId, RealmRequest};
 use crate::protocol::{
-    BrowserEvent, RendererEvent, StreamId, TimerId, UploadId, UploadPart, WebSocketEvent,
-    WebSocketId,
+    BodyPart, BodyRead, BrowserEvent, RendererEvent, StreamId, TimerId, UploadId, UploadPart,
+    WebSocketEvent, WebSocketId,
 };
 use crate::scheduler::{SchedulerTaskId, Urgency};
 use crate::task_queue::{RealmId, TaskSource};
@@ -215,14 +217,85 @@ impl Document {
         );
     }
 
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-html — the document's own body feeds its parser, so no realm owns it.
+    pub(in crate::document) fn stream_document_body(&mut self, body: DocumentBody) {
+        let stream = body.stream;
+        self.response.body = Some(body);
+        self.start_body_read(RealmId::NONE, stream);
+    }
+
+    fn reads_document_body(&self, stream: StreamId) -> bool {
+        self.response
+            .body
+            .as_ref()
+            .is_some_and(|body| body.stream == stream)
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-html — each part is one networking task, and the end of the body is the end of the parser's input.
+    fn run_document_body_event(&mut self, stream: StreamId, read: BodyRead) {
+        let Ok(BodyPart { bytes, ended }) = read else {
+            self.report_document_body();
+            self.abort_body();
+            self.ensure_top_level_realm();
+            return;
+        };
+        if let Some(body) = self.response.body.as_mut() {
+            body.received = body.received.saturating_add(bytes.len() as u64);
+        }
+        if !ended {
+            self.start_body_read(RealmId::NONE, stream);
+        }
+        self.write_body(&bytes);
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#abort-a-document — a script in this part may have stopped the load, which drops the body.
+        if ended && self.reads_document_body(stream) {
+            self.report_document_body();
+            self.end_body();
+            self.ensure_top_level_realm();
+        }
+    }
+
+    // https://w3c.github.io/resource-timing/#resources-included-in-the-performanceresourcetiming-interface — a container's entry is added once the response body ended.
+    fn report_document_body(&mut self) {
+        let Some(DocumentBody {
+            received, timing, ..
+        }) = self.response.body.take()
+        else {
+            return;
+        };
+        if let Some(mut timing) = timing {
+            timing.finish(received);
+            self.response.container_timing = Some(timing);
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#abort-a-document
+    pub(in crate::document) fn cancel_document_body(&mut self) {
+        if let Some(body) = self.response.body.take() {
+            self.bodies.streams.cancel(&*self.services, body.stream);
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#abort-a-document
+    pub(in crate::document) fn cancel_bodies(&mut self) {
+        self.response.body = None;
+        self.bodies.streams.cancel_all(&*self.services);
+    }
+
     fn run_body_event(&mut self, realm: RealmId, event: BodyEvent) {
+        self.bodies.streams.observe(&event);
+        let event = match event {
+            BodyEvent::Read { stream, read } if self.reads_document_body(stream) => {
+                self.run_document_body_event(stream, read);
+                return;
+            }
+            event => event,
+        };
         if self.realm_js(realm).is_none() {
             if let BodyEvent::Read { stream, .. } = event {
                 self.bodies.streams.cancel(&*self.services, stream);
             }
             return;
         }
-        self.bodies.streams.observe(&event);
         self.fire_realm(realm, |js| js.deliver_body_event(event));
         self.adopt_js_work();
     }
@@ -260,9 +333,13 @@ impl Document {
             ),
         );
         old.terminate();
-        self.bodies.streams.cancel_all(&*self.services);
+        self.cancel_bodies();
         self.decoder = None;
-        self.pending_frame_install = None;
+        if let Some(pending) = self.pending_frame_install.take()
+            && let FrameBody::Streamed { stream, .. } = pending.body
+        {
+            self.services.cancel_stream(stream);
+        }
         self.shared.lock().close_target_ports(self.frame.into());
         self.world.borrow_mut().forget_owned_documents();
         self.close_js_realms();
@@ -272,6 +349,7 @@ impl Document {
         self.world.borrow().main_ready_state() != crate::ReadyState::Complete
             || self.dials.has_pending_frame_load()
             || self.has_pending_frame_install()
+            || self.response.body.is_some()
     }
 
     pub(in crate::document) fn launch_queued_dials(&mut self) {

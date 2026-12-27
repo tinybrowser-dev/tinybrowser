@@ -1337,9 +1337,9 @@ impl TabRegistry {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-closable
-    fn mark_script_created(&self, id: TabId) -> Result<(), RegistryError> {
+    fn set_script_created(&self, id: TabId, script_created: bool) -> Result<(), RegistryError> {
         let mut records = self.lock();
-        record_mut(&mut records, id)?.script_created = true;
+        record_mut(&mut records, id)?.script_created = script_created;
         Ok(())
     }
 
@@ -1500,6 +1500,7 @@ impl BrowserTask {
         self.tabs.create(id, user_context.clone(), tab.slot)?;
         self.context.create_tab(id);
         self.tabs.insert_name(id, tab.name.as_ref())?;
+        self.tabs.set_script_created(id, tab.script_created)?;
         self.tabs.set_sandbox(id, tab.popup_sandbox)?;
         self.tabs.set_time_zone(id, tab.time_zone.clone())?;
         // https://wicg.github.io/private-network-access/#integration-with-html
@@ -1635,6 +1636,7 @@ impl BrowserTask {
             opener_frame: opener_tab.map(|_| source_frame),
             // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable — openerNavigableForWebDriver is the source navigable even with noopener.
             original_opener: source.map(|tab| (tab, source_frame)),
+            script_created: true,
             popup_sandbox,
             // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
             document_origin: initiator.origin.clone(),
@@ -1644,7 +1646,6 @@ impl BrowserTask {
             initial_space,
         })?;
         let id = handle.id();
-        self.tabs.mark_script_created(id)?;
         if let Some(opener_tab) = opener_tab {
             self.context.copy_session(opener_tab, id);
         }

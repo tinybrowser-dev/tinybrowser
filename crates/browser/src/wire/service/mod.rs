@@ -6,12 +6,12 @@ pub mod websocket;
 pub mod worker;
 
 use renderer::{
-    DialFailure, DialOutcome, ExecutionTarget, FrameId, StorageChange, StorageError, WindowId,
+    BodyPart, DialFailure, DialOutcome, ExecutionTarget, FrameId, StorageChange, StorageError,
+    WindowId,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::BodyChunk;
 use super::payload::{self, ReplyMismatch};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -145,7 +145,7 @@ macro_rules! service_requests {
 service_requests!(network in NetworkCall as Network {
     Dial => Result<DialOutcome, DialFailure>,
     CancelDial => (),
-    ReadBody => Result<Option<BodyChunk>, DialFailure>,
+    ReadBody => Result<BodyPart, DialFailure>,
     CancelStream => (),
     // https://fetch.spec.whatwg.org/#concept-request-transmit-body — false once the network reads no more of the body.
     SendUpload => bool,

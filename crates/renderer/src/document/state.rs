@@ -4,7 +4,7 @@ use std::time::Duration;
 use url::Url;
 
 use super::Task;
-use crate::protocol::{FrameId, PolicyContainer, ResponseHead, ResponseSource, TimerId};
+use crate::protocol::{FrameId, PolicyContainer, ResponseHead, ResponseSource, StreamId, TimerId};
 use crate::task_queue::TaskSource;
 
 // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh
@@ -82,8 +82,16 @@ impl CspState {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-html
+pub(super) struct DocumentBody {
+    pub(super) stream: StreamId,
+    pub(super) received: u64,
+    pub(super) timing: Option<Box<super::ContainerTiming>>,
+}
+
 pub(super) struct ResponseStage {
     pub(super) container_timing: Option<Box<super::ContainerTiming>>,
+    pub(super) body: Option<DocumentBody>,
     pub(super) character_set: &'static encoding_rs::Encoding,
     pub(super) content_type: Option<String>,
     pub(super) policy: Option<PolicyContainer>,
@@ -99,6 +107,7 @@ impl Default for ResponseStage {
     fn default() -> Self {
         Self {
             container_timing: None,
+            body: None,
             character_set: encoding_rs::UTF_8,
             content_type: None,
             policy: None,

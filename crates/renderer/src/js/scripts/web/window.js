@@ -71,8 +71,8 @@ import { __tbEventConstructor } from './constructors.js';
   replaceable('status', () => '');
   // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-clientinformation
   replaceable('clientInformation', () => navigator);
-  // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-closed
-  replaceable('closed', () => false);
+  // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-closed
+  replaceable('closed', () => host.__tbWindowClosing());
   // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-frameelement
   replaceable('frameElement', () => host.__tbFrameElement());
   // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke

@@ -916,9 +916,9 @@ const __tbMakeResponse = (body, status, statusText, url, type, fields, responseT
 };
 
 const __tbBodyReads = new __tbPrivateMap();
-host.__tbFinishBodyRead = (id, chunk, failed) => {
+host.__tbFinishBodyRead = (id, chunk, ended, failed) => {
   const finish = __tbBodyReads.get(id);
-  if (finish !== undefined) finish(chunk, failed);
+  if (finish !== undefined) finish(chunk, ended, failed);
 };
 
 // https://fetch.spec.whatwg.org/#concept-http-network-fetch — the network fills a buffer of one chunk ahead of the reads, so the end or the failure of the body reaches a reader that waits for neither.
@@ -926,6 +926,7 @@ const __tbNetworkBody = (id, signal) => {
   const { addAlgorithm, removeAlgorithm, stateOf } = host.__tbAbort;
   let controller;
   let buffer = null;
+  let bufferIsLast = false;
   let pulled = null;
   const settlePull = () => {
     if (pulled !== null) pulled();
@@ -942,26 +943,32 @@ const __tbNetworkBody = (id, signal) => {
     __tbBodyReads.delete(id);
     if (signal !== null) removeAlgorithm(signal, abort);
   };
+  const end = () => {
+    settle();
+    controller.close();
+    // https://streams.spec.whatwg.org/#readablestream-close
+    if (controller.byobRequest !== null) controller.byobRequest.respond(0);
+  };
   const deliver = () => {
     const chunk = buffer;
     buffer = null;
-    host.__tbReadBody(id);
+    if (!bufferIsLast) host.__tbReadBody(id);
     controller.enqueue(chunk);
+    if (bufferIsLast) end();
     settlePull();
   };
-  const finishRead = (chunk, failed) => {
+  const finishRead = (chunk, ended, failed) => {
     if (chunk !== undefined && chunk !== null) {
       buffer = chunk;
+      bufferIsLast = ended;
       if (pulled !== null) deliver();
       return;
     }
-    settle();
     if (failed) {
+      settle();
       controller.error(new TypeError('Failed to fetch'));
     } else {
-      controller.close();
-      // https://streams.spec.whatwg.org/#readablestream-close
-      if (controller.byobRequest !== null) controller.byobRequest.respond(0);
+      end();
     }
     settlePull();
   };

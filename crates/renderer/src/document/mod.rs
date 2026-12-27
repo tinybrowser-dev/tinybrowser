@@ -21,13 +21,13 @@ use crate::messaging::{DocumentId, SharedHandle};
 use crate::protocol::TargetOrigin;
 use crate::protocol::{
     BrowserEvent, BrowserServices, DialOutcome, DialRequest, FrameId, Mount, RendererEvent,
-    ResponseHead, ScriptFailure, TabError, TimerId, Viewport,
+    ResponseBody, ResponseHead, ScriptFailure, StreamId, TabError, TimerId, Viewport,
 };
 
 use self::dials::DialLedger;
 use self::load::{FrameLoads, LoadDelay, LoadDelayGuard};
 use self::modules::{ModuleContinuation, ModuleFetches, ModuleJobId, ModuleRoot};
-use self::state::{CspState, InitialBlank, RefreshState, ResponseStage};
+use self::state::{CspState, DocumentBody, InitialBlank, RefreshState, ResponseStage};
 use crate::body_streams::{BodyEvent, DocumentBodies};
 use crate::js::world::DocumentLifecycle;
 
@@ -194,8 +194,16 @@ impl DialId {
 pub(crate) struct ContainerTiming {
     request_url: Url,
     outcome: DialOutcome,
+    encoded_body_size: u64,
     started: std::time::Instant,
     ended: std::time::Instant,
+}
+
+impl ContainerTiming {
+    fn finish(&mut self, encoded_body_size: u64) {
+        self.encoded_body_size = encoded_body_size;
+        self.ended = std::time::Instant::now();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -374,10 +382,18 @@ struct SyncedState(Option<String>);
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
 struct PendingFrameInstall {
     head: ResponseHead,
-    body: Vec<u8>,
+    body: FrameBody,
     referrer: Option<Url>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
     history: Option<SyncedState>,
+}
+
+enum FrameBody {
+    Bytes(Vec<u8>),
+    Streamed {
+        stream: StreamId,
+        timing: Option<Box<ContainerTiming>>,
+    },
 }
 
 pub(crate) struct FailedDial {
@@ -1635,7 +1651,7 @@ impl Document {
     ) {
         // https://w3c.github.io/hr-time/#dfn-time-origin
         self.begin_navigation();
-        req.delivery = crate::protocol::BodyDelivery::Buffer;
+        req.delivery = crate::protocol::BodyDelivery::Stream;
         self.dials.cancel_frame_loads();
         self.initial_blank.active = false;
         self.queue_dial(QueuedDial {
@@ -2747,7 +2763,12 @@ impl Document {
             shared.tree.set_bypass_csp(frame, tab.emulation.bypass_csp);
         }
         self.world.borrow_mut().install_sandbox(tab.popup_sandbox);
-        self.world.borrow().win_mut().own_window = tab.id;
+        {
+            let world = self.world.borrow();
+            let mut window = world.win_mut();
+            window.own_window = tab.id;
+            window.script_created = tab.script_created;
+        }
         self.world.borrow().runtime.tab.set(tab.id);
         if let Some(window_id) = tab.id {
             self.world
@@ -2981,7 +3002,11 @@ impl Document {
         origin: Option<url::Origin>,
     ) {
         self.install_response(head, body, origin);
-        // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
+        self.ensure_top_level_realm();
+    }
+
+    // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
+    fn ensure_top_level_realm(&mut self) {
         if self.js.get().is_none() && self.shared.lock().tree.parent(self.frame).is_none() {
             self.ensure_js_ok();
         }
@@ -3137,6 +3162,7 @@ impl Document {
     pub(crate) fn stop_loading(&mut self) {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#abort-a-document
         self.dials.abort_document();
+        self.cancel_document_body();
         if let Some(document) = self.streaming_document() {
             self::parser::abort(&self.world, document);
             // https://html.spec.whatwg.org/multipage/parsing.html#abort-a-parser
@@ -3330,6 +3356,7 @@ impl Document {
         if self.world.borrow().main_document_id() != Some(document) {
             return;
         }
+        self.cancel_document_body();
         self.load_fired = false;
         self.dom_content_loaded_fired = false;
         self.pending_document_end = false;
@@ -3399,7 +3426,7 @@ impl Document {
             DialLedger::new(Arc::clone(&self.stop), Arc::clone(&self.wake)),
         );
         old.terminate();
-        self.bodies.streams.cancel_all(&*self.services);
+        self.cancel_bodies();
         // https://websockets.spec.whatwg.org/#close-the-websocket
         for id in std::mem::take(&mut self.websockets) {
             self.services.websocket_cancel(id);
@@ -4517,11 +4544,6 @@ impl Document {
         let Some(initiator_type) = initiator_type else {
             return;
         };
-        let encoded = match &timing.outcome.body {
-            crate::protocol::ResponseBody::Bytes(body) => body.len() as u64,
-            crate::protocol::ResponseBody::Undecodable
-            | crate::protocol::ResponseBody::Streamed(_) => 0,
-        };
         let end = self.performance_now() - timing.ended.elapsed().as_secs_f64() * 1000.0;
         let dial = DialTiming {
             start: end - (timing.ended - timing.started).as_secs_f64() * 1000.0,
@@ -4532,7 +4554,7 @@ impl Document {
             &timing.outcome,
             &initiator_type,
             dial,
-            encoded,
+            timing.encoded_body_size,
         );
     }
 
@@ -4663,12 +4685,19 @@ impl Document {
                 persisted,
                 from_container,
             } => {
+                let mut outcome = outcome;
+                let body = std::mem::replace(&mut outcome.body, ResponseBody::Bytes(Vec::new()));
+                let encoded_body_size = match &body {
+                    ResponseBody::Bytes(bytes) => bytes.len() as u64,
+                    ResponseBody::Undecodable | ResponseBody::Streamed(_) => 0,
+                };
                 // https://w3c.github.io/webappsec-csp/#should-block-response
-                if redirected
+                let head = if redirected
                     && let Some(embedder) = embedder
                     && let Some(gate) = req.csp.as_deref()
                     && self.note_frame_redirect(embedder, gate, &outcome.final_url, &req.url)
                 {
+                    None
                 } else {
                     self.world.borrow_mut().install_sandbox(sandbox);
                     self.commit_frame_response(
@@ -4678,22 +4707,26 @@ impl Document {
                         req.required_csp.as_deref(),
                         &request_origin,
                         persisted,
-                    );
-                }
-                if from_container && matches!(req.url.scheme(), "http" | "https") {
-                    // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-responsestatus — a navigation to another origin hides its status, whatever `Timing-Allow-Origin` says.
-                    let status = if outcome.crossed_origin {
-                        0
-                    } else {
-                        outcome.status
-                    };
-                    self.response.container_timing = Some(Box::new(ContainerTiming {
-                        request_url: req.url,
-                        outcome: DialOutcome { status, ..outcome },
-                        started,
-                        ended: std::time::Instant::now(),
-                    }));
-                }
+                    )
+                };
+                let referrer = outcome.referrer.clone();
+                let timing =
+                    (from_container && matches!(req.url.scheme(), "http" | "https")).then(|| {
+                        // https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-responsestatus — a navigation to another origin hides its status, whatever `Timing-Allow-Origin` says.
+                        let status = if outcome.crossed_origin {
+                            0
+                        } else {
+                            outcome.status
+                        };
+                        Box::new(ContainerTiming {
+                            request_url: req.url,
+                            outcome: DialOutcome { status, ..outcome },
+                            encoded_body_size,
+                            started,
+                            ended: std::time::Instant::now(),
+                        })
+                    });
+                self.deliver_frame_body(head, body, referrer, timing);
             }
             DialContext::BlitzResource { id, .. } => {
                 let cors_clean = req.policy.cors().mode == net::cors::RequestMode::Cors;
@@ -4836,7 +4869,7 @@ impl Document {
         required_csp: Option<&str>,
         request_origin: &url::Origin,
         persisted: crate::protocol::PersistedState,
-    ) {
+    ) -> Option<ResponseHead> {
         let url = &outcome.final_url;
         let mut head = ResponseHead::http(
             outcome.status,
@@ -4856,7 +4889,7 @@ impl Document {
             && !ancestors.is_empty()
             && self.note_frame_ancestors_block(embedder, url, policy, ancestors)
         {
-            return;
+            return None;
         }
         // https://w3c.github.io/webappsec-cspee/#process-response
         if let Some(required) = required_csp
@@ -4872,7 +4905,7 @@ impl Document {
             match decision {
                 net::csp::RequiredCspDecision::Blocked => {
                     self.load_error_document(url);
-                    return;
+                    return None;
                 }
                 net::csp::RequiredCspDecision::AllowedWithRequired => {
                     let required_list = net::csp::List::from_serialized_policy(required);
@@ -4890,21 +4923,46 @@ impl Document {
             }
         }
         self.record_navigated(url);
-        let crate::protocol::ResponseBody::Bytes(body) = &outcome.body else {
-            return;
+        Some(head)
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-html
+    fn deliver_frame_body(
+        &mut self,
+        head: Option<ResponseHead>,
+        body: ResponseBody,
+        referrer: Option<Url>,
+        timing: Option<Box<ContainerTiming>>,
+    ) {
+        let (head, body) = match (head, body) {
+            (Some(head), ResponseBody::Bytes(bytes)) => {
+                self.response.container_timing = timing;
+                (head, FrameBody::Bytes(bytes))
+            }
+            (Some(head), ResponseBody::Streamed(stream)) => {
+                (head, FrameBody::Streamed { stream, timing })
+            }
+            (None, ResponseBody::Streamed(stream)) => {
+                self.services.cancel_stream(stream);
+                self.response.container_timing = timing;
+                return;
+            }
+            (None, ResponseBody::Bytes(_)) | (_, ResponseBody::Undecodable) => {
+                self.response.container_timing = timing;
+                return;
+            }
+        };
+        let install = PendingFrameInstall {
+            head,
+            body,
+            referrer,
+            history: None,
         };
         if self.frame == FrameId::MAIN {
-            // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
-            self.set_document_referrer(outcome.referrer.clone());
-            self.install_frame_response(&head, body, None);
-            return;
+            self.install_frame(install);
+        } else {
+            self.pending_frame_install = Some(Box::new(install));
         }
-        self.pending_frame_install = Some(Box::new(PendingFrameInstall {
-            head,
-            body: body.clone(),
-            referrer: outcome.referrer.clone(),
-            history: None,
-        }));
     }
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
@@ -4912,18 +4970,33 @@ impl Document {
         let Some(pending) = self.pending_frame_install.take() else {
             return false;
         };
+        self.install_frame(*pending);
+        true
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
+    fn install_frame(&mut self, install: PendingFrameInstall) {
         let PendingFrameInstall {
             head,
             body,
             referrer,
             history,
-        } = *pending;
+        } = install;
         self.set_document_referrer(referrer);
-        self.install_frame_response(&head, &body, None);
+        match body {
+            FrameBody::Bytes(bytes) => self.install_frame_response(&head, &bytes, None),
+            FrameBody::Streamed { stream, timing } => {
+                self.install_head(&head, None);
+                self.stream_document_body(DocumentBody {
+                    stream,
+                    received: 0,
+                    timing,
+                });
+            }
+        }
         if let Some(SyncedState(state)) = history {
             self.update_history_state(state);
         }
-        true
     }
 
     #[must_use]

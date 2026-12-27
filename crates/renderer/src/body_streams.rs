@@ -41,12 +41,12 @@ impl BodyStreams {
             return;
         };
         match read {
-            Ok(Some(_)) => {
+            Ok(part) if !part.ended => {
                 if let Some(state) = self.open.get_mut(stream) {
                     *state = BodyState::Suspended;
                 }
             }
-            Ok(None) | Err(_) => {
+            Ok(_) | Err(_) => {
                 self.open.remove(stream);
             }
         }

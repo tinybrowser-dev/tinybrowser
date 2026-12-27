@@ -9,7 +9,8 @@ use dial::body::{BodyEvent, BodyMode, BodyReader};
 use dial::{BodyStream, DialDelivery, DialHead, Dialer, StreamInput};
 use net::{Agent, AgentOptions, Method, Request, Transport};
 use renderer::{
-    DialFailure, DialKind, DialOutcome, DialRequest, ResponseBody, StreamId, UploadId, UploadPart,
+    BodyPart, DialFailure, DialKind, DialOutcome, DialRequest, ResponseBody, StreamId, UploadId,
+    UploadPart,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
@@ -183,34 +184,79 @@ impl NavigationResponse {
         else {
             return Ok(outcome);
         };
-        let pending = AbortedDial {
-            broker: Arc::clone(&broker),
-            meta: request_meta.clone(),
+        let recorded = request_meta
+            .as_ref()
+            .map(|meta| (meta.request_id, meta.tab));
+        let completion = BodyCompletion {
+            pending: AbortedDial {
+                broker: Arc::clone(&broker),
+                meta: request_meta,
+            },
+            response: completion,
+            url: outcome.final_url.clone(),
         };
-        let body = dial::read_body(response, None).await;
-        pending.settle();
-        match body {
+        match dial::read_body(response, None).await {
             Ok(body) => {
-                if let Some((meta, response)) = request_meta.zip(completion) {
-                    let length = match &body {
-                        ResponseBody::Bytes(bytes) => {
-                            broker.record_body(meta.request_id, meta.tab, bytes);
-                            bytes.len()
+                let length = match &body {
+                    ResponseBody::Bytes(bytes) => {
+                        if let Some((request_id, tab)) = recorded {
+                            broker.record_body(request_id, tab, bytes);
                         }
-                        ResponseBody::Undecodable | ResponseBody::Streamed(_) => 0,
-                    };
-                    broker.response_completed(&meta, &response, length);
-                }
+                        bytes.len()
+                    }
+                    ResponseBody::Undecodable | ResponseBody::Streamed(_) => 0,
+                };
+                completion.finish(length);
                 outcome.body = body;
                 Ok(outcome)
             }
             Err(failure) => {
-                if let Some(meta) = request_meta {
-                    broker.fetch_error(&meta, &outcome.final_url, &format!("{failure:?}"));
-                }
+                completion.fail(failure);
                 Err(failure)
             }
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-html — the document parses its body as the bytes arrive, so the held body becomes a stream the renderer reads.
+    pub(crate) fn into_stream(
+        self,
+        network: &TabNetworkHandle,
+        owner: RendererAssignmentId,
+        kind: DialKind,
+    ) -> DialOutcome {
+        let Self {
+            outcome,
+            held,
+            request_meta,
+            broker,
+        } = self;
+        if let Some(HeldBody {
+            id,
+            response,
+            completion,
+        }) = held
+        {
+            network.open_stream(StreamSource {
+                id,
+                owner,
+                response,
+                integrity: None,
+                kind,
+                url: crate::actor::log_url(&outcome.final_url),
+                record: request_meta
+                    .as_ref()
+                    .map(|meta| (meta.request_id, meta.tab)),
+                completion: Some(BodyCompletion {
+                    pending: AbortedDial {
+                        broker,
+                        meta: request_meta,
+                    },
+                    response: completion,
+                    url: outcome.final_url.clone(),
+                }),
+            });
+        }
+        outcome
     }
 
     pub(crate) fn abort(self, net_error: &str) {
@@ -294,11 +340,49 @@ enum StreamMessage {
 }
 
 const STREAM_CHUNK_DEPTH: usize = 16;
+const STREAM_PART_BYTES: usize = 64 * 1024;
 
 struct StreamEntry {
     owner: RendererAssignmentId,
-    rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<StreamMessage>>>,
+    reader: Arc<tokio::sync::Mutex<StreamReader>>,
     task: rt::JoinHandle<()>,
+}
+
+struct StreamReader {
+    messages: tokio::sync::mpsc::Receiver<StreamMessage>,
+    failure: Option<DialFailure>,
+}
+
+impl StreamReader {
+    // https://fetch.spec.whatwg.org/#concept-body-stream — one read takes every chunk that already arrived, so a body that is complete ends in the same task as its bytes.
+    async fn next(&mut self) -> Result<BodyPart, DialFailure> {
+        if let Some(failure) = self.failure.take() {
+            return Err(failure);
+        }
+        let mut part = BodyPart {
+            bytes: Vec::new(),
+            ended: false,
+        };
+        match self.messages.recv().await {
+            Some(StreamMessage::Chunk(bytes)) => part.bytes = bytes,
+            Some(StreamMessage::End) | None => part.ended = true,
+            Some(StreamMessage::Error(failure)) => return Err(failure),
+        }
+        while !part.ended
+            && part.bytes.len() < STREAM_PART_BYTES
+            && let Ok(message) = self.messages.try_recv()
+        {
+            match message {
+                StreamMessage::Chunk(bytes) => part.bytes.extend_from_slice(&bytes),
+                StreamMessage::End => part.ended = true,
+                StreamMessage::Error(failure) => {
+                    self.failure = Some(failure);
+                    break;
+                }
+            }
+        }
+        Ok(part)
+    }
 }
 
 type StreamMap = Arc<SyncMutex<HashMap<StreamId, StreamEntry>>>;
@@ -2430,29 +2514,54 @@ impl TabNetworkHandle {
         if opaque {
             return outcome;
         }
-        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_CHUNK_DEPTH);
-        let task = spawn_stream_body(StreamJob {
+        let id = self.mint_stream();
+        self.open_stream(StreamSource {
+            id,
+            owner,
             response,
             integrity: request.integrity.clone(),
             kind: request.policy.kind(),
             url: crate::actor::log_url(&request.url),
+            record: request_id.map(|request_id| (request_id, self.tab_id)),
+            completion: None,
+        });
+        outcome.body = ResponseBody::Streamed(id);
+        outcome
+    }
+
+    fn open_stream(&self, source: StreamSource) {
+        let StreamSource {
+            id,
+            owner,
+            response,
+            integrity,
+            kind,
+            url,
+            record,
+            completion,
+        } = source;
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_CHUNK_DEPTH);
+        let task = spawn_stream_body(StreamJob {
+            response,
+            integrity,
+            kind,
+            url,
             tx,
             broker: Arc::clone(&self.broker),
-            record: request_id
-                .filter(|_| self.broker.is_active())
-                .map(|request_id| (request_id, self.tab_id)),
+            record: record.filter(|_| self.broker.is_active()),
+            completion,
         });
-        let id = self.mint_stream();
         self.streams.lock().insert(
             id,
             StreamEntry {
                 owner,
-                rx: Arc::new(tokio::sync::Mutex::new(rx)),
+                reader: Arc::new(tokio::sync::Mutex::new(StreamReader {
+                    messages: rx,
+                    failure: None,
+                })),
                 task,
             },
         );
-        outcome.body = ResponseBody::Streamed(id);
-        outcome
     }
 
     fn mint_stream(&self) -> StreamId {
@@ -2463,31 +2572,28 @@ impl TabNetworkHandle {
         &self,
         owner: RendererAssignmentId,
         id: StreamId,
-    ) -> Result<Option<Vec<u8>>, DialFailure> {
-        let rx = self
+    ) -> Result<BodyPart, DialFailure> {
+        let reader = self
             .streams
             .lock()
             .get(&id)
             .filter(|entry| entry.owner == owner)
-            .map(|entry| Arc::clone(&entry.rx));
-        let Some(rx) = rx else {
-            return Ok(None);
+            .map(|entry| Arc::clone(&entry.reader));
+        let Some(reader) = reader else {
+            return Ok(BodyPart {
+                bytes: Vec::new(),
+                ended: true,
+            });
         };
         // https://fetch.spec.whatwg.org/#concept-http-network-fetch — a body has one reader, so a second read while one waits is a misuse that fails instead of piling up.
-        let Ok(mut rx) = rx.try_lock() else {
+        let Ok(mut reader) = reader.try_lock() else {
             return Err(DialFailure::Connect);
         };
-        match rx.recv().await {
-            Some(StreamMessage::Chunk(bytes)) => Ok(Some(bytes)),
-            Some(StreamMessage::End) | None => {
-                self.remove_stream(id);
-                Ok(None)
-            }
-            Some(StreamMessage::Error(failure)) => {
-                self.remove_stream(id);
-                Err(failure)
-            }
+        let read = reader.next().await;
+        if !matches!(&read, Ok(part) if !part.ended) {
+            self.remove_stream(id);
         }
+        read
     }
 
     pub(crate) fn cancel_stream(&self, owner: RendererAssignmentId, id: StreamId) {
@@ -2586,6 +2692,17 @@ impl TabNetworkHandle {
     }
 }
 
+struct StreamSource {
+    id: StreamId,
+    owner: RendererAssignmentId,
+    response: net::Response,
+    integrity: Option<String>,
+    kind: DialKind,
+    url: String,
+    record: Option<(NetworkRequestId, Option<TabId>)>,
+    completion: Option<BodyCompletion>,
+}
+
 struct StreamJob {
     response: net::Response,
     integrity: Option<String>,
@@ -2594,6 +2711,7 @@ struct StreamJob {
     tx: tokio::sync::mpsc::Sender<StreamMessage>,
     broker: Arc<NetworkBroker>,
     record: Option<(NetworkRequestId, Option<TabId>)>,
+    completion: Option<BodyCompletion>,
 }
 
 fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
@@ -2605,6 +2723,7 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
         tx,
         broker,
         record,
+        completion,
     } = job;
     rt::spawn(async move {
         let mode = if integrity.is_some() {
@@ -2613,10 +2732,12 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
             BodyMode::Stream
         };
         let mut recorded = record.map(|_| Vec::new());
+        let mut length: usize = 0;
         let mut reader = BodyReader::new(response, mode).await;
         loop {
             match reader.next().await {
                 BodyEvent::Chunk(chunk) => {
+                    length = length.saturating_add(chunk.len());
                     if let Some(bytes) = recorded.as_mut() {
                         if bytes.len().saturating_add(chunk.len()) <= MAX_CACHED_BODY_BYTES {
                             bytes.extend_from_slice(&chunk);
@@ -2632,16 +2753,25 @@ fn spawn_stream_body(job: StreamJob) -> rt::JoinHandle<()> {
                     if let (Some(bytes), Some((request_id, tab))) = (recorded, record) {
                         broker.record_body(request_id, tab, &bytes);
                     }
+                    if let Some(completion) = completion {
+                        completion.finish(length);
+                    }
                     let _ = tx.send(StreamMessage::End).await;
                     logging::trace!(target: "browser::net", "stream done {kind:?} {url}");
                     return;
                 }
                 BodyEvent::DecodeError => {
+                    if let Some(completion) = completion {
+                        completion.finish(0);
+                    }
                     let _ = tx.send(StreamMessage::Error(DialFailure::Connect)).await;
                     logging::trace!(target: "browser::net", "stream decode error {kind:?} {url}");
                     return;
                 }
                 BodyEvent::Failed(failure) => {
+                    if let Some(completion) = completion {
+                        completion.fail(failure);
+                    }
                     let _ = tx.send(StreamMessage::Error(failure)).await;
                     logging::trace!(
                         target: "browser::net",
@@ -3140,6 +3270,31 @@ impl Drop for AbortedDial {
         if let Some(meta) = self.meta.take() {
             self.broker
                 .fetch_error(&meta, &meta.url, "net::ERR_ABORTED");
+        }
+    }
+}
+
+// https://w3c.github.io/webdriver-bidi/#event-network-responseCompleted — a held body reports how it ended; one dropped before its end reports an abort.
+struct BodyCompletion {
+    pending: AbortedDial,
+    response: Option<ResponseMeta>,
+    url: Url,
+}
+
+impl BodyCompletion {
+    fn finish(mut self, length: usize) {
+        if let Some((meta, response)) = self.pending.meta.take().zip(self.response.as_ref()) {
+            self.pending
+                .broker
+                .response_completed(&meta, response, length);
+        }
+    }
+
+    fn fail(mut self, failure: DialFailure) {
+        if let Some(meta) = self.pending.meta.take() {
+            self.pending
+                .broker
+                .fetch_error(&meta, &self.url, &format!("{failure:?}"));
         }
     }
 }

@@ -379,6 +379,38 @@ mod tests {
         }
     }
 
+    fn peer_tab_state() -> renderer::TabState {
+        renderer::TabState {
+            id: Some(renderer::WindowId::new(1)),
+            name: renderer::ContextName::parse("peer"),
+            auxiliary_with_opener: true,
+            script_created: true,
+            popup_sandbox: renderer::SandboxFlags::parse(Some("allow-scripts allow-popups")),
+            secure_context: Some(false),
+            time_zone: renderer::TimeZone::parse("Asia/Jakarta").ok(),
+            page: renderer::PageState {
+                hidden: true,
+                unfocused: true,
+            },
+            emulation: renderer::Emulation {
+                scripting_disabled: true,
+                geolocation: None,
+                screen_orientation: Some(renderer::ScreenOrientation::new(
+                    renderer::OrientationType::PortraitSecondary,
+                    false,
+                )),
+                forced_colors: Some(renderer::ForcedColorsTheme::Dark),
+                bypass_csp: true,
+                media_features: std::collections::BTreeMap::from([(
+                    renderer::MediaFeature::PrefersReducedMotion,
+                    renderer::MediaFeatureValue::Keyword(renderer::MediaKeyword::Reduce),
+                )]),
+                max_touch_points: Some(5),
+                offline: true,
+            },
+        }
+    }
+
     #[test]
     fn a_response_head_round_trips_both_origins() {
         use renderer::{ResponseHead, ResponseSource};
@@ -404,34 +436,7 @@ mod tests {
             }),
         );
         for head in [http, local, inherited] {
-            let tab = renderer::TabState {
-                id: Some(renderer::WindowId::new(1)),
-                name: renderer::ContextName::parse("peer"),
-                auxiliary_with_opener: true,
-                popup_sandbox: renderer::SandboxFlags::parse(Some("allow-scripts allow-popups")),
-                secure_context: Some(false),
-                time_zone: renderer::TimeZone::parse("Asia/Jakarta").ok(),
-                page: renderer::PageState {
-                    hidden: true,
-                    unfocused: true,
-                },
-                emulation: renderer::Emulation {
-                    scripting_disabled: true,
-                    geolocation: None,
-                    screen_orientation: Some(renderer::ScreenOrientation::new(
-                        renderer::OrientationType::PortraitSecondary,
-                        false,
-                    )),
-                    forced_colors: Some(renderer::ForcedColorsTheme::Dark),
-                    bypass_csp: true,
-                    media_features: std::collections::BTreeMap::from([(
-                        renderer::MediaFeature::PrefersReducedMotion,
-                        renderer::MediaFeatureValue::Keyword(renderer::MediaKeyword::Reduce),
-                    )]),
-                    max_touch_points: Some(5),
-                    offline: true,
-                },
-            };
+            let tab = peer_tab_state();
             let message: crate::wire::ToRenderer = crate::exchange::Frame::Call {
                 id: crate::exchange::RequestId::new(1),
                 body: crate::wire::RendererCall::Response {
@@ -619,7 +624,10 @@ mod tests {
         let chunk: crate::wire::ToRenderer = crate::exchange::Frame::Reply {
             id: crate::exchange::RequestId::new(3),
             body: crate::wire::ServicePayload::reply::<crate::wire::service::network::ReadBody>(
-                &Ok(Some(crate::wire::BodyChunk::new(bytes.clone()))),
+                &Ok(renderer::BodyPart {
+                    bytes: bytes.clone(),
+                    ended: false,
+                }),
             ),
         };
 
@@ -647,12 +655,12 @@ mod tests {
                     let crate::exchange::Frame::Reply { body: payload, .. } = back else {
                         panic!("{name} must round-trip as a stream chunk");
                     };
-                    let Ok(Ok(Ok(Some(chunk)))) =
+                    let Ok(Ok(Ok(part))) =
                         payload.decode::<crate::wire::service::network::ReadBody>()
                     else {
                         panic!("{name} must decode as a stream chunk");
                     };
-                    assert_eq!(chunk.into_bytes(), bytes, "{name} must keep its payload");
+                    assert_eq!(part.bytes, bytes, "{name} must keep its payload");
                 }
             }
         }

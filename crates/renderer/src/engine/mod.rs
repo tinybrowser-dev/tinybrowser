@@ -7404,6 +7404,7 @@ mod local_popup_tests {
             id: Some(crate::protocol::WindowId::new(2)),
             name: crate::protocol::ContextName::parse("peer"),
             auxiliary_with_opener: true,
+            script_created: true,
             popup_sandbox: crate::protocol::SandboxFlags::empty(),
             secure_context: Some(false),
             time_zone: None,

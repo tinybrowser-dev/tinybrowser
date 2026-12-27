@@ -1225,6 +1225,10 @@ pub(crate) enum EvaluationSlot {
 pub(crate) struct WindowData {
     pub(crate) target: ExecutionTarget,
     pub(crate) own_window: Option<crate::protocol::WindowId>,
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-closable
+    pub(crate) script_created: bool,
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#is-closing
+    pub(crate) closing: Cell<bool>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
     pub(crate) init_scripts: SharedInitScripts,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-addBinding
@@ -2073,6 +2077,8 @@ impl World {
         let win = Rc::new(RefCell::new(WindowData {
             target,
             own_window: None,
+            script_created: false,
+            closing: Cell::new(false),
             init_scripts,
             bindings,
             viewport: Cell::new(crate::engine::DEFAULT_VIEWPORT),

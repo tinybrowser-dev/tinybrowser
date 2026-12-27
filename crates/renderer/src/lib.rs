@@ -92,7 +92,7 @@ pub use extensions::{
 pub use js::{Stop, TURN_SCRIPT_BUDGET, derive_random_seed};
 pub use protocol::{
     ActionElementRef, ActionOrigin, ActionOriginError, AxNode, AxProperty, AxPropertyValue,
-    AxTreeOptions, BlobRecord, BlobRequester, BodyDelivery, BodyRead, BodyReadCompletion,
+    AxTreeOptions, BlobRecord, BlobRequester, BodyDelivery, BodyPart, BodyRead, BodyReadCompletion,
     BrowserEvent, BrowserServices, BrowsingContextHost, ConsoleLevel, ContextName, CorsMode,
     CorsRequest, DeviceScaleFactor, DialCancellation, DialCompletion, DialFailure, DialKind,
     DialOutcome, DialRequest, DomBoxModel, DomNode, DomNodeState, DomRect, DomRemoteNode, DomReply,

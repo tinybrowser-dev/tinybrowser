@@ -215,20 +215,6 @@ pub(crate) type ToRenderer = Frame<RendererCall, ServicePayload, HostNotice>;
 
 pub(crate) type FromRenderer = Frame<BrowserCall, RendererReply, RendererNotice>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct BodyChunk(#[serde(with = "net::wire_bytes::vec_u8")] Vec<u8>);
-
-impl BodyChunk {
-    pub(crate) fn new(bytes: Vec<u8>) -> Self {
-        Self(bytes)
-    }
-
-    pub(crate) fn into_bytes(self) -> Vec<u8> {
-        self.0
-    }
-}
-
 // https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum ServiceWorkerTarget {

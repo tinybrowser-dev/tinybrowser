@@ -8,7 +8,7 @@ pub use crate::emulation::{MediaFeature, MediaFeatureValue, MediaKeyword, MediaM
 pub use crate::time_zone::{InvalidTimeZone, TimeZone};
 
 pub use net::fetch::{
-    BodyDelivery, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome, DialRequest,
+    BodyDelivery, BodyPart, CorsMode, CorsRequest, DialFailure, DialKind, DialOutcome, DialRequest,
     ExecutionTarget, FrameId, MAX_RESPONSE_BODY_BYTES, ReferrerRequest, RequestCache,
     RequestInitiator, RequestPolicy, ResponseBody, SandboxFlag, SandboxFlags, SerializedOrigin,
     StreamId, UploadId, UploadPart, WorkerId, cross_origin_credentials,
@@ -744,6 +744,8 @@ pub struct TabState {
     pub name: Option<ContextName>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
     pub auxiliary_with_opener: bool,
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-closable
+    pub script_created: bool,
     // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
     pub popup_sandbox: SandboxFlags,
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
@@ -1837,8 +1839,8 @@ impl Default for JsHeapLimit {
 
 pub type DialCompletion = Box<dyn FnOnce(Result<DialOutcome, DialFailure>) + Send + 'static>;
 
-// https://fetch.spec.whatwg.org/#concept-body-stream — `None` is the end of the body.
-pub type BodyRead = Result<Option<Vec<u8>>, DialFailure>;
+// https://fetch.spec.whatwg.org/#concept-body-stream
+pub type BodyRead = Result<BodyPart, DialFailure>;
 
 pub type BodyReadCompletion = Box<dyn FnOnce(BodyRead) + Send + 'static>;
 

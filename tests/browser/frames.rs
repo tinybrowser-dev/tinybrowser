@@ -1,12 +1,16 @@
 // https://html.spec.whatwg.org/multipage/document-sequences.html#child-navigable
 
+use std::io::Write;
+use std::net::SocketAddr;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::fixture::{
     Fixture, Page, TestServer, attach, create_target, evaluate, load_page, navigate, ok, open_page,
-    poll_until, start_daemon,
+    poll_until, read_request_head, server, start_daemon,
 };
 
 const CHILD: &[u8] = b"<!doctype html><p id=child title=kept>child</p>";
@@ -49,6 +53,67 @@ fn in_frame(client: &mut cdp::Client, session: &str, source: &str) -> Value {
             }})()"
         ),
     )
+}
+
+// https://www.rfc-editor.org/rfc/rfc9112#section-6.3 — answers `/child` with a body that ends, or with `/cut` breaks off, only when the sender is used.
+fn start_split_server() -> (SocketAddr, mpsc::Sender<()>) {
+    let (listener, address) = server();
+    let (finish, finished) = mpsc::channel();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Some(head) = read_request_head(&mut stream) else {
+                continue;
+            };
+            let first = "<!doctype html><p id=first>one</p>";
+            let last = "<p id=last>two</p>";
+            let framed = head.starts_with("GET /child") || head.starts_with("GET /cut");
+            let length = if framed { first.len() + last.len() } else { 0 };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html;charset=utf-8\r\nConnection: close\r\n\
+                 Content-Length: {length}\r\n\r\n"
+            );
+            if framed {
+                let _ = stream.write_all(first.as_bytes());
+                let _ = finished.recv();
+                if head.starts_with("GET /child") {
+                    let _ = stream.write_all(last.as_bytes());
+                }
+            }
+        }
+    });
+    (address, finish)
+}
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-html
+#[test]
+fn an_iframe_parses_its_body_as_the_bytes_arrive() {
+    for (path, whole) in [("/child", true), ("/cut", false)] {
+        let (address, finish) = start_split_server();
+        let (_fixture, mut client, session) =
+            open_page("tinybrowser-frame-stream", &format!("http://{address}/"));
+        evaluate(
+            &mut client,
+            &session,
+            &format!(
+                "void (window.loads = 0, window.frame = document.createElement('iframe'),
+                 frame.src = '{path}', frame.onload = () => loads++, document.body.append(frame))"
+            ),
+        );
+        let state = "[!!frame.contentDocument.getElementById('first'),
+            !!frame.contentDocument.getElementById('last'),
+            frame.contentDocument.readyState, loads,
+            performance.getEntriesByType('resource').length]";
+        poll_until("the first part of the iframe", || {
+            (evaluate(&mut client, &session, state) == json!([true, false, "loading", 0, 0]))
+                .then_some(())
+        });
+        finish.send(()).expect("the server waits");
+        poll_until("the end of the iframe", || {
+            (evaluate(&mut client, &session, state) == json!([true, whole, "complete", 1, 1]))
+                .then_some(())
+        });
+    }
 }
 
 // https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
