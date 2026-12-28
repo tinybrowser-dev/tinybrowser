@@ -1093,6 +1093,27 @@ fn a_reload_sends_the_form_of_a_posted_page_again() {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+#[test]
+fn a_popup_keeps_its_window_for_the_first_page_it_loads() {
+    let (_server, mut client, session, _fixture) = open_nested_pages();
+    evaluate(
+        &mut client,
+        &session,
+        "window.log = [];\
+         window.popup = open('/other');\
+         popup.early = 1;\
+         popup.addEventListener('load', () => log.push('load'));\
+         1",
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        "[popup.__marker, popup.early, log].join()",
+        &serde_json::json!("other,1,load"),
+    );
+}
+
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-replace
 #[test]
 fn replacing_a_page_with_another_site_adds_no_step() {

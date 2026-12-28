@@ -1845,8 +1845,13 @@ impl Document {
         self.load_html("", ContentScriptSource::Keep);
         self.defer_js = false;
         self.initial_blank.active = true;
+        self.world.borrow().doc_mut().lifecycle = DocumentLifecycle::InitialAboutBlank;
+        self.keep_window_for_next_document();
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object — the first navigation of a browsing context keeps its window if the origin stays the same.
+    fn keep_window_for_next_document(&mut self) {
         let world = self.world.borrow();
-        world.doc_mut().lifecycle = DocumentLifecycle::InitialAboutBlank;
         let doc = world.doc();
         self.initial_blank.origin = Some(InheritedOrigin {
             origin: doc.origin.clone(),
@@ -2868,6 +2873,7 @@ impl Document {
         if opener == crate::protocol::OpenerPolicy::NoReferrer {
             self.set_document_referrer(None);
         }
+        self.keep_window_for_next_document();
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
