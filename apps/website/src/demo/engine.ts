@@ -69,7 +69,7 @@ const MODIFIER_ALT = 1
 const MODIFIER_SHIFT = 8
 
 export function inputModifiers(event: KeyboardEvent): number {
-  return (event.altKey ? MODIFIER_ALT : 0) | (event.shiftKey ? MODIFIER_SHIFT : 0)
+  return (event.altKey ? MODIFIER_ALT : 0) + (event.shiftKey ? MODIFIER_SHIFT : 0)
 }
 
 export function keyInputEvent(tag: "key-down" | "key-up", event: KeyboardEvent): InputEvent | null {
