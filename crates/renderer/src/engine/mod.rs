@@ -23,6 +23,9 @@ use crate::document::{CreatedFrame, Document, EventOverflow, WindowMessage, abou
 use crate::js::FrameRuntime;
 use crate::js::Stop;
 use crate::js::node_wrappers::NodeWrappers;
+use crate::js::retired_documents::{
+    forget_retired_documents, reclaim_retired_documents, retired_worlds_are_the_last,
+};
 use crate::js::world::{NavigationKind, same_document_url};
 
 pub const DEFAULT_VIEWPORT: Viewport = Viewport::DEFAULT;
@@ -131,6 +134,7 @@ impl EngineGroup {
     pub fn collect_released_realms(&self) {
         self.registry.borrow_mut().forget_released_realms();
         self.js_runtime.collect();
+        reclaim_retired_documents(&self.registry, &self.wrappers);
     }
 
     #[must_use]
@@ -141,6 +145,9 @@ impl EngineGroup {
 
 impl Drop for EngineGroup {
     fn drop(&mut self) {
+        if retired_worlds_are_the_last(&self.registry.borrow()) {
+            forget_retired_documents(&self.registry);
+        }
         if Rc::strong_count(&self.registry) == 1 {
             crate::js::forget_registry(&self.registry);
             self.registry.borrow_mut().clear();
@@ -2362,6 +2369,12 @@ impl Engine {
         }
     }
 
+    // https://dom.spec.whatwg.org/#garbage-collection
+    fn collect_retired_documents(&self) {
+        self.js_runtime.collect();
+        reclaim_retired_documents(&self.runtime.registry, &self.runtime.wrappers);
+    }
+
     #[must_use]
     pub fn drain_ready(&mut self) -> bool {
         self.drain_ready_until(std::time::Instant::now() + crate::TURN_SCRIPT_BUDGET)
@@ -2384,6 +2397,9 @@ impl Engine {
         self.expire_worker_scripts();
         self.run_pending_unload_checks();
         self.reconcile_frames();
+        if self.runtime.registry.borrow().retired.needs_collection() {
+            self.collect_retired_documents();
+        }
         let mut steps = 0_usize;
         let mut frames: Vec<FrameId> = Vec::new();
         loop {
@@ -4342,7 +4358,10 @@ impl Drop for Engine {
         self.shared_workers.clear();
         self.forget_window_registration();
         self.frames.clear();
-        self.js_runtime.collect();
+        self.collect_retired_documents();
+        if retired_worlds_are_the_last(&self.runtime.registry.borrow()) {
+            forget_retired_documents(&self.runtime.registry);
+        }
     }
 }
 
@@ -8168,6 +8187,82 @@ mod paint_tests {
                 .eval_in(FrameId::MAIN, "window.log.join('|')")
                 .expect("evaluate"),
             "ctor:0:0:false|attr:id=a|connected:a:1"
+        );
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    #[test]
+    fn a_document_of_a_closed_window_goes_when_script_lets_go_of_it() {
+        const PAGE: &str = "<p id=p class=a>x</p><script>\
+            const p = document.getElementById('p');\
+            const list = p.classList, style = p.style, attr = p.getAttributeNode('id');\
+            window.addEventListener('click', () => list);\
+            p.addEventListener('click', () => [style, attr, document.scripts]);\
+            p.onclick = () => p;\
+            new MutationObserver(() => p).observe(p, { attributes: true });\
+            </script>";
+        let mut engine = engine();
+        mount(&mut engine, "<!doctype html><body>");
+        let _ready = engine.drain_ready();
+        for step in [
+            "window.f = document.createElement('iframe'); document.body.append(f)",
+            "f.remove(); window.f = null",
+        ] {
+            engine.eval_in(FrameId::MAIN, step).expect("runs");
+            let _ready = engine.drain_ready();
+        }
+        engine.collect_retired_documents();
+        let before = engine.runtime.documents.borrow_mut().values_mut().count();
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                &format!(
+                    "window.f = document.createElement('iframe'); f.srcdoc = {PAGE:?}; \
+                     document.body.append(f)"
+                ),
+            )
+            .expect("runs");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while engine
+            .eval_in(FrameId::MAIN, "f.contentDocument.scripts.length")
+            .expect("runs")
+            != "1"
+        {
+            assert!(std::time::Instant::now() < deadline);
+            let _ready = engine.drain_ready();
+            std::thread::yield_now();
+        }
+        let held = engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.d = f.contentDocument; f.remove(); window.f = null; \
+                 d.addEventListener('x', () => d); d.body.classList.add('b'); \
+                 d.querySelectorAll('p').length + d.getElementById('p').classList.value",
+            )
+            .expect("runs");
+        assert_eq!(held, "1a");
+        let _ready = engine.drain_ready();
+        engine.collect_retired_documents();
+        assert_eq!(
+            engine.runtime.documents.borrow_mut().values_mut().count(),
+            before + 1
+        );
+        let held = engine
+            .eval_in(
+                FrameId::MAIN,
+                "d.querySelectorAll('p').length + d.body.className + d.getElementById('p').getAttributeNode('id').value",
+            )
+            .expect("runs");
+        assert_eq!(held, "1bp");
+        engine
+            .eval_in(FrameId::MAIN, "window.d = null")
+            .expect("runs");
+        let _ready = engine.drain_ready();
+        engine.collect_retired_documents();
+        engine.collect_retired_documents();
+        assert_eq!(
+            engine.runtime.documents.borrow_mut().values_mut().count(),
+            before
         );
     }
 

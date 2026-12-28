@@ -1,0 +1,15 @@
+id: rust-host-function-through-realm-world
+valid:
+  - |
+    fn install(ctx: &Ctx<'_>) {
+        let cookie_world = RealmWorld::of(ctx);
+    }
+invalid:
+  - |
+    fn install(world: &Rc<RefCell<World>>) {
+        let cookie_world = Rc::downgrade(world);
+    }
+  - |
+    fn install(world: &Rc<RefCell<World>>) {
+        let cookie_world = Rc::clone(world);
+    }

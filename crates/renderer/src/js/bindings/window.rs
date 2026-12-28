@@ -1,4 +1,4 @@
-use super::{events, main_document, world, world_for_node};
+use super::{RealmWorld, events, main_document, world, world_for_node};
 use rquickjs::function::{Opt, This};
 use rquickjs::object::Accessor;
 
@@ -412,10 +412,10 @@ pub(crate) fn install_location<'js>(
     globals: &Object<'js>,
     world: &Rc<RefCell<World>>,
 ) -> Result<()> {
-    let location = build_location(ctx, world)?;
+    let location = build_location(ctx)?;
     world.borrow_mut().handles.location_object = Some(Persistent::save(ctx, location));
-    let getter_owner = Rc::downgrade(world);
-    let setter_owner = Rc::downgrade(world);
+    let getter_owner = RealmWorld::of(ctx);
+    let setter_owner = RealmWorld::of(ctx);
     globals.prop(
         "location",
         Accessor::new(
@@ -455,7 +455,7 @@ fn require_same_origin_location(ctx: &Ctx<'_>, owner: &Rc<RefCell<World>>) -> Re
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-location-interface
-fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Object<'js>> {
+fn build_location<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let components = [
         ("pathname", Component::Pathname),
         ("href", Component::Href),
@@ -469,7 +469,7 @@ fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Obj
     ];
     let location = Object::new(ctx.clone())?;
     for (name, component) in components {
-        let owner = Rc::downgrade(world);
+        let owner = RealmWorld::of(ctx);
         let getter = Accessor::new_get(move |ctx: Ctx<'js>| -> Result<String> {
             let Some(owner) = owner.upgrade() else {
                 return Err(Exception::throw_internal(&ctx, "location is gone"));
@@ -481,7 +481,7 @@ fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Obj
             location.prop(name, getter.enumerable())?;
             continue;
         }
-        let owner = Rc::downgrade(world);
+        let owner = RealmWorld::of(ctx);
         location.prop(
             name,
             getter
@@ -498,7 +498,7 @@ fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Obj
         )?;
     }
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-assign
-    let assign_owner = Rc::downgrade(world);
+    let assign_owner = RealmWorld::of(ctx);
     location.set(
         "assign",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
@@ -510,7 +510,7 @@ fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Obj
         }),
     )?;
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-replace
-    let replace_owner = Rc::downgrade(world);
+    let replace_owner = RealmWorld::of(ctx);
     location.set(
         "replace",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
@@ -521,7 +521,7 @@ fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Obj
         }),
     )?;
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-reload
-    let reload_owner = Rc::downgrade(world);
+    let reload_owner = RealmWorld::of(ctx);
     location.set(
         "reload",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>| -> Result<()> {
@@ -533,7 +533,7 @@ fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Obj
             Ok(())
         }),
     )?;
-    let tostring_owner = Rc::downgrade(world);
+    let tostring_owner = RealmWorld::of(ctx);
     location.set(
         "toString",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>| -> Result<String> {

@@ -926,6 +926,89 @@ fn a_lazy_iframe_loads_when_it_comes_near_the_viewport_or_becomes_eager() {
     );
 }
 
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+#[test]
+fn a_document_that_script_holds_stays_usable_after_its_frame_goes_on() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-held-document");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const leave = {
+                 removed: child => child.remove(),
+                 srcdoc: child => { child.srcdoc = '<b>new</b>'; return load(child); },
+                 navigated: child => { child.contentWindow.location = '/child'; return load(child); },
+             };
+             const load = child => new Promise(resolve => { child.onload = resolve; });
+             const seen = {};
+             for (const [name, act] of Object.entries(leave)) {
+                 const child = document.createElement('iframe');
+                 child.srcdoc = '<p id=p>old</p><template id=t><i>inside</i></template>';
+                 document.body.append(child);
+                 await load(child);
+                 const page = child.contentDocument;
+                 const inside = page.getElementById('t').content;
+                 await act(child);
+                 page.body.append(page.createElement('em'));
+                 seen[name] = [
+                     page.getElementById('p').textContent,
+                     inside.textContent,
+                     page.activeElement === page.body,
+                     page.defaultView,
+                     page.URL,
+                     page.body.lastChild.localName,
+                     child.contentDocument === page,
+                 ];
+                 document.body.append(page.getElementById('p'));
+                 seen[name].push(document.body.lastChild.textContent);
+             }
+             return seen;"
+        ),
+        json!({
+            "removed": ["old", "inside", true, null, "about:srcdoc", "em", false, "old"],
+            "srcdoc": ["old", "inside", true, null, "about:srcdoc", "em", false, "old"],
+            "navigated": ["old", "inside", true, null, "about:srcdoc", "em", false, "old"],
+        })
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#concept-realm-settings-object
+// https://html.spec.whatwg.org/multipage/browsers.html#same-origin
+#[test]
+fn a_function_of_an_old_window_cannot_read_the_page_that_replaced_it() {
+    const STORING: &[u8] = b"<!doctype html><script>
+localStorage.key = 'other';
+sessionStorage.key = 'other';
+</script>";
+    let other = TestServer::start(vec![("/", ok("text/html", STORING))], None);
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-old-window");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            &format!(
+                "localStorage.key = 'own';
+                 sessionStorage.key = 'own';
+                 frame.srcdoc = '<p>old</p>';
+                 await loaded();
+                 const read = frame.contentWindow.eval(`({{
+                     local: () => localStorage.getItem('key'),
+                     session: () => sessionStorage.getItem('key'),
+                     realm: () => location.toString.constructor === Function,
+                     href: () => location.href,
+                     window: () => {{ try {{ return window.localStorage.key; }} catch (error) {{ return error.name; }} }},
+                 }})`);
+                 frame.removeAttribute('srcdoc');
+                 frame.src = 'http://{}/';
+                 await loaded();
+                 return Object.fromEntries(Object.entries(read).map(([name, get]) => [name, get()]));",
+                other.address()
+            )
+        ),
+        json!({ "local": "own", "session": "own", "realm": true, "href": "about:srcdoc", "window": "SecurityError" })
+    );
+}
+
 // https://html.spec.whatwg.org/multipage/parsing.html#the-end — the removal of the last iframe that loads ends the wait for the load event, also when the page inserts it again at once
 #[test]
 fn a_page_loads_when_its_only_iframe_moves_in_each_of_its_loads() {

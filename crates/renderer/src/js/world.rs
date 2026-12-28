@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use net::ReferrerPolicy;
-use rquickjs::{Constructor, Object, Persistent, Value, class::Trace, function::Function};
+use rquickjs::class::{Trace, Tracer};
+use rquickjs::{Constructor, Object, Persistent, Value, function::Function};
 use rustc_hash::FxHashMap;
 use url::Url;
 
@@ -20,6 +21,7 @@ use crate::js::document_guard::{DocumentRef, DocumentRefMut};
 use crate::js::FrameRuntime;
 use crate::js::canvas::{Canvas2D, CanvasId, Gradient, Pattern, SourceImage};
 use crate::js::node_wrappers::NodeWrappers;
+use crate::js::retired_documents::WindowFate;
 use crate::messaging::{MAX_FRAMES, SharedHandle};
 use crate::protocol::{
     ExecutionTarget, FrameId, SandboxFlag, SandboxFlags, StorageChange, StorageError, StorageKey,
@@ -45,12 +47,12 @@ pub(crate) struct RealmRegistry {
     pub(crate) private_slots: Option<PrivateSlots>,
     documents: FxHashMap<u32, Weak<RefCell<World>>>,
     released_realms: bool,
+    pub(crate) retired: super::retired_documents::Retired,
     frames: HashMap<(u64, FrameId), Weak<RefCell<World>>>,
     windows: HashMap<crate::protocol::WindowId, Weak<RefCell<World>>>,
     next_engine: u64,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     navigating_engines: HashSet<u64>,
-    same_object: WrapperCache<(NodeId, SameObject)>,
     frame_documents: HashMap<NodeId, NodeId>,
     // https://dom.spec.whatwg.org/#concept-node-adopt
     // https://github.com/whatwg/dom/issues/977
@@ -75,36 +77,6 @@ pub(crate) struct RealmRegistry {
 pub(crate) struct PrivateSlots {
     pub(crate) factory: Persistent<Function<'static>>,
     pub(crate) realms: HashSet<usize>,
-}
-
-pub(crate) struct WrapperCache<K> {
-    entries: HashMap<K, Persistent<Value<'static>>>,
-}
-
-impl<K> Default for WrapperCache<K> {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-        }
-    }
-}
-
-impl<K: Eq + Hash> WrapperCache<K> {
-    pub(crate) fn get(&self, key: &K) -> Option<Persistent<Value<'static>>> {
-        self.entries.get(key).cloned()
-    }
-
-    pub(crate) fn insert(&mut self, key: K, value: Persistent<Value<'static>>) {
-        self.entries.insert(key, value);
-    }
-
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
-        self.entries.retain(|key, _| keep(key));
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -549,6 +521,16 @@ impl RealmRegistry {
         self.released_realms = false;
     }
 
+    // https://dom.spec.whatwg.org/#garbage-collection
+    pub(crate) fn expect_collection(&mut self) {
+        self.released_realms = true;
+    }
+
+    pub(crate) fn forget_frame_document(&mut self, documents: &DocumentStore, document: u32) {
+        self.frame_documents
+            .retain(|_, root| documents.owner_document(*root) != Some(document));
+    }
+
     pub(crate) fn document_world(&self, document: u32) -> Option<Rc<RefCell<World>>> {
         self.documents.get(&document).and_then(Weak::upgrade)
     }
@@ -558,8 +540,6 @@ impl RealmRegistry {
             .forget_document(|node| documents.contains_node(node));
         self.custom_elements.forget_document(id);
         self.documents.remove(&id);
-        self.same_object
-            .retain(|(node, _)| documents.contains_node(*node));
         self.canvas_nodes
             .retain(|node, _| documents.contains_node(*node));
         self.canvases.retain(|_, slot| match slot.owner {
@@ -588,8 +568,6 @@ impl RealmRegistry {
         }
         self.last_wrapper_prune_epoch = epoch;
         self.last_wrapper_prune_len = wrappers;
-        self.same_object
-            .retain(|(node, _)| documents.contains_node(*node));
         self.creation_realms
             .retain(|node, _| documents.contains_node(*node));
         self.canvas_nodes
@@ -657,8 +635,6 @@ impl RealmRegistry {
 
     // https://dom.spec.whatwg.org/#garbage-collection
     pub(crate) fn prune_dead_nodes(&mut self, documents: &DocumentStore) {
-        self.same_object
-            .retain(|(node, _)| documents.contains_node(*node));
         self.creation_realms
             .retain(|node, _| documents.contains_node(*node));
         self.canvas_nodes
@@ -669,27 +645,27 @@ impl RealmRegistry {
         });
     }
 
-    pub(crate) fn same_object(
-        &self,
-        id: NodeId,
-        member: SameObject,
-    ) -> Option<Persistent<Value<'static>>> {
-        self.same_object.get(&(id, member))
-    }
-
-    pub(crate) fn intern_same_object(
-        &mut self,
-        id: NodeId,
-        member: SameObject,
-        value: Persistent<Value<'static>>,
-    ) {
-        self.same_object.insert((id, member), value);
-    }
-
     pub(crate) fn stamp_creation_realm(&mut self, id: NodeId, world: &Rc<RefCell<World>>) {
         self.creation_realms
             .entry(id)
             .or_insert_with(|| Rc::downgrade(world));
+    }
+
+    // https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface — the frame of a closed realm can hold a page of another origin next, so its nodes must not take their prototypes from there
+    pub(crate) fn move_creation_realm(
+        &mut self,
+        closed: &Rc<RefCell<World>>,
+        windowless: Option<&Rc<RefCell<World>>>,
+    ) {
+        self.creation_realms.retain(|_, creator| {
+            if !std::ptr::eq(creator.as_ptr(), Rc::as_ptr(closed)) {
+                return true;
+            }
+            windowless.is_some_and(|windowless| {
+                *creator = Rc::downgrade(windowless);
+                true
+            })
+        });
     }
 
     pub(crate) fn creation_realm(&self, id: NodeId) -> Option<Rc<RefCell<World>>> {
@@ -715,7 +691,6 @@ impl RealmRegistry {
         self.private_slots = None;
         self.documents.clear();
         self.frames.clear();
-        self.same_object.clear();
         self.frame_documents.clear();
         self.creation_realms.clear();
         self.canvases.clear();
@@ -1211,8 +1186,21 @@ impl ParsedFrames {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#environment-settings-object — what a document keeps when its navigable leaves it
+pub(crate) struct DocumentEnvironment {
+    pub(crate) url: Url,
+    base_url: Option<Url>,
+    origin: url::Origin,
+    domain: Rc<RefCell<Option<String>>>,
+    top_level: Option<url::Origin>,
+    policy: PolicyContainer,
+    sandbox: SandboxFlags,
+}
+
 // https://html.spec.whatwg.org/multipage/dom.html#document
 pub(crate) struct DocumentData {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — the environment of the old document, set once a navigation has written that of the new one
+    pub(crate) left: Option<DocumentEnvironment>,
     pub(crate) parsed_frames: ParsedFrames,
     pub(crate) document: Option<u32>,
     pub(crate) owned: HashSet<u32>,
@@ -1264,6 +1252,37 @@ pub(crate) struct DocumentData {
 }
 
 impl DocumentData {
+    pub(crate) fn environment(&self) -> DocumentEnvironment {
+        DocumentEnvironment {
+            url: self.document_url.clone(),
+            base_url: self.base_url.clone(),
+            origin: self.origin.clone(),
+            domain: Rc::clone(&self.domain),
+            top_level: self.top_level.clone(),
+            policy: self.policy.clone(),
+            sandbox: self.sandbox,
+        }
+    }
+
+    pub(crate) fn enter(&mut self, environment: DocumentEnvironment) {
+        let DocumentEnvironment {
+            url,
+            base_url,
+            origin,
+            domain,
+            top_level,
+            policy,
+            sandbox,
+        } = environment;
+        self.document_url = url;
+        self.base_url = base_url;
+        self.origin = origin;
+        self.domain = domain;
+        self.top_level = top_level;
+        self.policy = policy;
+        self.sandbox = sandbox;
+    }
+
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading
     pub(crate) fn finish_loading(&mut self) {
         if self.lifecycle == DocumentLifecycle::Loading {
@@ -1370,6 +1389,8 @@ pub(crate) struct World {
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
     file_pickers: BTreeMap<u64, NodeId>,
     next_file_picker: u64,
+    // https://tc39.es/ecma262/#sec-code-realms — set in the world of a closed window while script can reach its realm
+    pub(crate) closed_window: Weak<()>,
 }
 
 // https://tc39.es/ecma262/#sec-code-realms
@@ -1402,6 +1423,123 @@ pub(crate) struct RealmHandles {
     pub(crate) weak_references: Option<WeakReferences>,
     pub(crate) deliver_mutations_fn: Option<Persistent<Function<'static>>>,
     pub(crate) update_selectedcontents_fn: Option<Persistent<Function<'static>>>,
+}
+
+// https://dom.spec.whatwg.org/#garbage-collection — dropped after every cell of the world is free again
+pub(crate) type ScriptValues = Vec<Box<dyn std::any::Any>>;
+
+fn trace_values<'a, 'b, 'js, T: Trace<'js> + 'b>(
+    tracer: Tracer<'a, 'js>,
+    values: impl IntoIterator<Item = &'b T>,
+) {
+    for value in values {
+        value.trace(tracer);
+    }
+}
+
+// https://dom.spec.whatwg.org/#garbage-collection
+impl<'js> Trace<'js> for RealmHandles {
+    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        let Self {
+            window_object,
+            standalone_targets,
+            standalone_listeners,
+            standalone_managed_handlers: _,
+            next_standalone_target: _,
+            caches,
+            brands,
+            bridge,
+            deferred,
+            pending_timings: _,
+            animation_clock: _,
+            scroll_promises,
+            location_object,
+            current_event,
+            pristine_number,
+            pristine_boolean,
+            pristine_reflect_set,
+            pristine_queue_microtask,
+            pristine_eval_error,
+            pristine_blob,
+            pristine_set_timeout,
+            event_ctors,
+            weak_references,
+            deliver_mutations_fn,
+            update_selectedcontents_fn,
+        } = self;
+        trace_values(tracer, [window_object, bridge, location_object]);
+        trace_values(tracer, standalone_targets.values());
+        trace_values(tracer, brands.values());
+        trace_values(tracer, event_ctors.values());
+        trace_values(tracer, scroll_promises);
+        trace_listeners(tracer, standalone_listeners.values().flatten());
+        caches.trace(tracer);
+        deferred.trace(tracer);
+        current_event.trace(tracer);
+        pristine_blob.trace(tracer);
+        trace_values(
+            tracer,
+            [
+                pristine_number,
+                pristine_boolean,
+                pristine_reflect_set,
+                pristine_queue_microtask,
+                pristine_eval_error,
+                pristine_set_timeout,
+                deliver_mutations_fn,
+                update_selectedcontents_fn,
+            ],
+        );
+        if let Some(WeakReferences { constructor, deref }) = weak_references {
+            constructor.trace(tracer);
+            deref.trace(tracer);
+        }
+    }
+}
+
+impl RealmHandles {
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document — aborting the document ends what its window still waits for
+    pub(crate) fn leave_window(&mut self) {
+        self.standalone_targets.clear();
+        self.standalone_listeners.clear();
+        self.standalone_managed_handlers.clear();
+        self.scroll_promises.clear();
+        self.current_event = None;
+        self.caches.clear();
+    }
+}
+
+impl<'js> Trace<'js> for RealmCaches {
+    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        let Self {
+            element_reference_cache,
+            document_named,
+            implementations,
+            form_named_lists,
+            selection_range,
+        } = self;
+        trace_values(
+            tracer,
+            element_reference_cache.values().map(|entry| &entry.object),
+        );
+        trace_values(tracer, document_named.values());
+        trace_values(tracer, implementations.values());
+        trace_values(tracer, form_named_lists.values());
+        trace_values(tracer, selection_range.values().map(|(_, range)| range));
+    }
+}
+
+// https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke — a dispatch that runs shares the listener, and what it still uses must stay
+fn trace_listeners<'a, 'b, 'js>(
+    tracer: Tracer<'a, 'js>,
+    listeners: impl IntoIterator<Item = &'b Rc<Listener>>,
+) {
+    for listener in listeners {
+        if Rc::strong_count(listener) == 1 {
+            listener.callback.trace(tracer);
+            listener.signal.trace(tracer);
+        }
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
@@ -1456,6 +1594,16 @@ pub(crate) struct EventTargetState {
 }
 
 impl EventTargetState {
+    // https://dom.spec.whatwg.org/#garbage-collection
+    fn trace(&self, tracer: Tracer<'_, '_>) {
+        trace_listeners(tracer, self.listeners.values().flatten());
+        for slot in self.handlers.values() {
+            if let HandlerValue::Value(value) = &slot.value {
+                value.trace(tracer);
+            }
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     fn window_listens_to(&self, typ: &str) -> bool {
         self.listeners
@@ -1902,7 +2050,7 @@ impl DocumentState {
     }
 
     // https://dom.spec.whatwg.org/#concept-node-adopt
-    fn transfer_node(&mut self, target: &mut Self, node: NodeId) {
+    pub(crate) fn transfer_node(&mut self, target: &mut Self, node: NodeId) {
         if let Some(nonce) = self.nonce_slots.remove(&node) {
             target.nonce_slots.insert(node, nonce);
         }
@@ -2087,6 +2235,7 @@ macro_rules! build_world {
             realm_context: None,
             realm_slot: Weak::new(),
             worker_close_requested: Rc::new(Cell::new(false)),
+            closed_window: Weak::new(),
             compiling_handler: Cell::new(false),
             browser_eval_depth: Cell::new(0),
             driver_timers: RefCell::new(HashSet::new()),
@@ -2135,6 +2284,7 @@ impl World {
         let realm = runtime.registry.borrow_mut().allocate_realm();
         let origin = web_origin::from_url(&document_url);
         let doc = Rc::new(RefCell::new(DocumentData {
+            left: None,
             document: None,
             owned: HashSet::new(),
             pending_frames: Vec::new(),
@@ -2527,7 +2677,7 @@ impl World {
     fn drop_active_document(&mut self) {
         let (old, old_blob_scope) = {
             let mut doc = self.doc.borrow_mut();
-            let Some(old) = doc.document.take() else {
+            let Some(old) = doc.document else {
                 return;
             };
             doc.owned.remove(&old);
@@ -2536,11 +2686,12 @@ impl World {
             (old, old_blob_scope)
         };
         self.runtime.services.unload_object_urls(old_blob_scope);
-        self.remove_document(old);
+        let _windowless = self.release_documents(vec![old], WindowFate::Stays);
+        self.doc.borrow_mut().document = None;
     }
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
-    fn remove_document(&mut self, document: u32) {
+    pub(crate) fn remove_document(&mut self, document: u32) {
         let removed = self.runtime.documents.borrow_mut().remove(document);
         drop(removed);
         let documents = Rc::clone(&self.runtime.documents);
@@ -2560,7 +2711,12 @@ impl World {
         self.wrappers.retain(keep);
     }
 
-    pub(crate) fn forget_owned_documents(&mut self) {
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document — returns the world of the documents that stay because script holds one of them
+    pub(crate) fn forget_owned_documents(
+        &mut self,
+        window: WindowFate,
+    ) -> Option<Rc<RefCell<Self>>> {
+        let mut windowless = None;
         if self.isolated.is_none() {
             let old_blob_scope = {
                 let mut doc = self.doc.borrow_mut();
@@ -2568,8 +2724,8 @@ impl World {
             };
             self.runtime.services.unload_object_urls(old_blob_scope);
             let ids: Vec<u32> = self.doc.borrow_mut().owned.drain().collect();
-            for id in ids {
-                self.remove_document(id);
+            windowless = self.release_documents(ids, window);
+            {
                 let documents = self.runtime.documents.borrow();
                 self.win
                     .borrow_mut()
@@ -2582,6 +2738,7 @@ impl World {
             .registry
             .borrow_mut()
             .forget_realm(self.realm_id());
+        windowless
     }
 
     // https://dom.spec.whatwg.org/#garbage-collection
@@ -4886,8 +5043,57 @@ impl World {
             .and_then(|parsed| crate::dom::tree::shadow_root_host(parsed.base(), id))
     }
 
+    // https://dom.spec.whatwg.org/#garbage-collection — a cell that is borrowed keeps its values, here and in `take_script_values`
+    pub(crate) fn trace_script_values(&self, tracer: Tracer<'_, '_>) {
+        self.handles.trace(tracer);
+        if let Ok(win) = self.win.try_borrow_mut() {
+            win.events.trace(tracer);
+        }
+        let Ok(doc) = self.doc.try_borrow_mut() else {
+            return;
+        };
+        trace_values(tracer, doc.input_files.values().flatten());
+        trace_values(tracer, doc.input_file_list.values());
+        if let (Ok(registry), Ok(documents)) = (
+            self.runtime.registry.try_borrow_mut(),
+            self.runtime.documents.try_borrow(),
+        ) {
+            registry.attributes.trace(tracer, |document| {
+                documents
+                    .owner_document(document)
+                    .is_some_and(|id| doc.owned.contains(&id))
+            });
+        }
+    }
+
+    pub(crate) fn take_script_values(&mut self) -> ScriptValues {
+        let mut values: ScriptValues = vec![Box::new(std::mem::take(&mut self.handles))];
+        if let Ok(mut win) = self.win.try_borrow_mut() {
+            values.push(Box::new(std::mem::take(&mut win.events)));
+        }
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return values;
+        };
+        values.push(Box::new(std::mem::take(&mut doc.input_files)));
+        values.push(Box::new(std::mem::take(&mut doc.input_file_list)));
+        if let (Ok(mut registry), Ok(documents)) = (
+            self.runtime.registry.try_borrow_mut(),
+            self.runtime.documents.try_borrow(),
+        ) {
+            registry.attributes.take_script_values(
+                |document| {
+                    documents
+                        .owner_document(document)
+                        .is_some_and(|id| doc.owned.contains(&id))
+                },
+                &mut values,
+            );
+        }
+        values
+    }
+
     pub(crate) fn forget_realm_registrations(&mut self) {
-        self.runtime.registry.borrow_mut().released_realms = true;
+        self.runtime.registry.borrow_mut().expect_collection();
         self.runtime
             .scheduler_tasks
             .borrow_mut()
@@ -4927,19 +5133,16 @@ impl World {
         id: NodeId,
         member: SameObject,
     ) -> Option<Persistent<Value<'static>>> {
-        self.runtime.registry.borrow().same_object(id, member)
+        self.wrappers.same_object(id, member)
     }
 
     pub(crate) fn intern_same_object(
-        &mut self,
+        &self,
         id: NodeId,
         member: SameObject,
         value: Persistent<Value<'static>>,
     ) {
-        self.runtime
-            .registry
-            .borrow_mut()
-            .intern_same_object(id, member, value);
+        self.wrappers.intern_same_object(id, member, value);
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
@@ -5481,6 +5684,26 @@ impl AttributeRegistry {
         }
         self.attached.insert(key, id);
         Ok(previous)
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    fn trace(&self, tracer: Tracer<'_, '_>, owned: impl Fn(NodeId) -> bool) {
+        for entry in self.entries.values() {
+            if owned(entry.state.document) {
+                entry.wrapper.trace(tracer);
+                trace_listeners(tracer, &entry.listeners);
+            }
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    fn take_script_values(&mut self, owned: impl Fn(NodeId) -> bool, values: &mut ScriptValues) {
+        for entry in self.entries.values_mut() {
+            if owned(entry.state.document) {
+                values.push(Box::new(entry.wrapper.take()));
+                values.push(Box::new(std::mem::take(&mut entry.listeners)));
+            }
+        }
     }
 
     fn forget_document(&mut self, keep: impl Fn(NodeId) -> bool) {

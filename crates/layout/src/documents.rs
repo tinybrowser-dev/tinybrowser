@@ -1384,6 +1384,11 @@ impl DocumentStore {
     }
 
     #[must_use]
+    pub fn document_nodes(&self, id: u32) -> Vec<NodeId> {
+        self.nodes.document_nodes(id).to_vec()
+    }
+
+    #[must_use]
     pub fn total_nodes(&self) -> usize {
         self.nodes.len()
     }

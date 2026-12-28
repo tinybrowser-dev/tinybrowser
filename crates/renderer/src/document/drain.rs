@@ -347,8 +347,11 @@ impl Document {
             self.services.cancel_stream(stream);
         }
         self.shared.lock().close_target_ports(self.frame.into());
-        self.world.borrow_mut().forget_owned_documents();
         self.close_js_realms();
+        let _windowless = self
+            .world
+            .borrow_mut()
+            .forget_owned_documents(crate::js::retired_documents::WindowFate::Stays);
     }
 
     pub(crate) fn waiting_for_load(&self) -> bool {

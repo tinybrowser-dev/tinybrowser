@@ -1965,6 +1965,11 @@ impl Document {
         let resolved_by_browser = std::mem::take(&mut self.name_resolved);
         self.committed = true;
         let creation_url = url.clone();
+        {
+            let world = self.world.borrow();
+            let left = world.doc().environment();
+            world.doc_mut().left = Some(left);
+        }
         self.set_document_url(url, origin);
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#concept-document-creation-url
         self.world.borrow().doc_mut().creation_url = creation_url;
@@ -3469,9 +3474,9 @@ impl Document {
     }
 
     fn close_js_realms(&mut self) {
+        self.close_isolated_realms();
         self.js = Rc::new(OnceCell::new());
         self.world.borrow_mut().set_realm_slot(&self.js);
-        self.close_isolated_realms();
     }
 
     fn close_isolated_realms(&mut self) {

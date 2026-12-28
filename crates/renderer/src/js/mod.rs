@@ -7,6 +7,7 @@ mod animation_frames;
 mod bindings;
 mod bridge;
 mod canvas;
+mod closed_window;
 mod compression;
 mod crypto;
 pub(crate) mod deferred;
@@ -32,6 +33,7 @@ pub(crate) mod world;
 pub(crate) mod node_wrappers;
 mod observers;
 mod reactions;
+pub(crate) mod retired_documents;
 
 pub(crate) use bindings::ResourceTiming;
 pub(crate) use bindings::finish_adoption;
@@ -2554,12 +2556,9 @@ impl JsRealm {
         }
     }
 
-    fn install_isolated_extra_stubs(
-        ctx: &Ctx<'_>,
-        world: &Rc<RefCell<World>>,
-    ) -> rquickjs::Result<()> {
+    fn install_isolated_extra_stubs(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         let loaded = Cell::new(false);
-        let extra_world = Rc::downgrade(world);
+        let extra_world = bindings::RealmWorld::of(ctx);
         let load = Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> rquickjs::Result<()> {
             if loaded.replace(true) {
                 return Ok(());
@@ -2620,12 +2619,12 @@ impl JsRealm {
             self.install_task_host_functions(&ctx, &world)?;
             Self::install_animation_frame_host_functions(&ctx, &self.animation_frames)?;
             install_observation_host_functions(&ctx, &observations_pending)?;
-            Self::install_document_host_functions(&ctx, &world)?;
+            Self::install_document_host_functions(&ctx)?;
             Self::install_websocket_host_functions(&ctx, &world)?;
-            Self::install_url_host_functions(&ctx, &world)?;
-            install_storage_host_functions(&ctx, &world)?;
-            install_window_host_functions(&ctx, &world)?;
-            install_window_messaging_functions(&ctx, &world)?;
+            Self::install_url_host_functions(&ctx)?;
+            install_storage_host_functions(&ctx)?;
+            install_window_host_functions(&ctx)?;
+            install_window_messaging_functions(&ctx)?;
             install_history_host_functions(&ctx, &world)?;
             url_parts::install(&ctx)?;
             url_pattern::install(&ctx)?;
@@ -2639,7 +2638,7 @@ impl JsRealm {
                     .borrow_mut()
                     .intern_brand("HashChangeEvent", Persistent::save(&ctx, prototype));
                 Self::capture_event_ctors(&ctx, &world);
-                Self::install_isolated_extra_stubs(&ctx, &world)?;
+                Self::install_isolated_extra_stubs(&ctx)?;
             } else {
                 fonts::install(&ctx)?;
                 intl::install(&ctx)?;
@@ -2659,7 +2658,7 @@ impl JsRealm {
                 Self::capture_event_ctors(&ctx, &world);
             }
             if let Some(context) = extension_context(&world) {
-                Self::install_extension_api_ctx(&ctx, &world, context)?;
+                Self::install_extension_api_ctx(&ctx, context)?;
             }
             Ok(())
         })
@@ -2667,17 +2666,12 @@ impl JsRealm {
 
     // https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work-in-isolated-worlds — a sandbox world adopted by an extension gains the chrome.* surface of that extension.
     pub(crate) fn install_extension_api(&self, context: ExtensionContext) -> Result<(), JsError> {
-        let world = self.world.clone();
         self.context
-            .with(|ctx| Self::install_extension_api_ctx(&ctx, &world, context))
+            .with(|ctx| Self::install_extension_api_ctx(&ctx, context))
     }
 
-    fn install_extension_api_ctx(
-        ctx: &Ctx<'_>,
-        world: &Rc<RefCell<World>>,
-        context: ExtensionContext,
-    ) -> Result<(), JsError> {
-        crate::js::extension::install(ctx, world, context)?;
+    fn install_extension_api_ctx(ctx: &Ctx<'_>, context: ExtensionContext) -> Result<(), JsError> {
+        crate::js::extension::install(ctx, context)?;
         bridge::evaluate_shim(ctx, &shims::CHROME)?;
         Ok(())
     }
@@ -2690,11 +2684,11 @@ impl JsRealm {
             bindings::install_worker(&ctx, &world)?;
             intl::install(&ctx)?;
             self.install_task_host_functions(&ctx, &world)?;
-            Self::install_url_host_functions(&ctx, &world)?;
+            Self::install_url_host_functions(&ctx)?;
             Self::install_websocket_host_functions(&ctx, &world)?;
-            Self::install_import_scripts_host(&ctx, &world)?;
+            Self::install_import_scripts_host(&ctx)?;
             crypto::install(&ctx)?;
-            install_storage_host_functions(&ctx, &world)?;
+            install_storage_host_functions(&ctx)?;
             url_parts::install(&ctx)?;
             url_pattern::install(&ctx)?;
             compression::install(&ctx)?;
@@ -2704,18 +2698,15 @@ impl JsRealm {
             crate::js::canvas::install(&ctx)?;
             bridge::evaluate_bundle(&ctx, &shims::WORKER)?;
             if let Some(context) = extension_context(&world) {
-                Self::install_extension_api_ctx(&ctx, &world, context)?;
+                Self::install_extension_api_ctx(&ctx, context)?;
             }
             Ok(())
         })
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-importscripts
-    fn install_import_scripts_host(
-        ctx: &Ctx<'_>,
-        world: &Rc<RefCell<World>>,
-    ) -> Result<(), JsError> {
-        let import_world = Rc::downgrade(world);
+    fn install_import_scripts_host(ctx: &Ctx<'_>) -> Result<(), JsError> {
+        let import_world = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__tbImportScripts",
             Func::from(
@@ -2863,11 +2854,8 @@ impl JsRealm {
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate
-    fn install_evaluation_host_functions(
-        ctx: &Ctx<'_>,
-        world: &Rc<RefCell<World>>,
-    ) -> Result<(), JsError> {
-        let begin_world = Rc::downgrade(world);
+    fn install_evaluation_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
+        let begin_world = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__tbBeginEvaluation",
             Func::from(move |id: String| {
@@ -2882,7 +2870,7 @@ impl JsRealm {
             }),
         )?;
 
-        let complete_world = Rc::downgrade(world);
+        let complete_world = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__tbCompleteEvaluation",
             Func::from(move |id: String, text: String| {
@@ -2899,7 +2887,7 @@ impl JsRealm {
             }),
         )?;
 
-        let pending_world = Rc::downgrade(world);
+        let pending_world = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__tbEvaluationPending",
             Func::from(move |id: String| {
@@ -2917,7 +2905,7 @@ impl JsRealm {
             }),
         )?;
 
-        let take_world = Rc::downgrade(world);
+        let take_world = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__tbTakeEvaluation",
             Func::from(move |id: String| -> String {
@@ -2938,7 +2926,7 @@ impl JsRealm {
             }),
         )?;
 
-        let cancel_world = Rc::downgrade(world);
+        let cancel_world = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__tbCancelEvaluation",
             Func::from(move |id: String| {
@@ -2964,15 +2952,15 @@ impl JsRealm {
         let outbox = Rc::clone(&self.world.borrow().outbox);
         let realm = self.world.borrow().realm_id();
         Self::install_timer_host_functions(ctx, &outbox, realm)?;
-        Self::install_evaluation_host_functions(ctx, world)?;
+        Self::install_evaluation_host_functions(ctx)?;
         Self::install_binding_globals(ctx, world)?;
         install_header_policy_host_functions(ctx)?;
         install_mime_host_functions(ctx)?;
-        install_sync_fetch(ctx, world)?;
+        install_sync_fetch(ctx)?;
         install_stream_host_functions(ctx, world)?;
-        Self::install_csp_host_functions(ctx, world)?;
+        Self::install_csp_host_functions(ctx)?;
         let fetch_outbox = Rc::clone(&outbox);
-        let fetch_world = Rc::downgrade(world);
+        let fetch_world = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__queueFetch",
             Func::from(
@@ -3099,7 +3087,7 @@ impl JsRealm {
         target: WebSocketTarget,
     ) -> Result<(), JsError> {
         let open_outbox = Rc::clone(outbox);
-        let csp_world = Rc::downgrade(world);
+        let csp_world = bindings::RealmWorld::of(ctx);
         let initiator = {
             let world = world.borrow();
             let origin = world.doc.borrow().origin.clone();
@@ -3154,12 +3142,9 @@ impl JsRealm {
         Ok(())
     }
 
-    fn install_csp_host_functions(
-        ctx: &Ctx<'_>,
-        world: &Rc<RefCell<World>>,
-    ) -> Result<(), JsError> {
-        let eval_world = Rc::downgrade(world);
-        let csp_world = Rc::downgrade(world);
+    fn install_csp_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
+        let eval_world = bindings::RealmWorld::of(ctx);
+        let csp_world = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__tbCspAllowsEval",
             Func::from(
@@ -3172,7 +3157,7 @@ impl JsRealm {
                 },
             ),
         )?;
-        let eval_world = Rc::downgrade(world);
+        let eval_world = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__tbTimerEval",
             Func::from(
@@ -3228,7 +3213,7 @@ impl JsRealm {
                 },
             ),
         )?;
-        Self::install_script_fetch_options_host(ctx, world)?;
+        Self::install_script_fetch_options_host(ctx)?;
         // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
         bridge::object(ctx)?.set(
             "__tbCspAllowsConnect",
@@ -3267,11 +3252,8 @@ impl JsRealm {
     }
 
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
-    fn install_script_fetch_options_host(
-        ctx: &Ctx<'_>,
-        world: &Rc<RefCell<World>>,
-    ) -> Result<(), JsError> {
-        let script_options = Rc::downgrade(world);
+    fn install_script_fetch_options_host(ctx: &Ctx<'_>) -> Result<(), JsError> {
+        let script_options = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__tbCurrentScriptFetchOptions",
             Func::from(move || -> Vec<String> {
@@ -3306,12 +3288,9 @@ impl JsRealm {
         Ok(())
     }
 
-    fn install_document_host_functions(
-        ctx: &Ctx<'_>,
-        world: &Rc<RefCell<World>>,
-    ) -> Result<(), JsError> {
-        let cookie_get = Rc::downgrade(world);
-        let cookie_set = Rc::downgrade(world);
+    fn install_document_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
+        let cookie_get = bindings::RealmWorld::of(ctx);
+        let cookie_set = bindings::RealmWorld::of(ctx);
 
         bridge::object(ctx)?.set(
             "__cookieGet",
@@ -3359,16 +3338,13 @@ impl JsRealm {
             }),
         )?;
 
-        Self::install_cookie_store_host_functions(ctx, world)
+        Self::install_cookie_store_host_functions(ctx)
     }
 
     // https://cookiestore.spec.whatwg.org/#cookie-store-interface
-    fn install_cookie_store_host_functions(
-        ctx: &Ctx<'_>,
-        world: &Rc<RefCell<World>>,
-    ) -> Result<(), JsError> {
+    fn install_cookie_store_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
         // https://cookiestore.spec.whatwg.org/#dom-cookiestore-get
-        let creation_url = Rc::downgrade(world);
+        let creation_url = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__tbCookieStoreCreationUrl",
             Func::from(move || {
@@ -3408,7 +3384,7 @@ impl JsRealm {
         );
 
         // https://html.spec.whatwg.org/multipage/webappapis.html#api-base-url
-        let api_base = Rc::downgrade(world);
+        let api_base = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__tbCookieStoreApiBaseUrl",
             Func::from(move || {
@@ -3418,7 +3394,7 @@ impl JsRealm {
             }),
         )?;
 
-        let store_get_all = Rc::downgrade(world);
+        let store_get_all = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__tbCookieStoreGetAll",
             Func::from(move || {
@@ -3439,7 +3415,7 @@ impl JsRealm {
             }),
         )?;
 
-        let store_set = Rc::downgrade(world);
+        let store_set = bindings::RealmWorld::of(ctx);
         bridge::object(ctx)?.set(
             "__tbCookieStoreSet",
             Func::from(
@@ -3467,16 +3443,13 @@ impl JsRealm {
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#the-workerglobalscope-common-interface
-    fn install_url_host_functions<'js>(
-        ctx: &Ctx<'js>,
-        world: &Rc<RefCell<World>>,
-    ) -> Result<(), JsError> {
-        let object_url_create = Rc::downgrade(world);
-        let object_url_revoke = Rc::downgrade(world);
-        let object_url_bytes = Rc::downgrade(world);
-        let object_url_type = Rc::downgrade(world);
-        let url_resolve = Rc::downgrade(world);
-        let realm_origin = Rc::downgrade(world);
+    fn install_url_host_functions<'js>(ctx: &Ctx<'js>) -> Result<(), JsError> {
+        let object_url_create = bindings::RealmWorld::of(ctx);
+        let object_url_revoke = bindings::RealmWorld::of(ctx);
+        let object_url_bytes = bindings::RealmWorld::of(ctx);
+        let object_url_type = bindings::RealmWorld::of(ctx);
+        let url_resolve = bindings::RealmWorld::of(ctx);
+        let realm_origin = bindings::RealmWorld::of(ctx);
 
         bridge::object(ctx)?.set(
             "__tbCreateObjectURL",
@@ -3583,7 +3556,7 @@ fn install_history_host_functions(
     world: &Rc<RefCell<World>>,
 ) -> Result<(), JsError> {
     let state = world.borrow().doc().history.state.clone();
-    let length_world = Rc::downgrade(world);
+    let length_world = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbHistoryLength",
         Func::from(move || {
@@ -3594,7 +3567,7 @@ fn install_history_host_functions(
     )?;
     bridge::object(ctx)?.set("__tbHistoryState", state)?;
     let update = |handling: crate::protocol::HistoryHandling| {
-        let update_world = Rc::downgrade(world);
+        let update_world = bindings::RealmWorld::of(ctx);
         move |ctx: Ctx<'_>, url: String, state: String| {
             if state.len() > crate::protocol::MAX_HISTORY_STATE_BYTES {
                 return Err(Exception::throw_range(
@@ -3649,8 +3622,8 @@ fn install_history_host_functions(
         "__tbHistoryReplace",
         Func::from(update(crate::protocol::HistoryHandling::Replace)),
     )?;
-    install_scroll_restoration_host_functions(ctx, world)?;
-    let traverse_world = Rc::downgrade(world);
+    install_scroll_restoration_host_functions(ctx)?;
+    let traverse_world = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbHistoryTraverse",
         Func::from(move |delta: i32| {
@@ -3669,11 +3642,8 @@ fn install_history_host_functions(
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scroll-restoration
-fn install_scroll_restoration_host_functions(
-    ctx: &Ctx<'_>,
-    world: &Rc<RefCell<World>>,
-) -> Result<(), JsError> {
-    let get_world = Rc::downgrade(world);
+fn install_scroll_restoration_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
+    let get_world = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbHistoryScrollRestoration",
         Func::from(move || {
@@ -3686,7 +3656,7 @@ fn install_scroll_restoration_host_functions(
             }
         }),
     )?;
-    let set_world = Rc::downgrade(world);
+    let set_world = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbHistorySetScrollRestoration",
         Func::from(move |value: String| {
@@ -3727,9 +3697,9 @@ fn install_observation_host_functions(
     Ok(())
 }
 
-fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), JsError> {
+fn install_window_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
-    let window_open = Rc::downgrade(world);
+    let window_open = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbOpen",
         Func::from(move |url: String, name: String, features: String| {
@@ -3738,7 +3708,7 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
         }),
     )?;
 
-    let window_close = Rc::downgrade(world);
+    let window_close = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbWindowClose",
         Func::from(move |window: u64| {
@@ -3752,7 +3722,7 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
         }),
     )?;
 
-    let opener = Rc::downgrade(world);
+    let opener = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbWindowOpener",
         Func::from(move || {
@@ -3770,7 +3740,7 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
         }),
     )?;
 
-    let disowner = Rc::downgrade(world);
+    let disowner = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbDisownOpener",
         Func::from(move || {
@@ -3783,7 +3753,7 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
     )?;
 
     // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-stop
-    let stop = Rc::downgrade(world);
+    let stop = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbStop",
         Func::from(move || {
@@ -3812,17 +3782,14 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
         ],
     );
 
-    install_user_prompt_host_function(ctx, world)?;
-    install_window_close_host_function(ctx, world)?;
+    install_user_prompt_host_function(ctx)?;
+    install_window_close_host_function(ctx)?;
     Ok(())
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
-fn install_user_prompt_host_function(
-    ctx: &Ctx<'_>,
-    world: &Rc<RefCell<World>>,
-) -> Result<(), JsError> {
-    let prompt_world = Rc::downgrade(world);
+fn install_user_prompt_host_function(ctx: &Ctx<'_>) -> Result<(), JsError> {
+    let prompt_world = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbUserPrompt",
         Func::from(
@@ -3863,11 +3830,8 @@ fn install_user_prompt_host_function(
     Ok(())
 }
 
-fn install_window_messaging_functions(
-    ctx: &Ctx<'_>,
-    world: &Rc<RefCell<World>>,
-) -> Result<(), JsError> {
-    let post_message = Rc::downgrade(world);
+fn install_window_messaging_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
+    let post_message = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbWindowPostMessage",
         Func::from(
@@ -3911,7 +3875,7 @@ fn install_window_messaging_functions(
         ),
     )?;
 
-    let remote_session = Rc::downgrade(world);
+    let remote_session = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbRemoteSessionGet",
         Func::from(move |window: u64, key: String| {
@@ -4103,11 +4067,8 @@ fn set_window_name(ctx: Ctx<'_>, window: u64, name: String) -> rquickjs::Result<
     Ok(())
 }
 
-fn install_window_close_host_function(
-    ctx: &Ctx<'_>,
-    world: &Rc<RefCell<World>>,
-) -> Result<(), JsError> {
-    let close = Rc::downgrade(world);
+fn install_window_close_host_function(ctx: &Ctx<'_>) -> Result<(), JsError> {
+    let close = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbCloseWindow",
         Func::from(move |ctx: Ctx<'_>| {
@@ -4141,11 +4102,8 @@ fn install_window_close_host_function(
     Ok(())
 }
 
-fn install_storage_host_functions(
-    ctx: &Ctx<'_>,
-    world: &Rc<RefCell<World>>,
-) -> Result<(), JsError> {
-    let origin = Rc::downgrade(world);
+fn install_storage_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
+    let origin = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbStorageOrigin",
         Func::from(move || {
@@ -4155,7 +4113,7 @@ fn install_storage_host_functions(
         }),
     )?;
 
-    let get = Rc::downgrade(world);
+    let get = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbStorageGet",
         Func::from(
@@ -4168,7 +4126,7 @@ fn install_storage_host_functions(
         ),
     )?;
 
-    let keys = Rc::downgrade(world);
+    let keys = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbStorageKeys",
         Func::from(
@@ -4181,7 +4139,7 @@ fn install_storage_host_functions(
         ),
     )?;
 
-    let set = Rc::downgrade(world);
+    let set = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbStorageSet",
         Func::from(
@@ -4198,7 +4156,7 @@ fn install_storage_host_functions(
         ),
     )?;
 
-    let remove = Rc::downgrade(world);
+    let remove = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbStorageRemove",
         Func::from(
@@ -4211,7 +4169,7 @@ fn install_storage_host_functions(
         ),
     )?;
 
-    let clear = Rc::downgrade(world);
+    let clear = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbStorageClear",
         Func::from(
@@ -4252,16 +4210,27 @@ impl Drop for JsRealm {
         self.context.with(|ctx| bridge::release(&ctx, &self.world));
         let world = self.world.clone();
         let mut world = world.borrow_mut();
-        world.forget_owned_documents();
-        world.forget_realm_registrations();
-        let handles = std::mem::take(&mut world.handles);
         let context = world.realm_context.take();
+        let windowless = world.forget_owned_documents(retired_documents::WindowFate::Closes);
+        world
+            .registry()
+            .borrow_mut()
+            .move_creation_realm(&self.world, windowless.as_ref());
+        world.forget_realm_registrations();
+        let mut handles = std::mem::take(&mut world.handles);
         let isolated_wrappers = world.isolated.as_ref().map(|_| Rc::clone(&world.wrappers));
         drop(world);
         if let Some(wrappers) = isolated_wrappers {
             wrappers.clear();
         }
-        drop(handles);
+        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document — a function of this realm that script still holds works on the documents that stay
+        match (windowless, &context) {
+            (Some(windowless), Some(context)) => {
+                handles.leave_window();
+                closed_window::close(context, &windowless, handles);
+            }
+            _ => drop(handles),
+        }
         drop(context);
     }
 }
@@ -4501,7 +4470,7 @@ fn install_header_policy_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
 }
 
 fn install_stream_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), JsError> {
-    let beacon_world = Rc::downgrade(world);
+    let beacon_world = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbBeaconBlockedByMixedContent",
         Func::from(move |url: String| -> bool {
@@ -4529,7 +4498,7 @@ fn install_stream_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
         }),
     )?;
     // https://fetch.spec.whatwg.org/#concept-request-transmit-body
-    let upload_world = Rc::downgrade(world);
+    let upload_world = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbOpenUpload",
         Func::from(move |ctx: Ctx<'_>| {
@@ -4581,8 +4550,8 @@ fn install_stream_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
     Ok(())
 }
 
-fn install_sync_fetch(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), JsError> {
-    let sync_world = Rc::downgrade(world);
+fn install_sync_fetch(ctx: &Ctx<'_>) -> Result<(), JsError> {
+    let sync_world = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbSyncFetch",
         Func::from(

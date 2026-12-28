@@ -13,6 +13,7 @@ const __tbFrameId = host.__tb_frameId;
 const __tbDeleteProperty = Reflect.deleteProperty;
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window
 const __tbFrameProxies = Object.create(null);
+let __tbWindowReplaced = false;
 // https://html.spec.whatwg.org/multipage/window-object.html#the-windowproxy-exotic-object
 // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-getownproperty
 const __tbFrameNamedChild = (frame, name) => {
@@ -32,7 +33,7 @@ const __tbFrameIndex = property => {
 const __tbCrossOriginLocations = host.slots('tinybrowser.location.cross-origin');
 const __tbFrameProxy = frame => {
   if (frame == null) return undefined;
-  if (frame === __tbFrameId) return globalThis;
+  if (frame === __tbFrameId && !__tbWindowReplaced) return globalThis;
   if (__tbFrameProxies[frame] !== undefined) return __tbFrameProxies[frame];
   let proxy;
   const crossOrigin = () => {
@@ -258,6 +259,17 @@ const __tbFrameProxy = frame => {
   return proxy;
 };
 host.__tbFrameProxy = __tbFrameProxy;
+// https://html.spec.whatwg.org/multipage/window-object.html#concept-windowproxy-window — `window` in a script of the old window is the proxy, which leads to the window that replaced it
+host.__tbReplaceWindow = () => {
+  if (!host.__tbFrameRegistered(__tbFrameId)) return;
+  __tbWindowReplaced = true;
+  const proxy = __tbFrameProxy(__tbFrameId);
+  for (const name of ['window', 'self', 'frames']) {
+    __tbDefineProperty(globalThis, name, {
+      __proto__: null, value: proxy, writable: true, enumerable: true, configurable: true,
+    });
+  }
+};
 // https://w3c.github.io/webdriver-bidi/#get-the-navigable
 host.__tbWindowFrame = value => {
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return undefined;
