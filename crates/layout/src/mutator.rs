@@ -2339,12 +2339,9 @@ impl DocumentMutator<'_> {
             let previous = self.doc.image_requests.remove(&target_id);
             if let Some(previous) = previous {
                 if let Some(previous_key) = previous.key
-                    && let Some(waiters) =
-                        self.doc.pending_images.get_mut(&previous_key.url).and_then(
-                            |by_crossorigin| by_crossorigin.get_mut(&previous_key.crossorigin),
-                        )
+                    && let Some(pending) = self.doc.pending_images.get_mut(&previous_key)
                 {
-                    waiters.waiters.retain(|(node, _)| *node != target_id);
+                    pending.waiters.retain(|(node, _)| *node != target_id);
                 }
                 self.doc.layout.clear_image_data(target_id);
                 let node = &mut self.doc.nodes[target_id];
@@ -2391,12 +2388,12 @@ impl DocumentMutator<'_> {
         let key = src.as_ref().map(|url| ImageKey {
             url: url.clone(),
             crossorigin,
+            referrer_policy,
         });
         // https://html.spec.whatwg.org/multipage/images.html#reacting-to-dom-mutations
         self.doc.image_request_generation = self.doc.image_request_generation.wrapping_add(1);
         let state = ImageRequestState {
             key: key.clone(),
-            referrer_policy,
             status: ImageRequestStatus::Pending,
             final_url: None,
             origin_clean: false,
@@ -2409,9 +2406,7 @@ impl DocumentMutator<'_> {
                 .doc
                 .image_requests
                 .get(&target_id)
-                .is_some_and(|previous| {
-                    previous.key == state.key && previous.referrer_policy == state.referrer_policy
-                })
+                .is_some_and(|previous| previous.key == state.key)
         {
             return;
         }
@@ -2420,13 +2415,9 @@ impl DocumentMutator<'_> {
         if let Some(previous) = previous.as_ref()
             && previous.key != key
             && let Some(previous_key) = &previous.key
-            && let Some(waiters) = self
-                .doc
-                .pending_images
-                .get_mut(&previous_key.url)
-                .and_then(|by_crossorigin| by_crossorigin.get_mut(&previous_key.crossorigin))
+            && let Some(pending) = self.doc.pending_images.get_mut(previous_key)
         {
-            waiters.waiters.retain(|(node, _)| *node != target_id);
+            pending.waiters.retain(|(node, _)| *node != target_id);
         }
         self.doc.layout.clear_image_data(target_id);
         let node = &mut self.doc.nodes[target_id];
@@ -2439,7 +2430,7 @@ impl DocumentMutator<'_> {
         self.doc.insert_damage(target_id, ALL_DAMAGE);
 
         // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
-        let Some(src) = src else {
+        let Some(key) = key else {
             let generation = self.doc.image_request_generation;
             self.doc
                 .pending_image_failures
@@ -2449,7 +2440,7 @@ impl DocumentMutator<'_> {
         if let Some(cached) = self
             .doc
             .image_cache
-            .get(&src)
+            .get(&key.url)
             .and_then(|by_crossorigin| by_crossorigin.get(&crossorigin))
             .cloned()
         {
@@ -2466,25 +2457,15 @@ impl DocumentMutator<'_> {
             return;
         }
 
-        if let Some(waiting_list) = self
-            .doc
-            .pending_images
-            .get_mut(&src)
-            .and_then(|by_crossorigin| by_crossorigin.get_mut(&crossorigin))
-        {
-            // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
-            let waiter = (target_id, ImageType::Image);
-            let same_request = previous.as_ref().is_none_or(|previous| {
-                previous.key != key || previous.referrer_policy == referrer_policy
-            });
-            if same_request {
-                if !waiting_list.waiters.contains(&waiter) {
-                    waiting_list.waiters.push(waiter);
-                }
-                self.doc
-                    .notify_image_settled(target_id, ImageOutcome::Started { delays_load_event });
-                return;
+        // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
+        let waiter = (target_id, ImageType::Image);
+        if let Some(pending) = self.doc.pending_images.get_mut(&key) {
+            if !pending.waiters.contains(&waiter) {
+                pending.waiters.push(waiter);
             }
+            self.doc
+                .notify_image_settled(target_id, ImageOutcome::Started { delays_load_event });
+            return;
         }
 
         // https://html.spec.whatwg.org/multipage/images.html#lazy-loading
@@ -2507,10 +2488,9 @@ impl DocumentMutator<'_> {
             return;
         }
 
-        let key = key.expect("a resolved source has a key");
         let mut request = self
             .doc
-            .build_request(src.clone())
+            .build_request(key.url.clone())
             .kind(dom::request::RequestKind::Image)
             .node(target_id);
         request.headers.insert(
@@ -2526,14 +2506,13 @@ impl DocumentMutator<'_> {
         let request_id = self.doc.enqueue_resource_request(
             request,
             PendingResourceKind::Image {
-                request_url: src.clone(),
+                request_url: key.url.clone(),
                 kind: ImageType::Image,
-                key,
+                key: key.clone(),
             },
         );
-        let waiter = (target_id, ImageType::Image);
-        self.doc.pending_images.entry(src).or_default().insert(
-            crossorigin,
+        self.doc.pending_images.insert(
+            key,
             crate::document::PendingImage {
                 request_id,
                 waiters: vec![waiter],
@@ -2602,7 +2581,6 @@ impl DocumentMutator<'_> {
             target_id,
             ImageRequestState {
                 key: None,
-                referrer_policy: None,
                 status: ImageRequestStatus::Pending,
                 final_url: None,
                 origin_clean: false,

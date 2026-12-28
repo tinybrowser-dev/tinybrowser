@@ -692,7 +692,6 @@ struct DocumentResourceRequest {
     document: u32,
     resource_id: usize,
     key: layout::ImageKey,
-    referrer_policy: Option<::dom::request::ReferrerPolicy>,
     node: Option<crate::dom::tree::NodeId>,
     destination: Option<net::csp::Destination>,
 }
@@ -6382,21 +6381,9 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data — the fetch starts in a microtask, so a request that the same script replaced is never sent.
-    fn image_request_replaced(
-        &self,
-        request: &::dom::request::Request,
-        newer: &VecDeque<(u32, layout::ResourceRequest)>,
-    ) -> bool {
-        if request.kind != ::dom::request::RequestKind::Image {
-            return false;
-        }
-        let restarted = newer.iter().any(|(_, fetch)| {
-            fetch.request.kind == request.kind
-                && fetch.request.url == request.url
-                && fetch.request.crossorigin == request.crossorigin
-        });
-        restarted
-            || self
+    fn image_request_unawaited(&self, request: &::dom::request::Request) -> bool {
+        request.kind == ::dom::request::RequestKind::Image
+            && self
                 .world
                 .borrow()
                 .main_document_mut()
@@ -6407,6 +6394,7 @@ impl Document {
                         .forget_unawaited_image_request(&layout::ImageKey {
                             url: request.url.clone(),
                             crossorigin: request.crossorigin,
+                            referrer_policy: request.referrer_policy,
                         })
                 })
     }
@@ -6431,7 +6419,7 @@ impl Document {
             let Some((document, fetch)) = queued.pop_front() else {
                 break;
             };
-            if self.image_request_replaced(&fetch.request, &queued) {
+            if self.image_request_unawaited(&fetch.request) {
                 continue;
             }
             let fetch_id = self.next_document_resource_id;
@@ -6452,6 +6440,7 @@ impl Document {
             let key = layout::ImageKey {
                 url: incoming.url.clone(),
                 crossorigin: incoming.crossorigin,
+                referrer_policy: incoming.referrer_policy,
             };
             let image_initiator = self.image_initiator(element);
             let request = DocumentResourceRequest {
@@ -6459,7 +6448,6 @@ impl Document {
                 document,
                 resource_id: fetch.id,
                 key,
-                referrer_policy: incoming.referrer_policy,
                 node: element,
                 destination,
             };
@@ -6495,8 +6483,10 @@ impl Document {
                 self.deliver_held_subresource(held, request);
                 continue;
             }
-            let (referrer, referrer_policy) = self
-                .document_resource_referrer(incoming.style_sheet.clone(), request.referrer_policy);
+            let (referrer, referrer_policy) = self.document_resource_referrer(
+                incoming.style_sheet.clone(),
+                request.key.referrer_policy,
+            );
             let mut dial = QueuedDial::new(
                 DialContext::DocumentResource {
                     id: fetch_id,

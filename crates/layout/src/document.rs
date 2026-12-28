@@ -173,8 +173,7 @@ pub struct BaseDocument {
     pub(crate) deferred_construction_nodes: Vec<ConstructionTask>,
 
     pub(crate) image_cache: HashMap<Url, HashMap<Option<dom::request::CorsSetting>, CachedImage>>,
-    pub(crate) pending_images:
-        HashMap<Url, HashMap<Option<dom::request::CorsSetting>, PendingImage>>,
+    pub(crate) pending_images: HashMap<ImageKey, PendingImage>,
     pub(crate) image_requests: HashMap<NodeId, ImageRequestState>,
     pub(crate) object_elements: HashMap<NodeId, Option<bool>>,
     pub(crate) image_request_generation: u64,
@@ -579,13 +578,13 @@ fn stylesheet_response_origin_clean(document: &url::Url, resolved: &str) -> bool
 pub struct ImageKey {
     pub url: Url,
     pub crossorigin: Option<dom::request::CorsSetting>,
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
+    pub referrer_policy: Option<dom::request::ReferrerPolicy>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ImageRequestState {
     pub key: Option<ImageKey>,
-    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
-    pub referrer_policy: Option<dom::request::ReferrerPolicy>,
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
     pub status: ImageRequestStatus,
     pub final_url: Option<Url>,
@@ -649,22 +648,16 @@ impl BaseDocument {
         key: &ImageKey,
         request_id: usize,
     ) -> Vec<(NodeId, ImageType)> {
-        let Some(by_crossorigin) = self.pending_images.get_mut(&key.url) else {
-            return Vec::new();
-        };
-        let matches = by_crossorigin
-            .get(&key.crossorigin)
-            .is_some_and(|pending| pending.request_id == request_id);
-        if !matches {
+        if self
+            .pending_images
+            .get(key)
+            .is_none_or(|pending| pending.request_id != request_id)
+        {
             return Vec::new();
         }
-        let waiters = by_crossorigin
-            .remove(&key.crossorigin)
-            .map_or_default(|pending| pending.waiters);
-        if by_crossorigin.is_empty() {
-            self.pending_images.remove(&key.url);
-        }
-        waiters
+        self.pending_images
+            .remove(key)
+            .map_or_default(|pending| pending.waiters)
     }
 
     pub(crate) fn notify_image_settled(&mut self, node: NodeId, outcome: ImageOutcome) {
@@ -1303,10 +1296,8 @@ impl BaseDocument {
 
     pub(crate) fn remove_pending_image_waiter(&mut self, node_id: NodeId) {
         let target = (node_id, ImageType::Image);
-        for by_crossorigin in self.pending_images.values_mut() {
-            for pending in by_crossorigin.values_mut() {
-                pending.waiters.retain(|entry| *entry != target);
-            }
+        for pending in self.pending_images.values_mut() {
+            pending.waiters.retain(|entry| *entry != target);
         }
     }
 
@@ -2015,10 +2006,8 @@ impl DocMut<'_> {
         doc.deferred_construction_nodes
             .retain(|task| live(task.node_id));
         doc.pending_critical_resources.retain(|_, id| live(*id));
-        for by_cors in doc.pending_images.values_mut() {
-            for pending in by_cors.values_mut() {
-                pending.waiters.retain(|(id, _)| live(*id));
-            }
+        for pending in doc.pending_images.values_mut() {
+            pending.waiters.retain(|(id, _)| live(*id));
         }
         if doc.url_target.is_some_and(|id| !live(id)) {
             doc.url_target = None;
@@ -2081,10 +2070,8 @@ impl BaseDocument {
             .retain(|task| !gone.contains(&task.node_id));
         self.pending_critical_resources
             .retain(|_, id| !gone.contains(id));
-        for by_cors in self.pending_images.values_mut() {
-            for pending in by_cors.values_mut() {
-                pending.waiters.retain(|(id, _)| !gone.contains(id));
-            }
+        for pending in self.pending_images.values_mut() {
+            pending.waiters.retain(|(id, _)| !gone.contains(id));
         }
         if self.url_target.is_some_and(|id| gone.contains(&id)) {
             self.url_target = None;
@@ -2770,17 +2757,12 @@ impl BaseDocument {
 
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
     pub fn forget_unawaited_image_request(&mut self, key: &ImageKey) -> bool {
-        let Some(by_crossorigin) = self.pending_images.get_mut(&key.url) else {
-            return false;
-        };
-        let unawaited = by_crossorigin
-            .get(&key.crossorigin)
+        let unawaited = self
+            .pending_images
+            .get(key)
             .is_some_and(|pending| pending.waiters.is_empty());
         if unawaited {
-            by_crossorigin.remove(&key.crossorigin);
-            if by_crossorigin.is_empty() {
-                self.pending_images.remove(&key.url);
-            }
+            self.pending_images.remove(key);
         }
         unawaited
     }
