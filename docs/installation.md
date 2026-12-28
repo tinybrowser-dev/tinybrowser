@@ -49,9 +49,10 @@ Prebuilt archives and `sha256sums.txt` for every release are on [GitHub Releases
 | Platform | Target triple | npm optional package |
 | --- | --- | --- |
 | Linux x64 | `x86_64-unknown-linux-musl` | `@tinybrowser/cli-linux-x64` |
-| macOS arm64 | `aarch64-apple-darwin` | `@tinybrowser/cli-darwin-arm64` |
 | Windows x64 | `x86_64-pc-windows-msvc` | `@tinybrowser/cli-win32-x64` |
 | Android / Termux arm64 | `aarch64-linux-android` | `@tinybrowser/cli-android-arm64` |
+
+macOS builds are paused. The last release with a macOS arm64 binary is 0.0.28: `install.sh` installs that version on macOS, and `npm install -g tinybrowser@0.0.28` still works. For a newer version, [build from source](#building-from-source).
 
 When optional dependencies are disabled (`--no-optional`), `TINYBROWSER_VERSION` selects another release, or Termux reports Linux, the npm launcher downloads the release archive, verifies its SHA-256 against `sha256sums.txt`, and caches it atomically under `$XDG_CACHE_HOME/tinybrowser` (or `%LOCALAPPDATA%\tinybrowser`).
 

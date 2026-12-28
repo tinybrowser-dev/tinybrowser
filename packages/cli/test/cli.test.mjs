@@ -160,15 +160,6 @@ test("detectTarget maps Linux x64", () => {
   );
 });
 
-test("detectTarget maps macOS arm64", () => {
-  assertTarget(
-    "darwin",
-    "arm64",
-    {},
-    "@tinybrowser/cli-darwin-arm64",
-  );
-});
-
 test("detectTarget maps Windows x64", () => {
   assertTarget(
     "win32",
@@ -209,6 +200,7 @@ test("detectTarget rejects unsupported platforms with an actionable message", ()
   const unsupported = [
     ["linux", "arm64"],
     ["linux", "ia32"],
+    ["darwin", "arm64"],
     ["darwin", "x64"],
     ["win32", "arm64"],
     ["android", "x64"],

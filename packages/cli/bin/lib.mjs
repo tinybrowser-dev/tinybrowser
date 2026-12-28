@@ -38,15 +38,6 @@ export const PLATFORM_TARGETS = Object.freeze([
     label: "Linux x64",
   }),
   describeTarget({
-    packageName: "@tinybrowser/cli-darwin-arm64",
-    os: "darwin",
-    cpu: "arm64",
-    triple: "aarch64-apple-darwin",
-    archiveExtension: "tar.gz",
-    binaryName: "tinybrowser",
-    label: "macOS arm64",
-  }),
-  describeTarget({
     packageName: "@tinybrowser/cli-win32-x64",
     os: "win32",
     cpu: "x64",

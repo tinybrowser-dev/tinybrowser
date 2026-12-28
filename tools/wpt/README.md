@@ -297,7 +297,7 @@ Four workflows split fast feedback, conformance, and platform checks:
   reach the engine (listed in the `changes` job), it also runs `tools/check build`,
   `cargo test --workspace`, wasm and Android cross-checks, ASan/LSan, and
   Playwright.
-- `.github/workflows/sandbox.yml` runs macOS and Windows clippy plus
+- `.github/workflows/sandbox.yml` runs Windows clippy plus
   `child::sandbox` tests on platform-sensitive path changes and nightly.
 - `.github/workflows/wpt.yml` runs the full WPT suite on pushes to `main` that
   touch engine or WPT paths, on pull requests carrying the `full-wpt` label
