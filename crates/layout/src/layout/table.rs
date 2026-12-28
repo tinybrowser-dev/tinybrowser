@@ -209,7 +209,10 @@ pub(crate) fn build_table_context(
     let mut cursor = ColumnCursor::default();
 
     let wm = table_wm(doc, table_root_node_id);
-    let children: Vec<NodeId> = doc.nodes.children(table_root_node_id).collect();
+    // https://drafts.csswg.org/css-scoping-1/#flattening
+    let children = doc.nodes[table_root_node_id]
+        .flat_children(doc.nodes)
+        .into_vec();
 
     let Some(stylo_styles) = doc.styles.primary_styles(table_root_node_id) else {
         panic!("Ignoring table because it has no styles");
@@ -506,11 +509,8 @@ fn collect_columns(
     match display.inside() {
         DisplayInside::TableColumnGroup => {
             let first_column = columns.len();
-            let mut child = doc.nodes[node_id].first_child;
-            while let Some(child_id) = child {
-                let next = doc.nodes[child_id].next_sibling;
+            for child_id in doc.nodes[node_id].flat_children(doc.nodes).into_vec() {
                 collect_columns(doc, child_id, wm, is_fixed, columns, column_sizes);
-                child = next;
             }
             for column in &mut columns[first_column..] {
                 column.group.get_or_insert(node_id);
@@ -761,11 +761,9 @@ impl TableCollector<'_, '_> {
                 self.doc
                     .styles
                     .remove_damage(node_id, CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                let mut child = self.doc.nodes[node_id].first_child;
-                while let Some(child_id) = child {
-                    let next = self.doc.nodes[child_id].next_sibling;
+                let children = self.doc.nodes[node_id].flat_children(self.doc.nodes);
+                for child_id in children.into_vec() {
                     self.collect_child(node_id, child_id, run);
-                    child = next;
                 }
             }
             DisplayInside::TableRowGroup
@@ -777,11 +775,9 @@ impl TableCollector<'_, '_> {
                     .remove_damage(node_id, CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 let first_row = self.rows.len();
                 let mut group_run = AnonymousRun::new(false);
-                let mut child = self.doc.nodes[node_id].first_child;
-                while let Some(child_id) = child {
-                    let next = self.doc.nodes[child_id].next_sibling;
+                let children = self.doc.nodes[node_id].flat_children(self.doc.nodes);
+                for child_id in children.into_vec() {
                     self.collect_child(node_id, child_id, &mut group_run);
-                    child = next;
                 }
                 for row in &mut self.rows[first_row..] {
                     row.group.get_or_insert(node_id);
@@ -807,11 +803,9 @@ impl TableCollector<'_, '_> {
                 });
 
                 let mut row_run = AnonymousRun::new(true);
-                let mut child = self.doc.nodes[node_id].first_child;
-                while let Some(child_id) = child {
-                    let next = self.doc.nodes[child_id].next_sibling;
+                let children = self.doc.nodes[node_id].flat_children(self.doc.nodes);
+                for child_id in children.into_vec() {
                     self.collect_child(node_id, child_id, &mut row_run);
-                    child = next;
                 }
             }
             DisplayInside::TableCell => {
