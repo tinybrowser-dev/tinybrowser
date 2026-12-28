@@ -2,11 +2,12 @@
 # Install tinybrowser from GitHub Releases.
 #
 # Environment overrides:
-#   TINYBROWSER_VERSION      Tag to install (e.g. "0.0.1" or "v0.0.1"). Default: latest release.
+#   TINYBROWSER_VERSION      Tag to install (e.g. "0.0.1" or "v0.0.1"). Default: latest release (macOS: the last release with a macOS binary).
 #   TINYBROWSER_INSTALL_DIR  Destination directory. Default: $PREFIX/bin on Termux, else ~/.local/bin.
 set -eu
 
 REPO="tinybrowser-dev/tinybrowser"
+LAST_MACOS_VERSION="0.0.28"
 
 fail() {
   printf 'error: %s\n' "$1" >&2
@@ -44,6 +45,11 @@ resolve_version() {
     printf '%s' "${TINYBROWSER_VERSION#v}"
     return
   fi
+  if [ "$1" = "aarch64-apple-darwin" ]; then
+    printf 'macOS builds are paused; %s is the last release with one.\n' "$LAST_MACOS_VERSION" >&2
+    printf '%s' "$LAST_MACOS_VERSION"
+    return
+  fi
   # Follow the /releases/latest redirect to read the tag without hitting API rate limits.
   effective="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
   tag="${effective##*/}"
@@ -73,7 +79,7 @@ main() {
   need_cmd tar
 
   target="$(detect_target)"
-  version="$(resolve_version)"
+  version="$(resolve_version "$target")"
   tag="v${version}"
   archive="tinybrowser-${version}-${target}.tar.gz"
   base_url="https://github.com/${REPO}/releases/download/${tag}"
