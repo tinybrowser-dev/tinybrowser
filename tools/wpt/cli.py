@@ -66,6 +66,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from results import (
     check_gate_main,
@@ -178,8 +179,8 @@ def git(args: list[str], cwd: Path | None = None) -> str | None:
     return out.stdout.decode(errors="replace").strip()
 
 
-def exclude_skips_worker_variants(exclude: Iterable[str] | None) -> bool:
-    return bool(exclude and any(item.strip("/") == "worker" for item in exclude))
+def excludes_worker_variants(args: list[str]) -> bool:
+    return any(value.strip("/") == "worker" for value in opt_values(args, "--exclude"))
 
 
 def is_worker_variant_url(url: str) -> bool:
@@ -212,6 +213,12 @@ def opt_value(args: list[str], option: str) -> str | None:
         if arg == option and i + 1 < len(args):
             return args[i + 1]
     return None
+
+
+def opt_values(args: list[str], option: str) -> list[str]:
+    values = [arg.split("=", 1)[1] for arg in args if arg.startswith(option + "=")]
+    pairs = zip(args, args[1:])
+    return [*values, *(value for arg, value in pairs if arg == option)]
 
 
 @dataclass(frozen=True)
@@ -735,7 +742,7 @@ def parse_rerun_argv(
     return report, include_timeout, dry_run, save_report, [], None
 
 
-def patch_wpt(wpt_root: Path, lane: str | None = None) -> None:
+def patch_wpt(wpt_root: Path) -> None:
     sys.path.insert(0, str(wpt_root))
     from tools import localpaths  # noqa: F401
     from tools.wpt import run as wpt_run
@@ -749,7 +756,7 @@ def patch_wpt(wpt_root: Path, lane: str | None = None) -> None:
             return
         check_environ(product)
 
-    wpt_run.check_environ = skip_tinybrowser_hosts  # ty: ignore[invalid-assignment] -- intentional narrowing patch; upstream is untyped, product is always str, verified by every run
+    mock.patch.object(wpt_run, "check_environ", skip_tinybrowser_hosts).start()
 
     get_ports = ConfigBuilder._get_ports
 
@@ -764,51 +771,7 @@ def patch_wpt(wpt_root: Path, lane: str | None = None) -> None:
                     ports.pop(scheme, None)
         return ports
 
-    ConfigBuilder._get_ports = skip_tls_ports_without_ssl
-
-    from wptrunner import testloader
-
-    original_filter = testloader.TestFilter
-
-    class TinybrowserTestFilter(original_filter):
-        def __init__(self, *args, **kwargs):
-            exclude = kwargs.get("exclude")
-            if exclude is None and len(args) >= 3:
-                exclude = args[2]
-            self._skip_worker_variants = exclude_skips_worker_variants(exclude)
-            super().__init__(*args, **kwargs)
-
-        def __call__(self, manifest_iter):
-            for test_type, test_path, tests in super().__call__(manifest_iter):
-                if self._skip_worker_variants:
-                    tests = {t for t in tests if not is_worker_variant_url(t.url)}
-                    if not tests:
-                        continue
-                if lane == "testdriver":
-                    tests = {t for t in tests if getattr(t, "testdriver", None) is True}
-                    if not tests:
-                        continue
-                elif lane == "in-process-complement":
-                    selected = set()
-                    for test in tests:
-                        if (
-                            getattr(test, "testdriver", None) is True
-                            and test_type != "crashtest"
-                        ):
-                            selected.add(test)
-                            continue
-                        url = test.url.split("?", 1)[0]
-                        if url.endswith((".any.html", ".window.html")):
-                            continue
-                        if os.path.isfile(os.path.join(str(wpt_root), url.lstrip("/"))):
-                            continue
-                        selected.add(test)
-                    tests = selected
-                    if not tests:
-                        continue
-                yield test_type, test_path, tests
-
-    testloader.TestFilter = TinybrowserTestFilter  # ty: ignore[invalid-assignment]
+    mock.patch.object(ConfigBuilder, "_get_ports", skip_tls_ports_without_ssl).start()
 
     from wptrunner.browsers import base as browser_base
 
@@ -838,22 +801,15 @@ def patch_wpt(wpt_root: Path, lane: str | None = None) -> None:
             return True
         raise OSError(f"Service is unavailable: {host}:{port}")
 
-    browser_base.wait_for_service = wait_for_webdriver  # ty: ignore[invalid-assignment] -- intentional runtime patch; polling interval is the whole point, verified by every run
+    mock.patch.object(browser_base, "wait_for_service", wait_for_webdriver).start()
 
 
 def inner_main(options: Options, argv: list[str]) -> int:
     """Runs under the venv python: patch upstream, then `wpt run`."""
-    selection = selection_lane(argv)
-    if selection is not None:
-        argv = [
-            arg
-            for arg in argv
-            if arg not in ("--testdriver-only", "--exclude-in-process")
-        ]
     if argv[:1] == ["--"]:
         argv = argv[1:]
     wpt_root = resolve_wpt_root(options)
-    patch_wpt(wpt_root, lane=selection)
+    patch_wpt(wpt_root)
     from tools.wpt import wpt
 
     code = wpt.main(prog=str(wpt_root / "wpt"), argv=["run", *argv])
@@ -974,7 +930,6 @@ def run_wpt(
     manifest: Path,
     _record: int,
     options: Options,
-    selection: str | None = None,
     history: RetryHistory | None = None,
     retry: bool = True,
 ) -> int:
@@ -986,8 +941,6 @@ def run_wpt(
         if value:
             wpt_args.append(f"--binary-arg=--{flag}={value}")
     inner_argv = [*inner_flags(wpt, options)]
-    if selection is not None:
-        inner_argv.append(selection_flag(selection))
     inner_argv.extend(
         [
             "--",
@@ -1059,7 +1012,6 @@ def run_wpt(
             manifest,
             0,
             options,
-            selection,
             history or RetryHistory(),
         )
     return status
@@ -1164,101 +1116,138 @@ def webdriver_main(options: Options, argv: list[str]) -> int:
     paths, final, error = hoist_paths_after_test_types(paths, final)
     if error:
         return die("run webdriver", error, 2)
-    if shards > 1:
-        if len(chosen) != 1:
-            return die(
-                "run webdriver",
-                "one job runs one --shard; pass a single index",
-                2,
+    if shards > 1 and len(chosen) != 1:
+        return die("run webdriver", "one job runs one --shard; pass a single index", 2)
+    selected = [*paths, *final]
+    include = None
+    if shards > 1 or selection is not None or excludes_worker_variants(final):
+        shard = (chosen[0], shards) if shards > 1 else None
+        try:
+            include = webdriver_include_file(
+                wpt, exe, binary, paths, final, manifest, options, selection, shard
             )
-        include = webdriver_shard(
+        except ShardFailure as failure:
+            return die("run webdriver", str(failure))
+        selected = [
+            *without_option(final, "--include-file"),
+            "--include-file",
+            str(include),
+        ]
+    try:
+        return run_wpt(
             wpt,
+            venv,
             exe,
             binary,
-            [*paths, *final],
-            paths,
+            selected,
+            manifest,
+            record,
             options,
-            selection,
-            shards,
-            chosen[0],
+            history,
         )
-        if include is None:
-            return 1
-        try:
-            return run_wpt(
-                wpt,
-                venv,
-                exe,
-                binary,
-                [*paths, *final, "--include-file", str(include)],
-                manifest,
-                record,
-                options,
-                selection,
-                history,
-            )
-        finally:
+    finally:
+        if include is not None:
             include.unlink(missing_ok=True)
-    return run_wpt(
-        wpt,
-        venv,
-        exe,
-        binary,
-        [*paths, *final],
-        manifest,
-        record,
-        options,
-        selection,
-        history,
-    )
 
 
-def webdriver_shard(
+def webdriver_include_file(
     wpt: Path,
     exe: Path,
     binary: Path,
-    final: list[str],
     paths: list[str],
+    final: list[str],
+    manifest: Path,
     options: Options,
     selection: str | None,
-    shards: int,
-    index: int,
-) -> Path | None:
-    """Writes the include file that selects one duration-balanced shard.
+    shard: tuple[int, int] | None,
+) -> Path:
+    """Writes the exact test URLs one `run webdriver` command runs.
 
-    The listing comes from wptrunner itself, so the shard plan covers exactly
-    the tests the run would have selected: the lane split, test types, excludes,
-    and manifest are the ones the run gets.
+    wptrunner lists what the paths, test types, excludes and metadata select.
+    The manifest then says which of those tests belong to the lane, because
+    wptrunner has no flag for that. The file replaces the paths: wptrunner runs
+    the union of the two.
     """
-    try:
-        listed = wpt_selection(wpt, exe, binary, final, options, selection)
-    except ShardFailure as failure:
-        eprint(f"wpt: run webdriver: {failure}")
-        return None
-    if not listed:
-        eprint("wpt: run webdriver: no tests selected")
-        return None
-    weights, default = lane_weights(load_timing(), "webdriver")
-    try:
-        plan = shard_paths(listed, shards, weights, default, paths)
-    except ValueError as error:
-        eprint(f"wpt: run webdriver: {error}")
-        return None
-    shard = plan[index - 1]
-    if not shard.paths:
-        eprint(f"wpt: run webdriver: shard {index}/{shards} selects no test")
-        return None
-    eprint(
-        f"wpt: webdriver shard {index}/{shards}: {len(shard.tests)} tests, "
-        f"{len(shard.paths)} paths, {shard.weight_ms / 1000:.0f}s modelled"
+    listed = wpt_selection(wpt, exe, binary, [*paths, *final], options)
+    tests = sorted(
+        lane_tests(
+            {timing_key(test) for test in listed},
+            json.loads(manifest.read_text(encoding="utf-8")),
+            wpt,
+            selection,
+            skip_workers=excludes_worker_variants(final),
+        )
     )
+    if not tests:
+        raise ShardFailure("no tests selected")
+    if shard is not None:
+        index, shards = shard
+        weights, default = lane_weights(load_timing(), "webdriver")
+        try:
+            chosen = shard_paths(tests, shards, weights, default, paths)[index - 1]
+        except ValueError as error:
+            raise ShardFailure(str(error)) from error
+        tests = chosen.tests
+        if not tests:
+            raise ShardFailure(f"shard {index}/{shards} selects no test")
+        eprint(
+            f"wpt: webdriver shard {index}/{shards}: {len(tests)} tests, "
+            f"{chosen.weight_ms / 1000:.0f}s modelled"
+        )
     handle = tempfile.NamedTemporaryFile(
-        "w", prefix="wpt-webdriver-shard-", suffix=".txt", delete=False
+        "w", prefix="wpt-webdriver-", suffix=".txt", delete=False
     )
     with handle:
-        handle.write("\n".join(shard.paths))
-        handle.write("\n")
+        handle.writelines(f"/{test}\n" for test in tests)
     return Path(handle.name)
+
+
+def lane_tests(
+    listed: set[str],
+    manifest: dict[str, Any],
+    wpt: Path,
+    selection: str | None,
+    skip_workers: bool,
+) -> set[str]:
+    """The listed test URLs that belong to the lane, by their manifest entries."""
+    if skip_workers:
+        listed = {test for test in listed if not is_worker_variant_url(f"/{test}")}
+    if selection is None:
+        return listed
+    driven = {
+        (test_type, test)
+        for test_type, test, extras in manifest_tests(manifest)
+        if extras.get("testdriver") is True
+    }
+    if selection == "testdriver":
+        return listed & {test for _, test in driven}
+    needs_session = {test for kind, test in driven if kind != "crashtest"}
+    return {
+        test
+        for test in listed
+        if test in needs_session
+        or not (test.endswith((".any.html", ".window.html")) or (wpt / test).is_file())
+    }
+
+
+def manifest_tests(
+    manifest: dict[str, Any],
+) -> Iterable[tuple[str, str, dict[str, Any]]]:
+    """Every (test type, URL key, extras) of a `MANIFEST.json`."""
+    pending = [
+        (kind, "", tree)
+        for kind, tree in manifest["items"].items()
+        if kind in KNOWN_TEST_TYPE_SET
+    ]
+    while pending:
+        kind, prefix, tree = pending.pop()
+        for name, entry in tree.items():
+            path = f"{prefix}{name}"
+            if isinstance(entry, dict):
+                pending.append((kind, f"{path}/", entry))
+                continue
+            for url, *_, extras in entry[1:]:
+                yield kind, timing_key(url or path), extras
 
 
 def wpt_selection(
@@ -1267,22 +1256,17 @@ def wpt_selection(
     binary: Path,
     final: list[str],
     options: Options,
-    selection: str | None,
 ) -> list[str]:
     """The test ids wptrunner would run for these flags, without running one."""
-    inner = [*inner_flags(wpt, options)]
-    if selection is not None:
-        inner.append(selection_flag(selection))
-    inner.extend(
-        [
-            "--",
-            "--binary",
-            str(binary),
-            "tinybrowser",
-            "--list-tests-json",
-            *final,
-        ]
-    )
+    inner = [
+        *inner_flags(wpt, options),
+        "--",
+        "--binary",
+        str(binary),
+        "tinybrowser",
+        "--list-tests-json",
+        *final,
+    ]
     try:
         result = subprocess.run(
             [str(exe), str(CLI), "_inner", *inner],
@@ -1666,7 +1650,6 @@ def retry_webdriver(
     manifest: Path,
     record: int,
     options: Options,
-    selection: str | None,
     history: RetryHistory,
 ) -> int:
     report_value = opt_value(final, "--log-wptreport")
@@ -1718,7 +1701,6 @@ def retry_webdriver(
                 manifest,
                 record,
                 options,
-                selection,
                 history,
                 retry=False,
             )
@@ -3011,10 +2993,40 @@ def baseline_main(options: Options, argv: list[str]) -> int:
 
 
 def _selftest() -> None:
-    assert exclude_skips_worker_variants(["worker"])
-    assert exclude_skips_worker_variants(["/worker/"])
-    assert not exclude_skips_worker_variants(["workers"])
-    assert not exclude_skips_worker_variants(None)
+    assert excludes_worker_variants(["--exclude=worker"])
+    assert excludes_worker_variants(["--exclude", "/worker/"])
+    assert not excludes_worker_variants(["--exclude=workers", "worker"])
+    assert not excludes_worker_variants([])
+    lane_manifest = {
+        "items": {
+            "testharness": {
+                "dom": {
+                    "driven.html": ["hash", [None, {"testdriver": True}]],
+                    "plain.any.js": [
+                        "hash",
+                        ["dom/plain.any.html", {}],
+                        ["dom/plain.any.worker.html", {}],
+                    ],
+                },
+            },
+            "support": {"dom": {"helper.js": ["hash", []]}},
+        }
+    }
+    lane_listing = {
+        "dom/driven.html",
+        "dom/plain.any.html",
+        "dom/plain.any.worker.html",
+    }
+
+    def lane(selection: str | None, skip_workers: bool) -> set[str]:
+        return lane_tests(
+            lane_listing, lane_manifest, Path("/none"), selection, skip_workers
+        )
+
+    assert lane("testdriver", False) == {"dom/driven.html"}
+    assert lane("in-process-complement", True) == {"dom/driven.html"}
+    assert lane(None, True) == {"dom/driven.html", "dom/plain.any.html"}
+    assert lane(None, False) == lane_listing
     assert is_worker_variant_url("/dom/events/Event-isTrusted.any.worker.html")
     assert is_worker_variant_url("/dom/events/Event-isTrusted.any.worker.html?foo=1")
     assert is_worker_variant_url("/x.worker.html")
