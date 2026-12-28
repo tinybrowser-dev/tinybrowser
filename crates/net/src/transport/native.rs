@@ -23,8 +23,10 @@ use tower_service::Service;
 use url::Url;
 
 use super::resolve::{HostMap, ResolveFailure};
-use super::sockets::{SocketLimits, SocketSlot};
-use super::{HopBudget, Transport, TrustedCa, WireBody, WireRequest, WireResponse};
+use super::sockets::{ConnectionKey, SocketLimits, SocketSlot};
+use super::{
+    ConnectionScope, HopBudget, Transport, TrustedCa, WireBody, WireRequest, WireResponse,
+};
 use crate::AddressSpace;
 use crate::config::{
     Proxy, ProxyConfig, ProxyRules, ResolveRule, SocksProxy, SocksVersion, Target,
@@ -77,6 +79,7 @@ impl crate::Agent {
 }
 
 const MAX_DIAL_GATES: usize = 4096;
+const MAX_POOLS: usize = 256;
 
 struct BoundedHostMap<V> {
     map: HashMap<String, V>,
@@ -320,11 +323,23 @@ impl ProxyRoutes {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct HttpEngine {
+// https://fetch.spec.whatwg.org/#concept-connection-pool — the connections of one network partition key and credentials value; hyper keys them further by origin
+struct ConnectionPool {
     clients: PnaClients,
     proxied: ProxyRoutes,
-    dial_gates: Arc<SyncMutex<BoundedHostMap<Arc<DialGate>>>>,
+    dial_gates: SyncMutex<BoundedHostMap<Arc<DialGate>>>,
+}
+
+struct PooledScope {
+    pool: Arc<ConnectionPool>,
+    last_used: Instant,
+}
+
+#[derive(Clone)]
+pub(crate) struct HttpEngine {
+    system: GaiResolver,
+    tls: tokio_native_tls::TlsConnector,
+    pools: Arc<SyncMutex<HashMap<ConnectionScope, PooledScope>>>,
     pub(crate) sockets: Arc<SocketLimits>,
     // https://websockets.spec.whatwg.org/#websocket-opening-handshake — ws switches through the http proxy rules and wss through https, the same mapping the fetch path uses.
     pub(crate) proxy: ProxyRules,
@@ -341,6 +356,14 @@ struct PnaClients {
 }
 
 impl PnaClients {
+    fn new(host_map: &HostMap, system: &GaiResolver, tls: &tokio_native_tls::TlsConnector) -> Self {
+        Self {
+            public: pna_client(AddressSpace::Public, host_map, system, tls),
+            private: pna_client(AddressSpace::Private, host_map, system, tls),
+            local: pna_client(AddressSpace::Local, host_map, system, tls),
+        }
+    }
+
     fn for_space(
         &self,
         space: AddressSpace,
@@ -447,7 +470,7 @@ impl fmt::Debug for HttpEngine {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("HttpEngine")
-            .field("has_proxy", &self.proxied.is_active())
+            .field("has_proxy", &!self.proxy.is_empty())
             .finish_non_exhaustive()
     }
 }
@@ -551,17 +574,63 @@ impl HttpEngine {
         tls_cas: &[TrustedCa],
         accept_invalid_certs: bool,
     ) -> Self {
-        let system = GaiResolver::new();
-        let tls = tls_connector(tls_cas, accept_invalid_certs);
-        let websocket_tls = websocket_tls_connector(tls_cas, accept_invalid_certs);
-        let clients = PnaClients {
-            public: pna_client(AddressSpace::Public, &host_map, &system, &tls),
-            private: pna_client(AddressSpace::Private, &host_map, &system, &tls),
-            local: pna_client(AddressSpace::Local, &host_map, &system, &tls),
-        };
+        Self {
+            system: GaiResolver::new(),
+            tls: tls_connector(tls_cas, accept_invalid_certs),
+            pools: Arc::default(),
+            sockets: Arc::new(SocketLimits::new()),
+            proxy,
+            host_map,
+            websocket_tls: websocket_tls_connector(tls_cas, accept_invalid_certs),
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-connection-obtain
+    fn pool(&self, scope: &ConnectionScope) -> Arc<ConnectionPool> {
+        let now = Instant::now();
+        let mut pools = self.pools.lock();
+        if let Some(pooled) = pools.get_mut(scope) {
+            pooled.last_used = now;
+            return Arc::clone(&pooled.pool);
+        }
+        pools.retain(|_, pooled| {
+            Arc::strong_count(&pooled.pool) > 1
+                || now.duration_since(pooled.last_used) < POOL_IDLE_TIMEOUT
+        });
+        if pools.len() >= MAX_POOLS
+            && let Some(oldest) = pools
+                .iter()
+                .min_by_key(|(_, pooled)| pooled.last_used)
+                .map(|(scope, _)| scope.clone())
+        {
+            pools.remove(&oldest);
+        }
+        let pool = Arc::new(self.open_pool());
+        pools.insert(
+            scope.clone(),
+            PooledScope {
+                pool: Arc::clone(&pool),
+                last_used: now,
+            },
+        );
+        pool
+    }
+
+    fn open_pool(&self) -> ConnectionPool {
+        ConnectionPool {
+            clients: PnaClients::new(&self.host_map, &self.system, &self.tls),
+            proxied: self.proxy_routes(),
+            dial_gates: SyncMutex::new(BoundedHostMap::new(MAX_DIAL_GATES)),
+        }
+    }
+
+    fn proxy_routes(&self) -> ProxyRoutes {
+        if self.proxy.is_empty() {
+            return ProxyRoutes::default();
+        }
         let proxy_resolver = HostResolver {
-            host_map: host_map.clone(),
-            system,
+            host_map: self.host_map.clone(),
+            system: self.system.clone(),
             initiator: AddressSpace::Local,
         };
         let mut http = HttpConnector::new_with_resolver(proxy_resolver);
@@ -572,46 +641,37 @@ impl HttpEngine {
             if let Some(auth) = proxy.authorization() {
                 tunnel = tunnel.with_auth(auth.clone());
             }
-            ProxiedClient::Tunnel(http_client(HttpsConnector::from((tunnel, tls.clone()))))
+            ProxiedClient::Tunnel(http_client(HttpsConnector::from((
+                tunnel,
+                self.tls.clone(),
+            ))))
         };
         let socks = |proxy: &SocksProxy| match proxy.version() {
             SocksVersion::V4 => {
                 let socks = SocksV4::new(proxy.destination().clone(), http.clone());
                 ProxiedClient::Socks4(http_client(HttpsConnector::from((
                     DefaultPort(socks),
-                    tls.clone(),
+                    self.tls.clone(),
                 ))))
             }
             SocksVersion::V5 => {
                 let socks = SocksV5::new(proxy.destination().clone(), http.clone());
                 ProxiedClient::Socks5(http_client(HttpsConnector::from((
                     DefaultPort(socks),
-                    tls.clone(),
+                    self.tls.clone(),
                 ))))
             }
         };
-        let websocket_proxy = proxy.clone();
-        let proxied = if proxy.is_empty() {
-            ProxyRoutes::default()
-        } else {
-            ProxyRoutes {
-                http: proxy.http.as_ref().map(tunnel),
-                https: proxy.https.as_ref().map(tunnel),
-                socks: proxy.socks.as_ref().map(socks),
-                bypass: proxy,
-            }
-        };
-        Self {
-            clients,
-            proxied,
-            dial_gates: Arc::new(SyncMutex::new(BoundedHostMap::new(MAX_DIAL_GATES))),
-            sockets: Arc::new(SocketLimits::new()),
-            proxy: websocket_proxy,
-            host_map,
-            websocket_tls,
+        ProxyRoutes {
+            http: self.proxy.http.as_ref().map(tunnel),
+            https: self.proxy.https.as_ref().map(tunnel),
+            socks: self.proxy.socks.as_ref().map(socks),
+            bypass: self.proxy.clone(),
         }
     }
+}
 
+impl ConnectionPool {
     fn dial_gate(&self, key: &str) -> Arc<DialGate> {
         let mut gates = self.dial_gates.lock();
         if let Some(gate) = gates.get(key) {
@@ -683,12 +743,14 @@ impl Transport for HttpEngine {
                 initiator_space,
                 destination,
                 owner: _,
+                connection,
             } = request;
             if budget.is_expired() {
                 return Err(timed_out(budget.timeout_kind(TimeoutKind::Global)));
             }
             let host = wire_url.host_str().unwrap_or_default().to_owned();
-            let proxied = self.proxied.route(&wire_url);
+            let pool = self.pool(&connection);
+            let proxied = pool.proxied.route(&wire_url);
             // https://wicg.github.io/private-network-access/#integration-with-fetch
             let required = if proxied.is_some() {
                 AddressSpace::Local
@@ -703,8 +765,11 @@ impl Transport for HttpEngine {
             }
             let request = hyper_request(&method, &wire_url, &headers, body)?;
 
-            let key = origin_key(&wire_url);
-            let gate = self.dial_gate(&key);
+            let key = ConnectionKey {
+                scope: connection,
+                origin: origin_key(&wire_url),
+            };
+            let gate = pool.dial_gate(&key.origin);
             let sockets = if proxied.is_some() {
                 &self.sockets.proxied
             } else {
@@ -720,7 +785,7 @@ impl Transport for HttpEngine {
                 };
                 let response = match proxied {
                     Some(proxied) => proxied.request(request).await,
-                    None => self.clients.for_space(required).request(request).await,
+                    None => pool.clients.for_space(required).request(request).await,
                 }?;
                 gate.mark_established(response.version());
                 let slot = slot.filter(|_| !gate.is_multiplexed());
@@ -968,7 +1033,7 @@ mod tests {
         let ws = super::Url::parse("ws://origin.test/socket").expect("ws");
         assert!(
             matches!(
-                engine.proxied.route(&ws),
+                engine.proxy_routes().route(&ws),
                 Some(super::ProxiedClient::Tunnel(_))
             ),
             "ws:// must select the http proxy over socks"
@@ -976,7 +1041,7 @@ mod tests {
         let http = super::Url::parse("http://origin.test/page").expect("http");
         assert!(
             matches!(
-                engine.proxied.route(&http),
+                engine.proxy_routes().route(&http),
                 Some(super::ProxiedClient::Tunnel(_))
             ),
             "http:// must prefer the http proxy over socks"
@@ -984,7 +1049,7 @@ mod tests {
         let https = super::Url::parse("https://origin.test/page").expect("https");
         assert!(
             matches!(
-                engine.proxied.route(&https),
+                engine.proxy_routes().route(&https),
                 Some(super::ProxiedClient::Socks5(_))
             ),
             "https:// falls back to socks when no https proxy is set"

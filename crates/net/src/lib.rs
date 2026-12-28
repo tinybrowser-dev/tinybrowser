@@ -58,13 +58,14 @@ pub use referrer::{Referrer, ReferrerClient, ReferrerPolicy, determine_referrer}
 #[cfg(feature = "native")]
 pub use transport::native::{NativeOptions, native_transport};
 #[cfg(feature = "native")]
-pub use transport::sockets::{SocketLimit, SocketSlot};
+pub use transport::sockets::{ConnectionKey, SocketLimit, SocketSlot};
 
 pub use request_body::{
     RequestAborted, RequestBody, RequestChunk, RequestStream, RequestStreamBody, request_stream,
 };
 pub use transport::{
-    HopBudget, InvalidCa, Transport, TrustedCa, WireBody, WireRequest, WireResponse, buffered_body,
+    ConnectionScope, HopBudget, InvalidCa, NetworkPartition, Transport, TrustedCa, WireBody,
+    WireRequest, WireResponse, buffered_body,
 };
 pub use websocket::{
     WebSocketRequest, WireWebSocket, WireWebSocketPayload, WireWebSocketReceived,

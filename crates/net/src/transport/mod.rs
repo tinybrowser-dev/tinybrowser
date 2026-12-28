@@ -70,6 +70,23 @@ impl CallBudget {
     }
 }
 
+// https://fetch.spec.whatwg.org/#determine-the-network-partition-key
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum NetworkPartition {
+    Site(crate::Site),
+    // https://html.spec.whatwg.org/multipage/browsers.html#concept-site-same-site — an opaque top-level site is the same site as itself only, and the owner of its requests stands for it
+    Opaque { owner: u64 },
+    // https://fetch.spec.whatwg.org/#determine-the-network-partition-key — "Return null": the request has no top-level site
+    Null,
+}
+
+// https://fetch.spec.whatwg.org/#concept-connection — the origin of the connection key is the origin of the request URL
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ConnectionScope {
+    pub partition: NetworkPartition,
+    pub credentials: bool,
+}
+
 // https://fetch.spec.whatwg.org/#concept-http-network-fetch
 pub struct WireRequest {
     pub method: Method,
@@ -81,6 +98,7 @@ pub struct WireRequest {
     // https://fetch.spec.whatwg.org/#concept-request-destination
     pub destination: crate::Destination,
     pub owner: Option<u64>,
+    pub connection: ConnectionScope,
 }
 
 impl std::fmt::Debug for WireRequest {
@@ -94,6 +112,7 @@ impl std::fmt::Debug for WireRequest {
             .field("initiator_space", &self.initiator_space)
             .field("destination", &self.destination)
             .field("owner", &self.owner)
+            .field("connection", &self.connection)
             .finish()
     }
 }
