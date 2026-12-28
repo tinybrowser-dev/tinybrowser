@@ -27,7 +27,7 @@ use rquickjs::{Array, Class, Ctx, Exception, Function, Persistent, Result, Value
 
 use crate::dom::insertion::{
     fragment_children, iframe_containers_in_subtrees, place_journaled, replace_all_journaled,
-    replace_parsed, unlink_journaled,
+    unlink_journaled,
 };
 use crate::dom::serialization;
 use crate::dom::tree::{
@@ -2777,15 +2777,7 @@ impl JsNode {
             .map_err(|err| throw_dom_error(ctx, err))?;
         drop(parsed);
         drop(world);
-        let replacement = super::core::replace_target(ctx, parent, replacement)?;
-        let world = world_rc.borrow();
-        let Some(mut parsed) = world.document_mut(element) else {
-            return Err(Exception::throw_type(ctx, "no document"));
-        };
-        let target = element;
-        let added = replace_parsed(&mut parsed.view_mut(), parent, target, replacement);
-        drop(parsed);
-        drop(world);
+        let added = super::core::replace_in_tree(ctx, parent, element, replacement)?;
         fixup_controls_on_insert(ctx, parent, &added)?;
         register_inserted_iframes(ctx, &added)?;
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes

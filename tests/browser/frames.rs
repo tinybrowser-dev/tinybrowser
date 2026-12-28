@@ -27,6 +27,10 @@ fn blank_server() -> TestServer {
         vec![
             ("/", ok("text/html", b"<!doctype html><body></body>")),
             ("/child", ok("text/html", CHILD)),
+            (
+                "/form",
+                ok("text/html", b"<!doctype html><form action=/child>"),
+            ),
             ("/busy", ok("text/html", BUSY_CHILD)),
             ("/posting", ok("text/html", POSTING_CHILD)),
         ],
@@ -158,8 +162,54 @@ fn removing_an_iframe_runs_the_unload_listeners_of_the_page_that_removes_it() {
     );
 }
 
-// https://w3c.github.io/beacon/#sec-sendBeacon-method
-// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-removing-steps
+// https://dom.spec.whatwg.org/#concept-node-adopt
+// https://dom.spec.whatwg.org/#dom-parentnode-movebefore
+#[test]
+fn a_moved_iframe_gets_a_new_window_unless_move_before_moves_it() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-frame-move");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const parent = document.body;
+             const other = parent.appendChild(document.createElement('div'));
+             const outer = document.createElement('div');
+             parent.append(outer);
+             const moves = {
+                 append: () => parent.append(frame),
+                 appendChild: () => parent.appendChild(frame),
+                 insertBefore: () => parent.insertBefore(frame, other),
+                 before: () => other.before(frame),
+                 several: () => parent.append(frame, 'text'),
+                 otherParent: () => other.appendChild(frame),
+                 ancestor: () => { outer.append(frame); parent.append(outer); },
+                 replaceChild: () => parent.replaceChild(frame, parent.appendChild(document.createElement('p'))),
+                 replaceItself: () => parent.replaceChild(frame, frame),
+                 replaceWith: () => { const p = parent.appendChild(document.createElement('p')); p.replaceWith(frame); },
+                 replaceChildren: () => other.replaceChildren(frame),
+                 range: () => { const range = new Range(); range.setStart(parent, 0); range.insertNode(frame); },
+                 moveBefore: () => parent.moveBefore(frame, null),
+             };
+             const kept = [];
+             for (const [name, move] of Object.entries(moves)) {
+                 parent.append(frame);
+                 const before = frame.contentWindow;
+                 let hidden = 0;
+                 before.addEventListener('pagehide', () => hidden++);
+                 move();
+                 if (frame.contentWindow === null) kept.push(name + ' lost the window');
+                 if (frame.contentWindow === before || hidden !== 1) kept.push(name);
+             }
+             return kept;"
+        ),
+        json!(["moveBefore"])
+    );
+}
+
+// https://url.spec.whatwg.org/#concept-url-blob-entry
+// https://w3c.github.io/FileAPI/#dfn-revokeObjectURL
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
 #[test]
 fn many_short_lived_iframes_fit_in_one_task_and_send_their_beacons() {
     let server = blank_server();

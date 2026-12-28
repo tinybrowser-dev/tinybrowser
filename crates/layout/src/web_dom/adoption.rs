@@ -322,7 +322,7 @@ fn children_for_walk(base: DocRef<'_>, id: NodeId) -> Vec<NodeId> {
     children
 }
 
-pub fn detach_for_adopt(doc: &mut WebDocMut<'_>, id: NodeId) -> std::result::Result<(), TreeError> {
+fn detach_for_adopt(doc: &mut WebDocMut<'_>, id: NodeId) -> std::result::Result<(), TreeError> {
     let Some(parent) = doc.base().get_node(id).and_then(|node| node.parent) else {
         return Ok(());
     };
