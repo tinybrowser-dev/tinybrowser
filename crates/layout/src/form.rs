@@ -60,15 +60,21 @@ impl DocMut<'_> {
                 continue;
             }
             let disabled = self.as_ref().actually_disabled(id);
-            let Some(element) = self.nodes[id].element_data_mut() else {
-                continue;
-            };
-            element.element_state.set(ElementState::DISABLED, disabled);
-            element.element_state.set(ElementState::ENABLED, !disabled);
-            // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-            element.flush_is_focussable();
-            // https://html.spec.whatwg.org/multipage/semantics-other.html#selector-read-write
-            element.sync_form_selector_state();
+            let states = ElementState::DISABLED
+                | ElementState::ENABLED
+                | ElementState::READWRITE
+                | ElementState::READONLY;
+            self.snapshot_node_and(id, states, |node| {
+                let Some(element) = node.element_data_mut() else {
+                    return;
+                };
+                element.element_state.set(ElementState::DISABLED, disabled);
+                element.element_state.set(ElementState::ENABLED, !disabled);
+                // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+                element.flush_is_focussable();
+                // https://html.spec.whatwg.org/multipage/semantics-other.html#selector-read-write
+                element.sync_form_selector_state();
+            });
         }
     }
 

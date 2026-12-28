@@ -1,3 +1,4 @@
+use crate::Attribute;
 use crate::Dirtiness;
 use crate::LayoutNodeExt;
 use crate::NodeTree;
@@ -33,7 +34,7 @@ use dom::time::Timestamp;
 use linebender_resource_handle::Blob;
 use markup5ever::{LocalName, local_name};
 use parley::FontContext;
-use selectors::matching::{ElementSelectorFlags, QuirksMode};
+use selectors::matching::QuirksMode;
 use servo_style::Atom;
 use servo_style::animation::{AnimationSetKey, DocumentAnimationSet};
 use servo_style::attr::{AttrIdentifier, AttrValue};
@@ -714,6 +715,25 @@ impl BaseDocument {
             );
         }
     }
+}
+
+fn snapshot_attribute(attr: &Attribute) -> (AttrIdentifier, AttrValue) {
+    let ident = AttrIdentifier {
+        local_name: GenericAtomIdent(attr.name.local.clone()),
+        name: GenericAtomIdent(attr.name.local.clone()),
+        namespace: GenericAtomIdent(attr.name.ns.clone()),
+        prefix: None,
+    };
+    let text = attr.value.as_lossy_str();
+    let value = match attr.name.local {
+        local_name!("id") => AttrValue::Atom(Atom::from(text)),
+        local_name!("class") => AttrValue::TokenList(
+            OnceLock::from(text.to_owned()),
+            text.split_ascii_whitespace().map(Atom::from).collect(),
+        ),
+        _ => AttrValue::String(text.to_owned()),
+    };
+    (ident, value)
 }
 
 impl DocMut<'_> {
@@ -3419,7 +3439,10 @@ impl DocMut<'_> {
     }
 
     fn snapshot_node_impl(&mut self, node_id: NodeId, changed_attr: Option<&LocalName>) {
-        if !self.styles.has_primary_styles(node_id) {
+        if !self.nodes[node_id].flags.is_in_document()
+            || !(self.styles.has_primary_styles(node_id)
+                || self.on_relative_selector_search_path(node_id))
+        {
             return;
         }
 
@@ -3432,86 +3455,30 @@ impl DocMut<'_> {
         self.mark_ancestors_dirty(node_id);
         self.has_changes = true;
 
-        let needs_attrs = changed_attr.is_some()
-            && self
+        let node = &self.nodes[node_id];
+        let snapshot =
+            self.doc
                 .snapshots
-                .get_mut(&opaque_node_id)
-                .is_none_or(|snapshot| snapshot.attrs.is_none());
-
-        let (attrs, changed_attrs) = if needs_attrs {
-            let node = &self.nodes[node_id];
-            let attrs: Option<Vec<_>> = node.attrs().map(|attrs| {
-                attrs
-                    .iter()
-                    .map(|attr| {
-                        let ident = AttrIdentifier {
-                            local_name: GenericAtomIdent(attr.name.local.clone()),
-                            name: GenericAtomIdent(attr.name.local.clone()),
-                            namespace: GenericAtomIdent(attr.name.ns.clone()),
-                            prefix: None,
-                        };
-
-                        let value_str = attr.value.as_lossy_str();
-                        let value = if attr.name.local == local_name!("id") {
-                            AttrValue::Atom(Atom::from(value_str))
-                        } else if attr.name.local == local_name!("class") {
-                            let classes =
-                                value_str.split_ascii_whitespace().map(Atom::from).collect();
-                            AttrValue::TokenList(OnceLock::from(value_str.to_owned()), classes)
-                        } else {
-                            AttrValue::String(value_str.to_owned())
-                        };
-
-                        (ident, value)
-                    })
-                    .collect()
-            });
-
-            let mut changed_attrs: Vec<_> = attrs
-                .as_ref()
-                .map_or_default(|attrs| attrs.iter().map(|attr| attr.0.name.clone()).collect());
-            if let Some(attr) = changed_attr
-                && !changed_attrs.iter().any(|name| name.0 == *attr)
-            {
-                changed_attrs.push(GenericAtomIdent(attr.clone()));
-            }
-
-            (attrs, changed_attrs)
-        } else {
-            (None, Vec::new())
+                .entry(opaque_node_id)
+                .or_insert_with(|| ServoElementSnapshot {
+                    state: Some(*node.element_state()),
+                    ..ServoElementSnapshot::default()
+                });
+        let Some(attr) = changed_attr else {
+            return;
         };
-
-        if let Some(snapshot) = self.snapshots.get_mut(&opaque_node_id) {
-            if needs_attrs {
-                snapshot.attrs = attrs;
-                snapshot.changed_attrs = changed_attrs;
-                snapshot.flags.insert(
-                    SnapshotFlags::CLASS_CHANGED
-                        | SnapshotFlags::ID_CHANGED
-                        | SnapshotFlags::OTHER_ATTRIBUTES_CHANGED,
-                );
-            } else if let Some(attr) = changed_attr
-                && !snapshot.changed_attrs.iter().any(|name| name.0 == *attr)
-            {
-                snapshot.changed_attrs.push(GenericAtomIdent(attr.clone()));
-            }
-        } else {
-            let state = *self.nodes[node_id].element_state();
-            self.doc.snapshots.insert(
-                opaque_node_id,
-                ServoElementSnapshot {
-                    state: Some(state),
-                    attrs,
-                    changed_attrs,
-                    flags: if needs_attrs {
-                        SnapshotFlags::CLASS_CHANGED
-                            | SnapshotFlags::ID_CHANGED
-                            | SnapshotFlags::OTHER_ATTRIBUTES_CHANGED
-                    } else {
-                        SnapshotFlags::empty()
-                    },
-                },
-            );
+        if snapshot.attrs.is_none() {
+            snapshot.attrs = node
+                .attrs()
+                .map(|attrs| attrs.iter().map(snapshot_attribute).collect());
+        }
+        snapshot.flags.insert(match *attr {
+            local_name!("id") => SnapshotFlags::ID_CHANGED,
+            local_name!("class") => SnapshotFlags::CLASS_CHANGED,
+            _ => SnapshotFlags::OTHER_ATTRIBUTES_CHANGED,
+        });
+        if !snapshot.changed_attrs.iter().any(|name| name.0 == *attr) {
+            snapshot.changed_attrs.push(GenericAtomIdent(attr.clone()));
         }
     }
 
@@ -3532,30 +3499,7 @@ impl DocMut<'_> {
             self.snapshot_node_state_only(node_id);
         }
         cb(&mut self.nodes[node_id]);
-        self.restyle_relative_selector_anchors(node_id);
-    }
-
-    // https://drafts.csswg.org/selectors/#relational
-    pub(crate) fn restyle_relative_selector_anchors(&mut self, node_id: NodeId) {
-        let mut current = Some(node_id);
-        while let Some(id) = current {
-            let node = &mut self.nodes[id];
-            current = node.parent;
-            if !matches!(
-                node.data,
-                NodeData::Element(_) | NodeData::AnonymousBlock(_) | NodeData::Document(_)
-            ) {
-                continue;
-            }
-            if self.styles.selector_flags(id).is_some_and(|flags| {
-                flags.get().intersects(
-                    ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
-                        | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
-                )
-            }) {
-                self.set_restyle_hint(id, RestyleHint::restyle_subtree());
-            }
-        }
+        self.invalidate_relative_selectors_for_change(node_id);
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-fragid
@@ -3855,7 +3799,7 @@ impl DocMut<'_> {
                 }
                 apply(self.nodes, id);
                 self.mark_ancestors_dirty(id);
-                self.restyle_relative_selector_anchors(id);
+                self.invalidate_relative_selectors_for_change(id);
             } else {
                 apply(self.nodes, id);
                 self.mark_ancestors_dirty(id);

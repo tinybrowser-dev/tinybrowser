@@ -22,8 +22,10 @@ use dom::shadow_host::is_valid_shadow_host;
 use dom::shell::Viewport;
 use selectors::matching::ElementSelectorFlags;
 use servo_style::Atom;
+use servo_style::invalidation::element::invalidation_map::TSStateForInvalidation;
 use servo_style::invalidation::element::restyle_hints::RestyleHint;
 use servo_style::stylesheets::OriginSet;
+use servo_style::values::AtomIdent;
 use style_dom::ElementState;
 use thin_vec::ThinVec;
 
@@ -492,6 +494,7 @@ impl<'doc> DocumentMutator<'doc> {
     pub fn set_attribute_dom(&mut self, node_id: NodeId, name: QualName, value: crate::DomString) {
         let changed = Self::is_control_attribute(&name).then(|| name.clone());
         self.write_attribute(node_id, name, value);
+        self.doc.invalidate_relative_selectors_for_change(node_id);
         if let Some(changed) = changed {
             self.update_user_agent_shadow(node_id, &changed);
         }
@@ -753,6 +756,7 @@ impl<'doc> DocumentMutator<'doc> {
     pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
         let changed = Self::is_control_attribute(&name).then(|| name.clone());
         self.erase_attribute(node_id, name);
+        self.doc.invalidate_relative_selectors_for_change(node_id);
         if let Some(changed) = changed {
             self.update_user_agent_shadow(node_id, &changed);
         }
@@ -1017,7 +1021,7 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         }
         if present {
-            states.push(state);
+            states.push(state.clone());
         } else {
             states.retain(|existing| *existing != state);
         }
@@ -1032,7 +1036,8 @@ impl<'doc> DocumentMutator<'doc> {
         let target = parent.unwrap_or(node_id);
         self.doc
             .set_restyle_hint(target, RestyleHint::restyle_subtree());
-        self.doc.restyle_relative_selector_anchors(node_id);
+        self.doc
+            .invalidate_relative_selectors_for_custom_state(node_id, AtomIdent::cast(&state));
         self.doc.has_changes = true;
     }
 
@@ -1109,6 +1114,9 @@ impl<'doc> DocumentMutator<'doc> {
 
     pub fn remove_node(&mut self, node_id: NodeId) {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+        if node_is_in_document {
+            self.doc.invalidate_relative_selectors_for_removal(node_id);
+        }
         self.process_removed_subtree(node_id);
 
         if let Some((parent_id, prev, next)) = self.doc.nodes.unlink_child(node_id) {
@@ -1139,6 +1147,9 @@ impl<'doc> DocumentMutator<'doc> {
         on_drop: &mut dyn FnMut(NodeId),
     ) -> Option<Node> {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+        if node_is_in_document {
+            self.doc.invalidate_relative_selectors_for_removal(node_id);
+        }
         self.process_removed_subtree(node_id);
 
         let unlinked = self.doc.nodes.unlink_child(node_id);
@@ -1167,7 +1178,13 @@ impl<'doc> DocumentMutator<'doc> {
 
     pub fn remove_and_drop_all_children(&mut self, node_id: NodeId) {
         let parent_is_in_doc = self.doc.nodes[node_id].flags.is_in_document();
-        let children = self.doc.nodes.detach_all_children(node_id);
+        let children: Vec<NodeId> = self.doc.nodes.children(node_id).collect();
+        for &child_id in &children {
+            if parent_is_in_doc {
+                self.doc.invalidate_relative_selectors_for_removal(child_id);
+            }
+            self.doc.nodes.unlink_child(child_id);
+        }
         if !children.is_empty() {
             self.doc.insert_damage(node_id, ALL_DAMAGE);
         }
@@ -1245,7 +1262,6 @@ impl<'doc> DocumentMutator<'doc> {
             self.doc.mark_damaged(node_id);
         }
         self.doc.mark_ancestors_dirty(node_id);
-        self.doc.restyle_relative_selector_anchors(node_id);
         if labels_a_select {
             self.rebuild_select_of(node_id);
         }
@@ -1291,14 +1307,17 @@ impl<'doc> DocumentMutator<'doc> {
             .selector_flags(parent_id)
             .map_or_else(ElementSelectorFlags::empty, style::AtomicSelectorFlags::get);
         let mut hint = RestyleHint::empty();
-        if flags.intersects(
-            ElementSelectorFlags::HAS_EMPTY_SELECTOR
-                | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
-                | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
-        ) {
+        if flags.contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR) {
             hint |= RestyleHint::RESTYLE_SELF;
+            self.doc.invalidate_relative_selectors_for_position(
+                parent_id,
+                TSStateForInvalidation::EMPTY,
+            );
         }
-        self.doc.restyle_relative_selector_anchors(parent_id);
+        let counts_positions = flags.intersects(
+            ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH
+                | ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF,
+        );
         let earlier_element = if flags.intersects(
             ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS
                 | ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR,
@@ -1317,30 +1336,32 @@ impl<'doc> DocumentMutator<'doc> {
             )
         {
             hint |= RestyleHint::RESTYLE_DESCENDANTS;
-        } else {
-            if flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) {
-                let mut cur = after;
-                while let Some(id) = cur {
-                    let next = self.doc.nodes[id].next_sibling;
-                    self.doc
-                        .set_restyle_hint(id, RestyleHint::restyle_subtree());
-                    cur = next;
-                }
+            if counts_positions {
+                self.invalidate_positions_from(self.doc.nodes[parent_id].first_child);
             }
-            if flags.contains(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) {
-                let later_element = first_element_at_or_after(self.doc.nodes, after);
-                if earlier_element.is_none()
-                    && let Some(id) = later_element
-                {
-                    self.doc
-                        .set_restyle_hint(id, RestyleHint::restyle_subtree());
-                }
-                if later_element.is_none()
-                    && let Some(id) = earlier_element
-                {
-                    self.doc
-                        .set_restyle_hint(id, RestyleHint::restyle_subtree());
-                }
+        } else if flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) {
+            let mut sibling = after;
+            while let Some(id) = sibling {
+                self.doc
+                    .set_restyle_hint(id, RestyleHint::restyle_subtree());
+                sibling = self.doc.nodes[id].next_sibling;
+            }
+            if counts_positions {
+                self.invalidate_positions_from(after);
+            }
+        }
+        if flags.contains(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) {
+            let later_element = first_element_at_or_after(self.doc.nodes, after);
+            let moved_edge = match (earlier_element, later_element) {
+                (None, Some(id)) => Some((id, TSStateForInvalidation::NTH_EDGE_FIRST)),
+                (Some(id), None) => Some((id, TSStateForInvalidation::NTH_EDGE_LAST)),
+                _ => None,
+            };
+            if let Some((id, edge)) = moved_edge {
+                self.doc
+                    .set_restyle_hint(id, RestyleHint::restyle_subtree());
+                self.doc
+                    .invalidate_relative_selectors_for_position(id, edge);
             }
         }
 
@@ -1355,6 +1376,14 @@ impl<'doc> DocumentMutator<'doc> {
         }
         self.doc.styles.set_dirty_descendants(parent_id);
         self.doc.mark_ancestors_dirty(parent_id);
+    }
+
+    // https://drafts.csswg.org/selectors/#relational
+    fn invalidate_positions_from(&self, first: Option<NodeId>) {
+        for id in std::iter::successors(first, |&id| self.doc.nodes[id].next_sibling) {
+            self.doc
+                .invalidate_relative_selectors_for_position(id, TSStateForInvalidation::NTH);
+        }
     }
 
     pub fn remove_node_if_unparented(&mut self, node_id: NodeId) {
@@ -1421,6 +1450,9 @@ impl<'doc> DocumentMutator<'doc> {
 
             let child_was_in_doc = child.flags.is_in_document();
             self.mutations_occurred |= child_was_in_doc;
+            if child_was_in_doc {
+                self.doc.invalidate_relative_selectors_for_removal(child_id);
+            }
             let Some((old_parent_id, old_prev, old_next)) = self.doc.nodes.unlink_child(child_id)
             else {
                 continue;
@@ -1456,6 +1488,10 @@ impl<'doc> DocumentMutator<'doc> {
                     .nodes
                     .insert_child_before(parent_id, anchor_id, child_id),
                 None => self.doc.nodes.append_child(parent_id, child_id),
+            }
+            if new_parent_is_in_document {
+                self.doc
+                    .invalidate_relative_selectors_for_insertion(child_id);
             }
         }
 
@@ -2074,6 +2110,9 @@ impl DocumentMutator<'_> {
     )]
     pub fn move_node(&mut self, node_id: NodeId, parent_id: NodeId, before: Option<NodeId>) {
         let new_parent_in_document = self.doc.nodes[parent_id].flags.is_in_document();
+        if self.doc.nodes[node_id].flags.is_in_document() {
+            self.doc.invalidate_relative_selectors_for_removal(node_id);
+        }
         let unlinked = self.doc.nodes.unlink_child(node_id);
         let old_parent = unlinked.map(|(old_parent, _, _)| old_parent);
         let old_parent_in_document =
@@ -2110,6 +2149,8 @@ impl DocumentMutator<'_> {
         self.mutations_occurred = true;
 
         if new_parent_in_document {
+            self.doc
+                .invalidate_relative_selectors_for_insertion(node_id);
             self.restyle_for_child_list_change(parent_id, new_prev, new_next);
             if self.doc.styles.has_primary_styles(node_id) {
                 self.doc

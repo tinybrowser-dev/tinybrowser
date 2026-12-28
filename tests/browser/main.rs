@@ -21,6 +21,7 @@ mod fonts;
 mod forms;
 mod fragment_navigation;
 mod frames;
+mod has_selectors;
 mod highlight;
 mod history;
 mod hover_state;
