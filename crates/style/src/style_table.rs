@@ -376,7 +376,7 @@ impl StyleTable {
         let rules = self.script_rules.entry(target.node).or_default();
         rules.retain(|(pseudo, _)| *pseudo != target.pseudo);
         if let Some(rule) = rule {
-            rules.push((target.pseudo, rule));
+            rules.push((target.pseudo.clone(), rule));
             if let Some(slot) = self.slots.get(target.node) {
                 slot.may_have_animations.store(true, Ordering::Relaxed);
             }

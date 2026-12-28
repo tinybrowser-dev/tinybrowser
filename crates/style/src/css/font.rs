@@ -12,6 +12,7 @@ use servo_style::properties::{
 };
 use servo_style::servo_arc::Arc;
 use servo_style::stylesheets::{CssRuleType, Origin, UrlExtraData};
+use servo_style::url::UrlModifiers;
 use servo_style::values::Parser;
 use servo_style::values::computed::font::{
     FamilyName, FontFamilyList, FontFamilyNameSyntax, GenericFontFamily, SingleFontFamily,
@@ -24,7 +25,10 @@ use super::{parser_context, url_data};
 
 pub enum FaceSource {
     Local(String),
-    Url(String),
+    Url {
+        url: String,
+        modifiers: Option<Arc<UrlModifiers>>,
+    },
 }
 
 pub struct FaceFamily {
@@ -83,10 +87,10 @@ pub fn sources(value: &str, base_url: &url::Url) -> Option<Vec<FaceSource>> {
             .iter()
             .filter_map(|source| match source {
                 Source::Local(family) => Some(FaceSource::Local(family.name.to_string())),
-                Source::Url(source) => source
-                    .url
-                    .url()
-                    .map(|url| FaceSource::Url(url.as_str().to_owned())),
+                Source::Url(source) => source.url.url().map(|url| FaceSource::Url {
+                    url: url.as_str().to_owned(),
+                    modifiers: source.url.modifiers().cloned(),
+                }),
             })
             .collect(),
     )

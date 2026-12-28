@@ -367,6 +367,7 @@ impl DocMut<'_> {
     }
 
     pub fn resolve_layout(&mut self) {
+        self.forget_unwanted_remembered_sizes();
         let size = self.stylist.device().au_viewport_size();
 
         let available_space = taffy::Size {

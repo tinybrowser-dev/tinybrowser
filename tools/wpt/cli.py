@@ -2931,12 +2931,15 @@ def baseline_main(options: Options, argv: list[str]) -> int:
         for sub in (
             "third_party/rquickjs",
             "third_party/html5ever",
+            "third_party/stylo",
         ):
             pinned = git(["rev-parse", f"{rev}:{sub}"])
+            if pinned is None:
+                continue
             actual = git(["rev-parse", "HEAD"], cwd=ROOT / sub)
-            if pinned is None or pinned != actual:
+            if pinned != actual:
                 eprint(
-                    f"baseline: {rev} pins {sub} at {(pinned or 'nothing')[:12]}, "
+                    f"baseline: {rev} pins {sub} at {pinned[:12]}, "
                     f"this checkout has {(actual or 'nothing')[:12]}"
                 )
                 eprint("baseline: update that submodule to the pinned commit and retry")

@@ -8,6 +8,7 @@ use servo_style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use servo_style::properties::generated::longhands::visibility::computed_value::T as StyloVisibility;
 use servo_style::values::computed::TextTransform;
 use servo_style::values::specified::box_::{DisplayInside, DisplayOutside};
+use style::item_layout::lays_out_items;
 
 use crate::dom_string::DomString;
 use crate::web_dom::tree::{NodeId, html_namespace};
@@ -44,12 +45,8 @@ enum Transform {
 }
 
 fn is_flex(base: DocRef<'_>, node: NodeId) -> bool {
-    base.primary_styles(node).is_some_and(|styles| {
-        matches!(
-            styles.clone_display().inside(),
-            DisplayInside::Flex | DisplayInside::Grid
-        )
-    })
+    base.primary_styles(node)
+        .is_some_and(|styles| lays_out_items(styles.clone_display()))
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#the-hidden-attribute
@@ -173,30 +170,29 @@ fn level_of(base: DocRef<'_>, node: NodeId) -> Level {
             DisplayOutside::Inline => {
                 if blockified {
                     Level::Block
-                } else if matches!(
-                    display.inside(),
-                    DisplayInside::FlowRoot
-                        | DisplayInside::Flex
-                        | DisplayInside::Grid
-                        | DisplayInside::Table
-                ) || (html
-                    && matches!(
-                        local,
-                        "img"
-                            | "input"
-                            | "textarea"
-                            | "iframe"
-                            | "audio"
-                            | "video"
-                            | "canvas"
-                            | "object"
-                            | "embed"
-                            | "param"
-                            | "map"
-                            | "area"
-                            | "applet"
-                            | "button"
-                    ))
+                } else if lays_out_items(display)
+                    || matches!(
+                        display.inside(),
+                        DisplayInside::FlowRoot | DisplayInside::Table
+                    )
+                    || (html
+                        && matches!(
+                            local,
+                            "img"
+                                | "input"
+                                | "textarea"
+                                | "iframe"
+                                | "audio"
+                                | "video"
+                                | "canvas"
+                                | "object"
+                                | "embed"
+                                | "param"
+                                | "map"
+                                | "area"
+                                | "applet"
+                                | "button"
+                        ))
                 {
                     Level::Atomic
                 } else {
@@ -252,14 +248,15 @@ fn default_tag_level(html: bool, local: &str) -> Level {
 }
 
 fn subtree_skipped(base: DocRef<'_>, node: NodeId) -> bool {
-    is_html_tag(
-        base,
-        node,
-        &[
-            "input", "textarea", "iframe", "audio", "video", "canvas", "object", "embed", "img",
-            "param", "map", "area",
-        ],
-    )
+    base.skips_contents(node)
+        || is_html_tag(
+            base,
+            node,
+            &[
+                "input", "textarea", "iframe", "audio", "video", "canvas", "object", "embed",
+                "img", "param", "map", "area",
+            ],
+        )
 }
 
 fn visibility_of(base: DocRef<'_>, node: NodeId, inherited: Visibility) -> Visibility {
@@ -998,7 +995,11 @@ pub fn rendered_text(base: DocRef<'_>, id: NodeId) -> String {
     if !is_html_element {
         return String::new();
     }
-    if subtree_skipped(base, id) || is_html_tag(base, id, &["noscript"]) {
+    // https://drafts.csswg.org/css-contain-2/#skips-its-contents
+    if base.skipping_ancestor(id).is_some()
+        || subtree_skipped(base, id)
+        || is_html_tag(base, id, &["noscript"])
+    {
         return String::new();
     }
     if !being_rendered(base, id) {

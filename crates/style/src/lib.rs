@@ -1,6 +1,7 @@
 pub const DEFAULT_CSS: &str = include_str!("../assets/default.css");
 
 pub mod animation_events;
+pub mod containment;
 pub mod copy_getters;
 pub mod css;
 pub mod damage;
@@ -8,7 +9,11 @@ pub mod driver;
 pub mod font_face_events;
 pub mod font_face_match;
 pub mod fonts;
+pub mod item_layout;
+pub mod line_clamp;
 pub mod media;
+mod present_edges;
+pub mod request_modifiers;
 pub mod sheet_images;
 pub mod style_table;
 pub mod styled_node;
@@ -30,6 +35,7 @@ pub use font_face_events::{
 };
 pub use fonts::{FaceDescriptors, FontFaceOverrides};
 pub use media::{ParsedMediaQuery, parse_media_list, parse_media_query};
+pub use present_edges::PresentEdges;
 pub use selectors::matching::QuirksMode as StyleQuirksMode;
 pub use servo_style as stylo;
 pub use style_table::{FrameMarginHints, ShadowStyleSlot, StyleSlot, StyleTable};

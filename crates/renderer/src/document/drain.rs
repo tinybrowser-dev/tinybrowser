@@ -552,6 +552,9 @@ impl Document {
             }
             Task::SelectionChange(node) => self.fire_js_task(|js| js.fire_selectionchange(node)),
             Task::ToggleEvent(node) => self.run_toggle_task(node),
+            Task::ContentVisibilityChange(change) => {
+                self.fire_js_task(|js| js.fire_content_visibility_change(change));
+            }
             Task::DialogClose(node) => self.fire_js_task(|js| js.fire_dialog_close(node)),
             Task::FilePickerCancel(node) => {
                 self.fire_js_task(|js| js.fire_file_picker_cancel(node));

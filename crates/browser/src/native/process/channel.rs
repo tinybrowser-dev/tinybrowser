@@ -338,7 +338,7 @@ mod tests {
             RequestPolicy::Image {
                 crossorigin: Some(net::cors::CrossOrigin::Anonymous),
             },
-            RequestPolicy::Font,
+            RequestPolicy::Font { crossorigin: None },
             RequestPolicy::Object,
             RequestPolicy::FrameLoad,
             RequestPolicy::CspReportTo,

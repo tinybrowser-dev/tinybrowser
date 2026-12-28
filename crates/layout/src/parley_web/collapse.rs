@@ -1,13 +1,17 @@
 use std::range::Range;
 
 use parley::{
-    Brush, CollapsedSpace, InlineBox, StyleProperty, StyleRunBuilder, TextStyle, TextWrapMode,
-    WhiteSpaceCollapse,
+    BaseDirection, Brush, CollapsedSpace, FloatedBox, InlineBox, StyleProperty, StyleRunBuilder,
+    TextStyle, TextWrapMode, VerticalAlign, WhiteSpaceCollapse,
 };
 
 use super::INLINE_BOX_CHAR;
+use super::bidi::TextDirection;
+use super::builder::TextAnchor;
+use super::line_breaks::{BreakRules, InlineEdge, InlineSide, StyledRun};
 use super::offset_map::{TextOffsetMap, TextOffsetMapBuilder, UnitKind};
 
+#[must_use]
 pub fn is_segment_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
@@ -56,7 +60,22 @@ fn collapsed_space(space: CollapsedSpace) -> &'static str {
 #[derive(Clone, Copy)]
 pub(crate) struct SpanStyle {
     pub(crate) style: u16,
-    pub(crate) parent: Option<u16>,
+    pub(crate) breaks: BreakRules,
+}
+
+// https://drafts.csswg.org/css-inline-3/#transverse-alignment — the text stays in the same inline box, so its alignment isn't applied again
+pub(crate) fn push_nested_style<'p, B: Brush>(
+    runs: &mut StyleRunBuilder<'_, B>,
+    base: u16,
+    properties: impl IntoIterator<Item = StyleProperty<'p, B>>,
+) -> u16 {
+    runs.push_modified_style(
+        base,
+        Some(base),
+        [StyleProperty::VerticalAlign(VerticalAlign::BASELINE)]
+            .into_iter()
+            .chain(properties),
+    )
 }
 
 struct PendingWhiteSpace {
@@ -65,6 +84,18 @@ struct PendingWhiteSpace {
     space: &'static str,
     start_wrap: bool,
     wrap: bool,
+}
+
+enum Held {
+    Edge {
+        inner: SpanStyle,
+        outer: SpanStyle,
+        side: InlineSide,
+        direction: TextDirection,
+        inline_box: InlineBox,
+    },
+    Float(FloatedBox),
+    Anchor(TextAnchor),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -79,12 +110,25 @@ pub(crate) struct TransformedText<'a> {
     pub(crate) changes: &'a [TextChange],
 }
 
-#[derive(Default)]
+pub(crate) struct CollapsedText {
+    pub(crate) text: String,
+    pub(crate) map: TextOffsetMap,
+    pub(crate) runs: Vec<StyledRun>,
+    pub(crate) edges: Vec<InlineEdge>,
+    pub(crate) anchors: Vec<usize>,
+}
+
 pub(crate) struct Collapser {
     map: TextOffsetMapBuilder,
     text: String,
-    ends_with_break: bool,
+    runs: Vec<StyledRun>,
+    edges: Vec<InlineEdge>,
+    after_forced_break: bool,
+    after_collapsible_space: bool,
     pending: Option<PendingWhiteSpace>,
+    held: Vec<Held>,
+    anchors: Vec<usize>,
+    base_direction: BaseDirection,
     next_change: usize,
     wrappable_style: Option<(u16, u16)>,
 }
@@ -93,8 +137,18 @@ impl Collapser {
     pub(crate) fn with_text(mut text: String) -> Self {
         text.clear();
         Self {
+            map: TextOffsetMapBuilder::default(),
             text,
-            ..Self::default()
+            runs: Vec::new(),
+            edges: Vec::new(),
+            after_forced_break: true,
+            after_collapsible_space: false,
+            pending: None,
+            held: Vec::new(),
+            anchors: Vec::new(),
+            base_direction: BaseDirection::Auto,
+            next_change: 0,
+            wrappable_style: None,
         }
     }
 
@@ -156,12 +210,13 @@ impl Collapser {
         node: u64,
     ) {
         self.map.begin_node(node);
-        self.pending = None;
+        self.discard_pending(runs);
         let start = self.text.len();
         self.map.push(UnitKind::Identity, 0, start);
         self.text.push('\n');
-        runs.push_style_run(style.style, start..self.text.len());
-        self.ends_with_break = true;
+        self.push_run(style, start);
+        self.after_forced_break = true;
+        self.after_collapsible_space = false;
         self.map.end_node(1, self.text.len());
     }
 
@@ -177,30 +232,199 @@ impl Collapser {
         inline_box: InlineBox,
     ) -> usize {
         self.map.begin_node(node);
-        self.flush(runs);
+        self.flush(runs, None);
         let index = self.text.len();
         self.map.push(UnitKind::Variable, 0, index);
-        self.text.push(INLINE_BOX_CHAR);
-        runs.push_style_run(style.style, index..self.text.len());
-        runs.push_inline_box(InlineBox {
-            index,
-            ..inline_box
-        });
-        self.ends_with_break = false;
+        self.push_box_char(runs, style, &inline_box);
+        self.after_forced_break = false;
+        self.after_collapsible_space = false;
         self.map.end_node(1, self.text.len());
         index
     }
 
-    pub(crate) fn push_out_of_flow_box(&mut self, node: u64) -> usize {
+    pub(crate) fn base_direction(&self) -> BaseDirection {
+        self.base_direction
+    }
+
+    pub(crate) fn set_base_direction(&mut self, base_direction: BaseDirection) {
+        self.base_direction = base_direction;
+    }
+
+    // https://drafts.csswg.org/css-text-3/#white-space-phase-2 — an edge waits for the next content, because a collapsible space before it is dropped at the end of a line
+    pub(crate) fn push_inline_edge(
+        &mut self,
+        inner: SpanStyle,
+        outer: SpanStyle,
+        side: InlineSide,
+        direction: TextDirection,
+        inline_box: InlineBox,
+    ) {
+        self.held.push(Held::Edge {
+            inner,
+            outer,
+            side,
+            direction,
+            inline_box,
+        });
+    }
+
+    pub(crate) fn push_anchor(&mut self) -> TextAnchor {
+        let anchor = TextAnchor(self.anchors.len());
+        self.anchors.push(self.text.len());
+        if !self.held.is_empty() {
+            self.held.push(Held::Anchor(anchor));
+        }
+        anchor
+    }
+
+    fn place_held(
+        &mut self,
+        runs: &mut StyleRunBuilder<'_, impl Brush>,
+        next: Option<TextDirection>,
+    ) {
+        if self.held.is_empty() {
+            return;
+        }
+        let held = std::mem::take(&mut self.held);
+        let previous = self
+            .text
+            .chars()
+            .rev()
+            .take_while(|&c| !is_segment_break(c))
+            .find_map(TextDirection::of);
+        let base = match self.base_direction {
+            BaseDirection::Ltr => TextDirection::Ltr,
+            BaseDirection::Rtl => TextDirection::Rtl,
+            BaseDirection::Auto => previous.or(next).unwrap_or(TextDirection::Ltr),
+        };
+        // https://drafts.csswg.org/css-writing-modes-4/#bidi-algo — an inline box edge is reordered with the content next to it, while Parley treats its box as a neutral character
+        // https://www.unicode.org/reports/tr9/#N1
+        let needs_mark = previous.unwrap_or(base) != next.unwrap_or(base);
+        // https://drafts.csswg.org/css-writing-modes-4/#bidi-box-model — an edge of a box with the base direction is already on its side
+        let mark_of = |content: Option<TextDirection>, own: TextDirection| {
+            content.filter(|&content| needs_mark && content != base && own == content)
+        };
+        let is_side = |held: &Held, wanted: InlineSide| matches!(held, Held::Edge { side, .. } if *side == wanted);
+        let first_start = held
+            .iter()
+            .position(|held| is_side(held, InlineSide::Start));
+        let last_end = held
+            .iter()
+            .take(first_start.unwrap_or(held.len()))
+            .rposition(|held| is_side(held, InlineSide::End));
+        for (position, held) in held.into_iter().enumerate() {
+            match held {
+                Held::Edge {
+                    inner,
+                    outer,
+                    side,
+                    direction: own,
+                    inline_box,
+                } => {
+                    if Some(position) == first_start
+                        && let Some(direction) = mark_of(next, own)
+                    {
+                        self.push_mark(outer, side, direction);
+                    }
+                    self.edges.push(InlineEdge {
+                        index: self.text.len(),
+                        side,
+                        outer_wrap: outer.breaks.wrap,
+                        is_mark: false,
+                    });
+                    self.push_box_char(runs, inner, &inline_box);
+                    if Some(position) == last_end
+                        && let Some(direction) = mark_of(previous, own)
+                    {
+                        self.push_mark(outer, side, direction);
+                    }
+                }
+                Held::Float(floated_box) => runs.push_floated_box(FloatedBox {
+                    index: self.text.len(),
+                    ..floated_box
+                }),
+                Held::Anchor(TextAnchor(anchor)) => self.anchors[anchor] = self.text.len(),
+            }
+        }
+    }
+
+    fn push_mark(&mut self, outer: SpanStyle, side: InlineSide, direction: TextDirection) {
+        let index = self.text.len();
+        self.edges.push(InlineEdge {
+            index,
+            side,
+            outer_wrap: outer.breaks.wrap,
+            is_mark: true,
+        });
+        self.text.push(direction.mark());
+        self.push_run(outer, index);
+    }
+
+    fn discard_pending(&mut self, runs: &mut StyleRunBuilder<'_, impl Brush>) {
+        self.pending = None;
+        self.place_held(runs, None);
+    }
+
+    fn push_box_char(
+        &mut self,
+        runs: &mut StyleRunBuilder<'_, impl Brush>,
+        style: SpanStyle,
+        inline_box: &InlineBox,
+    ) {
+        let index = self.text.len();
+        self.text.push(INLINE_BOX_CHAR);
+        self.push_run(style, index);
+        runs.push_inline_box(InlineBox {
+            index,
+            ..inline_box.clone()
+        });
+    }
+
+    fn push_run(&mut self, style: SpanStyle, start: usize) {
+        self.runs.push(StyledRun {
+            style,
+            range: Range::from(start..self.text.len()),
+        });
+    }
+
+    pub(crate) fn push_floated_box(
+        &mut self,
+        runs: &mut StyleRunBuilder<'_, impl Brush>,
+        node: u64,
+        floated_box: FloatedBox,
+    ) {
+        self.map_out_of_flow_box(node);
+        if self.held.is_empty() {
+            runs.push_floated_box(FloatedBox {
+                index: self.text.len(),
+                ..floated_box
+            });
+        } else {
+            self.held.push(Held::Float(floated_box));
+        }
+    }
+
+    pub(crate) fn push_out_of_flow_box(&mut self, node: u64) -> TextAnchor {
+        self.map_out_of_flow_box(node);
+        self.push_anchor()
+    }
+
+    fn map_out_of_flow_box(&mut self, node: u64) {
         self.map.begin_node(node);
         let index = self.text.len();
         self.map.push(UnitKind::Variable, 0, index);
         self.map.end_node(1, index);
-        index
     }
 
-    pub(crate) fn finish(self) -> (String, TextOffsetMap) {
-        (self.text, self.map.finish())
+    pub(crate) fn finish(mut self, runs: &mut StyleRunBuilder<'_, impl Brush>) -> CollapsedText {
+        self.discard_pending(runs);
+        CollapsedText {
+            text: self.text,
+            map: self.map.finish(),
+            runs: self.runs,
+            edges: self.edges,
+            anchors: self.anchors,
+        }
     }
 
     fn collapse(
@@ -214,11 +438,10 @@ impl Collapser {
         let mode = white_space.collapse;
         if !is_collapsible(mode, ' ') && !is_collapsible(mode, '\n') {
             if text.starts_with(is_segment_break) {
-                self.pending = None;
+                self.discard_pending(runs);
             }
-            self.flush(runs);
+            self.flush(runs, TextDirection::of_text(text));
             self.commit(
-                runs,
                 style,
                 text,
                 changes,
@@ -235,12 +458,14 @@ impl Collapser {
                 .find(|c| !is_collapsible(mode, c))
                 .unwrap_or(rest.len());
             if run_len > 0 {
+                if self.pending.is_none() && !self.held.is_empty() {
+                    self.place_held(runs, TextDirection::of_text(rest));
+                }
                 self.collapse_run(changes, pos, c.len_utf8(), run_len, style, white_space);
                 pos += run_len;
             } else if is_segment_break(c) {
-                self.pending = None;
+                self.discard_pending(runs);
                 self.commit(
-                    runs,
                     style,
                     text,
                     changes,
@@ -258,9 +483,8 @@ impl Collapser {
                         }
                     }
                 }
-                self.flush(runs);
+                self.flush(runs, TextDirection::of_text(rest));
                 self.commit(
-                    runs,
                     style,
                     text,
                     changes,
@@ -284,6 +508,10 @@ impl Collapser {
         let source = source_at(changes, pos);
         if let Some(pending) = &mut self.pending {
             pending.wrap |= white_space.wrap;
+            self.map.push(UnitKind::Variable, source, self.text.len());
+            return;
+        }
+        if self.after_collapsible_space {
             self.map.push(UnitKind::Variable, source, self.text.len());
             return;
         }
@@ -311,38 +539,49 @@ impl Collapser {
         {
             return wrappable;
         }
-        let wrappable = runs.push_modified_style(
+        let wrappable = push_nested_style(
+            runs,
             style.style,
-            style.parent,
             [StyleProperty::TextWrapMode(TextWrapMode::Wrap)],
         );
         self.wrappable_style = Some((style.style, wrappable));
         wrappable
     }
 
-    fn flush(&mut self, runs: &mut StyleRunBuilder<'_, impl Brush>) {
-        let Some(pending) = self.pending.take() else {
-            return;
-        };
-        if self.text.is_empty() || self.ends_with_break {
-            return;
+    fn flush(&mut self, runs: &mut StyleRunBuilder<'_, impl Brush>, next: Option<TextDirection>) {
+        if let Some(pending) = self.pending.take()
+            && !self.after_forced_break
+        {
+            self.push_pending_space(runs, &pending);
         }
+        self.place_held(runs, next);
+    }
+
+    fn push_pending_space(
+        &mut self,
+        runs: &mut StyleRunBuilder<'_, impl Brush>,
+        pending: &PendingWhiteSpace,
+    ) {
         let start = self.text.len();
         self.text.push_str(pending.space);
-        let range = start..self.text.len();
         let style = if pending.wrap && !pending.start_wrap {
-            self.wrappable_style(runs, pending.style)
+            SpanStyle {
+                style: self.wrappable_style(runs, pending.style),
+                breaks: BreakRules {
+                    wrap: true,
+                    ..pending.style.breaks
+                },
+            }
         } else {
-            pending.style.style
+            pending.style
         };
-        runs.push_style_run(style, range);
+        self.push_run(style, start);
         self.map.shift(pending.kept_unit + 1, pending.space.len());
-        self.ends_with_break = false;
+        self.after_collapsible_space = true;
     }
 
     fn commit(
         &mut self,
-        runs: &mut StyleRunBuilder<'_, impl Brush>,
         style: SpanStyle,
         text: &str,
         changes: &[TextChange],
@@ -395,19 +634,15 @@ impl Collapser {
             }
         }
         self.next_change = next;
-        self.push_out(runs, style, &text[range]);
+        self.push_out(style, &text[range]);
     }
 
-    fn push_out(
-        &mut self,
-        runs: &mut StyleRunBuilder<'_, impl Brush>,
-        style: SpanStyle,
-        text: &str,
-    ) {
+    fn push_out(&mut self, style: SpanStyle, text: &str) {
         let start = self.text.len();
         self.text.push_str(text);
-        runs.push_style_run(style.style, start..self.text.len());
-        self.ends_with_break = text.ends_with(is_segment_break);
+        self.push_run(style, start);
+        self.after_forced_break = text.ends_with(is_segment_break);
+        self.after_collapsible_space = false;
     }
 }
 

@@ -21,13 +21,13 @@ use servo_style::values::generics::position::{Inset as GenericInset, PreferredRa
 use servo_style::values::resolved;
 use servo_style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::DocumentUrlExt;
+use style::item_layout::lays_out_items;
 use style_traits::{CssStringWriter, ParsingMode, ToCss};
 use taffy::AbsoluteAxis;
 
 use dom::NodeId;
 use url::Url;
 
-use crate::layout::replaced::is_replaced_element;
 use crate::local_name;
 use crate::{BaseDocument, DocRef};
 
@@ -298,7 +298,7 @@ impl DocRef<'_> {
             && !node.flags.is_inline_root()
             && node.element_data().is_none_or(|data| {
                 let tag = &data.name.local;
-                !(is_replaced_element(data)
+                !(data.is_replaced()
                     || *tag == local_name!("input")
                     || *tag == local_name!("textarea")
                     || *tag == local_name!("button"))
@@ -648,7 +648,7 @@ impl DocRef<'_> {
     pub fn resolved_pseudo_style_value(
         &self,
         node_id: NodeId,
-        pseudo: PseudoElement,
+        pseudo: &PseudoElement,
         property_name: &str,
     ) -> String {
         let Some(node) = self.get_node(node_id) else {
@@ -660,12 +660,12 @@ impl DocRef<'_> {
         if let Some(part) = self.user_agent_part(node_id, pseudo) {
             return self.resolved_style_value(part, property_name);
         }
-        if !pseudo.is_eager() && pseudo != PseudoElement::Placeholder {
+        if !pseudo.is_eager() && *pseudo != PseudoElement::Placeholder {
             return String::new();
         }
-        let layout_node = if pseudo == PseudoElement::Before {
+        let layout_node = if *pseudo == PseudoElement::Before {
             self.styles.before(node_id)
-        } else if pseudo == PseudoElement::After {
+        } else if *pseudo == PseudoElement::After {
             self.styles.after(node_id)
         } else {
             None
@@ -681,7 +681,7 @@ impl DocRef<'_> {
             self.lazy_pseudo_style(node_id, pseudo)
         } else {
             stored
-                .and_then(|data| data.styles.pseudos.get(&pseudo).cloned())
+                .and_then(|data| data.styles.pseudos.get(pseudo).cloned())
                 .or_else(|| self.resolve_undisplayed_pseudo_style(node_id, pseudo))
         };
         let Some(pseudo_style) = pseudo_style else {
@@ -708,7 +708,7 @@ impl DocRef<'_> {
     }
 
     // https://drafts.csswg.org/css-pseudo-4/#element-backed
-    fn user_agent_part(&self, host: NodeId, pseudo: PseudoElement) -> Option<NodeId> {
+    fn user_agent_part(&self, host: NodeId, pseudo: &PseudoElement) -> Option<NodeId> {
         let part = match pseudo {
             PseudoElement::FileSelectorButton => dom::UserAgentPart::FileSelectorButton,
             PseudoElement::DetailsContent => dom::UserAgentPart::DetailsContent,
@@ -734,7 +734,10 @@ impl DocRef<'_> {
         if !node.flags.is_in_document() {
             return Vec::new();
         }
-        if let Some(part) = pseudo.and_then(|pseudo| self.user_agent_part(node_id, pseudo)) {
+        if let Some(part) = pseudo
+            .as_ref()
+            .and_then(|pseudo| self.user_agent_part(node_id, pseudo))
+        {
             return self.computed_style_property_names(part, None);
         }
         let style = match pseudo {
@@ -743,7 +746,7 @@ impl DocRef<'_> {
                     return Vec::new();
                 }
                 if pseudo.is_lazy() {
-                    self.lazy_pseudo_style(node_id, pseudo)
+                    self.lazy_pseudo_style(node_id, &pseudo)
                 } else {
                     let stored = self
                         .styles
@@ -751,7 +754,7 @@ impl DocRef<'_> {
                         .and_then(style::StyloData::get);
                     stored
                         .and_then(|data| data.styles.pseudos.get(&pseudo).cloned())
-                        .or_else(|| self.resolve_undisplayed_pseudo_style(node_id, pseudo))
+                        .or_else(|| self.resolve_undisplayed_pseudo_style(node_id, &pseudo))
                 }
             }
             None => match self.styles.primary_styles(node_id) {
@@ -790,10 +793,7 @@ impl DocRef<'_> {
                 parent_id = parent.parent;
                 continue;
             }
-            return matches!(
-                display.inside(),
-                DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
-            );
+            return lays_out_items(display);
         }
         false
     }

@@ -1,4 +1,4 @@
-use super::{events, main_document, world};
+use super::{events, main_document, world, world_for_node};
 use rquickjs::function::{Opt, This};
 use rquickjs::object::Accessor;
 
@@ -792,6 +792,25 @@ pub(crate) fn fire_animation_event(
         return Ok(());
     }
     events::fire_animation_event(ctx, EventTargetKey::Node(event.target), event)
+}
+
+// https://drafts.csswg.org/css-contain-2/#content-visibility-auto-state-changed
+pub(crate) fn fire_content_visibility_change(
+    ctx: &Ctx<'_>,
+    change: layout::web_dom::content_visibility::ContentVisibilityChange,
+) -> Result<()> {
+    let is_connected = world_for_node(ctx, change.node_id)?
+        .borrow()
+        .document(change.node_id)
+        .is_some_and(|parsed| crate::dom::tree::is_connected(parsed.base(), change.node_id));
+    if !is_connected {
+        return Ok(());
+    }
+    events::fire_content_visibility_change(
+        ctx,
+        EventTargetKey::Node(change.node_id),
+        change.skips_contents,
+    )
 }
 
 // https://w3c.github.io/webappsec-csp/#report-violation

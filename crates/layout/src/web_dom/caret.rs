@@ -4,6 +4,7 @@ use crate::LayoutNodeExt;
 use std::ops::Range;
 
 use crate::node::TextLayout;
+use crate::parley_web::is_inline_edge_char;
 use crate::{CopyStyleGetters, DocRef, Node, NodeData};
 use parley::{Affinity, BreakReason, Cluster, Cursor};
 use servo_style::computed_values::direction::T as Direction;
@@ -758,20 +759,32 @@ impl<'a> Scope<'a> {
                 }
             }
             match leaves.next() {
-                Some(previous) if previous.kind == LeafKind::Text && adjoins(&previous, &leaf) => {
+                Some(previous)
+                    if previous.kind == LeafKind::Text && self.adjoins(&previous, &leaf) =>
+                {
                     index = previous.range.end;
                     leaf = previous;
                 }
                 Some(previous)
                     if previous.kind == LeafKind::LineBreak
                         && !is_past_break
-                        && adjoins(&previous, &leaf) =>
+                        && self.adjoins(&previous, &leaf) =>
                 {
                     leaf = previous;
                 }
                 _ => return Caret::text(leaf, index, Affinity::Downstream),
             }
         }
+    }
+
+    fn adjoins(&self, first: &Leaf, second: &Leaf) -> bool {
+        first.root.is_some()
+            && first.root == second.root
+            && first
+                .root
+                .and_then(|root| self.text_layout(root))
+                .and_then(|layout| layout.text.get(first.range.end..second.range.start))
+                .is_some_and(|between| between.chars().all(is_inline_edge_char))
     }
 
     fn step(&self, caret: &Caret, forward: bool) -> Option<Step> {
@@ -814,7 +827,7 @@ impl<'a> Scope<'a> {
                     } else if !is_hidden(layout, range.start) {
                         while range.end > leaf.range.end
                             && let Some(next) = leaves.next()
-                            && adjoins(&leaf, &next)
+                            && self.adjoins(&leaf, &next)
                         {
                             leaf = next;
                         }
@@ -831,7 +844,7 @@ impl<'a> Scope<'a> {
                 }
             }
             let next = leaves.next()?;
-            let is_adjoining = adjoins(&leaf, &next);
+            let is_adjoining = self.adjoins(&leaf, &next);
             if is_adjoining && next.kind == LeafKind::Object && !is_past_break {
                 return Some(Step {
                     caret: Caret::after(next),
@@ -877,7 +890,7 @@ impl<'a> Scope<'a> {
                     if !is_hidden(layout, range.start) {
                         while range.start < leaf.range.start
                             && let Some(previous) = leaves.next()
-                            && adjoins(&previous, &leaf)
+                            && self.adjoins(&previous, &leaf)
                         {
                             leaf = previous;
                         }
@@ -894,7 +907,7 @@ impl<'a> Scope<'a> {
                 }
             }
             let previous = leaves.next()?;
-            if !adjoins(&previous, &leaf) || previous.kind == LeafKind::LineBreak {
+            if !self.adjoins(&previous, &leaf) || previous.kind == LeafKind::LineBreak {
                 return Some(Step {
                     caret: self.end_of(previous),
                     passed: Passed::Gap,
@@ -1473,10 +1486,6 @@ impl Iterator for Leaves<'_, '_> {
             }
         }
     }
-}
-
-fn adjoins(first: &Leaf, second: &Leaf) -> bool {
-    first.root.is_some() && first.root == second.root && first.range.end == second.range.start
 }
 
 fn is_soft_wrapped(layout: &TextLayout, line: usize) -> bool {

@@ -20,24 +20,24 @@ use crate::layers::{LayerEffects, LayerManager};
 use crate::sizing::compute_object_fit;
 use crate::text::{DrawTextContext, LineTransforms, TextPaintOptions};
 use anyrender::{AntiAliasing, PaintScene};
-use layout::Point as LayoutPoint;
 use layout::node::{
     ListItemLayout, ListItemLayoutPosition, Marker, NodeData, RasterImageData, TextInputData,
 };
 use layout::{
-    DocRef, ElementData, Fragment, FragmentId, HighlightColors, Highlights, Node, NodeId,
-    local_name,
+    DocRef, ElementData, Fragment, FragmentHoistedChild, FragmentId, HighlightColors, Highlights,
+    InlineFragment, Node, NodeId, OverflowClip, local_name,
 };
 
-use servo_style::values::computed::{BorderCornerRadius, ColorOrAuto};
+use servo_style::values::computed::{BorderCornerRadius, ColorOrAuto, OutlineStyle};
 use servo_style::{
     properties::{
         ComputedValues, generated::longhands::visibility::computed_value::T as StyloVisibility,
         style_structs::Font,
     },
     values::{
-        computed::{CSSPixelLength, Contain, Overflow},
-        specified::box_::{DisplayInside, DisplayOutside},
+        computed::CSSPixelLength,
+        generics::{box_::OverflowClipMarginBox, image::GenericImage},
+        specified::box_::DisplayOutside,
         specified::image::ImageRendering,
     },
 };
@@ -194,6 +194,7 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
                 node,
                 None,
                 root_frag.final_layout,
+                UNCUT,
                 Affine::translate(Vec2 {
                     x: self.initial_x,
                     y: self.initial_y,
@@ -279,28 +280,49 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
         );
     }
 
-    fn clipped_axes(&self, node: &Node, styles: &ComputedValues) -> LayoutPoint<bool> {
-        if self.root_element_id == Some(node.id) {
-            return LayoutPoint { x: false, y: false };
-        }
-        let box_style = styles.get_box();
-        let contain_paint = box_style.slow_clone_contain().contains(Contain::PAINT) && {
-            let display = styles.clone_display();
-            let is_internal_table_box_other_than_cell = display.outside()
-                == DisplayOutside::InternalTable
-                && display.inside() != DisplayInside::TableCell;
-            !display.is_inline_flow() && !is_internal_table_box_other_than_cell
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact CSS default/identity float comparison"
+    )]
+    fn draw_inline_text_mask(
+        &self,
+        scene: &mut impl PaintScene,
+        node_id: NodeId,
+        mask: InlineTextMask<'_>,
+    ) {
+        let InlineTextMask {
+            root,
+            root_transform,
+            lines,
+        } = mask;
+        let dom = self.dom.as_ref();
+        let layout_table = dom.layout();
+        let Some(text) = layout_table.inline_layout_data(root.id) else {
+            return;
         };
-        let layout = self.dom.as_ref().layout();
-        let clips_both_axes = layout.raster_image_data(node.id).is_some()
-            || layout.text_input_data(node.id).is_some()
-            || contain_paint;
-        if clips_both_axes {
-            return LayoutPoint { x: true, y: true };
-        }
-        LayoutPoint {
-            x: !matches!(box_style.overflow_x, Overflow::Visible),
-            y: !matches!(box_style.overflow_y, Overflow::Visible),
+        crate::text::stroke_inline_layout(
+            scene,
+            text,
+            self.dom,
+            lines,
+            TextPaintOptions {
+                scale: self.scale,
+                brush_override: Some(Color::BLACK),
+                hint: self.visual_zoom == 1.0,
+                within: Some(node_id),
+            },
+            root.id,
+            &mut self.draw_text_context.borrow_mut(),
+        );
+        for &child_id in layout_table.layout_children(root.id).into_iter().flatten() {
+            if self.dom.is_inclusive_descendant(child_id, node_id) {
+                self.draw_text_mask(
+                    scene,
+                    child_id,
+                    self.node_transform(child_id, root_transform),
+                    false,
+                );
+            }
         }
     }
 
@@ -321,22 +343,23 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
         };
         if styles.clone_display().outside() == DisplayOutside::None
             || (!root && node.is_out_of_flow(self.dom.as_ref().styles()))
-            || styles.get_inherited_box().visibility != StyloVisibility::Visible
             || node.element_data().is_none()
         {
             return;
         }
         let layout_table = self.dom.as_ref().layout();
-        let cx = self.element_cx(node, None, *layout_table.final_layout(node_id), transform);
-        let clipped_axes = self.clipped_axes(node, &styles);
-        let clip = if cx.text_input.is_some() {
-            cx.frame.text_input_clip_shape()
-        } else {
-            overflow_clip_shape(&cx.frame, clipped_axes)
-        };
+        let cx = self.element_cx(
+            node,
+            None,
+            *layout_table.final_layout(node_id),
+            UNCUT,
+            transform,
+        );
+        let overflow_clip = self.dom.overflow_clip(node_id);
+        let clip = cx.overflow_clip_shape(overflow_clip);
         let pushed = self.layer_manager.maybe_push_layer(
             scene,
-            clipped_axes.x || clipped_axes.y,
+            overflow_clip.clips(),
             LayerEffects::clip_only(),
             transform,
             &clip,
@@ -349,15 +372,16 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
             let x = f64::from(layout_box.padding.left + layout_box.border.left);
             let y = f64::from(layout_box.padding.top + layout_box.border.top);
             let content_box = transform * Affine::translate((x * self.scale, y * self.scale));
-            crate::text::stroke_text(
+            crate::text::stroke_inline_layout(
                 scene,
-                layout.layout.lines(),
+                layout,
                 self.dom,
                 LineTransforms::of_inline_root(node, layout_table, layout, content_box, self.scale),
                 TextPaintOptions {
                     scale: self.scale,
                     brush_override: Some(Color::BLACK),
                     hint: self.visual_zoom == 1.0,
+                    within: None,
                 },
                 node.id,
                 &mut self.draw_text_context.borrow_mut(),
@@ -413,9 +437,7 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
             return;
         }
 
-        if styles.get_inherited_box().visibility != StyloVisibility::Visible {
-            return;
-        }
+        let is_visible = styles.get_inherited_box().visibility == StyloVisibility::Visible;
 
         let effects = styles.get_effects();
         let opacity = effects.opacity;
@@ -424,14 +446,7 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
         }
         let has_opacity = opacity < 1.0;
 
-        let clipped_axes = self.clipped_axes(node, styles);
-        let should_clip = clipped_axes.x || clipped_axes.y;
-        let is_text_input = self
-            .dom
-            .as_ref()
-            .layout()
-            .text_input_data(node_id)
-            .is_some();
+        let should_clip = frag.overflow_clip.clips();
 
         let taffy::Layout {
             size,
@@ -490,15 +505,12 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
             return;
         }
 
-        let mut cx = self.element_cx(node, Some(frag), frag.final_layout, transform);
+        let mut cx = self.element_cx(node, Some(frag), frag.final_layout, UNCUT, transform);
 
+        let overflow_clip_shape = cx.overflow_clip_shape(frag.overflow_clip);
         let child_clip_rect = if should_clip {
-            let clip_box = if is_text_input {
-                cx.frame.text_input_clip_shape()
-            } else {
-                overflow_clip_shape(&cx.frame, clipped_axes)
-            };
-            clip_rect.intersect(screen_transform.transform_rect_bbox(clip_box.bounding_box()))
+            clip_rect
+                .intersect(screen_transform.transform_rect_bbox(overflow_clip_shape.bounding_box()))
         } else {
             clip_rect
         };
@@ -513,6 +525,25 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
         if css_clip_rect.is_some_and(|rect| rect.is_zero_area()) {
             return;
         }
+        // https://drafts.csswg.org/css-overflow-4/#valdef-continue-collapse
+        let float_clip_pushed = self.layer_manager.maybe_push_layer(
+            scene,
+            frag.float_clip.is_some(),
+            LayerEffects::clip_only(),
+            parent_style_transform,
+            &frag.float_clip.map_or(Rect::ZERO, |clip| {
+                let reach = |edge: f32| {
+                    (f64::from(edge) * self.scale).clamp(-UNCLIPPED_REACH, UNCLIPPED_REACH)
+                };
+                Rect::new(
+                    reach(clip.left),
+                    reach(clip.top),
+                    reach(clip.right),
+                    reach(clip.bottom),
+                )
+            }),
+        );
+
         let css_clip_layer_pushed = self.layer_manager.maybe_push_layer(
             scene,
             css_clip_rect.is_some(),
@@ -541,9 +572,11 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
             ),
         );
 
-        let paints_own_box = !node.is_inline_with_only_block_children();
+        let paints_own_box = is_visible && !node.is_inline_with_only_block_children();
 
-        cx.draw_outline(scene);
+        if is_visible {
+            cx.draw_outline(scene);
+        }
         if paints_own_box {
             cx.draw_outset_box_shadow(scene);
         }
@@ -598,29 +631,32 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
                             cx.draw_border(scene);
                         }
 
-                        let clip = if is_text_input {
-                            &cx.frame.text_input_clip_shape()
-                        } else {
-                            &overflow_clip_shape(&cx.frame, clipped_axes)
-                        };
+                        // https://drafts.csswg.org/css-contain-2/#skips-its-contents
+                        if frag.skips_contents {
+                            return;
+                        }
 
                         self.layer_manager.maybe_with_layer(
                             scene,
                             should_clip,
                             LayerEffects::clip_only(),
                             cx.transform,
-                            clip,
+                            &overflow_clip_shape,
                             |scene| {
                                 cx.transform = self.fragment_scrolled_transform(frag, cx.transform);
-                                cx.draw_image(scene);
-                                cx.draw_svg(scene);
-                                cx.draw_sub_document(scene);
-                                cx.draw_input(scene);
-                                cx.draw_replaced_highlight(scene);
-                                cx.draw_drop_down_arrow(scene);
-                                cx.draw_text_input_text(scene, content_position);
+                                if is_visible {
+                                    cx.draw_image(scene);
+                                    cx.draw_svg(scene);
+                                    cx.draw_sub_document(scene);
+                                    cx.draw_input(scene);
+                                    cx.draw_replaced_highlight(scene);
+                                    cx.draw_drop_down_arrow(scene);
+                                    cx.draw_text_input_text(scene, content_position);
+                                }
                                 cx.draw_inline_layout(scene, content_position);
-                                cx.draw_marker(scene, content_position);
+                                if is_visible {
+                                    cx.draw_marker(scene, content_position);
+                                }
                                 cx.draw_children(scene, cx.transform, child_clip_rect);
                             },
                         );
@@ -638,6 +674,9 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
         if css_clip_layer_pushed {
             scene.pop_layer();
         }
+        if float_clip_pushed {
+            scene.pop_layer();
+        }
     }
 
     fn element_cx(
@@ -645,6 +684,7 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
         node: &'dom Node,
         fragment: Option<&'dom Fragment>,
         layout: Layout,
+        cut_sides: taffy::Rect<bool>,
         transform: Affine,
     ) -> ElementCx<'dom, 'a> {
         let style = fragment
@@ -660,7 +700,7 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
             });
 
         let scale = self.scale;
-        let frame = create_css_rect(&style, &layout, scale);
+        let frame = create_css_rect(&style, &layout, cut_sides, scale);
         let element = node.element_data().unwrap();
 
         let layout_table = self.dom.as_ref().layout();
@@ -680,6 +720,7 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
             text_input: layout_table.text_input_data(node.id),
             list_item: layout_table.list_item_data(node.id),
             canvas_background_paint_area: None,
+            inline_text: None,
         }
     }
 }
@@ -719,6 +760,13 @@ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> pe
     }
 }
 
+const UNCUT: taffy::Rect<bool> = taffy::Rect {
+    left: false,
+    right: false,
+    top: false,
+    bottom: false,
+};
+
 struct ElementCx<'dom, 'a> {
     context: &'dom DocumentPainter<'dom, 'a>,
     frame: CssBox,
@@ -732,6 +780,48 @@ struct ElementCx<'dom, 'a> {
     text_input: Option<&'dom TextInputData>,
     list_item: Option<&'dom ListItemLayout>,
     canvas_background_paint_area: Option<Rect>,
+    inline_text: Option<InlineTextMask<'dom>>,
+}
+
+#[derive(Clone, Copy)]
+struct InlineTextMask<'dom> {
+    root: &'dom Node,
+    root_transform: Affine,
+    lines: LineTransforms<'dom>,
+}
+
+// https://drafts.csswg.org/css-backgrounds-3/
+fn paints_inline_box(style: &ComputedValues) -> bool {
+    if style.get_inherited_box().visibility != StyloVisibility::Visible {
+        return false;
+    }
+    let background = style.get_background();
+    let border = style.get_border();
+    let has_background_color = background
+        .background_color
+        .resolve_to_absolute(&style.clone_color())
+        .as_srgb_color()
+        != Color::TRANSPARENT;
+    let has_border = [
+        (&border.border_top_width, border.border_top_style),
+        (&border.border_right_width, border.border_right_style),
+        (&border.border_bottom_width, border.border_bottom_style),
+        (&border.border_left_width, border.border_left_style),
+    ]
+    .iter()
+    .any(|(width, line)| width.0.to_f64_px() > 0.0 && !line.none_or_hidden());
+    has_background_color
+        || has_border
+        || background
+            .background_image
+            .0
+            .iter()
+            .any(|image| !matches!(image, GenericImage::None))
+        || !style.get_effects().box_shadow.0.is_empty()
+        || matches!(
+            style.get_outline().outline_style,
+            OutlineStyle::BorderStyle(outline) if !outline.none_or_hidden()
+        )
 }
 
 fn convert_rect(rect: &parley::BoundingBox) -> kurbo::Rect {
@@ -766,13 +856,7 @@ impl ElementCx<'_, '_> {
                 self.scale,
             );
 
-            crate::text::draw_inline_backgrounds(
-                scene,
-                text_layout.layout.lines(),
-                self.context.dom,
-                transforms,
-                self.node.id,
-            );
+            self.draw_inline_boxes(scene, pos, subpixel_offset, transforms);
 
             let mut highlights = Vec::new();
             for (range, colors) in self
@@ -797,20 +881,84 @@ impl ElementCx<'_, '_> {
 
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
             self.draw_highlighted_text(scene, &highlights, |scene, brush_override| {
-                crate::text::stroke_text(
+                crate::text::stroke_inline_layout(
                     scene,
-                    text_layout.layout.lines(),
+                    text_layout,
                     self.context.dom,
                     transforms,
                     TextPaintOptions {
                         scale: self.scale,
                         brush_override,
                         hint: self.visual_zoom == 1.0,
+                        within: None,
                     },
                     self.node.id,
                     &mut draw_text_context,
                 );
             });
+        }
+    }
+
+    // https://drafts.csswg.org/css2/#painting-order
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
+    )]
+    fn draw_inline_boxes(
+        &self,
+        scene: &mut impl PaintScene,
+        pos: Point,
+        subpixel_offset: taffy::Point<f32>,
+        transforms: LineTransforms<'_>,
+    ) {
+        let dom = self.context.dom;
+        let fragments = dom.inline_fragments_in(self.node.id, |node_id| {
+            dom.primary_styles(node_id)
+                .is_some_and(|style| paints_inline_box(&style))
+        });
+        for InlineFragment {
+            node_id,
+            border_box,
+            edges,
+            cut_sides,
+        } in fragments
+        {
+            let snap = |origin: f64, offset: f32, side: f32| {
+                ((origin + f64::from(offset) + f64::from(side)) * self.scale).round()
+            };
+            let rect = Rect::new(
+                snap(pos.x, subpixel_offset.x, border_box.left),
+                snap(pos.y, subpixel_offset.y, border_box.top),
+                snap(pos.x, subpixel_offset.x, border_box.right),
+                snap(pos.y, subpixel_offset.y, border_box.bottom),
+            );
+            let layout = Layout {
+                size: taffy::Size {
+                    width: (rect.width() / self.scale) as f32,
+                    height: (rect.height() / self.scale) as f32,
+                },
+                border: edges.border,
+                padding: edges.padding,
+                margin: edges.margin,
+                ..Layout::default()
+            };
+            let mut cx = self.context.element_cx(
+                &dom.tree()[node_id],
+                None,
+                layout,
+                cut_sides,
+                self.transform * Affine::translate(rect.origin().to_vec2()),
+            );
+            cx.inline_text = Some(InlineTextMask {
+                root: self.node,
+                root_transform: self.transform,
+                lines: transforms,
+            });
+            cx.draw_outset_box_shadow(scene);
+            cx.draw_background(scene);
+            cx.draw_inset_box_shadow(scene);
+            cx.draw_border(scene);
+            cx.draw_outline(scene);
         }
     }
 
@@ -923,6 +1071,7 @@ impl ElementCx<'_, '_> {
                         scale: self.scale,
                         brush_override: Some(placeholder.color.as_srgb_color()),
                         hint: self.visual_zoom == 1.0,
+                        within: None,
                     },
                     self.node.id,
                     &mut self.context.draw_text_context.borrow_mut(),
@@ -1003,6 +1152,7 @@ impl ElementCx<'_, '_> {
                         scale: self.scale,
                         brush_override,
                         hint: self.visual_zoom == 1.0,
+                        within: None,
                     },
                     self.node.id,
                     &mut draw_text_context,
@@ -1039,7 +1189,7 @@ impl ElementCx<'_, '_> {
 
             let y_offset = if let Some((text_layout, first_text_line)) = &layout_table
                 .inline_layout_data(self.node.id)
-                .and_then(|text_layout| Some((text_layout, text_layout.layout.lines().next()?)))
+                .and_then(|text_layout| Some((text_layout, text_layout.visible_lines().next()?)))
             {
                 (first_text_line.metrics().baseline
                     - layout.lines().next().unwrap().metrics().baseline)
@@ -1067,10 +1217,68 @@ impl ElementCx<'_, '_> {
                     scale: self.scale,
                     brush_override: None,
                     hint: self.visual_zoom == 1.0,
+                    within: None,
                 },
                 self.node.id,
                 &mut draw_text_context,
             );
+        }
+    }
+
+    fn draw_hoisted_child(
+        &self,
+        scene: &mut impl PaintScene,
+        child: &FragmentHoistedChild,
+        parent_style_transform: Affine,
+        clip_rect: Rect,
+    ) {
+        let context = self.context;
+        let fragments = context.dom.fragment_tree();
+        let to_screen = Affine::translate((-context.initial_x, -context.initial_y));
+        let translated = |by: taffy::Point<f32>| {
+            parent_style_transform.pre_translate(kurbo::Vec2 {
+                x: f64::from(by.x) * self.scale,
+                y: f64::from(by.y) * self.scale,
+            })
+        };
+        let mut clip_rect = clip_rect;
+        let mut pushed = 0;
+        for clip in fragments.hoisted_clips(child) {
+            let Some(fragment) = fragments
+                .fragment_id_for_node(clip.node_id)
+                .map(|id| fragments.get(id))
+            else {
+                continue;
+            };
+            let transform = translated(clip.position);
+            let shape = context
+                .element_cx(
+                    &context.dom.tree()[clip.node_id],
+                    Some(fragment),
+                    fragment.final_layout,
+                    UNCUT,
+                    transform,
+                )
+                .overflow_clip_shape(fragment.overflow_clip);
+            clip_rect = clip_rect
+                .intersect((to_screen * transform).transform_rect_bbox(shape.bounding_box()));
+            let is_pushed = context.layer_manager.maybe_push_layer(
+                scene,
+                true,
+                LayerEffects::clip_only(),
+                transform,
+                &shape,
+            );
+            pushed += usize::from(is_pushed);
+        }
+        context.render_fragment(
+            scene,
+            child.fragment_id,
+            translated(child.position),
+            clip_rect,
+        );
+        for _ in 0..pushed {
+            scene.pop_layer();
         }
     }
 
@@ -1086,16 +1294,7 @@ impl ElementCx<'_, '_> {
         let fragments = self.context.dom.fragment_tree();
 
         for hoisted_child in fragments.neg_z_hoisted(frag) {
-            let pos = kurbo::Vec2 {
-                x: f64::from(hoisted_child.position.x) * self.scale,
-                y: f64::from(hoisted_child.position.y) * self.scale,
-            };
-            self.context.render_fragment(
-                scene,
-                hoisted_child.fragment_id,
-                parent_style_transform.pre_translate(pos),
-                clip_rect,
-            );
+            self.draw_hoisted_child(scene, hoisted_child, parent_style_transform, clip_rect);
         }
 
         for child in fragments.paint_children(frag) {
@@ -1118,16 +1317,7 @@ impl ElementCx<'_, '_> {
         }
 
         for hoisted_child in fragments.pos_z_hoisted(frag) {
-            let pos = kurbo::Vec2 {
-                x: f64::from(hoisted_child.position.x) * self.scale,
-                y: f64::from(hoisted_child.position.y) * self.scale,
-            };
-            self.context.render_fragment(
-                scene,
-                hoisted_child.fragment_id,
-                parent_style_transform.pre_translate(pos),
-                clip_rect,
-            );
+            self.draw_hoisted_child(scene, hoisted_child, parent_style_transform, clip_rect);
         }
     }
 
@@ -1341,12 +1531,15 @@ fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
 // https://drafts.csswg.org/css-backgrounds-3/#body-background
 fn canvas_background_node(dom: DocRef<'_>, root_id: Option<NodeId>) -> Option<&Node> {
     let root = dom.get_node(root_id?)?;
-    let node = if root_has_background(dom, root.id) {
+    // https://drafts.csswg.org/css-contain-2/#contain-property — containment on html or body disables the propagation
+    let is_contained = |node: &Node| !node.containment(dom.styles()).is_empty();
+    let node = if root_has_background(dom, root.id) || is_contained(root) {
         root
     } else {
         root.children_iter(dom.tree())
             .filter_map(|id| dom.get_node(id))
             .find(|node| node.data.is_element_with_tag_name(&local_name!("body")))
+            .filter(|body| !is_contained(body))
             .unwrap_or(root)
     };
     // https://drafts.csswg.org/css-backgrounds-3/#special-backgrounds
@@ -1376,7 +1569,12 @@ fn paint_scroll_offset(scroll: layout::Point<f64>) -> Vec2 {
     clippy::cast_possible_truncation,
     reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
 )]
-fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
+fn create_css_rect(
+    style: &ComputedValues,
+    layout: &Layout,
+    cut_sides: taffy::Rect<bool>,
+    scale: f64,
+) -> CssBox {
     let width: f64 = f64::from(layout.size.width);
     let height: f64 = f64::from(layout.size.height);
     let border_box = Rect::new(0.0, 0.0, width * scale, height * scale);
@@ -1385,7 +1583,11 @@ fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBo
 
     let resolve_w = CSSPixelLength::new(width as _);
     let resolve_h = CSSPixelLength::new(height as _);
-    let resolve_radii = |radius: &BorderCornerRadius| -> Vec2 {
+    // https://drafts.csswg.org/css-break-4/#break-decoration — a cut side has no corners
+    let resolve_radii = |radius: &BorderCornerRadius, is_cut: bool| -> Vec2 {
+        if is_cut {
+            return Vec2::ZERO;
+        }
         Vec2 {
             x: scale * f64::from(radius.0.width.0.resolve(resolve_w).px()),
             y: scale * f64::from(radius.0.height.0.resolve(resolve_h).px()),
@@ -1393,42 +1595,53 @@ fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBo
     };
     let s_border = style.get_border();
     let border_radii = NonUniformRoundedRectRadii {
-        top_left: resolve_radii(&s_border.border_top_left_radius),
-        top_right: resolve_radii(&s_border.border_top_right_radius),
-        bottom_right: resolve_radii(&s_border.border_bottom_right_radius),
-        bottom_left: resolve_radii(&s_border.border_bottom_left_radius),
+        top_left: resolve_radii(
+            &s_border.border_top_left_radius,
+            cut_sides.top || cut_sides.left,
+        ),
+        top_right: resolve_radii(
+            &s_border.border_top_right_radius,
+            cut_sides.top || cut_sides.right,
+        ),
+        bottom_right: resolve_radii(
+            &s_border.border_bottom_right_radius,
+            cut_sides.bottom || cut_sides.right,
+        ),
+        bottom_left: resolve_radii(
+            &s_border.border_bottom_left_radius,
+            cut_sides.bottom || cut_sides.left,
+        ),
     };
 
     CssBox::new(border_box, border, padding, border_radii)
 }
 
-const UNCLIPPED_REACH: f64 = 1.0e6;
+pub(crate) const UNCLIPPED_REACH: f64 = 1.0e6;
 
-fn overflow_clip_shape(
-    frame: &CssBox,
-    clipped_axes: LayoutPoint<bool>,
-) -> anyrender::NonUniformRoundedRect {
-    match clipped_axes {
-        LayoutPoint { x: true, y: false } => {
-            let rect = frame.padding_box();
-            Rect::new(
-                rect.x0,
-                rect.y0 - UNCLIPPED_REACH,
-                rect.x1,
-                rect.y1 + UNCLIPPED_REACH,
-            )
-            .into()
+impl ElementCx<'_, '_> {
+    // https://drafts.csswg.org/css-overflow-4/#overflow-clip-edge
+    fn overflow_clip_shape(&self, clip: OverflowClip) -> anyrender::NonUniformRoundedRect {
+        let frame = &self.frame;
+        if self.text_input.is_some() {
+            return frame.text_input_clip_shape();
         }
-        LayoutPoint { x: false, y: true } => {
-            let rect = frame.padding_box();
-            Rect::new(
-                rect.x0 - UNCLIPPED_REACH,
-                rect.y0,
-                rect.x1 + UNCLIPPED_REACH,
-                rect.y1,
-            )
-            .into()
+        let reference_box = match clip.reference_box {
+            OverflowClipMarginBox::BorderBox => frame.border_box_shape(),
+            OverflowClipMarginBox::PaddingBox => frame.padding_box_shape(),
+            OverflowClipMarginBox::ContentBox => frame.content_box_shape(),
+        };
+        let shape = if clip.margin == 0.0 {
+            reference_box
+        } else {
+            reference_box.spread(f64::from(clip.margin) * self.scale)
+        };
+        if clip.axes.x == clip.axes.y {
+            return shape;
         }
-        _ => frame.padding_box_shape(),
+        let reach = |is_clipped: bool| if is_clipped { 0.0 } else { UNCLIPPED_REACH };
+        shape
+            .bounding_box()
+            .inflate(reach(clip.axes.x), reach(clip.axes.y))
+            .into()
     }
 }

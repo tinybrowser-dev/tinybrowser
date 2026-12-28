@@ -1,8 +1,8 @@
 use crate::LayoutNodeExt;
 use crate::node::{ComputedStyleRef, ImageData, NodeData, style_is_out_of_flow};
 use crate::stylo_taffy::CopyStyleGetters;
-use crate::stylo_taffy::TaffyStyloStyle;
 use crate::stylo_taffy::convert::establishes_fixed_containing_block;
+use crate::stylo_taffy::{ItemContext, TaffyStyloStyle};
 use crate::text::parley::document::character_widths;
 use crate::{document::DocMut, dom_node_id, node::Node, taffy_node_id};
 use dom::NodeId as DomNodeId;
@@ -18,6 +18,7 @@ use servo_style::values::generics::length::{
 use servo_style::values::specified::box_::{Appearance, DisplayInside, DisplayOutside};
 use std::ops::{Deref, DerefMut};
 use style::StyledNodeExt;
+use style::containment::BoxKind;
 use taffy::{
     AvailableSpace, AxisStaticEdge, AxisStaticPosition, BlockContext, BoxSizing, CalcHandle,
     CoreStyle as _, DetailedLayoutInfo, Display, Layout, LayoutContainingBlock, LayoutPartialTree,
@@ -28,11 +29,14 @@ use taffy::{
 
 pub(crate) mod box_tree;
 pub(crate) mod construct;
+pub(crate) mod containment;
 pub(crate) mod damage;
 pub(crate) mod fragment_tree;
 pub(crate) mod inline;
+pub(crate) mod line_clamp;
 pub(crate) mod list;
 pub(crate) mod multicol;
+pub(crate) mod overflow_clip;
 pub(crate) mod paint_tree;
 pub(crate) mod replaced;
 pub(crate) mod round;
@@ -41,9 +45,7 @@ pub(crate) mod table;
 pub(crate) mod writing_mode;
 
 use self::multicol::{LayoutMulticolContainer, MulticolContainerStyle, compute_multicol_layout};
-use self::replaced::{
-    IntrinsicSizes, ReplacedContext, compute_replaced_layout, is_replaced_element,
-};
+use self::replaced::{IntrinsicSizes, ReplacedContext, compute_replaced_layout};
 use self::table::TableTreeWrapper;
 
 // https://drafts.csswg.org/css-images/#default-object-size
@@ -56,10 +58,9 @@ fn toggle_baseline(styles: &crate::StyleTable, node: &Node, height: f32) -> Opti
     use servo_style::values::computed::Contain;
     let element = node.element_data()?;
     let style = styles.primary_styles(node.id)?;
-    (element.name.local == local_name!("input")
-        && matches!(element.input_type_keyword().as_str(), "checkbox" | "radio")
+    (element.is_input_of_type(&["checkbox", "radio"])
         && !style.writing_mode.is_vertical()
-        && !style.clone_contain().contains(Contain::LAYOUT)
+        && !node.containment(styles).contains(Contain::LAYOUT)
         && style.get_box().appearance != Appearance::None)
         .then_some(height)
 }
@@ -117,7 +118,11 @@ pub struct LayoutPassState<'doc> {
     pub(crate) layout_wm: crate::stylo_taffy::WritingMode,
     root_id: Option<crate::NodeId>,
     root_wm: crate::stylo_taffy::WritingMode,
-    pub(crate) current_align_axis_is_inline: bool,
+    pub(crate) item_context: ItemContext,
+    pub(crate) line_clamp: Option<line_clamp::ActiveLineClamp>,
+    pub(crate) natural_height_of: Option<crate::NodeId>,
+    // https://drafts.csswg.org/css-contain-2/#containment-size
+    childless: Option<crate::NodeId>,
     pub(crate) orthogonal_percent_basis: Option<(crate::NodeId, f32)>,
 }
 
@@ -141,7 +146,10 @@ impl<'doc> LayoutPassState<'doc> {
             doc,
             root_id,
             layout_wm: crate::stylo_taffy::WritingMode::empty(),
-            current_align_axis_is_inline: false,
+            item_context: ItemContext::default(),
+            line_clamp: None,
+            natural_height_of: None,
+            childless: None,
             orthogonal_percent_basis: None,
         }
     }
@@ -190,7 +198,7 @@ impl LayoutPassState<'_> {
         if inputs.known_dimensions.height.is_none() {
             inputs.known_dimensions.height = self.list_box_height(dom_node_id(node_id), &inputs);
         }
-        let mut output = self.dispatch_child_layout(node_id, inputs, block_ctx);
+        let mut output = self.compute_size_contained_layout(node_id, inputs, block_ctx);
         if let Some(baseline) = toggle_baseline(
             &self.styles,
             &self.nodes[dom_node_id(node_id)],
@@ -224,6 +232,12 @@ impl LayoutPassState<'_> {
             return None;
         }
         let style = self.child_layout_style(node);
+        // https://drafts.csswg.org/css-contain-2/#containment-size
+        let is_contained = style.contained_axes().height;
+        let remembered = self.layout.content_visibility().remembered_size(node_id);
+        if is_contained && style.explicit_intrinsic_size(remembered).height.is_some() {
+            return None;
+        }
         let resolve_height = |length: taffy::Dimension| {
             taffy::MaybeResolve::maybe_resolve(
                 length,
@@ -249,7 +263,10 @@ impl LayoutPassState<'_> {
             .and_then(|size| size.trim().parse::<u32>().ok())
             .filter(|size| *size > 0)
             .unwrap_or(4);
-        let option = self.first_option_of(node_id).map(|id| &self.nodes[id]);
+        let option = self
+            .first_option_of(node_id)
+            .filter(|_| !is_contained)
+            .map(|id| &self.nodes[id]);
         let row = match option {
             Some(option) => {
                 font_size_and_line_height(&self.styles, option)?.1
@@ -293,7 +310,10 @@ impl LayoutPassState<'_> {
     ) -> crate::stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'a>> {
         {
             let mut style = node.layout_style_in(&self.styles, &self.layout, self.layout_wm);
-            style.align_axis_is_inline = self.current_align_axis_is_inline;
+            style.item = self.item_context;
+            if self.layout.clamped_boxes().is_invisible_block(node.id) {
+                style.flags |= crate::stylo_taffy::StyleFlags::IS_CLAMPED_AWAY;
+            }
             style
         }
     }
@@ -490,10 +510,7 @@ impl LayoutPassState<'_> {
                     }
                     if !vertical && !contains_layout {
                         output.baselines = if is_range {
-                            taffy::Baselines {
-                                first: Some(output.size.height),
-                                last: Some(output.size.height),
-                            }
+                            taffy::Baselines::NONE
                         } else {
                             let input = self.doc.layout.text_input_data(dom_node_id(node_id));
                             let lines = input.and_then(|input| {
@@ -547,7 +564,7 @@ impl LayoutPassState<'_> {
                     }
                 }
 
-                if is_replaced_element(element_data) {
+                if element_data.is_replaced() {
                     let attr_size = taffy::Size {
                         width: element_data
                             .attr(local_name!("width"))
@@ -630,13 +647,27 @@ impl LayoutPassState<'_> {
                         } else {
                             (intrinsic_sizes, default_object_size)
                         };
+                    // https://html.spec.whatwg.org/multipage/rendering.html#map-to-the-aspect-ratio-property
+                    let hinted_ratio = attr_size
+                        .width
+                        .zip(attr_size.height)
+                        .filter(|(width, height)| *width > 0.0 && *height > 0.0)
+                        .map(|(width, height)| {
+                            if node.writing_mode(styles).is_vertical() {
+                                height / width
+                            } else {
+                                width / height
+                            }
+                        });
+                    let intrinsic_sizes =
+                        self.contain_intrinsic_sizes(dom_id, intrinsic_sizes, hinted_ratio);
 
                     let replaced_context = ReplacedContext {
                         intrinsic_sizes,
                         default_object_size,
                     };
 
-                    let mut style = node.layout_style(styles, layout_table);
+                    let mut style = self.nodes[dom_id].layout_style(&self.styles, &self.layout);
                     style.set_percent_basis(orthogonal_percent_basis);
                     return compute_replaced_layout(
                         inputs,
@@ -733,23 +764,18 @@ impl LayoutPassState<'_> {
                 }
 
                 if node.flags.is_inline_root() {
-                    return self.compute_inline_layout(dom_node_id(node_id), inputs, block_ctx);
+                    return self.compute_block_container(node_id, inputs, block_ctx);
                 }
 
                 match node.taffy_display(styles) {
-                    display @ (Display::Block | Display::FlowRoot) => {
-                        if self.is_multicol_container(node_id) {
-                            compute_multicol_layout(self, node_id, inputs)
-                        } else {
-                            let block_ctx = block_ctx.filter(|_| display == Display::Block);
-                            compute_block_layout(self, node_id, inputs, block_ctx)
-                        }
+                    Display::Block | Display::FlowRoot => {
+                        self.compute_block_container(node_id, inputs, block_ctx)
                     }
                     Display::Flex => {
-                        {
-                            self.current_align_axis_is_inline =
-                                node.is_column_flex_container(styles);
-                        }
+                        self.item_context = ItemContext {
+                            align_axis_is_inline: node.is_column_flex_container(styles),
+                            in_webkit_box: node.is_webkit_box(styles),
+                        };
                         compute_flexbox_layout(self, node_id, inputs)
                     }
                     Display::Grid => compute_grid_layout(self, node_id, inputs),
@@ -764,6 +790,45 @@ impl LayoutPassState<'_> {
     }
 }
 
+impl LayoutPassState<'_> {
+    fn compute_block_container(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+    ) -> taffy::LayoutOutput {
+        let measures_width = inputs.run_mode == RunMode::ComputeSize
+            && inputs.axis == taffy::RequestedAxis::Horizontal;
+        if !measures_width {
+            let dom_id = dom_node_id(node_id);
+            if let Some(clamp) = self.line_clamp_of(dom_id) {
+                return self.compute_line_clamp_container(node_id, inputs, clamp);
+            }
+            self.forget_line_clamp(dom_id);
+        }
+        self.compute_flow_layout(node_id, inputs, block_ctx)
+    }
+
+    pub(crate) fn compute_flow_layout(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+    ) -> taffy::LayoutOutput {
+        let dom_id = dom_node_id(node_id);
+        let node = &self.nodes[dom_id];
+        if node.flags.is_inline_root() {
+            return self.compute_inline_layout(dom_id, inputs, block_ctx);
+        }
+        if self.is_multicol_container(node_id) {
+            return compute_multicol_layout(self, node_id, inputs);
+        }
+        let display = node.taffy_display(&self.styles);
+        let block_ctx = block_ctx.filter(|_| display == Display::Block);
+        compute_block_layout(self, node_id, inputs, block_ctx)
+    }
+}
+
 impl TraversePartialTree for LayoutPassState<'_> {
     type ChildIter<'a>
         = SliceChildIter<'a>
@@ -771,20 +836,14 @@ impl TraversePartialTree for LayoutPassState<'_> {
         Self: 'a;
 
     fn child_ids(&self, node_id: NodeId) -> Self::ChildIter<'_> {
-        let slice = self
-            .layout
-            .layout_children(dom_node_id(node_id))
-            .unwrap_or(&[]);
         SliceChildIter {
-            items: slice,
+            items: self.sized_children(dom_node_id(node_id)),
             idx: 0,
         }
     }
 
     fn child_count(&self, node_id: NodeId) -> usize {
-        self.layout
-            .layout_children(dom_node_id(node_id))
-            .map_or(0, <[DomNodeId]>::len)
+        self.sized_children(dom_node_id(node_id)).len()
     }
 
     fn get_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
@@ -810,6 +869,9 @@ impl LayoutPartialTree for LayoutPassState<'_> {
                 self.layout_wm_of(dom_id),
             );
             style.set_percent_basis(self.orthogonal_percent_basis_of(dom_id));
+            if self.natural_height_of == Some(dom_id) {
+                style.flags |= crate::stylo_taffy::StyleFlags::HAS_NATURAL_HEIGHT;
+            }
             style
         }
     }
@@ -844,6 +906,9 @@ impl LayoutPartialTree for LayoutPassState<'_> {
         node_id: NodeId,
         inputs: taffy::LayoutInput,
     ) -> taffy::LayoutOutput {
+        if self.line_clamp.is_some() {
+            return self.compute_in_line_clamp(node_id, inputs, None);
+        }
         compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
             tree.compute_child_layout_internal(node_id, inputs, None)
         })
@@ -939,6 +1004,9 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         inputs: taffy::LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::LayoutOutput {
+        if self.line_clamp.is_some() {
+            return self.compute_in_line_clamp(node_id, inputs, block_ctx);
+        }
         compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
             tree.compute_child_layout_internal(node_id, inputs, block_ctx)
         })
@@ -993,7 +1061,7 @@ impl LayoutMulticolContainer for LayoutPassState<'_> {
 }
 
 // https://drafts.csswg.org/css-display-4/#establish-an-independent-formatting-context
-fn continues_block_formatting_context(styles: &ComputedValues) -> bool {
+fn continues_block_formatting_context(styles: &ComputedValues, kind: BoxKind) -> bool {
     let box_style = styles.get_box();
     let display = box_style.display;
     display.outside() == DisplayOutside::Block
@@ -1002,10 +1070,17 @@ fn continues_block_formatting_context(styles: &ComputedValues) -> bool {
         && !style_is_out_of_flow(styles)
         && box_style.overflow_x == Overflow::Visible
         && !styles.get_column().is_multicol()
-        && !establishes_fixed_containing_block(styles)
+        && !establishes_fixed_containing_block(styles, kind)
 }
 
 impl LayoutPassState<'_> {
+    fn sized_children(&self, node_id: DomNodeId) -> &[DomNodeId] {
+        if self.childless == Some(node_id) {
+            return &[];
+        }
+        self.layout.layout_children(node_id).unwrap_or(&[])
+    }
+
     fn is_multicol_container(&self, node_id: NodeId) -> bool {
         let dom_id = dom_node_id(node_id);
         let is_multicol = self
@@ -1026,7 +1101,7 @@ impl LayoutPassState<'_> {
                     return false;
                 };
                 styles.get_column().column_span == ColumnSpan::All
-                    || (continues_block_formatting_context(&styles)
+                    || (continues_block_formatting_context(&styles, self.nodes[*child].box_kind())
                         && self.has_column_spanner(*child))
             })
     }

@@ -129,7 +129,7 @@ fn add_range<'js>(ctx: Ctx<'js>, document: Value<'js>, candidate: Value<'js>) ->
             return Ok(());
         };
         parsed
-            .document
+            .doc_mut()
             .set_document_selection_slot(slot, SelectionDirection::Directionless)
     };
     if attached {
@@ -194,7 +194,7 @@ fn set_range<'js>(
             attr: None,
         };
         parsed
-            .document
+            .doc_mut()
             .set_document_selection_range(state, SelectionDirection::parse(&direction));
     }
     caller
@@ -457,7 +457,7 @@ fn remove_range<'js>(ctx: Ctx<'js>, document: Value<'js>, candidate: Value<'js>)
             .document_selection()
             .is_some_and(|selection| selection.range_slot == slot)
         {
-            parsed.document.clear_document_selection();
+            parsed.doc_mut().clear_document_selection();
             true
         } else {
             false
@@ -486,7 +486,7 @@ fn clear<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<()> {
     {
         let borrowed = caller.borrow();
         if let Some(mut parsed) = borrowed.document_mut(document) {
-            parsed.document.clear_document_selection();
+            parsed.doc_mut().clear_document_selection();
         }
     }
     caller

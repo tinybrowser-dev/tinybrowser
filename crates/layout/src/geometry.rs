@@ -2,10 +2,9 @@ use crate::LayoutNodeExt;
 use dom::NodeId;
 use kurbo::{Affine, Point, Rect, Vec2};
 use smallvec::{SmallVec, smallvec};
-use taffy::ResolveOrZero as _;
 
 use crate::document::snap_to_layout_unit;
-use crate::layout::resolve_calc_value;
+use crate::node::BoxEdges;
 use crate::{BoundingRect, DocRef, Node};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -136,34 +135,11 @@ impl DocRef<'_> {
             return Some((inline_root, fragments.into_iter().map(local_rect).collect()));
         }
 
-        if let Some(fragments) = node.inline_fragment_boxes(self.nodes, &self.styles, &self.layout)
-        {
+        if let Some(fragments) = node.inline_fragments(self.nodes, &self.styles, &self.layout) {
             let inline_root = node.inline_root_ancestor(self.nodes, &self.layout)?;
-            let fragments: Vec<_> = fragments.map(local_rect).collect();
-            let count = fragments.len();
-            let [border, padding, margin] = match area {
-                BoxArea::Border => [NO_EDGES; 3],
-                _ => inline_box_edges(&self.styles, &self.layout, node, inline_root),
-            };
-            let rects = fragments.into_iter().enumerate().map(|(index, rect)| {
-                // https://drafts.csswg.org/css-break-3/#break-decoration — the sides where the box is split have no margin, border or padding
-                let first = index == 0;
-                let last = index + 1 == count;
-                let side = |width: f64, present: bool| if present { width } else { 0.0 };
-                inset(
-                    rect,
-                    area,
-                    &border,
-                    &padding,
-                    &taffy::Rect {
-                        left: side(margin.left, first),
-                        right: side(margin.right, last),
-                        top: margin.top,
-                        bottom: margin.bottom,
-                    },
-                    (first, last),
-                )
-            });
+            let rects = fragments
+                .into_iter()
+                .map(|fragment| inset(local_rect(fragment.border_box), area, &fragment.edges));
             return Some((inline_root, rects.collect()));
         }
 
@@ -182,10 +158,11 @@ impl DocRef<'_> {
         let rect = inset(
             rect,
             area,
-            &layout.border.map(f64::from),
-            &layout.padding.map(f64::from),
-            &layout.margin.map(f64::from),
-            (true, true),
+            &BoxEdges {
+                margin: layout.margin,
+                border: layout.border,
+                padding: layout.padding,
+            },
         );
         Some((node, smallvec![rect]))
     }
@@ -293,32 +270,6 @@ impl DocRef<'_> {
     }
 }
 
-const NO_EDGES: taffy::Rect<f64> = taffy::Rect {
-    left: 0.0,
-    right: 0.0,
-    top: 0.0,
-    bottom: 0.0,
-};
-
-fn inline_box_edges(
-    styles: &crate::StyleTable,
-    layout: &crate::LayoutTable,
-    node: &Node,
-    inline_root: &Node,
-) -> [taffy::Rect<f64>; 3] {
-    let Some(styles) = styles.primary_styles(node.id) else {
-        return [NO_EDGES; 3];
-    };
-    let style = crate::stylo_taffy::to_taffy_style(&styles);
-    let width = Some(layout.final_layout(inline_root.id).content_box_width());
-    [
-        style.border.resolve_or_zero(width, resolve_calc_value),
-        style.padding.resolve_or_zero(width, resolve_calc_value),
-        style.margin.resolve_or_zero(width, resolve_calc_value),
-    ]
-    .map(|edges| edges.map(f64::from))
-}
-
 fn local_rect(rect: taffy::Rect<f32>) -> Rect {
     Rect::new(
         rect.left.into(),
@@ -328,35 +279,18 @@ fn local_rect(rect: taffy::Rect<f32>) -> Rect {
     )
 }
 
-fn inset(
-    rect: Rect,
-    area: BoxArea,
-    border: &taffy::Rect<f64>,
-    padding: &taffy::Rect<f64>,
-    margin: &taffy::Rect<f64>,
-    sides: (bool, bool),
-) -> Rect {
-    let horizontal = |value: f64, present: bool| if present { value } else { 0.0 };
-    let (left, top, right, bottom) = match area {
-        BoxArea::Margin => (-margin.left, -margin.top, -margin.right, -margin.bottom),
+fn inset(rect: Rect, area: BoxArea, edges: &BoxEdges) -> Rect {
+    let sides = match area {
+        BoxArea::Margin => edges.margin.map(|side| -side),
         BoxArea::Border => return rect,
-        BoxArea::Padding => (
-            horizontal(border.left, sides.0),
-            border.top,
-            horizontal(border.right, sides.1),
-            border.bottom,
-        ),
-        BoxArea::Content => (
-            horizontal(border.left + padding.left, sides.0),
-            border.top + padding.top,
-            horizontal(border.right + padding.right, sides.1),
-            border.bottom + padding.bottom,
-        ),
-    };
+        BoxArea::Padding => edges.border,
+        BoxArea::Content => edges.border + edges.padding,
+    }
+    .map(f64::from);
     Rect::new(
-        rect.x0 + left,
-        rect.y0 + top,
-        (rect.x1 - right).max(rect.x0 + left),
-        (rect.y1 - bottom).max(rect.y0 + top),
+        rect.x0 + sides.left,
+        rect.y0 + sides.top,
+        (rect.x1 - sides.right).max(rect.x0 + sides.left),
+        (rect.y1 - sides.bottom).max(rect.y0 + sides.top),
     )
 }

@@ -1,7 +1,7 @@
 pub use style::CopyStyleGetters;
 
 mod wrapper;
-pub use wrapper::{StyleFlags, TaffyStyloStyle};
+pub use wrapper::{ItemContext, StyleFlags, TaffyStyloStyle};
 
 pub mod convert;
 #[doc(inline)]

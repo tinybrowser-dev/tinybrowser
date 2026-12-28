@@ -7,6 +7,8 @@ use servo_style::values::computed::Display as StyloDisplay;
 use taffy::{Cache, DetailedLayoutInfo, Layout};
 use thin_vec::ThinVec;
 
+use super::containment::ContentVisibilityTable;
+use super::line_clamp::ClampedBoxes;
 use super::sticky::StickyTable;
 use crate::layout::paint_tree::{HoistedPaintChild, StackingContext};
 use crate::layout::table::TableContext;
@@ -135,6 +137,8 @@ pub struct LayoutTable {
     images: NodeMap<Box<ImageData>>,
     text_inputs: NodeMap<Box<TextInputData>>,
     style_images: StyleImageTable,
+    clamped_boxes: ClampedBoxes,
+    content_visibility: ContentVisibilityTable,
 }
 
 impl LayoutTable {
@@ -160,6 +164,27 @@ impl LayoutTable {
 
     #[inline]
     #[must_use]
+    pub fn content_visibility(&self) -> &ContentVisibilityTable {
+        &self.content_visibility
+    }
+
+    #[inline]
+    pub(crate) fn content_visibility_mut(&mut self) -> &mut ContentVisibilityTable {
+        &mut self.content_visibility
+    }
+
+    #[inline]
+    pub(crate) fn clamped_boxes(&self) -> &ClampedBoxes {
+        &self.clamped_boxes
+    }
+
+    #[inline]
+    pub(crate) fn clamped_boxes_mut(&mut self) -> &mut ClampedBoxes {
+        &mut self.clamped_boxes
+    }
+
+    #[inline]
+    #[must_use]
     pub fn get(&self, id: NodeId) -> Option<&BoxSlot> {
         self.slots.get(id)
     }
@@ -180,6 +205,8 @@ impl LayoutTable {
         self.images.remove(id);
         self.text_inputs.remove(id);
         self.style_images.remove(id);
+        self.clamped_boxes.remove(id);
+        self.content_visibility.remove(id);
         self.slots.remove(id)
     }
 
@@ -187,6 +214,8 @@ impl LayoutTable {
         self.slots.clear();
         self.scroll_offsets.clear();
         self.sticky.clear();
+        self.clamped_boxes.clear();
+        self.content_visibility.clear();
         self.images.clear();
         self.text_inputs.clear();
         self.style_images.clear();

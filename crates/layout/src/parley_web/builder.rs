@@ -1,9 +1,14 @@
 use parley::{
-    BaseDirection, Brush, DictionaryProvider, FloatedBox, InlineBox, Layout, LineBreakOverrideFn,
-    StyleProperty, StyleRunBuilder, TextStyle,
+    BaseDirection, Brush, FloatedBox, InlineBox, Layout, StyleProperty, StyleRunBuilder, TextStyle,
+    WhiteSpaceCollapse,
 };
+use parley_engine::LineBreakConfig;
 
-use super::collapse::{Collapser, SpanStyle, TransformedText, WhiteSpace};
+use super::bidi::{TextDirection, physical_sides};
+use super::collapse::{
+    CollapsedText, Collapser, SpanStyle, TransformedText, WhiteSpace, push_nested_style,
+};
+use super::line_breaks::{BreakRules, InlineSide, PhysicalSide, place_breaks_around_edges};
 use super::{CaseTransform, TextOffsetMap, TextTransformer};
 
 #[derive(Debug, Default)]
@@ -12,18 +17,57 @@ pub struct InlineBuilderScratch {
     spans: Vec<Span>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextAnchor(pub(crate) usize);
+
+pub struct BuiltText {
+    pub text: String,
+    pub offset_map: TextOffsetMap,
+    pub(crate) anchors: Vec<usize>,
+    pub(crate) edge_sides: Vec<PhysicalSide>,
+}
+
+impl BuiltText {
+    #[must_use]
+    pub fn index_of(&self, anchor: TextAnchor) -> usize {
+        self.anchors[anchor.0]
+    }
+}
+
 pub struct InlineBuilder<'a, B: Brush> {
     runs: StyleRunBuilder<'a, B>,
     scratch: &'a mut InlineBuilderScratch,
     collapser: Collapser,
+    boxes: Vec<usize>,
 }
 
 #[derive(Debug)]
 struct Span {
     style: u16,
-    parent_style: Option<u16>,
+    line_break: LineBreakConfig,
     white_space: WhiteSpace,
     transform: CaseTransform,
+}
+
+impl Span {
+    fn style(&self) -> SpanStyle {
+        SpanStyle {
+            style: self.style,
+            breaks: BreakRules {
+                config: self.line_break,
+                after_every_space: self.white_space.collapse == WhiteSpaceCollapse::BreakSpaces,
+                wrap: self.white_space.wrap,
+            },
+        }
+    }
+}
+
+fn line_break_config<B: Brush>(style: &TextStyle<'_, '_, B>) -> LineBreakConfig {
+    LineBreakConfig {
+        word_break: style.word_break,
+        line_break: style.line_break,
+        language: style.locale,
+    }
 }
 
 impl<'a, B: Brush> InlineBuilder<'a, B> {
@@ -36,11 +80,12 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
     ) -> Self {
         scratch.transformer.word_break(0);
         let white_space = WhiteSpace::from_style(&root_style);
+        let line_break = line_break_config(&root_style);
         let style = runs.push_style(root_style, None);
         scratch.spans.clear();
         scratch.spans.push(Span {
             style,
-            parent_style: None,
+            line_break,
             white_space,
             transform: root_transform,
         });
@@ -48,15 +93,21 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
             runs,
             scratch,
             collapser: Collapser::with_text(text),
+            boxes: Vec::new(),
         }
     }
 
     pub fn push_span(&mut self, style: TextStyle<'_, '_, B>, transform: CaseTransform) {
         let parent = self.scratch.spans.last().unwrap();
         let white_space = WhiteSpace::from_style(&style);
-        let parent_style = Some(parent.style);
-        let style = self.runs.push_style(style, parent_style);
-        self.open(style, parent_style, white_space, transform);
+        let line_break = line_break_config(&style);
+        let style = self.runs.push_style(style, Some(parent.style));
+        self.scratch.spans.push(Span {
+            style,
+            line_break,
+            white_space,
+            transform,
+        });
     }
 
     pub fn push_modified_span<'p>(
@@ -66,27 +117,17 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
     ) {
         let parent = self.scratch.spans.last().unwrap();
         let mut white_space = parent.white_space;
-        let parent_style = parent.parent_style;
-        let style = self.runs.push_modified_style(
+        let line_break = parent.line_break;
+        let style = push_nested_style(
+            &mut self.runs,
             parent.style,
-            parent_style,
             properties
                 .into_iter()
                 .inspect(|property| white_space.apply(property)),
         );
-        self.open(style, parent_style, white_space, transform);
-    }
-
-    fn open(
-        &mut self,
-        style: u16,
-        parent_style: Option<u16>,
-        white_space: WhiteSpace,
-        transform: CaseTransform,
-    ) {
         self.scratch.spans.push(Span {
             style,
-            parent_style,
+            line_break,
             white_space,
             transform,
         });
@@ -102,11 +143,7 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
 
     #[inline]
     fn current_style(&self) -> SpanStyle {
-        let span = self.scratch.spans.last().unwrap();
-        SpanStyle {
-            style: span.style,
-            parent: span.parent_style,
-        }
+        self.scratch.spans.last().unwrap().style()
     }
 
     #[inline]
@@ -143,30 +180,41 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         self.push_word_boundary();
     }
 
-    pub fn push_inline_box(&mut self, node: u64, inline_box: InlineBox) -> usize {
+    pub fn push_inline_box(&mut self, node: u64, inline_box: InlineBox) -> TextAnchor {
         let style = self.current_style();
         let index = self
             .collapser
             .push_inline_box(&mut self.runs, style, node, inline_box);
+        self.boxes.push(index);
+        let anchor = self.collapser.push_anchor();
         self.push_word_boundary();
-        index
+        anchor
     }
 
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "preserves layout/paint helper signature across callers"
-    )]
-    pub fn push_floated_box(&mut self, node: u64, floated_box: FloatedBox) -> usize {
-        let index = self.collapser.push_out_of_flow_box(node);
-        self.runs.push_floated_box(FloatedBox {
-            index,
-            ..floated_box
-        });
-        index
+    // https://drafts.csswg.org/css-inline-3/#inline-boxes
+    pub fn push_inline_edge(&mut self, side: InlineSide, rtl: bool, inline_box: InlineBox) {
+        let direction = if rtl {
+            TextDirection::Rtl
+        } else {
+            TextDirection::Ltr
+        };
+        let mut spans = self.scratch.spans.iter().rev().map(Span::style);
+        let (inner, outer) = (spans.next().unwrap(), spans.next().unwrap());
+        self.collapser
+            .push_inline_edge(inner, outer, side, direction, inline_box);
     }
 
-    pub fn push_out_of_flow_box(&mut self, node: u64) -> usize {
+    pub fn push_floated_box(&mut self, node: u64, floated_box: FloatedBox) {
+        self.collapser
+            .push_floated_box(&mut self.runs, node, floated_box);
+    }
+
+    pub fn push_out_of_flow_box(&mut self, node: u64) -> TextAnchor {
         self.collapser.push_out_of_flow_box(node)
+    }
+
+    pub fn push_anchor(&mut self) -> TextAnchor {
+        self.collapser.push_anchor()
     }
 
     pub fn push_word_boundary(&mut self) {
@@ -190,20 +238,30 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
     }
 
     pub fn set_base_direction(&mut self, base_direction: BaseDirection) {
+        self.collapser.set_base_direction(base_direction);
         self.runs.set_base_direction(base_direction);
     }
 
-    pub fn set_line_break_override(&mut self, overrides: Option<&'a LineBreakOverrideFn>) {
-        self.runs.set_line_break_override(overrides);
-    }
-
-    pub fn set_dictionary_provider(&mut self, provider: Option<&'a dyn DictionaryProvider>) {
-        self.runs.set_dictionary_provider(provider);
-    }
-
-    pub fn build_into(self, layout: &mut Layout<B>) -> (String, TextOffsetMap) {
-        let (text, map) = self.collapser.finish();
+    pub fn build_into(mut self, layout: &mut Layout<B>) -> BuiltText {
+        let base_direction = self.collapser.base_direction();
+        let CollapsedText {
+            text,
+            map,
+            mut runs,
+            edges,
+            anchors,
+        } = self.collapser.finish(&mut self.runs);
+        place_breaks_around_edges(&text, &mut runs, &edges, &self.boxes, &mut self.runs);
+        for run in &runs {
+            self.runs.push_style_run(run.style.style, run.range);
+        }
         self.runs.build_into(layout, &text);
-        (text, map)
+        let edge_sides = physical_sides(&text, &edges, base_direction);
+        BuiltText {
+            text,
+            offset_map: map,
+            anchors,
+            edge_sides,
+        }
     }
 }

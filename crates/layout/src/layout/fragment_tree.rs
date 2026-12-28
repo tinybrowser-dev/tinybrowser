@@ -6,7 +6,6 @@ use crate::stylo_taffy::WritingModeExt;
 use dom::HitResult;
 use dom::NodeId;
 use kurbo::{Affine, Rect as KurboRect};
-use servo_style::computed_values::overflow_x::T as Overflow;
 use servo_style::computed_values::pointer_events::T as PointerEvents;
 use servo_style::computed_values::visibility::T as Visibility;
 use servo_style::properties::ComputedValues;
@@ -14,7 +13,10 @@ use servo_style::properties::generated::longhands::position::computed_value::T a
 use servo_style::servo_arc::Arc as ServoArc;
 use taffy::prelude::Layout;
 
-use crate::layout::paint_tree::{HoistFrame, hoisted_child_position};
+use crate::layout::overflow_clip::OverflowClip;
+use crate::layout::paint_tree::{
+    HoistFrame, HoistedClip, hoisted_child_clips, hoisted_child_position,
+};
 use crate::node::HitCollector;
 use crate::{LayoutTable, Point, StyleTable};
 use dom::{NodeMap, NodeTree};
@@ -28,6 +30,7 @@ pub struct FragmentHoistedChild {
     pub node_id: NodeId,
     pub z_index: i32,
     pub position: taffy::Point<f32>,
+    clips: std::range::Range<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +41,10 @@ pub struct FragmentPaintChild {
     pub is_root_fixed: bool,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CSS layout/paint state flags"
+)]
 pub struct Fragment {
     pub id: FragmentId,
     pub node_id: NodeId,
@@ -48,6 +55,10 @@ pub struct Fragment {
     pub transform: Option<Affine>,
     pub style: Option<ServoArc<ComputedValues>>,
     pub position: Position,
+    pub overflow_clip: OverflowClip,
+    pub float_clip: Option<taffy::Rect<f32>>,
+    // https://drafts.csswg.org/css-contain-2/#skips-its-contents
+    pub skips_contents: bool,
     pub is_out_of_flow: bool,
     pub is_inline_root: bool,
     pub is_table_root: bool,
@@ -56,6 +67,12 @@ pub struct Fragment {
     pub neg_z_hoisted: Range<u32>,
     pub pos_z_hoisted: Range<u32>,
     pub hoisted_content_bbox: Option<taffy::Rect<f32>>,
+}
+
+// https://drafts.csswg.org/css-ui-4/#pointer-events-control
+fn is_hit_testable(style: &ComputedValues) -> bool {
+    style.clone_pointer_events() != PointerEvents::None
+        && style.clone_visibility() == Visibility::Visible
 }
 
 #[derive(Default)]
@@ -68,6 +85,7 @@ pub struct FragmentTree {
     by_node: NodeMap<FragmentId>,
     paint_children: Vec<FragmentPaintChild>,
     hoisted_children: Vec<FragmentHoistedChild>,
+    hoisted_clips: Vec<HoistedClip>,
 }
 
 impl FragmentTree {
@@ -95,6 +113,7 @@ impl FragmentTree {
             by_node: NodeMap::new(),
             paint_children: Vec::new(),
             hoisted_children: Vec::new(),
+            hoisted_clips: Vec::new(),
         };
         if let Some(root_id) = root_element_id
             && tree.contains_key(root_id)
@@ -131,8 +150,11 @@ impl FragmentTree {
             viewport_scroll: self.viewport_scroll,
             generation: geometry_generation,
         };
+        let overflow_clip = OverflowClip::of(tree, styles, layout, self.root_element_id, node_id);
+        let skips_contents = node.skips_contents(styles, layout);
         let hoisted_content_bbox = layout
             .stacking_context(node_id)
+            .filter(|_| !skips_contents)
             .map(|sc| sc.hoisted_content_bbox(tree, styles, layout, hoist_frame, self.scale));
 
         self.fragments.push(Fragment {
@@ -148,6 +170,9 @@ impl FragmentTree {
             transform: layout.transform(node_id).copied(),
             style,
             position,
+            overflow_clip,
+            float_clip: layout.line_clamp_float_clip(node_id),
+            skips_contents,
             is_out_of_flow: styles.is_out_of_flow(node_id),
             is_inline_root: node.flags.is_inline_root(),
             is_table_root: node.flags.is_table_root(),
@@ -158,6 +183,9 @@ impl FragmentTree {
             hoisted_content_bbox,
         });
         self.by_node.insert(node_id, id);
+        if skips_contents {
+            return id;
+        }
 
         let mut neg_z = Vec::new();
         let mut pos_z = Vec::new();
@@ -180,6 +208,7 @@ impl FragmentTree {
                     node_id: hoisted.node_id,
                     z_index: hoisted.z_index,
                     position: pos,
+                    clips: self.add_hoisted_clips(tree, styles, layout, node_id, hoisted.node_id),
                 });
             }
         }
@@ -245,6 +274,7 @@ impl FragmentTree {
                     node_id: hoisted.node_id,
                     z_index: hoisted.z_index,
                     position: pos,
+                    clips: self.add_hoisted_clips(tree, styles, layout, node_id, hoisted.node_id),
                 });
             }
         }
@@ -266,6 +296,48 @@ impl FragmentTree {
         frag.pos_z_hoisted = pos_start..pos_end;
         frag.paint_children = paint_start..paint_end;
         id
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
+    )]
+    fn add_hoisted_clips(
+        &mut self,
+        tree: &NodeTree,
+        styles: &StyleTable,
+        layout: &LayoutTable,
+        stacking_context: NodeId,
+        child: NodeId,
+    ) -> std::range::Range<u32> {
+        let start = self.hoisted_clips.len() as u32;
+        self.hoisted_clips.extend(hoisted_child_clips(
+            tree,
+            styles,
+            layout,
+            self.root_element_id,
+            stacking_context,
+            child,
+        ));
+        (start..self.hoisted_clips.len() as u32).into()
+    }
+
+    #[must_use]
+    pub fn hoisted_clips(&self, child: &FragmentHoistedChild) -> &[HoistedClip] {
+        &self.hoisted_clips[child.clips.start as usize..child.clips.end as usize]
+    }
+
+    fn is_clipped_from_hoisted(&self, child: &FragmentHoistedChild, x: f32, y: f32) -> bool {
+        self.hoisted_clips(child).iter().any(|clip| {
+            self.fragment_id_for_node(clip.node_id).is_some_and(|id| {
+                let fragment = self.get(id);
+                !fragment.overflow_clip.contains(
+                    &fragment.final_layout,
+                    x - clip.position.x,
+                    y - clip.position.y,
+                )
+            })
+        })
     }
 
     #[inline]
@@ -382,19 +454,14 @@ impl FragmentTree {
             return;
         };
 
-        if let Some(style) = frag.style.as_deref()
-            && matches!(
-                style.clone_visibility(),
-                Visibility::Hidden | Visibility::Collapse
-            )
+        if frag
+            .float_clip
+            .is_some_and(|clip| x < clip.left || x > clip.right || y < clip.top || y > clip.bottom)
         {
             return;
         }
 
-        let pointer_events_none = frag
-            .style
-            .as_deref()
-            .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
+        let receives_pointer_events = frag.style.as_deref().is_none_or(is_hit_testable);
 
         let scale = self.scale;
         let mut x = x - frag.final_layout.location.x;
@@ -413,9 +480,9 @@ impl FragmentTree {
 
         let size = frag.final_layout.size;
         let matches_self = !(x < frag.scroll_offset.x as f32
-            || x > size.width + frag.scroll_offset.x as f32
+            || x >= size.width + frag.scroll_offset.x as f32
             || y < frag.scroll_offset.y as f32
-            || y > size.height + frag.scroll_offset.y as f32);
+            || y >= size.height + frag.scroll_offset.y as f32);
 
         let layout_box = &frag.final_layout;
         let overflow_rect = layout_box.scrollable_overflow_rect;
@@ -479,8 +546,17 @@ impl FragmentTree {
             taffy::Point { x: 0.0, y: 0.0 }
         };
 
-        if matches_hoisted_content {
+        let is_clipped = !frag.overflow_clip.contains(
+            layout_box,
+            x - frag.scroll_offset.x as f32,
+            y - frag.scroll_offset.y as f32,
+        );
+
+        if matches_hoisted_content && !is_clipped {
             for hoisted_child in self.pos_z_hoisted(frag).iter().rev() {
+                if self.is_clipped_from_hoisted(hoisted_child, x, y) {
+                    continue;
+                }
                 let child_x = x - hoisted_child.position.x;
                 let child_y = y - hoisted_child.position.y;
                 self.hit_inner(
@@ -500,7 +576,12 @@ impl FragmentTree {
             }
         }
 
-        for child in self.paint_children(frag).iter().rev() {
+        let paint_children = if is_clipped {
+            &[]
+        } else {
+            self.paint_children(frag)
+        };
+        for child in paint_children.iter().rev() {
             let mut child_x = x;
             let mut child_y = y;
             if child.is_root_fixed {
@@ -528,8 +609,11 @@ impl FragmentTree {
             }
         }
 
-        if matches_hoisted_content {
+        if matches_hoisted_content && !is_clipped {
             for hoisted_child in self.neg_z_hoisted(frag).iter().rev() {
+                if self.is_clipped_from_hoisted(hoisted_child, x, y) {
+                    continue;
+                }
                 let child_x = x - hoisted_child.position.x;
                 let child_y = y - hoisted_child.position.y;
                 self.hit_inner(
@@ -549,30 +633,20 @@ impl FragmentTree {
             }
         }
 
-        let clips_point = frag.style.as_deref().is_some_and(|style| {
-            let cx = x - frag.scroll_offset.x as f32;
-            let cy = y - frag.scroll_offset.y as f32;
-            (style.clone_overflow_x() != Overflow::Visible
-                && (cx < layout_box.border.left || cx > size.width - layout_box.border.right))
-                || (style.clone_overflow_y() != Overflow::Visible
-                    && (cy < layout_box.border.top || cy > size.height - layout_box.border.bottom))
-        });
-
-        if frag.is_inline_root {
+        if frag.is_inline_root && !frag.skips_contents {
             let ix = x - content_box_offset.x;
             let iy = y - content_box_offset.y;
             if let Some(ild) = layout.inline_layout_data(frag.node_id)
-                && !clips_point
-                && let Some((node_id, _)) = node.inline_box_at(
-                    tree,
-                    layout,
-                    ild,
-                    node.content_box_point_to_line(layout, ix, iy),
-                )
+                && !is_clipped
+                && let point = node.content_box_point_to_line(layout, ix, iy)
+                && let Some(node_id) = node
+                    .inline_box_at(tree, layout, ild, point)
+                    .map(|(node_id, _)| node_id)
+                    .or_else(|| node.inline_box_edge_at(tree, styles, layout, ild, point))
                 && tree.contains_key(node_id)
-                && !styles
+                && styles
                     .primary_styles(node_id)
-                    .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None)
+                    .is_none_or(|style| is_hit_testable(&style))
             {
                 collector.push(HitResult {
                     node_id,
@@ -586,7 +660,7 @@ impl FragmentTree {
             }
         }
 
-        if matches_self && has_area && !pointer_events_none {
+        if matches_self && has_area && receives_pointer_events {
             collector.push(HitResult {
                 node_id: frag.node_id,
                 x: x - content_box_offset.x,

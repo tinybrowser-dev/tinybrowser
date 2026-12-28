@@ -2439,6 +2439,7 @@ impl DocumentMutator<'_> {
         let key = src.as_ref().map(|url| ImageKey {
             url: url.clone(),
             crossorigin,
+            integrity: None,
             referrer_policy,
         });
         // https://html.spec.whatwg.org/multipage/images.html#reacting-to-dom-mutations
@@ -2492,7 +2493,7 @@ impl DocumentMutator<'_> {
             .doc
             .image_cache
             .get(&key.url)
-            .and_then(|by_crossorigin| by_crossorigin.get(&crossorigin))
+            .and_then(|by_mode| by_mode.get(&key.fetch_mode()))
             .cloned()
         {
             self.doc.layout.set_image_data(target_id, cached.image);

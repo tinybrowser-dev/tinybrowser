@@ -1,5 +1,6 @@
 pub mod adoption;
 pub mod caret;
+pub mod content_visibility;
 pub mod custom_element_registry;
 pub mod equality;
 pub mod forms;

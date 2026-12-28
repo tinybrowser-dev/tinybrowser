@@ -192,8 +192,14 @@ impl ElementCx<'_, '_> {
             None,
             None,
         );
-        self.context
-            .draw_text_mask(scene, self.node.id, self.transform, true);
+        match self.inline_text {
+            Some(mask) => self
+                .context
+                .draw_inline_text_mask(scene, self.node.id, mask),
+            None => self
+                .context
+                .draw_text_mask(scene, self.node.id, self.transform, true),
+        }
         scene.pop_layer();
         scene.pop_layer();
     }

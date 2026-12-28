@@ -2031,6 +2031,19 @@ impl JsRealm {
         })
     }
 
+    // https://drafts.csswg.org/css-contain-2/#content-visibility-auto-state-changed
+    pub(crate) fn fire_content_visibility_change(
+        &self,
+        change: layout::web_dom::content_visibility::ContentVisibilityChange,
+    ) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                bindings::fire_content_visibility_change(&ctx, change)?;
+                Ok(())
+            })
+        })
+    }
+
     // https://drafts.csswg.org/resize-observer-1/#broadcast-resize-notifications-h
     pub(crate) fn broadcast_resize_observations(&self) -> Result<bool, JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
@@ -2490,6 +2503,7 @@ impl JsRealm {
             "AnimationEvent",
             "BeforeUnloadEvent",
             "CompositionEvent",
+            "ContentVisibilityAutoStateChangeEvent",
             "CustomEvent",
             "DeviceMotionEvent",
             "DeviceOrientationEvent",

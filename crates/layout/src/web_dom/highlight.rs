@@ -39,7 +39,7 @@ impl WebDocument {
         }
     }
 
-    fn selected_range(&self) -> Option<(BoundaryPoint, BoundaryPoint)> {
+    pub(crate) fn selected_range(&self) -> Option<(BoundaryPoint, BoundaryPoint)> {
         let selection = self.document_selection()?;
         let range = self.ranges.borrow().get(selection.range_slot)?;
         (range.start != range.end).then_some((range.start, range.end))

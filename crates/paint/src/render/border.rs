@@ -1,5 +1,5 @@
 use anyrender::{AntiAliasing, PaintScene};
-use kurbo::{BezPath, Cap, Circle, Insets, Join, PathEl, Point, Rect, Shape as _, Stroke, Vec2};
+use kurbo::{BezPath, Cap, Circle, PathEl, Point, Rect, Shape as _, Stroke};
 use layout::CopyStyleGetters;
 use peniko::{Color, Fill};
 use servo_style::{
@@ -146,78 +146,39 @@ impl ElementCx<'_, '_> {
         self.draw_border_frame(scene, &self.frame, sides);
     }
 
-    #[expect(
-        clippy::float_cmp,
-        clippy::too_many_lines,
-        reason = "CSS layout/paint geometry and multi-branch spec rules"
-    )]
     fn draw_border_frame(
         &self,
         scene: &mut impl PaintScene,
         frame: &CssBox,
         sides: [BorderSide; 4],
     ) {
-        let color = sides[0].color;
-        let uniform_solid = sides
-            .iter()
-            .all(|side| side.style == BorderStyle::Solid && side.color == color);
-        if uniform_solid {
-            let bw = frame.border_width;
-            let uniform_width = bw.x0 == bw.y0 && bw.x0 == bw.x1 && bw.x0 == bw.y1 && bw.x0 > 0.0;
-            if uniform_width && color.components[3] > 0.0 {
-                let bb = frame.border_box;
-                let pb = frame.padding_box();
-                let width = (bb.width() - pb.width()) / 2.0;
-                let stroke = Stroke::new(width).with_join(Join::Miter);
-
-                if frame.is_uniform_corner_border() {
-                    let radii = frame.border_radii;
-                    let is_exact = |r: Vec2| r.x == 0.0 || r.x >= width;
-                    let stroke_is_exact = is_exact(radii.top_left)
-                        && is_exact(radii.top_right)
-                        && is_exact(radii.bottom_right)
-                        && is_exact(radii.bottom_left);
-                    if stroke_is_exact {
-                        let half_width = width / 2.0;
-                        let centerline_box = bb - Insets::uniform(half_width);
-                        let centerline_radius = |r: Vec2| (r.x - half_width).max(0.0);
-                        let radii = kurbo::RoundedRectRadii::new(
-                            centerline_radius(radii.top_left),
-                            centerline_radius(radii.top_right),
-                            centerline_radius(radii.bottom_right),
-                            centerline_radius(radii.bottom_left),
-                        );
-                        let rr = kurbo::RoundedRect::from_rect(centerline_box, radii);
-                        scene.stroke(
-                            &stroke,
-                            self.transform,
-                            color,
-                            None,
-                            &rr,
-                            AntiAliasing::Enabled,
-                        );
-                        return;
-                    }
-                } else if frame.is_elliptical_border() {
-                    let rx = (bb.width() + pb.width()) / 4.0;
-                    let ry = (bb.height() + pb.height()) / 4.0;
-                    let e = kurbo::Ellipse::new(bb.center(), (rx, ry), 0.0);
-                    scene.stroke(
-                        &stroke,
-                        self.transform,
-                        color,
-                        None,
-                        &e,
-                        AntiAliasing::Enabled,
-                    );
-                    return;
-                }
-            }
+        let edges = [Edge::Top, Edge::Right, Edge::Bottom, Edge::Left];
+        let mut painted_sides = edges
+            .into_iter()
+            .zip(sides)
+            .filter(|(edge, _)| frame.edge_width(*edge) > 0.0)
+            .map(|(_, side)| side);
+        let Some(BorderSide { style, color }) = painted_sides.next() else {
+            return;
+        };
+        if style == BorderStyle::Solid
+            && painted_sides.all(|side| side.style == BorderStyle::Solid && side.color == color)
+        {
+            let mut ring = frame.border_box_path();
+            ring.extend(&frame.padding_box_path());
+            scene.fill(
+                Fill::EvenOdd,
+                self.transform,
+                color,
+                None,
+                &ring,
+                AntiAliasing::Enabled,
+            );
+            return;
         }
 
         let mut borders: SmallVec<[(Color, BezPath); 8]> = SmallVec::new();
 
-        let edges = [Edge::Top, Edge::Right, Edge::Bottom, Edge::Left];
         for (edge, side) in edges.into_iter().zip(sides) {
             let color = side.color;
             if color.components[3] <= 0.0 {

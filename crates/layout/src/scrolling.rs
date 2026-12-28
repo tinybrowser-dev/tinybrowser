@@ -1,4 +1,5 @@
 use crate::LayoutNodeExt;
+use crate::{NodeTree, StyleTable};
 use std::collections::HashMap;
 use std::time::Duration;
 use style::StyledNodeExt;
@@ -281,27 +282,103 @@ fn ease_in_out_cubic(t: f64) -> f64 {
     }
 }
 
-impl DocRef<'_> {
-    // https://drafts.csswg.org/css-overflow-3/#overflow-propagation
-    #[must_use]
-    pub fn overflow_propagates_to_viewport(self, id: NodeId) -> bool {
-        let Some(root) = self.try_root_element() else {
-            return false;
-        };
-        if id == root.id {
-            return true;
-        }
-        let Some(node) = self.nodes.get(id) else {
-            return false;
-        };
-        if node.parent != Some(root.id) || !node.data.is_element_with_tag_name(&local_name!("body"))
-        {
-            return false;
-        }
-        self.styles.primary_styles(root.id).is_some_and(|styles| {
+// https://drafts.csswg.org/css-overflow-3/#overflow-propagation
+pub(crate) fn overflow_propagates_to_viewport(
+    nodes: &NodeTree,
+    styles: &StyleTable,
+    root: Option<NodeId>,
+    id: NodeId,
+) -> bool {
+    if root == Some(id) {
+        return true;
+    }
+    let (Some(root), Some(node)) = (root, nodes.get(id)) else {
+        return false;
+    };
+    let is_body = |id: &NodeId| {
+        nodes[*id]
+            .data
+            .is_element_with_tag_name(&local_name!("body"))
+    };
+    // https://drafts.csswg.org/css-contain-2/#contain-property — containment on html or body disables the propagation
+    let is_contained = |id: NodeId| !nodes[id].containment(styles).is_empty();
+    node.parent == Some(root)
+        && nodes.children(root).find(is_body) == Some(id)
+        && !is_contained(root)
+        && !is_contained(id)
+        && styles.primary_styles(root).is_some_and(|styles| {
             styles.clone_overflow_x() == Overflow::Visible
                 && styles.clone_overflow_y() == Overflow::Visible
         })
+}
+
+impl DocRef<'_> {
+    #[must_use]
+    pub fn overflow_propagates_to_viewport(self, id: NodeId) -> bool {
+        let root = self.try_root_element().map(|root| root.id);
+        overflow_propagates_to_viewport(self.nodes, &self.styles, root, id)
+    }
+
+    #[must_use]
+    pub fn overflow_clip(self, id: NodeId) -> crate::OverflowClip {
+        let root = self.try_root_element().map(|root| root.id);
+        crate::OverflowClip::of(self.nodes, &self.styles, &self.layout, root, id)
+    }
+}
+
+impl DocRef<'_> {
+    // https://drafts.csswg.org/cssom-view/#determine-the-scroll-into-view-position
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
+    )]
+    fn scroll_target_rect(self, target: &Node, stop: Option<NodeId>) -> kurbo::Rect {
+        let fragments = target
+            .inline_fragments(self.nodes, &self.styles, &self.layout)
+            .into_iter()
+            .flatten()
+            .map(|fragment| fragment.border_box)
+            .reduce(|bounds, rect| taffy::Rect {
+                left: bounds.left.min(rect.left),
+                top: bounds.top.min(rect.top),
+                right: bounds.right.max(rect.right),
+                bottom: bounds.bottom.max(rect.bottom),
+            });
+        let (positioned, rect) = if let Some((rect, root)) =
+            fragments.zip(target.inline_root_ancestor(self.nodes, &self.layout))
+        {
+            (root, rect)
+        } else {
+            let size = self.layout.final_layout(target.id).size;
+            let rect = taffy::Rect {
+                left: 0.0,
+                top: 0.0,
+                right: size.width,
+                bottom: size.height,
+            };
+            (target, rect)
+        };
+        let scroll = if positioned.id == target.id {
+            self.layout.scroll_offset(target.id)
+        } else {
+            Point::ZERO
+        };
+        let position = positioned.unshifted_position(
+            self.nodes,
+            &self.layout,
+            scroll.x as f32,
+            scroll.y as f32,
+        );
+        self.transformed_below(
+            positioned.id,
+            stop,
+            kurbo::Rect::new(
+                f64::from(position.x + rect.left),
+                f64::from(position.y + rect.top),
+                f64::from(position.x + rect.right),
+                f64::from(position.y + rect.bottom),
+            ),
+        )
     }
 }
 
@@ -865,6 +942,11 @@ impl DocMut<'_> {
         inline: ScrollLogicalPosition,
         container: ScrollIntoViewContainer,
     ) {
+        // https://drafts.csswg.org/css-contain-2/#available-to-user-agent-features
+        if self.as_ref().is_in_hidden_contents(node_id) {
+            return;
+        }
+        self.lay_out_skipped_scroll_target(node_id);
         let Some(target) = self.nodes.get(node_id) else {
             return;
         };
@@ -930,10 +1012,6 @@ impl DocMut<'_> {
         }
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
-    )]
     fn scroll_target_in_container(
         &mut self,
         target_id: NodeId,
@@ -946,23 +1024,7 @@ impl DocMut<'_> {
         let Some(target) = self.nodes.get(target_id) else {
             return;
         };
-        let target_scroll = self.layout.scroll_offset(target_id);
-        let target_position = target.unshifted_position(
-            self.nodes,
-            &self.layout,
-            target_scroll.x as f32,
-            target_scroll.y as f32,
-        );
-        let target_size = self.layout.final_layout(target_id).size;
-        // https://drafts.csswg.org/cssom-view/#determine-the-scroll-into-view-position
-        let target_rect = self.as_ref().transformed_below(
-            target_id,
-            Some(container_id),
-            kurbo::Rect::from_origin_size(
-                (f64::from(target_position.x), f64::from(target_position.y)),
-                (f64::from(target_size.width), f64::from(target_size.height)),
-            ),
-        );
+        let target_rect = self.as_ref().scroll_target_rect(target, Some(container_id));
         let Some(container) = self.nodes.get(container_id) else {
             return;
         };
@@ -989,10 +1051,6 @@ impl DocMut<'_> {
         self.scroll_to(container_id, x, y, behavior);
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
-    )]
     fn scroll_target_in_viewport(
         &mut self,
         target_id: NodeId,
@@ -1008,23 +1066,7 @@ impl DocMut<'_> {
         let Some(target) = self.nodes.get(target_id) else {
             return;
         };
-        let target_scroll = self.layout.scroll_offset(target_id);
-        let target_position = target.unshifted_position(
-            self.nodes,
-            &self.layout,
-            target_scroll.x as f32,
-            target_scroll.y as f32,
-        );
-        let target_size = self.layout.final_layout(target_id).size;
-        // https://drafts.csswg.org/cssom-view/#determine-the-scroll-into-view-position
-        let target_rect = self.as_ref().transformed_below(
-            target_id,
-            None,
-            kurbo::Rect::from_origin_size(
-                (f64::from(target_position.x), f64::from(target_position.y)),
-                (f64::from(target_size.width), f64::from(target_size.height)),
-            ),
-        );
+        let target_rect = self.as_ref().scroll_target_rect(target, None);
         let writing_mode = self
             .nodes
             .get(root)

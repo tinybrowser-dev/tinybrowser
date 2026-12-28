@@ -3,6 +3,7 @@ mod browse_live;
 mod canvas;
 mod cdp;
 mod cdp_concurrency;
+mod content_visibility;
 mod cookie_jar;
 mod cookies;
 mod crossorigin;

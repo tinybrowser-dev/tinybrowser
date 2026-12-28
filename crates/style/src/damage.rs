@@ -6,6 +6,7 @@ use servo_style::values::specified::align::AlignFlags;
 use servo_style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 use crate::copy_getters::CopyStyleGetters;
+use crate::present_edges::PresentEdges;
 
 pub const ONLY_RELAYOUT: RestyleDamage = RestyleDamage::from_bits_retain(0b_0000_0000_0000_1000);
 pub const REORDER_CHILDREN: RestyleDamage = RestyleDamage::from_bits_retain(0b_0000_0000_0001_0000);
@@ -88,6 +89,9 @@ pub fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) -> Rest
                 || old_text.text_rendering != new_text.text_rendering)
     };
 
+    let inline_edges_need_recollect =
+        || new.get_box().display.is_inline_flow() && PresentEdges::of(old) != PresentEdges::of(new);
+
     let table_needs_rebuild = || {
         matches!(
             new.get_box().display.inside(),
@@ -104,9 +108,14 @@ pub fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) -> Rest
             || old.get_border() != new.get_border())
     };
 
-    if box_tree_needs_rebuild() || text_shaping_needs_recollect() || table_needs_rebuild() {
+    if box_tree_needs_rebuild()
+        || text_shaping_needs_recollect()
+        || inline_edges_need_recollect()
+        || table_needs_rebuild()
+    {
         ALL_DAMAGE
-    } else if old.get_position().order != new.get_position().order
+    } else if (old.get_position().order != new.get_position().order
+        || old.get_xul()._moz_box_ordinal_group != new.get_xul()._moz_box_ordinal_group)
         && !matches!(new.get_box().position, Position::Absolute | Position::Fixed)
     {
         RestyleDamage::RELAYOUT | REORDER_CHILDREN

@@ -27,7 +27,8 @@ In-tree files under MPL-2.0:
 - crates/style/assets/default.css — user-agent stylesheet derived from
   Mozilla Gecko / Blitz (Mozilla Public License 2.0)
 
-Stylo and related CSS crates (Mozilla Public License 2.0):
+Stylo and related CSS crates (Mozilla Public License 2.0). Stylo and selectors
+are built from https://github.com/tinybrowser-dev/stylo, a modified copy:
 
 - stylo — https://crates.io/crates/stylo
 - stylo_atoms — https://crates.io/crates/stylo_atoms

@@ -1176,6 +1176,37 @@ pub(crate) fn fire_animation_event(
     Ok(())
 }
 
+// https://drafts.csswg.org/css-contain-2/#content-visibility-auto-state-changed
+pub(crate) fn fire_content_visibility_change(
+    ctx: &Ctx<'_>,
+    target: EventTargetKey,
+    skipped: bool,
+) -> Result<()> {
+    let interface = "ContentVisibilityAutoStateChangeEvent";
+    let class = realm_event(
+        ctx,
+        JsEvent::trusted("contentvisibilityautostatechange", true, false),
+    )?;
+    if bindings::world(ctx)?
+        .borrow()
+        .handles
+        .event_ctors
+        .contains_key(interface)
+    {
+        set_exposed_event_prototype(ctx, &class, interface)?;
+    }
+    let data = Object::new(ctx.clone())?;
+    data.prop("skipped", skipped)?;
+    set_event_data(
+        ctx,
+        &class,
+        "tinybrowser.contentvisibilityautostatechangeevent.data",
+        data,
+    )?;
+    dispatch(ctx, target, &class, None)?;
+    Ok(())
+}
+
 // https://html.spec.whatwg.org/multipage/popover.html#the-toggleevent-interface
 pub(crate) fn fire_toggle(
     ctx: &Ctx<'_>,

@@ -755,7 +755,7 @@ impl DialRequest {
             | RequestPolicy::ModuleScript { .. }
             | RequestPolicy::Stylesheet { .. }
             | RequestPolicy::Image { .. }
-            | RequestPolicy::Font
+            | RequestPolicy::Font { .. }
             | RequestPolicy::Object
             | RequestPolicy::CspReportTo
             | RequestPolicy::CspReportUri => Destination::Subresource,
@@ -906,7 +906,9 @@ pub enum RequestPolicy {
         crossorigin: Option<CrossOrigin>,
     },
     // https://drafts.csswg.org/css-fonts-4/#font-fetching-requirements
-    Font,
+    Font {
+        crossorigin: Option<CrossOrigin>,
+    },
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element — sends no-cors, matching Chromium for an image object, over the spec's "navigate"
     Object,
     FrameLoad,
@@ -926,7 +928,7 @@ impl RequestPolicy {
             Self::ModuleScript { .. } | Self::ModuleWorkerScript { .. } => DialKind::ModuleScript,
             Self::Stylesheet { .. } => DialKind::Stylesheet,
             Self::Image { .. } => DialKind::Image,
-            Self::Font => DialKind::Font,
+            Self::Font { .. } => DialKind::Font,
             Self::Object => DialKind::Object,
             Self::FrameLoad => DialKind::FrameLoad,
             Self::CspReportTo | Self::CspReportUri => DialKind::CspReport,
@@ -956,9 +958,8 @@ impl RequestPolicy {
                 redirect: crate::cors::RedirectMode::Follow,
             },
             Self::ModuleScript { credentials } => cors_protocol(credentials),
-            Self::Font | Self::CspReportTo => {
-                cors_protocol(crate::cors::CredentialsMode::SameOrigin)
-            }
+            Self::Font { crossorigin } => cors_protocol(cross_origin_credentials(crossorigin)),
+            Self::CspReportTo => cors_protocol(crate::cors::CredentialsMode::SameOrigin),
             Self::CspReportUri => crate::cors::CorsParameters {
                 mode: crate::cors::RequestMode::NoCors,
                 credentials: crate::cors::CredentialsMode::SameOrigin,

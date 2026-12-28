@@ -5,6 +5,7 @@ use crate::NodeTree;
 use crate::StyleTable;
 use crate::layout::construct::ConstructionTask;
 use crate::layout::damage::ALL_DAMAGE;
+use crate::layout::inline::{InlineFragment, InlineFragments};
 use crate::mutator::ViewportMut;
 use crate::net::{
     PendingImport, PendingResourceKind, Resource, ResourceLoadResponse, ResourceRequest,
@@ -175,7 +176,7 @@ pub struct BaseDocument {
     pub(crate) has_changes: bool,
     pub(crate) deferred_construction_nodes: Vec<ConstructionTask>,
 
-    pub(crate) image_cache: HashMap<Url, HashMap<Option<dom::request::CorsSetting>, CachedImage>>,
+    pub(crate) image_cache: crate::util::ImageCache,
     pub(crate) pending_images: HashMap<ImageKey, PendingImage>,
     pub(crate) image_requests: HashMap<NodeId, ImageRequestState>,
     pub(crate) object_elements: HashMap<NodeId, Option<bool>>,
@@ -581,8 +582,36 @@ fn stylesheet_response_origin_clean(document: &url::Url, resolved: &str) -> bool
 pub struct ImageKey {
     pub url: Url,
     pub crossorigin: Option<dom::request::CorsSetting>,
+    // https://fetch.spec.whatwg.org/#concept-request-integrity-metadata
+    pub integrity: Option<String>,
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
     pub referrer_policy: Option<dom::request::ReferrerPolicy>,
+}
+
+impl ImageKey {
+    #[must_use]
+    pub fn of(request: &Request) -> Self {
+        Self {
+            url: request.url.clone(),
+            crossorigin: request.crossorigin,
+            integrity: request.integrity.clone(),
+            referrer_policy: request.referrer_policy,
+        }
+    }
+
+    pub(crate) fn fetch_mode(&self) -> ImageFetchMode {
+        ImageFetchMode {
+            crossorigin: self.crossorigin,
+            integrity: self.integrity.clone(),
+        }
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ImageFetchMode {
+    crossorigin: Option<dom::request::CorsSetting>,
+    integrity: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -700,11 +729,12 @@ impl BaseDocument {
 
     pub(crate) fn enqueue_import_requests(&mut self, imports: Vec<PendingImport>) {
         for import in imports {
-            let request = crate::net::stylesheet_request(
+            let request = crate::net::stylesheet_request(style::request_modifiers::apply(
                 crate::net::stamped_request(import.url.clone(), self.abort_signal.as_ref())
                     .kind(dom::request::RequestKind::Stylesheet)
                     .style_sheet(import.sheet_url),
-            );
+                import.modifiers.as_deref(),
+            ));
             self.enqueue_resource_request(
                 request,
                 PendingResourceKind::NestedStylesheet {
@@ -2298,6 +2328,8 @@ impl DocMut<'_> {
             if let Some(policy) = node.referrer_policy() {
                 request = request.referrer_policy(policy);
             }
+            // https://html.spec.whatwg.org/multipage/semantics.html#create-a-link-request
+            request.integrity = node.attr(local_name!("integrity")).map(str::to_owned);
         }
         let request_id = self.enqueue_resource_request(
             request,
@@ -2560,7 +2592,8 @@ impl DocRef<'_> {
         chain
     }
 
-    pub(crate) fn is_inclusive_descendant(self, node: NodeId, ancestor: NodeId) -> bool {
+    #[must_use]
+    pub fn is_inclusive_descendant(self, node: NodeId, ancestor: NodeId) -> bool {
         let mut current = Some(node);
         while let Some(id) = current {
             if id == ancestor {
@@ -3089,7 +3122,7 @@ impl DocMut<'_> {
                 );
                 return;
             };
-            let (url, format) = match source {
+            let (url, modifiers, format) = match source {
                 // https://drafts.csswg.org/css-fonts-4/#local-font-fallback
                 crate::net::FontFaceSourceEntry::Local(name) => {
                     let Some(blob) =
@@ -3104,16 +3137,23 @@ impl DocMut<'_> {
                     self.install_font_face(font_key, node_id, blob, overrides, None);
                     return;
                 }
-                crate::net::FontFaceSourceEntry::Url(url, format) => (url, format),
+                crate::net::FontFaceSourceEntry::Url {
+                    url,
+                    modifiers,
+                    format,
+                } => (url, modifiers, format),
             };
             let font_key = crate::net::FontFaceLoadKey {
                 source_index: index,
                 ..key
             };
             self.set_font_face_loading(font_key.id);
-            let request = crate::net::stamped_request(url.clone(), self.abort_signal.as_ref())
-                .kind(dom::request::RequestKind::Font)
-                .style_sheet(font_key.sheet_url.clone());
+            let request = style::request_modifiers::apply(
+                crate::net::stamped_request(url.clone(), self.abort_signal.as_ref())
+                    .kind(dom::request::RequestKind::Font)
+                    .style_sheet(font_key.sheet_url.clone()),
+                modifiers.as_deref(),
+            );
             self.enqueue_resource_request(
                 request,
                 PendingResourceKind::FontFace {
@@ -3338,7 +3378,7 @@ impl DocMut<'_> {
         let waiting_nodes = self.take_pending(key, request_id);
 
         self.image_cache.entry(key.url.clone()).or_default().insert(
-            key.crossorigin,
+            key.fetch_mode(),
             CachedImage::new(image.clone(), final_url.clone(), origin_clean),
         );
 
@@ -3382,7 +3422,7 @@ impl DocMut<'_> {
                                 images.get_mut(idx)
                             });
                     if let Some(Some(layer_image)) = layer_image
-                        && layer_image.url.as_str() == key.url.as_str()
+                        && layer_image.url.key() == *key
                     {
                         layer_image.status = Status::Ok;
                         layer_image.image = image.clone();
@@ -4234,12 +4274,29 @@ impl<'a> DocRef<'a> {
         }
     }
 
+    pub fn inline_fragments_in(
+        self,
+        root_id: NodeId,
+        wanted: impl Fn(NodeId) -> bool,
+    ) -> Vec<InlineFragment> {
+        let Some(text) = self.layout.inline_layout_data(root_id) else {
+            return Vec::new();
+        };
+        InlineFragments {
+            tree: self.nodes,
+            styles: &self.styles,
+            layout: &self.layout,
+            root: &self.nodes[root_id],
+            text,
+        }
+        .of(|inline| wanted(inline.node_id))
+    }
+
     #[must_use]
     pub fn offset_rect(self, node_id: NodeId) -> Option<BoundingRect> {
         let node = self.get_node(node_id)?;
 
-        let Some(fragments) = node.inline_fragment_boxes(self.nodes, &self.styles, &self.layout)
-        else {
+        let Some(fragments) = node.inline_fragments(self.nodes, &self.styles, &self.layout) else {
             let pos = node.offset_top_left(self.nodes, &self.styles, &self.layout);
             if let Some((grid_offset, wrapper_size)) = self.layout.table_wrapper(node_id) {
                 return Some(BoundingRect {
@@ -4265,12 +4322,15 @@ impl<'a> DocRef<'a> {
         };
 
         // https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsettop
-        let bounds = fragments.reduce(|bounds, rect| taffy::Rect {
-            left: bounds.left.min(rect.left),
-            top: bounds.top.min(rect.top),
-            right: bounds.right.max(rect.right),
-            bottom: bounds.bottom.max(rect.bottom),
-        })?;
+        let bounds = fragments
+            .iter()
+            .map(|fragment| fragment.border_box)
+            .reduce(|bounds, rect| taffy::Rect {
+                left: bounds.left.min(rect.left),
+                top: bounds.top.min(rect.top),
+                right: bounds.right.max(rect.right),
+                bottom: bounds.bottom.max(rect.bottom),
+            })?;
         let pos = node.offset_top_left(self.nodes, &self.styles, &self.layout);
         Some(BoundingRect {
             x: f64::from(pos.x),

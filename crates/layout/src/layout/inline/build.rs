@@ -5,23 +5,24 @@ use markup5ever::local_name;
 use parley::{FloatedBox, FontContext, InlineBox, LayoutContext, WhiteSpaceCollapse};
 use servo_style::{
     computed_values::position::T as PositionProperty,
-    values::computed::Contain,
     values::{
         computed::{Display, Float},
         specified::box_::{DisplayInside, DisplayOutside},
     },
 };
+use style::PresentEdges;
 
-use crate::parley_web::{CaseTransform, InlineBuilder, InlineBuilderScratch};
+use crate::parley_web::{
+    CaseTransform, InlineBuilder, InlineBuilderScratch, InlineSide, PhysicalSide, TextAnchor,
+};
 use crate::{
     NodeData,
     layout::list::BULLET_FONT_FAMILY,
-    layout::replaced::is_replaced_box,
     node::{
-        EmptyInline, InlineLayoutBox, InlineLayoutBoxKind, ListItemLayout, ListItemLayoutPosition,
-        Marker, RelativeInline, TextBrush, TextLayout,
+        BoxEdges, ContentArea, EmptyInline, InlineElement, InlineLayoutBox, InlineLayoutBoxKind,
+        ListItemLayout, ListItemLayoutPosition, Marker, RelativeInline, TextBrush, TextLayout,
     },
-    text::parley::stylo_to_parley,
+    text::parley::{document::content_area, stylo_to_parley},
 };
 
 type Builder<'a> = InlineBuilder<'a, TextBrush>;
@@ -77,12 +78,6 @@ pub(crate) fn build_inline_layout_into(
     let drop_down = root_node
         .element_data()
         .is_some_and(crate::node::ElementData::is_drop_down_box);
-    // https://drafts.csswg.org/css-contain-2/#containment-size
-    let contains_size = root_node_style.as_deref().is_some_and(|style| {
-        style
-            .clone_contain()
-            .intersects(Contain::SIZE | Contain::INLINE_SIZE)
-    });
     text_layout.labels_width = drop_down.then(|| {
         let mut style = parley_style.clone();
         style.white_space_collapse = WhiteSpaceCollapse::Preserve;
@@ -96,11 +91,7 @@ pub(crate) fn build_inline_layout_into(
         );
         builder.push_text(
             inline_context_root_node_id.as_u64(),
-            &if contains_size {
-                String::new()
-            } else {
-                select_labels(nodes, root_node).join("\n")
-            },
+            &select_labels(nodes, root_node).join("\n"),
         );
         let mut layout = parley::Layout::new();
         builder.build_into(&mut layout);
@@ -147,6 +138,7 @@ pub(crate) fn build_inline_layout_into(
     }
     builder.push_word_boundary();
     text_layout.boxes.clear();
+    text_layout.inlines.clear();
     text_layout.empty_inlines.clear();
     text_layout.relative_inlines.clear();
 
@@ -159,17 +151,46 @@ pub(crate) fn build_inline_layout_into(
         } else if drop_down {
             builder.push_text(inline_context_root_node_id.as_u64(), "\u{200B}");
         }
-        let (text, offset_map) = builder.build_into(&mut text_layout.layout);
-        text_layout.text = text;
-        text_layout.offset_map = offset_map;
+        let built = builder.build_into(&mut text_layout.layout);
+        text_layout.text = built.text;
+        text_layout.offset_map = built.offset_map;
         return;
     }
 
-    build_inline_children(&mut builder, text_layout, nodes, styles, root_node);
+    let mut anchors = Anchors::default();
+    build_inline_children(
+        &mut builder,
+        text_layout,
+        &mut anchors,
+        nodes,
+        styles,
+        root_node,
+    );
 
-    let (text, offset_map) = builder.build_into(&mut text_layout.layout);
-    text_layout.text = text;
-    text_layout.offset_map = offset_map;
+    let built = builder.build_into(&mut text_layout.layout);
+    for (index, anchor) in anchors.boxes {
+        text_layout.boxes[index].text_index = built.index_of(anchor);
+    }
+    let edges = text_layout
+        .boxes
+        .iter_mut()
+        .filter_map(|placed| match &mut placed.kind {
+            InlineLayoutBoxKind::Edge(side) => Some(side),
+            _ => None,
+        });
+    for (edge, side) in edges.zip(&built.edge_sides) {
+        *edge = *side;
+    }
+    for (inline, anchor) in text_layout
+        .empty_inlines
+        .iter_mut()
+        .zip(anchors.empty_inlines)
+    {
+        inline.text_index = built.index_of(anchor);
+    }
+    text_layout.text = built.text;
+    text_layout.offset_map = built.offset_map;
+    measure_content_areas(&mut text_layout.inlines, nodes, styles, font_ctx, scale);
     return;
 
     #[expect(
@@ -179,18 +200,19 @@ pub(crate) fn build_inline_layout_into(
     fn build_inline_children(
         builder: &mut Builder,
         text_layout: &mut TextLayout,
+        anchors: &mut Anchors,
         nodes: &crate::NodeTree,
         styles: &crate::StyleTable,
         node: &crate::Node,
     ) {
         if let Some(before_id) = styles.before(node.id) {
-            build_inline_layout_recursive(builder, text_layout, nodes, styles, before_id);
+            build_inline_layout_recursive(builder, text_layout, anchors, nodes, styles, before_id);
         }
         for child_id in node.flat_children(nodes) {
-            build_inline_layout_recursive(builder, text_layout, nodes, styles, child_id);
+            build_inline_layout_recursive(builder, text_layout, anchors, nodes, styles, child_id);
         }
         if let Some(after_id) = styles.after(node.id) {
-            build_inline_layout_recursive(builder, text_layout, nodes, styles, after_id);
+            build_inline_layout_recursive(builder, text_layout, anchors, nodes, styles, after_id);
         }
     }
 
@@ -202,6 +224,7 @@ pub(crate) fn build_inline_layout_into(
     fn build_inline_layout_recursive(
         builder: &mut Builder,
         text_layout: &mut TextLayout,
+        anchors: &mut Anchors,
         nodes: &crate::NodeTree,
         styles: &crate::StyleTable,
         node_id: NodeId,
@@ -245,18 +268,27 @@ pub(crate) fn build_inline_layout_into(
                         });
                         builder
                             .push_modified_span(properties.into_iter().flatten(), text_transform);
-                        build_inline_children(builder, text_layout, nodes, styles, node);
+                        build_inline_children(builder, text_layout, anchors, nodes, styles, node);
                         builder.pop_span();
                     }
-                    (DisplayOutside::Inline, DisplayInside::Flow)
-                        if !is_replaced_box(element_data) =>
-                    {
+                    (DisplayOutside::Inline, DisplayInside::Flow) if !element_data.is_atomic() => {
                         let text_index = builder.text().len();
+                        let edges = style.map_or(PresentEdges::NONE, |s| PresentEdges::of(s));
+                        let rtl = style.is_some_and(|s| {
+                            s.clone_direction() == stylo_to_parley::stylo::Direction::Rtl
+                        });
+                        text_layout.inlines.push(InlineElement {
+                            node_id,
+                            rtl,
+                            content_area: None,
+                            edges: edges.any().then_some(BoxEdges::ZERO),
+                        });
                         if *tag_name == local_name!("br") {
+                            anchors.empty_inlines.push(builder.push_anchor());
                             builder.push_line_break(node_id.as_u64());
                             text_layout.empty_inlines.push(EmptyInline {
                                 node_id,
-                                text_index,
+                                text_index: 0,
                                 follows_pending_space: false,
                                 holds_collapsed_space: false,
                             });
@@ -274,7 +306,8 @@ pub(crate) fn build_inline_layout_into(
                             });
                         }
                         let follows_pending_space = builder.has_pending_whitespace();
-                        if styles.before(node_id).is_some()
+                        if edges.inline_axis
+                            || styles.before(node_id).is_some()
                             || !node.flat_children(nodes).is_empty()
                             || styles.after(node_id).is_some()
                         {
@@ -286,34 +319,46 @@ pub(crate) fn build_inline_layout_into(
                                 |s| stylo_to_parley::style(node.id, s),
                             );
                             builder.push_span(style, text_transform);
-                            build_inline_children(builder, text_layout, nodes, styles, node);
+                            if edges.inline_axis {
+                                push_edge(builder, text_layout, node_id, InlineSide::Start, rtl);
+                            }
+                            build_inline_children(
+                                builder,
+                                text_layout,
+                                anchors,
+                                nodes,
+                                styles,
+                                node,
+                            );
+                            if edges.inline_axis {
+                                push_edge(builder, text_layout, node_id, InlineSide::End, rtl);
+                            }
                             builder.pop_span();
                         }
-                        if builder.text().len() == text_index {
+                        if !edges.inline_axis && builder.text().len() == text_index {
+                            anchors.empty_inlines.push(builder.push_anchor());
                             text_layout.empty_inlines.push(EmptyInline {
                                 node_id,
-                                text_index,
+                                text_index: 0,
                                 follows_pending_space,
                                 holds_collapsed_space: has_text(nodes, styles, node),
                             });
                         }
                     }
                     (_, _) => {
-                        let id = node_id.as_u64();
+                        let id = text_layout.boxes.len() as u64;
+                        let node = node_id.as_u64();
                         let position =
                             style.map_or(PositionProperty::Static, |s| s.clone_position());
                         let float = style.map_or(Float::None, |s| s.clone_float());
-                        let (kind, text_index) = if position.is_absolutely_positioned() {
+                        let (kind, anchor) = if position.is_absolutely_positioned() {
                             (
                                 InlineLayoutBoxKind::Absolute,
-                                builder.push_out_of_flow_box(id),
+                                Some(builder.push_out_of_flow_box(node)),
                             )
                         } else if float.is_floating() {
-                            let floated_box = FloatedBox { id, index: 0 };
-                            (
-                                InlineLayoutBoxKind::Floated,
-                                builder.push_floated_box(id, floated_box),
-                            )
+                            builder.push_floated_box(node, FloatedBox { id, index: 0 });
+                            (InlineLayoutBoxKind::Floated, None)
                         } else {
                             let inline_box = InlineBox {
                                 id,
@@ -326,12 +371,15 @@ pub(crate) fn build_inline_layout_into(
                             };
                             (
                                 InlineLayoutBoxKind::Inline,
-                                builder.push_inline_box(id, inline_box),
+                                Some(builder.push_inline_box(node, inline_box)),
                             )
                         };
+                        anchors
+                            .boxes
+                            .extend(anchor.map(|anchor| (text_layout.boxes.len(), anchor)));
                         text_layout.boxes.push(InlineLayoutBox {
                             node_id,
-                            text_index,
+                            text_index: 0,
                             kind,
                         });
                     }
@@ -351,6 +399,69 @@ pub(crate) fn build_inline_layout_into(
             NodeData::Document(_) => unreachable!(),
         }
     }
+}
+
+#[derive(Default)]
+struct Anchors {
+    boxes: Vec<(usize, TextAnchor)>,
+    empty_inlines: Vec<TextAnchor>,
+}
+
+fn measure_content_areas(
+    inlines: &mut [InlineElement],
+    nodes: &crate::NodeTree,
+    styles: &crate::StyleTable,
+    font_ctx: &mut FontContext,
+    scale: f32,
+) {
+    let mut last: Option<(NodeId, ContentArea)> = None;
+    for inline in inlines {
+        if has_own_text(nodes, &nodes[inline.node_id]) {
+            continue;
+        }
+        let Some(style) = styles.primary_styles(inline.node_id) else {
+            continue;
+        };
+        let same_font = last.filter(|(node_id, _)| {
+            styles
+                .primary_styles(*node_id)
+                .is_some_and(|last| std::ptr::eq(last.get_font(), style.get_font()))
+        });
+        let area = match same_font {
+            Some((_, area)) => area,
+            None => content_area(font_ctx, style.get_font(), scale),
+        };
+        last = Some((inline.node_id, area));
+        inline.content_area = Some(area);
+    }
+}
+
+fn has_own_text(nodes: &crate::NodeTree, node: &crate::Node) -> bool {
+    node.flat_children(nodes)
+        .any(|child| nodes[child].text_data().is_some() && !nodes[child].is_whitespace_node())
+}
+
+fn push_edge(
+    builder: &mut Builder,
+    text_layout: &mut TextLayout,
+    node_id: NodeId,
+    side: InlineSide,
+    rtl: bool,
+) {
+    let inline_box = InlineBox {
+        id: text_layout.boxes.len() as u64,
+        index: 0,
+        width: 0.0,
+        height: 0.0,
+        baseline: Some(0.0),
+        vertical_align: parley::VerticalAlign::default(),
+    };
+    text_layout.boxes.push(InlineLayoutBox {
+        node_id,
+        text_index: 0,
+        kind: InlineLayoutBoxKind::Edge(PhysicalSide::of(side, rtl)),
+    });
+    builder.push_inline_edge(side, rtl, inline_box);
 }
 
 // https://www.unicode.org/versions/Unicode17.0.0/core-spec/chapter-23/#G19184

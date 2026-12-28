@@ -5,15 +5,17 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::range::Range;
 use style::StyledNodeExt;
+use style::item_layout::{item_order, lays_out_items};
 use thin_vec::ThinVec;
 
 use crate::layout::damage::ALL_DAMAGE;
+use crate::layout::overflow_clip::OverflowClip;
 use crate::{DocMut, LayoutTable, Node, StyleTable};
 use dom::tree::NodeTree;
 use servo_style::properties::generated::longhands::position::computed_value::T as Position;
 use servo_style::selector_parser::RestyleDamage;
 use servo_style::values::computed::Float;
-use servo_style::values::specified::box_::DisplayInside;
+use servo_style::values::specified::box_::Display;
 use taffy::{Point, Rect};
 
 #[expect(
@@ -57,6 +59,50 @@ pub fn hoisted_child_position(
         current = layout.containing_block(id);
     }
     position
+}
+
+// https://drafts.csswg.org/css-overflow-3/#overflow-properties — an overflow clip applies to every descendant whose containing block chain includes the box
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoistedClip {
+    pub node_id: NodeId,
+    pub position: Point<f32>,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
+)]
+pub(crate) fn hoisted_child_clips(
+    tree: &NodeTree,
+    styles: &StyleTable,
+    layout: &LayoutTable,
+    root_element_id: Option<NodeId>,
+    sc_root_id: NodeId,
+    child_id: NodeId,
+) -> Vec<HoistedClip> {
+    let mut containing_blocks = Vec::new();
+    let mut current = layout.containing_block(child_id);
+    while let Some(id) = current
+        && id != sc_root_id
+        && tree.contains_key(id)
+    {
+        containing_blocks.push(id);
+        current = layout.containing_block(id);
+    }
+    let mut origin = Point::ZERO;
+    let mut clips = Vec::new();
+    for node_id in containing_blocks.into_iter().rev() {
+        let position = origin + layout.painted_location(node_id);
+        if OverflowClip::of(tree, styles, layout, root_element_id, node_id).clips() {
+            clips.push(HoistedClip { node_id, position });
+        }
+        let scroll = layout.scroll_offset(node_id);
+        origin = Point {
+            x: position.x - scroll.x as f32,
+            y: position.y - scroll.y as f32,
+        };
+    }
+    clips
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -260,10 +306,7 @@ impl DocMut<'_> {
 
         let children = self.layout.take_layout_children(node_id);
         if let Some(children) = children {
-            let is_flex_or_grid = matches!(
-                display.inside(),
-                DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
-            );
+            let is_flex_or_grid = lays_out_items(display);
 
             let owned_here = |doc: &Self, child_id: NodeId| -> bool {
                 doc.layout
@@ -301,7 +344,8 @@ impl DocMut<'_> {
                 let first_keyed = self.scratch.keyed_children.len();
                 let first_entry = entries.len();
                 let mut item_order = 0;
-                if owned_here(self, child_id) {
+                if owned_here(self, child_id) && !self.layout.clamped_boxes().is_invisible(child_id)
+                {
                     let is_sc_root = self.nodes[child_id]
                         .is_stacking_context_root(&self.styles, is_flex_or_grid);
                     self.build_paint_tree_impl(
@@ -315,7 +359,7 @@ impl DocMut<'_> {
                     let paint_order = if is_carried {
                         (position_to_order(Position::Sticky), 0)
                     } else {
-                        node_to_paint_order(&self.styles, child, is_flex_or_grid)
+                        node_to_paint_order(&self.styles, child, display)
                     };
                     item_order = paint_order.1;
                     if is_sc_root && z_index != 0 {
@@ -455,7 +499,8 @@ impl DocMut<'_> {
         if z_index != 0 {
             entries.push(HoistedPaintChild::new(child_id, z_index));
         } else {
-            let (level, _) = node_to_paint_order(&self.styles, &self.nodes[child_id], false);
+            let (level, _) =
+                node_to_paint_order(&self.styles, &self.nodes[child_id], Display::Block);
             self.scratch
                 .keyed_children
                 .push(((level, item_order), child_id));
@@ -479,7 +524,7 @@ impl PaintNodeExt for Node {
         style.clone_position() != Position::Static
             || !matches!(box_style.overflow_x, Overflow::Visible)
             || !matches!(box_style.overflow_y, Overflow::Visible)
-            || box_style.slow_clone_contain().contains(Contain::PAINT)
+            || self.containment(styles).contains(Contain::PAINT)
             || layout.raster_image_data(self.id).is_some()
             || layout.text_input_data(self.id).is_some()
     }
@@ -510,15 +555,15 @@ fn float_to_order(pos: Float) -> i32 {
 }
 
 #[inline]
-fn node_to_paint_order(styles: &StyleTable, node: &Node, is_flex_or_grid: bool) -> (i32, i32) {
+fn node_to_paint_order(styles: &StyleTable, node: &Node, container: Display) -> (i32, i32) {
     let Some(style) = styles.primary_styles(node.id) else {
         return (0, 0);
     };
     let position = style.clone_position();
-    if is_flex_or_grid {
+    if lays_out_items(container) {
         match position {
-            Position::Static => (0, style.clone_order()),
-            Position::Relative | Position::Sticky => (2, style.clone_order()),
+            Position::Static => (0, item_order(&style, container)),
+            Position::Relative | Position::Sticky => (2, item_order(&style, container)),
             Position::Absolute | Position::Fixed => (2, 0),
         }
     } else {

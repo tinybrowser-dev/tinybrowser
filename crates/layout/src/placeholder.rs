@@ -30,7 +30,7 @@ impl DocRef<'_> {
         {
             return None;
         }
-        let style = self.lazy_pseudo_style(node_id, PseudoElement::Placeholder)?;
+        let style = self.lazy_pseudo_style(node_id, &PseudoElement::Placeholder)?;
         if style.clone_visibility() != Visibility::Visible {
             return None;
         }

@@ -23,6 +23,13 @@ pub fn init_stylo_prefs() {
             style_config::set_pref!("layout.css.writing-mode.sideways.enabled", true);
         }
 
+        // https://drafts.csswg.org/css-contain-2/#content-visibility
+        // https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override
+        style_config::set_pref!("layout.css.content-visibility.enabled", true);
+        style_config::set_pref!("layout.css.contain-intrinsic-size.enabled", true);
+        // https://drafts.csswg.org/css-overflow-4/#webkit-line-clamp
+        style_config::set_pref!("layout.css.line-clamp.enabled", true);
+        style_config::set_pref!("layout.css.display-webkit-box.enabled", true);
         style_config::set_pref!("layout.css.appearance.enabled", true);
         style_config::set_pref!("layout.css.backdrop-filter.enabled", true);
         style_config::set_pref!("layout.css.contain.enabled", true);

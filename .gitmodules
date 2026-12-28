@@ -8,3 +8,7 @@
 	path = third_party/html5ever
 	url = https://github.com/tinybrowser-dev/html5ever.git
 	branch = master
+[submodule "third_party/stylo"]
+	path = third_party/stylo
+	url = https://github.com/tinybrowser-dev/stylo.git
+	branch = main
