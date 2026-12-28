@@ -671,7 +671,7 @@ impl<'js> element_generated::Element<'js> for JsNode {
         &self,
         ctx: Ctx<'js>,
         arg_0: element_generated::BooleanOrScrollIntoViewOptions,
-    ) -> Result<()> {
+    ) -> Result<rquickjs::Promise<'js>> {
         let (behavior, block, inline, container) = match arg_0 {
             // https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview
             element_generated::BooleanOrScrollIntoViewOptions::Boolean(false) => (
@@ -693,13 +693,14 @@ impl<'js> element_generated::Element<'js> for JsNode {
                 options.container,
             ),
         };
-        self.scroll_into_view(
-            ctx,
+        let started = self.scroll_into_view(
+            &ctx,
             behavior.into(),
             block.into(),
             inline.into(),
             container.into(),
-        )
+        )?;
+        super::scrolling::scroll_promise(&ctx, started)
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-scrollleft
@@ -710,7 +711,7 @@ impl<'js> element_generated::Element<'js> for JsNode {
     // https://drafts.csswg.org/#dom-element-scrollleft
     fn set_scroll_left(&self, ctx: &Ctx<'js>, value: f64) -> Result<()> {
         self.set_scroll_left(ctx, value);
-        Ok(())
+        super::scrolling::settle_scroll_promises(ctx)
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
@@ -721,7 +722,7 @@ impl<'js> element_generated::Element<'js> for JsNode {
     // https://drafts.csswg.org/#dom-element-scrolltop
     fn set_scroll_top(&self, ctx: &Ctx<'js>, value: f64) -> Result<()> {
         self.set_scroll_top(ctx, value);
-        Ok(())
+        super::scrolling::settle_scroll_promises(ctx)
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-currentcsszoom
@@ -1816,16 +1817,16 @@ impl JsNode {
     // https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview
     pub(super) fn scroll_into_view(
         &self,
-        ctx: Ctx<'_>,
+        ctx: &Ctx<'_>,
         behavior: layout::ScrollBehavior,
         block: layout::ScrollLogicalPosition,
         inline: layout::ScrollLogicalPosition,
         container: layout::ScrollIntoViewContainer,
-    ) -> Result<()> {
-        let world = world_for_node(&ctx, self.handle.0)?;
+    ) -> Result<Vec<layout::SmoothScroll>> {
+        let world = world_for_node(ctx, self.handle.0)?;
         let world = world.borrow();
         let Some(mut parsed) = world.document_mut(self.handle.0) else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let id = self.handle.0;
         parsed
@@ -1837,12 +1838,11 @@ impl JsNode {
             .get_node(id)
             .is_some_and(|node| node.has_boxes(parsed.base().tree(), parsed.document.base.styles()))
         {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        parsed
+        Ok(parsed
             .base_mut()
-            .scroll_into_view(id, behavior, block, inline, container);
-        Ok(())
+            .scroll_into_view(id, behavior, block, inline, container))
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-scrollleft

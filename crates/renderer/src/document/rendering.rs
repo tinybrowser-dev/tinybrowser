@@ -22,6 +22,7 @@ impl Document {
             || self.css_animation_active()
             || self.animation_events_pending()
             || self.scroll_events_pending()
+            || self.scroll_promises_pending()
             || self.layout_changes_pending()
             || self.hover_refresh_pending()
             || self.content_visibility_update_pending()
@@ -157,10 +158,30 @@ impl Document {
         if let Some(observed) = observed {
             self.viewport_changes.last_scroll = Some(observed);
         }
-        if events.is_empty() {
+        if !events.is_empty() {
+            self.fire_js(|js| js.fire_scroll_events(&events));
+        }
+        self.settle_scroll_promises();
+    }
+
+    // https://drafts.csswg.org/cssom-view/#scrolling
+    fn scroll_promises_pending(&self) -> bool {
+        self.js
+            .get()
+            .is_some_and(crate::js::JsRealm::has_settled_scrolls)
+            || self
+                .isolated_js
+                .values()
+                .any(|(_, js)| js.has_settled_scrolls())
+    }
+
+    // https://drafts.csswg.org/cssom-view/#scrolling — a scroll promise resolves after its scrollend event
+    fn settle_scroll_promises(&mut self) {
+        if !self.scroll_promises_pending() {
             return;
         }
-        self.fire_js(|js| js.fire_scroll_events(&events));
+        self.fire_js(crate::js::JsRealm::settle_scroll_promises);
+        self.for_each_isolated_realm(crate::js::JsRealm::settle_scroll_promises);
     }
 
     // https://html.spec.whatwg.org/multipage/dom.html#render-blocked

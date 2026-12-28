@@ -196,8 +196,7 @@ import { __tbCreateDeclaration } from './style_declaration.js';
         if (x === undefined) x = target.current(receiver, false);
         if (y === undefined) y = target.current(receiver, true);
       }
-      target.scrollTo(receiver, x, y, behavior);
-      return Promise.resolve(undefined);
+      return target.scrollTo(receiver, x, y, behavior);
     } catch (error) {
       // https://webidl.spec.whatwg.org/#es-operations
       return Promise.reject(error);

@@ -36,6 +36,7 @@ mod renderer_process;
 mod scheduler;
 mod script_worlds;
 mod scripts;
+mod scroll_promises;
 mod secure_context;
 mod sticky;
 mod stylesheets;

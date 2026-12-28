@@ -90,7 +90,7 @@ pub(crate) enum OperationResult {
     Object,
     Undefined,
     // https://webidl.spec.whatwg.org/#es-promise
-    PromiseUndefined,
+    PromiseDictionary,
     Sequence,
     StringSequence,
     String,
@@ -218,7 +218,7 @@ pub(crate) enum ReturnType {
     // https://webidl.spec.whatwg.org/#js-nullable-type
     NullableUnion(String, Vec<UnionMember>),
     // https://webidl.spec.whatwg.org/#es-promise
-    PromiseUndefined,
+    PromiseDictionary,
     // https://webidl.spec.whatwg.org/#es-buffer-source-types
     Uint8Array,
     // https://webidl.spec.whatwg.org/#idl-unsigned-long-long

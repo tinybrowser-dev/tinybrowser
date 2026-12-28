@@ -1182,7 +1182,7 @@ fn getter_dispatch(getter: &Attribute, interface: &Interface) -> TokenStream {
         ReturnType::Union(..) | ReturnType::NullableUnion(..) => {
             unreachable!("attribute unions collapse to platform objects at lowering")
         }
-        ReturnType::PromiseUndefined => {
+        ReturnType::PromiseDictionary => {
             unreachable!("promise attributes are rejected at lowering")
         }
         ReturnType::Enumeration(_) => quote! {
@@ -1331,9 +1331,9 @@ fn operation_dispatch(operation: &Operation, interface: &Interface) -> TokenStre
                 Err(error) => Err(error),
             }
         },
-        OperationResult::PromiseUndefined => quote! {
+        OperationResult::PromiseDictionary => quote! {
             match #call {
-                Ok(()) => host::resolved_promise(&ctx),
+                Ok(promise) => Ok(promise.into_value()),
                 Err(error) => Err(error),
             }
         },

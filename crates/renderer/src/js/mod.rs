@@ -1978,6 +1978,26 @@ impl JsRealm {
         })
     }
 
+    // https://drafts.csswg.org/cssom-view/#scrolling
+    pub(crate) fn has_settled_scrolls(&self) -> bool {
+        self.world
+            .borrow()
+            .handles
+            .scroll_promises
+            .iter()
+            .any(bindings::ScrollPromise::can_settle)
+    }
+
+    // https://drafts.csswg.org/cssom-view/#scrolling
+    pub(crate) fn settle_scroll_promises(&self) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                bindings::settle_scroll_promises(&ctx)?;
+                Ok(())
+            })
+        })
+    }
+
     // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events
     pub(crate) fn update_animations(&self, frame_time: f64) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {

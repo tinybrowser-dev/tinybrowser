@@ -86,6 +86,7 @@ pub(super) use mutation::{
     schedule_mutation_delivery, update_selectedcontents,
 };
 pub(super) use node::JsNode;
+pub(crate) use node::scrolling::{ScrollPromise, settle_scroll_promises};
 use node::{compare_node_position, create_node};
 pub(super) use parsing::{JsDomParser, JsImplementation, JsXmlSerializer};
 pub(crate) use performance::{

@@ -94,7 +94,7 @@ pub use resolved_style::{
 };
 pub use scrolling::{
     PendingScrollEvent, ScrollBehavior, ScrollEventKind, ScrollEventTarget,
-    ScrollIntoViewContainer, ScrollLogicalPosition,
+    ScrollIntoViewContainer, ScrollLogicalPosition, SmoothScroll, SmoothScrollState,
 };
 pub use serialize::SerializeNodeExt;
 pub use servo_style::invalidation::element::restyle_hints::RestyleHint;

@@ -1026,7 +1026,7 @@ host.__tbDeliverPortClose = function(endpoint) {
   const names = [
     'Event', 'EventTarget', 'Node', 'DOMException', 'Attr', 'NamedNodeMap',
     'TokenList', 'Implementation', 'DOMParser', 'XMLSerializer', 'MutationObserver',
-    'MutationRecord', 'AbstractRange', 'Range', 'MessageEvent', 'MessagePort', 'MessageChannel', 'Headers',
+    'MutationRecord', 'AbstractRange', 'NodeRange', 'Range', 'MessageEvent', 'MessagePort', 'MessageChannel', 'Headers',
     'Request', 'Response', 'Blob', 'File', 'FileList', 'FileReader', 'ProgressEvent',
     'TextDecoder', 'TextEncoder', 'URL', 'URLSearchParams',
     'AbortController', 'AbortSignal', 'CustomEvent', 'Document',

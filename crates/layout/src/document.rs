@@ -1883,7 +1883,7 @@ impl DocMut<'_> {
         self.snapshots.clear();
         self.animations = DocumentAnimationSet::default();
         self.script_animations.clear_results();
-        self.scroll_animations = ScrollAnimations::default();
+        self.scroll_animations.clear();
         self.pending_scrolls.clear();
         self.pending_scrollends.clear();
         self.active_scroll_nodes.clear();

@@ -9,6 +9,7 @@
     "perf": "error"
   },
   "globals": {
+    "NodeRange": "readonly",
     "host": "readonly"
   },
   "rules": {
