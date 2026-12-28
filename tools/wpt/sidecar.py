@@ -46,6 +46,8 @@ def main() -> int:
         reads `request.url`.
         """
 
+        disable_nagle_algorithm = True
+
         def parse_request(self):
             parsed = super().parse_request()
             if parsed:
