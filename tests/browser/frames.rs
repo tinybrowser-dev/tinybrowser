@@ -1028,3 +1028,40 @@ onload = () => { globalThis.moves_before_load = moves; };
     let before = evaluate(&mut client, &session, "moves_before_load");
     assert!(before.as_u64().is_some_and(|moves| moves < 5), "{before}");
 }
+
+// https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
+#[test]
+fn a_message_names_the_window_whose_function_posted_it() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-message-incumbent");
+    let seen = evaluate(
+        &mut client,
+        &session,
+        "new Promise(resolve => {
+             const frame = document.body.appendChild(document.createElement('iframe'));
+             frame.contentWindow.eval(`
+                 globalThis.post = (target, data) => target.postMessage(data, '*');
+                 globalThis.postLater = (target, data) => Promise.resolve().then(() => post(target, data));
+                 globalThis.listen = (target, message) => target.addEventListener('ping', message);
+             `);
+             const sources = {};
+             addEventListener('message', event => {
+                 sources[event.data] = event.source === window ? 'page'
+                     : event.source === frame.contentWindow ? 'frame' : String(event.source);
+                 if (event.data === 'last') resolve(sources);
+             });
+             postMessage('own', '*');
+             frame.contentWindow.post(window, 'called');
+             frame.contentWindow.postLater(window, 'job');
+             frame.contentWindow.parent.postMessage('proxy', '*');
+             frame.contentWindow.listen(document.body, postMessage.bind(window, 'listener', '*', undefined));
+             document.body.dispatchEvent(new Event('ping'));
+             setTimeout(() => postMessage('last', '*'));
+         })",
+    );
+    assert_eq!(
+        seen,
+        json!({
+            "own": "page", "called": "frame", "job": "frame", "proxy": "page", "listener": "frame", "last": "page",
+        })
+    );
+}

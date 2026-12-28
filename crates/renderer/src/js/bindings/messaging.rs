@@ -8,6 +8,7 @@ use crate::dom::tree::NodeId;
 
 use rquickjs::{Ctx, Exception, Object, Persistent, Result, Value};
 
+use crate::js::incumbent_world;
 use crate::js::world::World;
 
 use crate::messaging::{Delivery, MAX_FRAMES, PAYLOAD_VERSION, Shared};
@@ -295,8 +296,8 @@ fn broadcast_post(ctx: Ctx<'_>, name: String, payload: String, channel: u64) {
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
 fn validate_target_origin(ctx: Ctx<'_>, target_origin: String) -> Result<()> {
-    let origin = world(&ctx)?.borrow().doc().origin.clone();
-    TargetOrigin::parse(&target_origin, Some(&origin))
+    let origin = incumbent_world(&ctx).map(|world| world.borrow().doc().origin.clone());
+    TargetOrigin::parse(&target_origin, origin.as_ref())
         .map(|_| ())
         .ok_or_else(|| throw_dom(&ctx, "SyntaxError", "Invalid target origin"))
 }
@@ -320,27 +321,31 @@ fn post_window_message(
     }
     let world = world(&ctx)?;
     let message = world.borrow().take_serialized_message(payload, ports);
-    let (source, origin, origin_identity, shared) = {
+    let (sender, shared) = {
         let world = world.borrow();
-        let Some(source) = world.frame() else {
+        let Some(sender) = world.frame() else {
             return Ok(());
         };
-        (
-            source,
-            world.origin_string(),
-            world.doc().origin.clone(),
-            world.shared(),
-        )
+        (sender, world.shared())
     };
     // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
     if !shared
         .lock()
         .ports
-        .all_in_transit_from(&message.ports, source.into())
+        .all_in_transit_from(&message.ports, sender.into())
     {
         return Ok(());
     }
     // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
+    let (source, origin, origin_identity) = {
+        let incumbent = incumbent_world(&ctx).unwrap_or(world);
+        let incumbent = incumbent.borrow();
+        (
+            incumbent.frame().unwrap_or(sender),
+            incumbent.origin_string(),
+            incumbent.doc().origin.clone(),
+        )
+    };
     let Some(target_origin) = TargetOrigin::parse(&target_origin, Some(&origin_identity)) else {
         shared.lock().forget_endpoints(&message.ports);
         return Ok(());

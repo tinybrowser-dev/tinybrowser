@@ -993,6 +993,8 @@ pub(crate) struct Listener {
     pub handler_name: Option<String>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
     pub realm: crate::task_queue::RealmId,
+    // https://webidl.spec.whatwg.org/#dfn-callback-context
+    pub callback_context: Weak<RefCell<World>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

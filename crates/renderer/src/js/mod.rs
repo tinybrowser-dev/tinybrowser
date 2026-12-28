@@ -821,6 +821,7 @@ thread_local! {
     static ONLY_USER_INPUT_ON_STACK: Cell<bool> = const { Cell::new(false) };
     // https://html.spec.whatwg.org/multipage/webappapis.html#entry
     static ENTRY_WORLDS: RefCell<Vec<Weak<RefCell<World>>>> = const { RefCell::new(Vec::new()) };
+    static BACKUP_INCUMBENTS: RefCell<Vec<BackupIncumbent>> = const { RefCell::new(Vec::new()) };
 }
 
 // https://tc39.es/ecma262/#execution-context-stack
@@ -837,9 +838,15 @@ pub(crate) fn run_user_input<T>(dispatch: impl FnOnce() -> T) -> T {
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-a-callback
-pub(crate) fn run_callback<T>(ctx: &Ctx<'_>, callback: impl FnOnce() -> T) -> T {
+pub(crate) fn run_callback<T>(
+    ctx: &Ctx<'_>,
+    callback_context: Weak<RefCell<World>>,
+    callback: impl FnOnce() -> T,
+) -> T {
     let stack_becomes_empty = ONLY_USER_INPUT_ON_STACK.replace(false);
+    let context = CallbackContext::prepare(ctx, callback_context);
     let result = callback();
+    drop(context);
     if stack_becomes_empty {
         perform_microtask_checkpoint(ctx);
         ONLY_USER_INPUT_ON_STACK.set(true);
@@ -873,6 +880,56 @@ impl Drop for EntryWorld {
             worlds.borrow_mut().pop();
         });
     }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#backup-incumbent-settings-object-stack — a script below `stack_depth` has a skip-when-determining-incumbent counter above zero
+struct BackupIncumbent {
+    world: Weak<RefCell<World>>,
+    stack_depth: usize,
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#prepare-to-run-a-callback
+struct CallbackContext;
+
+impl CallbackContext {
+    fn prepare(ctx: &Ctx<'_>, world: Weak<RefCell<World>>) -> Self {
+        let stack_depth = ctx.stack_depth();
+        BACKUP_INCUMBENTS.with(|incumbents| {
+            incumbents
+                .borrow_mut()
+                .push(BackupIncumbent { world, stack_depth });
+        });
+        Self
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-a-callback
+impl Drop for CallbackContext {
+    fn drop(&mut self) {
+        BACKUP_INCUMBENTS.with(|incumbents| {
+            incumbents.borrow_mut().pop();
+        });
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#incumbent-settings-object — a callback that stores no callback context has the settings object of the running host function
+pub(crate) fn incumbent_world(ctx: &Ctx<'_>) -> Option<Rc<RefCell<World>>> {
+    let stack_depth = ctx.stack_depth();
+    let (callback_depth, callback_context) = BACKUP_INCUMBENTS.with(|incumbents| {
+        incumbents.borrow().last().map_or((0, None), |incumbent| {
+            (incumbent.stack_depth, incumbent.world.upgrade())
+        })
+    });
+    // https://html.spec.whatwg.org/multipage/webappapis.html#topmost-script-having-execution-context — a function of an engine script stands for a host function, which has no script
+    (0..stack_depth.saturating_sub(callback_depth))
+        .find_map(|level| {
+            let realm = ctx.stack_frame_realm(level)?;
+            let script = ctx.script_or_module_name(level.cast_signed())?;
+            (!bridge::is_engine_script(&script.to_string().ok()?)).then_some(realm)
+        })
+        .and_then(|realm| bindings::try_world(&realm))
+        .or(callback_context)
+        .or_else(|| bindings::try_world(ctx))
 }
 
 struct JsTurn {
@@ -3831,19 +3888,21 @@ fn install_user_prompt_host_function(ctx: &Ctx<'_>) -> Result<(), JsError> {
 }
 
 fn install_window_messaging_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
-    let post_message = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbWindowPostMessage",
         Func::from(
-            move |ctx: Ctx<'_>, window: u64, target_origin: String, payload: String| {
-                let Some(post_message) = post_message.upgrade() else {
+            |ctx: Ctx<'_>, window: u64, target_origin: String, payload: String| {
+                let world = bindings::world(&ctx)?;
+                let world = world.borrow();
+                // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
+                let Some(incumbent) = incumbent_world(&ctx) else {
                     return Ok(());
                 };
-                let world = post_message.borrow();
-                let Some(source) = world.frame() else {
+                let incumbent = incumbent.borrow();
+                let Some(source) = incumbent.frame() else {
                     return Ok(());
                 };
-                let origin = world.doc().origin.clone();
+                let origin = incumbent.doc().origin.clone();
                 let message = world.take_serialized_message(payload, Vec::new());
                 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
                 let Some(target) =
