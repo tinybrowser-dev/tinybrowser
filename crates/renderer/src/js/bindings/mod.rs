@@ -2528,6 +2528,7 @@ mod realm_tests {
     use super::{world, wrap_node};
     use crate::js::Stop;
     use crate::js::node_wrappers::NodeWrappers;
+    use crate::js::retired_documents::forget_retired_documents;
     use crate::js::{JsRealm, SharedJsRuntime, World};
     use crate::protocol::{BrowserServices, FrameId};
     use crate::test_services::{ManualClock, NullServices};
@@ -2850,6 +2851,8 @@ mod realm_tests {
                     .expect("foreign tree");
             assert!(mine && theirs);
         });
+        drop((realm_b, realm_a));
+        forget_retired_documents(&registry);
     }
 
     #[test]
@@ -2944,6 +2947,8 @@ mod realm_tests {
                 super::super::eval_classic(&ctx, "__el_from_a === __el").expect("identity");
             assert!(same, "cross-realm property reads return the shared wrapper");
         });
+        drop((realm_b, realm_a));
+        forget_retired_documents(&registry);
     }
 
     #[test]
