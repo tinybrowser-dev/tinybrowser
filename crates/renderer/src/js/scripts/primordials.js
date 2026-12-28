@@ -257,3 +257,9 @@ __tbArray.filter = (array, callback) => {
   }
   return result;
 };
+// https://tc39.es/ecma262/#sec-object-internal-methods-and-internal-slots
+const __tbClassId = host.__tbClassId;
+export const __tbClassTest = instance => {
+  const expected = __tbClassId(instance);
+  return value => __tbClassId(value) === expected;
+};
