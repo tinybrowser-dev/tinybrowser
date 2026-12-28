@@ -4292,11 +4292,11 @@ impl Tab {
         let Some(state) = self.renderer_document_state().await else {
             return;
         };
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment — a fragment navigation does not create a new document, and the load handler that starts one runs after the renderer reported the document complete, so the reported URL may already carry a fragment the browser has not recorded.
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps — the load handler can change the URL of the document, so the URL to compare is the one from before the handler ran, which the event carries.
         let matches = if self.navigation.is_active() {
-            state.url == expected.as_str()
+            url == expected.as_str()
         } else {
-            same_document(&expected, &state.url)
+            same_document(&expected, url)
         };
         if state.ready_state != renderer::ReadyState::Complete || !matches {
             return;

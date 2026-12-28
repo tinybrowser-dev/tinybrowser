@@ -1651,6 +1651,29 @@ fn navigate_and_wait_load(client: &mut cdp::Client, session: &str, url: &str) {
     panic!("timed out waiting for Page.loadEventFired on {url}");
 }
 
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+#[test]
+fn a_page_that_pushes_a_state_in_its_load_handler_reports_its_load() {
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><body onload=\"history.pushState(1, '', '/pushed')\">",
+            ),
+        )],
+        None,
+    );
+    let (_fixture, mut client) = start();
+    let (_target, session) = attach_enabled_target(&mut client);
+    navigate_and_wait_load(
+        &mut client,
+        &session,
+        &format!("http://{}/", server.address()),
+    );
+}
+
 fn attach_enabled_target(client: &mut cdp::Client) -> (String, String) {
     let target_id = create_target(client, "about:blank");
     let session = attach_target(client, &target_id);
