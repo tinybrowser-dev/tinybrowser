@@ -733,7 +733,7 @@ fn frame_registered(ctx: Ctx<'_>, frame: f64) -> Result<bool> {
     };
     let world = world(&ctx)?;
     let shared = world.borrow().shared();
-    Ok(shared.lock().tree.contains(FrameId::new(frame)))
+    Ok(shared.lock().tree.is_alive(FrameId::new(frame)))
 }
 
 // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-get

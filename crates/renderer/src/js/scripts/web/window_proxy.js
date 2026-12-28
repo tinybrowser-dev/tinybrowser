@@ -23,6 +23,12 @@ const __tbFrameNamedChild = (frame, name) => {
   }
   return null;
 };
+// https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-getownproperty — an array index property name
+const __tbFrameIndex = property => {
+  if (typeof property !== 'string') return null;
+  const index = Number(property) >>> 0;
+  return __tbStringCtor(index) === property && index !== 4294967295 ? index : null;
+};
 const __tbCrossOriginLocations = host.slots('tinybrowser.location.cross-origin');
 const __tbFrameProxy = frame => {
   if (frame == null) return undefined;
@@ -141,7 +147,10 @@ const __tbFrameProxy = frame => {
         }
         // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-getownproperty
         if (typeof property === 'string') {
-          const child = __tbFrameNamedChild(frame, property);
+          const index = __tbFrameIndex(property);
+          const child = index === null
+            ? __tbFrameNamedChild(frame, property)
+            : host.__tbFrameChild(frame, index);
           if (child != null) return __tbFrameProxy(child);
         }
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#crossoriginpropertyfallback-(-p-)
@@ -216,6 +225,8 @@ const __tbFrameProxy = frame => {
         case 'location': case 'opener': case 'focus': case 'blur':
           return true;
       }
+      const index = __tbFrameIndex(property);
+      if (index !== null) return host.__tbFrameChild(frame, index) != null;
       return typeof property === 'string' && __tbFrameNamedChild(frame, property) != null;
     },
     getPrototypeOf() {
@@ -234,8 +245,8 @@ const __tbFrameProxy = frame => {
     deleteProperty(target, property) {
       const sameOrigin = host.__tbFrameGlobal(frame);
       if (sameOrigin == null) crossOrigin();
-      const index = typeof property === 'string' ? Number(property) >>> 0 : 0;
-      if (__tbStringCtor(index) === property && index !== 4294967295) {
+      const index = __tbFrameIndex(property);
+      if (index !== null) {
         return host.__tbFrameChild(frame, index) == null;
       }
       return __tbDeleteProperty(sameOrigin, property);
