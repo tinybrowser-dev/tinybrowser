@@ -5393,13 +5393,17 @@ impl Document {
     }
 
     fn settle_layout_and_drain(&mut self) {
-        let Some(passes) = self.settle_layout() else {
-            return;
-        };
-        let _ = passes;
-        #[cfg(test)]
-        {
-            self.layout_resolve_passes += u64::from(passes);
+        let now = self.world.borrow().runtime.now();
+        // https://html.spec.whatwg.org/multipage/dom.html#render-blocked — a style computed without the blocking style sheet would become the before-change style of a transition.
+        if !self.is_render_blocked(now) {
+            let Some(passes) = self.settle_layout() else {
+                return;
+            };
+            let _ = passes;
+            #[cfg(test)]
+            {
+                self.layout_resolve_passes += u64::from(passes);
+            }
         }
         // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — this resolve only queues the events it creates; `update_animations_and_send_events` is the one dispatcher.
         self.note_linked_stylesheets();
