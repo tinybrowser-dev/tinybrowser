@@ -262,7 +262,12 @@ pub(crate) fn build_inline_layout_into(
                             });
                             return;
                         }
-                        if style.is_some_and(|s| s.clone_position() == PositionProperty::Relative) {
+                        if style.is_some_and(|s| {
+                            matches!(
+                                s.clone_position(),
+                                PositionProperty::Relative | PositionProperty::Sticky
+                            )
+                        }) {
                             text_layout.relative_inlines.push(RelativeInline {
                                 node_id,
                                 offset: taffy::Point::ZERO,

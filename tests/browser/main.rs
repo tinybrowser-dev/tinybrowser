@@ -35,6 +35,7 @@ mod scheduler;
 mod script_worlds;
 mod scripts;
 mod secure_context;
+mod sticky;
 mod stylesheets;
 mod transforms;
 mod user_input;

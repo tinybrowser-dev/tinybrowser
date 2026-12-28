@@ -46,6 +46,7 @@ pub trait LayoutNodeExt {
     fn inline_box_at(
         &self,
         tree: &NodeTree,
+        layout_table: &crate::LayoutTable,
         text_layout: &TextLayout,
         point: taffy::Point<f32>,
     ) -> Option<(NodeId, taffy::Point<f32>)>;
@@ -62,6 +63,13 @@ pub trait LayoutNodeExt {
         y: f32,
     ) -> Option<usize>;
     fn absolute_position(
+        &self,
+        tree: &NodeTree,
+        layout: &crate::LayoutTable,
+        x: f32,
+        y: f32,
+    ) -> crate::util::Point<f32>;
+    fn unshifted_position(
         &self,
         tree: &NodeTree,
         layout: &crate::LayoutTable,
@@ -313,6 +321,7 @@ impl LayoutNodeExt for Node {
     fn inline_box_at(
         &self,
         tree: &NodeTree,
+        layout_table: &crate::LayoutTable,
         text_layout: &TextLayout,
         point: taffy::Point<f32>,
     ) -> Option<(NodeId, taffy::Point<f32>)> {
@@ -322,7 +331,7 @@ impl LayoutNodeExt for Node {
             .relative_inlines
             .iter()
             .rev()
-            .map(|inline| inline.offset)
+            .map(|inline| inline.offset_with_sticky(tree, layout_table))
             .chain([taffy::Point::ZERO])
             .find_map(|offset| {
                 let x = (point.x - offset.x) * scale;
@@ -333,7 +342,8 @@ impl LayoutNodeExt for Node {
                 let (cluster, _side) = Cluster::from_point_exact(layout, x, y)?;
                 let node_id = cluster.style().brush.id;
                 let node = tree.get(node_id)?;
-                (text_layout.relative_offset(tree, node) == offset).then_some((node_id, offset))
+                (text_layout.relative_offset(tree, layout_table, node) == offset)
+                    .then_some((node_id, offset))
             })
     }
 
@@ -368,7 +378,7 @@ impl LayoutNodeExt for Node {
         let scale = layout.scale();
         let point = self.content_box_point_to_line(layout_table, x, y);
         let moved = self
-            .inline_box_at(tree, inline_layout, point)
+            .inline_box_at(tree, layout_table, inline_layout, point)
             .map_or(taffy::Point::ZERO, |(_, offset)| offset);
         let (x, y) = (
             point.x - moved.x,
@@ -406,7 +416,7 @@ impl LayoutNodeExt for Node {
         x: f32,
         y: f32,
     ) -> crate::util::Point<f32> {
-        let loc = layout.final_layout(self.id).location;
+        let loc = layout.final_layout(self.id).location + layout.sticky().offset(self.id);
         let scroll = layout.scroll_offset(self.id);
         let x = x + loc.x - scroll.x as f32;
         let y = y + loc.y - scroll.y as f32;
@@ -416,6 +426,27 @@ impl LayoutNodeExt for Node {
             .map_or(crate::util::Point { x, y }, |i| {
                 tree[i].absolute_position(tree, layout, x, y)
             })
+    }
+
+    // https://drafts.csswg.org/css-position-3/#stickypos-scroll
+    fn unshifted_position(
+        &self,
+        tree: &NodeTree,
+        layout: &crate::LayoutTable,
+        x: f32,
+        y: f32,
+    ) -> crate::util::Point<f32> {
+        let position = self.absolute_position(tree, layout, x, y);
+        std::iter::successors(Some(self.id), |&id| layout.containing_block(id)).fold(
+            position,
+            |position, id| {
+                let sticky = layout.sticky().offset(id);
+                crate::util::Point {
+                    x: position.x - sticky.x,
+                    y: position.y - sticky.y,
+                }
+            },
+        )
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent
@@ -590,7 +621,7 @@ impl LayoutNodeExt for Node {
         let content_box_width = root_layout.content_box_width();
         let scale = inline_layout.layout.scale();
         let block_offset = inline_layout.block_offset;
-        let relative = inline_layout.relative_offset(tree, self);
+        let relative = inline_layout.relative_offset(tree, layout_table, self);
         move |line_relative: taffy::Rect<f32>| {
             let rect = inline_root.line_rect_to_content_box(
                 layout_table,
@@ -815,8 +846,9 @@ impl LayoutNodeExt for Node {
 
         loop {
             let layout = self.physical_unrounded_layout(layout_table, current);
-            x += layout.location.x;
-            y += layout.location.y;
+            let sticky = layout_table.sticky().offset(current.id);
+            x += layout.location.x + sticky.x;
+            y += layout.location.y + sticky.y;
 
             let Some(parent_id) = layout_table.containing_block(current.id) else {
                 break;

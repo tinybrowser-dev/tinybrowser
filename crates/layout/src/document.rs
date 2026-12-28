@@ -4274,9 +4274,10 @@ impl DocMut<'_> {
     pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
         let prev = self.doc.viewport_scroll;
         self.doc.viewport_scroll = scroll;
-        self.doc.bump_geometry_generation();
-        if scroll != prev {
-            self.doc.note_fragment_tree_scrolled();
+        if scroll == prev {
+            self.doc.bump_geometry_generation();
+        } else {
+            self.note_scroll_position_changed();
         }
     }
 }

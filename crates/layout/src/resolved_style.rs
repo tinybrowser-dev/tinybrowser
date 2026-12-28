@@ -22,6 +22,7 @@ use servo_style::values::resolved;
 use servo_style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::DocumentUrlExt;
 use style_traits::{CssStringWriter, ParsingMode, ToCss};
+use taffy::AbsoluteAxis;
 
 use dom::NodeId;
 use url::Url;
@@ -34,7 +35,7 @@ fn format_px(px: f32) -> String {
     CSSPixelLength::new(px).to_css_string()
 }
 
-fn resolve_inset<P>(val: &GenericInset<P, LengthPercentage>, basis: f32) -> Option<f32> {
+pub(crate) fn resolve_inset<P>(val: &GenericInset<P, LengthPercentage>, basis: f32) -> Option<f32> {
     match val {
         GenericInset::LengthPercentage(lp) => Some(lp.resolve(CSSPixelLength::new(basis)).px()),
         _ => None,
@@ -580,19 +581,18 @@ impl DocRef<'_> {
                     }
                     // https://drafts.csswg.org/css-position-3/#sticky-pos
                     Position::Sticky => {
-                        let (scrollport_width, scrollport_height) =
-                            self.scrollport_content_size(node_id);
                         let pos_styles = styles.get_position();
-                        let (inset, basis) = match property_name {
-                            "top" => (&pos_styles.top, scrollport_height),
-                            "bottom" => (&pos_styles.bottom, scrollport_height),
-                            "left" => (&pos_styles.left, scrollport_width),
-                            "right" => (&pos_styles.right, scrollport_width),
+                        let (inset, axis) = match property_name {
+                            "top" => (&pos_styles.top, AbsoluteAxis::Vertical),
+                            "bottom" => (&pos_styles.bottom, AbsoluteAxis::Vertical),
+                            "left" => (&pos_styles.left, AbsoluteAxis::Horizontal),
+                            "right" => (&pos_styles.right, AbsoluteAxis::Horizontal),
                             _ => unreachable!(),
                         };
                         match inset {
                             GenericInset::Auto => return "auto".to_string(),
                             GenericInset::LengthPercentage(value) => {
+                                let basis = self.sticky_inset_basis(node_id, axis);
                                 return format_used_px(
                                     value.resolve(CSSPixelLength::new(basis)).px(),
                                 );
@@ -795,37 +795,6 @@ impl DocRef<'_> {
             );
         }
         false
-    }
-
-    // https://drafts.csswg.org/css-position-3/#sticky-pos
-    fn scrollport_content_size(&self, node_id: NodeId) -> (f32, f32) {
-        let root = self.try_root_element().map(|root| root.id);
-        let mut ancestor = self.get_node(node_id).and_then(|node| node.parent);
-        while let Some(id) = ancestor {
-            if Some(id) == root {
-                break;
-            }
-            let Some(node) = self.get_node(id) else { break };
-            if crate::scrolling::establishes_scrolling_box(self.nodes, &self.styles, node) {
-                let layout = self.layout.final_layout(id);
-                return (
-                    (layout.size.width
-                        - layout.border.left
-                        - layout.border.right
-                        - layout.padding.left
-                        - layout.padding.right)
-                        .max(0.0),
-                    (layout.size.height
-                        - layout.border.top
-                        - layout.border.bottom
-                        - layout.padding.top
-                        - layout.padding.bottom)
-                        .max(0.0),
-                );
-            }
-            ancestor = node.parent;
-        }
-        self.viewport().logical_size()
     }
 }
 

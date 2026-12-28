@@ -2,7 +2,8 @@ use dom::NodeId;
 use parley::ContentWidths;
 
 use super::TextBrush;
-use crate::node::Node;
+use crate::LayoutNodeExt;
+use crate::node::{Node, VerticalLines};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InlineLayoutBoxKind {
@@ -33,6 +34,42 @@ pub struct RelativeInline {
     pub node_id: NodeId,
     // https://drafts.csswg.org/css-position-3/#relpos-insets
     pub offset: taffy::Point<f32>,
+}
+
+impl RelativeInline {
+    pub(crate) fn physical_offset(&self, vertical: Option<VerticalLines>) -> taffy::Point<f32> {
+        match vertical {
+            None => self.offset,
+            Some(VerticalLines::FromLeft) => self.offset.transpose(),
+            Some(VerticalLines::FromRight) => taffy::Point {
+                x: -self.offset.y,
+                y: self.offset.x,
+            },
+        }
+    }
+
+    pub(crate) fn offset_with_sticky(
+        &self,
+        tree: &crate::NodeTree,
+        layout: &crate::LayoutTable,
+    ) -> taffy::Point<f32> {
+        let sticky = layout.sticky().offset(self.node_id);
+        if sticky == taffy::Point::ZERO {
+            return self.offset;
+        }
+        let vertical = tree[self.node_id]
+            .inline_root_ancestor(tree, layout)
+            .and_then(|root| root.vertical_lines(layout));
+        self.offset
+            + match vertical {
+                None => sticky,
+                Some(VerticalLines::FromLeft) => sticky.transpose(),
+                Some(VerticalLines::FromRight) => taffy::Point {
+                    x: sticky.y,
+                    y: -sticky.x,
+                },
+            }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -131,9 +168,34 @@ impl TextLayout {
     }
 
     #[must_use]
-    pub fn relative_offset(&self, tree: &crate::NodeTree, node: &Node) -> taffy::Point<f32> {
+    pub fn relative_offset(
+        &self,
+        tree: &crate::NodeTree,
+        layout: &crate::LayoutTable,
+        node: &Node,
+    ) -> taffy::Point<f32> {
+        self.nearest_relative_inline(tree, node)
+            .map_or(taffy::Point::ZERO, |inline| {
+                inline.offset_with_sticky(tree, layout)
+            })
+    }
+
+    pub(crate) fn flow_relative_offset(
+        &self,
+        tree: &crate::NodeTree,
+        node: &Node,
+    ) -> taffy::Point<f32> {
+        self.nearest_relative_inline(tree, node)
+            .map_or(taffy::Point::ZERO, |inline| inline.offset)
+    }
+
+    fn nearest_relative_inline(
+        &self,
+        tree: &crate::NodeTree,
+        node: &Node,
+    ) -> Option<&RelativeInline> {
         if self.relative_inlines.is_empty() {
-            return taffy::Point::ZERO;
+            return None;
         }
         std::iter::successors(Some(node), |node| {
             node.flat_parent(tree).map(|id| &tree[id])
@@ -144,7 +206,6 @@ impl TextLayout {
                 .iter()
                 .find(|inline| inline.node_id == node.id)
         })
-        .map_or(taffy::Point::ZERO, |inline| inline.offset)
     }
 
     pub fn boxes_in_document_order(&self) -> impl Iterator<Item = (usize, NodeId)> + '_ {

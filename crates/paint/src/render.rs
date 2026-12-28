@@ -242,7 +242,7 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
 
     fn node_transform(&self, node_id: NodeId, parent: Affine) -> Affine {
         let layout = self.dom.as_ref().layout();
-        let location = layout.final_layout(node_id).location;
+        let location = layout.painted_location(node_id);
         parent
             * Affine::translate(
                 Vec2::new(f64::from(location.x), f64::from(location.y)) * self.scale,
@@ -591,6 +591,7 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
                             }
                             cx.draw_inset_box_shadow(scene);
                         }
+                        cx.draw_carried_table_row_backgrounds(scene);
                         cx.draw_table_row_backgrounds(scene);
                         cx.draw_table_borders(scene);
                         if paints_own_box {

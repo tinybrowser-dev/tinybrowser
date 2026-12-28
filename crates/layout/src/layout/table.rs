@@ -58,7 +58,7 @@ pub struct TableContext {
     pub grid_layout: AtomicRefCell<Option<taffy::Layout>>,
     pub wrapper_size: AtomicRefCell<Option<taffy::Size<f32>>>,
     pub cells: Vec<TableCell>,
-    pub oof_children: Vec<(NodeId, taffy::Position)>,
+    pub oof_children: Vec<TableOutOfFlowChild>,
     pub rows: Vec<TableRow>,
     pub columns: Vec<TableColumn>,
     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo<Atom>>>,
@@ -69,6 +69,13 @@ pub struct TableContext {
         reason = "keeps calc() backing storage alive for Taffy raw pointers"
     )]
     calc_values: Vec<LengthPercentage>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TableOutOfFlowChild {
+    pub node_id: NodeId,
+    pub position: taffy::Position,
+    preceding_cells: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -196,7 +203,7 @@ pub(crate) fn build_table_context(
     anonymous_blocks: &mut ThinVec<NodeId>,
 ) -> (TableContext, Vec<NodeId>) {
     let mut cells: Vec<TableCell> = Vec::new();
-    let mut oof_children: Vec<(NodeId, taffy::Position)> = Vec::new();
+    let mut oof_children: Vec<TableOutOfFlowChild> = Vec::new();
     let mut rows: Vec<TableRow> = Vec::new();
     let mut row = 0u16;
     let mut cursor = ColumnCursor::default();
@@ -417,12 +424,17 @@ pub(crate) fn build_table_context(
         };
     }
 
-    let layout_children = cells
-        .iter()
-        .map(|cell| cell.node_id)
-        .chain(oof_children.iter().map(|(node_id, _)| *node_id))
-        .chain(captions.iter().map(|caption| caption.node_id))
-        .collect();
+    // https://drafts.csswg.org/css2/#painting-order — positioned boxes paint in tree order
+    let mut layout_children = Vec::with_capacity(cells.len() + oof_children.len() + captions.len());
+    let mut out_of_flow = oof_children.iter().peekable();
+    for (index, cell) in cells.iter().enumerate() {
+        while let Some(child) = out_of_flow.next_if(|child| child.preceding_cells == index) {
+            layout_children.push(child.node_id);
+        }
+        layout_children.push(cell.node_id);
+    }
+    layout_children.extend(out_of_flow.map(|child| child.node_id));
+    layout_children.extend(captions.iter().map(|caption| caption.node_id));
     // https://drafts.csswg.org/css-tables-3/#table-wrapper-box
     let mut wrapper_style = taffy::Style::<Atom>::DEFAULT;
     wrapper_style.display = taffy::Display::Block;
@@ -600,7 +612,7 @@ struct TableCollector<'a, 'd> {
     row: &'a mut u16,
     cursor: &'a mut ColumnCursor,
     cells: &'a mut Vec<TableCell>,
-    oof_children: &'a mut Vec<(NodeId, taffy::Position)>,
+    oof_children: &'a mut Vec<TableOutOfFlowChild>,
     rows: &'a mut Vec<TableRow>,
     columns: &'a mut Vec<TrackSizingFunction>,
     first_cell_border: &'a mut Option<ServoArc<Border>>,
@@ -736,8 +748,11 @@ impl TableCollector<'_, '_> {
             .unwrap()
             .clone_position();
         if position.is_absolutely_positioned() {
-            self.oof_children
-                .push((node_id, crate::stylo_taffy::convert::position(position)));
+            self.oof_children.push(TableOutOfFlowChild {
+                node_id,
+                position: crate::stylo_taffy::convert::position(position),
+                preceding_cells: self.cells.len(),
+            });
             return;
         }
 

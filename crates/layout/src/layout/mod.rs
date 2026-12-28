@@ -34,6 +34,7 @@ pub(crate) mod multicol;
 pub(crate) mod paint_tree;
 pub(crate) mod replaced;
 pub(crate) mod round;
+pub(crate) mod sticky;
 pub(crate) mod table;
 pub(crate) mod writing_mode;
 
@@ -704,7 +705,8 @@ impl LayoutPassState<'_> {
                         }
                         .map(|pos| AxisStaticPosition::from_edge(pos, AxisStaticEdge::Start));
                         let in_flow_count = context.cells.len();
-                        for (idx, (child_id, position)) in context.oof_children.iter().enumerate() {
+                        for (idx, child) in context.oof_children.iter().enumerate() {
+                            let (child_id, position) = (&child.node_id, &child.position);
                             output.oof_candidates.push(OofCandidate {
                                 node: taffy_node_id(*child_id),
                                 order: (in_flow_count + idx) as u32,

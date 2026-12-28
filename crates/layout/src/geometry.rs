@@ -122,7 +122,11 @@ impl DocRef<'_> {
         }
     }
 
-    fn box_rects(&self, node_id: NodeId, area: BoxArea) -> Option<(&Node, SmallVec<[Rect; 1]>)> {
+    pub(crate) fn box_rects(
+        &self,
+        node_id: NodeId,
+        area: BoxArea,
+    ) -> Option<(&Node, SmallVec<[Rect; 1]>)> {
         let node = self.get_node(node_id)?;
 
         if let Some(text) = node.text_data() {

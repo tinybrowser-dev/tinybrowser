@@ -3,9 +3,11 @@ use dom::NodeId;
 use dom::time::Timestamp;
 use style::StyledNodeExt;
 
-use kurbo::{Affine, Rect};
+use kurbo::{Affine, Rect, Vec2};
 
 use taffy::AvailableSpace;
+
+use crate::layout::sticky::sweep;
 
 use crate::{
     DocMut,
@@ -79,6 +81,7 @@ impl DocMut<'_> {
         self.clamp_viewport_scroll();
         self.clamp_scroll_animation();
         self.queue_scrollend_events();
+        self.update_sticky_offsets();
         self.doc.bump_geometry_generation();
 
         let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
@@ -150,7 +153,7 @@ impl DocMut<'_> {
             }
 
             let overflow = *self.layout.scrollable_overflow(node_id);
-            return transform.transform_rect_bbox(overflow);
+            return self.sticky_reach(node_id, transform.transform_rect_bbox(overflow));
         }
 
         let transform =
@@ -191,6 +194,20 @@ impl DocMut<'_> {
             overflow = overflow.union(child_rect_in_self);
         }
 
+        if self.nodes[node_id].flags.is_inline_root()
+            && let Some(inline_layout) = self.layout.inline_layout_data(node_id)
+        {
+            let own_box = overflow;
+            let vertical = self.nodes[node_id].vertical_lines(&self.layout);
+            for inline in &inline_layout.relative_inlines {
+                let offset = inline
+                    .physical_offset(vertical)
+                    .map(|v| f64::from(v) * scale);
+                let moved = own_box + Vec2::new(offset.x, offset.y);
+                overflow = overflow.union(self.sticky_reach(inline.node_id, moved));
+            }
+        }
+
         *self.layout.scrollable_overflow_mut(node_id) = overflow;
         self.layout.set_layout_children(node_id, layout_children);
 
@@ -204,7 +221,14 @@ impl DocMut<'_> {
             Affine::translate((scaled_x, scaled_y))
         };
 
-        full.transform_rect_bbox(overflow)
+        self.sticky_reach(node_id, full.transform_rect_bbox(overflow))
+    }
+
+    fn sticky_reach(&self, node_id: NodeId, rect: Rect) -> Rect {
+        let Some(range) = self.layout.sticky().range(node_id) else {
+            return rect;
+        };
+        sweep(rect, range.scale_from_origin(self.viewport.scale_f64()))
     }
 
     pub fn resolve_layout_children(&mut self) {

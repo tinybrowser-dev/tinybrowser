@@ -50,7 +50,7 @@ pub fn hoisted_child_position(
         if !tree.contains_key(id) {
             break;
         }
-        let location = layout.final_layout(id).location;
+        let location = layout.painted_location(id);
         let scroll_offset = layout.scroll_offset(id);
         position.x += location.x - scroll_offset.x as f32;
         position.y += location.y - scroll_offset.y as f32;
@@ -150,7 +150,7 @@ impl StackingContext {
                 return None;
             }
             let position = child.position(tree, styles, layout, frame);
-            let location = layout.final_layout(child.node_id).location;
+            let location = layout.painted_location(child.node_id);
             let mut overflow = *layout.scrollable_overflow(child.node_id);
             if let Some(transform) = layout.transform(child.node_id) {
                 overflow = transform.transform_rect_bbox(overflow);
@@ -311,11 +311,18 @@ impl DocMut<'_> {
 
                     let child = &self.nodes[child_id];
                     let z_index = child.z_index(&self.styles);
-                    let paint_order = node_to_paint_order(&self.styles, child, is_flex_or_grid);
+                    let is_carried = self.layout.sticky().is_carried_by_table_row(child_id);
+                    let paint_order = if is_carried {
+                        (position_to_order(Position::Sticky), 0)
+                    } else {
+                        node_to_paint_order(&self.styles, child, is_flex_or_grid)
+                    };
                     item_order = paint_order.1;
                     if is_sc_root && z_index != 0 {
                         entries.push(HoistedPaintChild::new(child_id, z_index));
-                    } else if !is_layer_root && child.is_in_flow_positioned(&self.styles) {
+                    } else if !is_layer_root
+                        && (is_carried || child.is_in_flow_positioned(&self.styles))
+                    {
                         entries.push(HoistedPaintChild::new(child_id, 0));
                     } else {
                         self.scratch.keyed_children.push((paint_order, child_id));

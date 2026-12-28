@@ -242,10 +242,58 @@ impl ElementCx<'_, '_> {
     }
 
     pub(super) fn draw_table_row_backgrounds(&self, scene: &mut impl PaintScene) {
-        let Some(table) = self.context.dom.layout().table_root(self.node.id) else {
+        let doc = self.context.dom;
+        for (cell_id, rect, colors) in self.table_track_backgrounds(self.node.id) {
+            if !doc.layout().sticky().is_carried_by_table_row(cell_id) {
+                self.fill_table_tracks(scene, self.transform, rect, &colors);
+            }
+        }
+    }
+
+    // https://drafts.csswg.org/css-tables-3/#drawing-cell-backgrounds
+    pub(super) fn draw_carried_table_row_backgrounds(&self, scene: &mut impl PaintScene) {
+        let layout = self.context.dom.layout();
+        if !layout.sticky().is_carried_by_table_row(self.node.id) {
+            return;
+        }
+        let Some(table_id) = layout.containing_block(self.node.id) else {
             return;
         };
+        let location = layout.final_layout(self.node.id).location;
+        let table_origin = self
+            .transform
+            .pre_translate(-Vec2::new(f64::from(location.x), f64::from(location.y)) * self.scale);
+        for (cell_id, rect, colors) in self.table_track_backgrounds(table_id) {
+            if cell_id == self.node.id {
+                self.fill_table_tracks(scene, table_origin, rect, &colors);
+            }
+        }
+    }
 
+    fn fill_table_tracks(
+        &self,
+        scene: &mut impl PaintScene,
+        transform: Affine,
+        rect: Rect,
+        colors: &[Color],
+    ) {
+        let shape = rect.scale_from_origin(self.scale);
+        for color in colors {
+            scene.fill(
+                Fill::NonZero,
+                transform,
+                *color,
+                None,
+                &shape,
+                AntiAliasing::Enabled,
+            );
+        }
+    }
+
+    fn table_track_backgrounds(&self, table_id: NodeId) -> Vec<(NodeId, Rect, Vec<Color>)> {
+        let Some(table) = self.context.dom.layout().table_root(table_id) else {
+            return Vec::new();
+        };
         let background_color = |node_id: NodeId| -> Option<Color> {
             let style = self.context.dom.primary_styles(node_id)?;
             let current_color = style.clone_color();
@@ -280,7 +328,7 @@ impl ElementCx<'_, '_> {
         let has_color =
             |colors: &[[Option<Color>; 2]]| colors.iter().flatten().any(Option::is_some);
         if !has_color(&column_colors) && !has_color(&row_colors) {
-            return;
+            return Vec::new();
         }
 
         let cell_rect = |cell_id: NodeId| -> Option<Rect> {
@@ -309,41 +357,32 @@ impl ElementCx<'_, '_> {
         let before = Size::new((gutter.width / 2.0).ceil(), (gutter.height / 2.0).ceil());
         let after = gutter - before;
 
-        for cell in &table.cells {
-            let no_colors = [None, None];
-            let column = column_colors
-                .get(cell.column as usize)
-                .unwrap_or(&no_colors);
-            let row = row_colors.get(cell.row as usize).unwrap_or(&no_colors);
-            let mut colors = column.iter().chain(row).flatten().peekable();
-            if colors.peek().is_none() {
-                continue;
-            }
-            let Some(mut rect) = cell_rect(cell.node_id) else {
-                continue;
-            };
-            if let Some(bounds) = bounds {
-                rect = Rect::new(
-                    rect.x0 - before.width,
-                    rect.y0 - before.height,
-                    rect.x1 + after.width,
-                    rect.y1 + after.height,
-                )
-                .intersect(bounds);
-            }
-
-            let shape = rect.scale_from_origin(self.scale);
-            for color in colors {
-                scene.fill(
-                    Fill::NonZero,
-                    self.transform,
-                    *color,
-                    None,
-                    &shape,
-                    AntiAliasing::Enabled,
-                );
-            }
-        }
+        table
+            .cells
+            .iter()
+            .filter_map(|cell| {
+                let no_colors = [None, None];
+                let column = column_colors
+                    .get(cell.column as usize)
+                    .unwrap_or(&no_colors);
+                let row = row_colors.get(cell.row as usize).unwrap_or(&no_colors);
+                let colors: Vec<Color> = column.iter().chain(row).flatten().copied().collect();
+                if colors.is_empty() {
+                    return None;
+                }
+                let mut rect = cell_rect(cell.node_id)?;
+                if let Some(bounds) = bounds {
+                    rect = Rect::new(
+                        rect.x0 - before.width,
+                        rect.y0 - before.height,
+                        rect.x1 + after.width,
+                        rect.y1 + after.height,
+                    )
+                    .intersect(bounds);
+                }
+                Some((cell.node_id, rect, colors))
+            })
+            .collect()
     }
 
     fn draw_solid_bg(&self, scene: &mut impl PaintScene, shape: &impl Shape) {
