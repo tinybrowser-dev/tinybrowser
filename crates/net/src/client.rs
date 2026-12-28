@@ -344,7 +344,7 @@ impl Agent {
             url,
             method: &request.method,
             destination: request.destination,
-            initiator: request.initiator.as_ref(),
+            client: request.client.as_ref().or(request.initiator.as_ref()),
             same_site_policy: request.same_site_cookie_policy,
             partition_key: request.partition_key.as_deref(),
             cross_site_redirect: false,
@@ -367,7 +367,7 @@ impl Agent {
             } else {
                 MethodSafety::Unsafe
             },
-            initiator: context.initiator,
+            initiator: context.client,
             redirect_context: if context.cross_site_redirect {
                 RedirectContext::CrossSite
             } else {
@@ -523,7 +523,7 @@ impl Agent {
             identity,
             destination: request.destination,
             initiator_space: request.initiator_space,
-            initiator: request.initiator.as_ref(),
+            client: request.client.as_ref().or(request.initiator.as_ref()),
             on_redirect: None,
             same_site_cookie_policy: request.same_site_cookie_policy,
             partition_key: request.partition_key.as_deref(),
@@ -538,7 +538,7 @@ impl Agent {
             url: &request.url,
             method: &hop.method,
             destination: dial.destination,
-            initiator: dial.initiator,
+            client: dial.client,
             same_site_policy: dial.same_site_cookie_policy,
             partition_key: dial.partition_key,
             cross_site_redirect: false,
@@ -655,7 +655,7 @@ impl Agent {
             identity,
             destination: request.destination,
             initiator_space: request.initiator_space,
-            initiator: request.initiator.as_ref(),
+            client: request.client.as_ref().or(request.initiator.as_ref()),
             on_redirect: request.on_redirect.as_ref(),
             same_site_cookie_policy: request.same_site_cookie_policy,
             partition_key: request.partition_key.as_deref(),
@@ -853,7 +853,7 @@ impl Agent {
             url,
             method: &hop.method,
             destination: dial.destination,
-            initiator: dial.initiator,
+            client: dial.client,
             same_site_policy: dial.same_site_cookie_policy,
             partition_key: dial.partition_key,
             cross_site_redirect,
@@ -1119,6 +1119,8 @@ pub struct Request {
     // https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-requests
     pub initiator: Option<url::Origin>,
+    // https://fetch.spec.whatwg.org/#concept-request-client — the same as `initiator` when it is not set
+    pub client: Option<url::Origin>,
     pub body: Option<crate::RequestBody>,
     pub deadline: Option<Instant>,
     // https://fetch.spec.whatwg.org/#concept-request-cache-mode
@@ -1153,6 +1155,7 @@ impl std::fmt::Debug for Request {
             .field("destination", &self.destination)
             .field("initiator_space", &self.initiator_space)
             .field("initiator", &self.initiator)
+            .field("client", &self.client)
             .field("body", &self.body)
             .field("deadline", &self.deadline)
             .field("cache", &self.cache)
@@ -1188,6 +1191,7 @@ impl Request {
             destination: Destination::Subresource,
             initiator_space: crate::AddressSpace::Public,
             initiator: None,
+            client: None,
             body: None,
             deadline: None,
             cache: RequestCache::Default,
@@ -1418,7 +1422,7 @@ struct Dial<'a> {
     identity: &'a crate::ValidIdentity,
     destination: Destination,
     initiator_space: crate::AddressSpace,
-    initiator: Option<&'a url::Origin>,
+    client: Option<&'a url::Origin>,
     on_redirect: Option<&'a RedirectGate>,
     same_site_cookie_policy: SameSiteCookiePolicy,
     partition_key: Option<&'a str>,
@@ -1440,7 +1444,7 @@ struct CookieContext<'a> {
     url: &'a Url,
     method: &'a Method,
     destination: Destination,
-    initiator: Option<&'a url::Origin>,
+    client: Option<&'a url::Origin>,
     same_site_policy: SameSiteCookiePolicy,
     partition_key: Option<&'a str>,
     cross_site_redirect: bool,

@@ -230,6 +230,16 @@ impl TextOffsetMapBuilder {
 
     #[expect(
         clippy::cast_possible_truncation,
+        reason = "an offset into the text fits in the same type as before"
+    )]
+    pub(super) fn move_layout_offsets(&mut self, moved: impl Fn(usize) -> usize) {
+        for unit in &mut self.map.units {
+            unit.layout = moved(unit.layout()) as u32;
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
         reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
     )]
     pub(super) fn finish(mut self) -> TextOffsetMap {

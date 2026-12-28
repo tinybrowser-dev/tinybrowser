@@ -153,6 +153,10 @@ impl TextLayout {
         &self.boxes[inline_box.id as usize]
     }
 
+    pub fn inline_elements(&self) -> impl Iterator<Item = NodeId> {
+        self.inlines.iter().map(|inline| inline.node_id)
+    }
+
     pub fn visible_lines(&self) -> impl Iterator<Item = parley::Line<'_, TextBrush>> + Clone {
         let count = self
             .clamped_lines

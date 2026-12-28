@@ -18,7 +18,9 @@ use servo_style::values::computed::font::{
     FamilyName, FontFamilyList, FontFamilyNameSyntax, GenericFontFamily, SingleFontFamily,
 };
 use servo_style::values::computed::{FontFamily, FontSize, NonNegativeLength};
-use servo_style::values::specified::font::{FontFamily as SpecifiedFontFamily, KeywordInfo};
+use servo_style::values::specified::font::{
+    FontFamily as SpecifiedFontFamily, FontSize as SpecifiedFontSize, FontSizeKeyword, KeywordInfo,
+};
 use style_traits::{CssStringWriter, ToCss};
 
 use super::{parser_context, url_data};
@@ -218,30 +220,28 @@ fn keep_generic_quotes(font: &str, block: &mut PropertyDeclarationBlock) {
     );
 }
 
-// https://drafts.csswg.org/css-fonts-4/#valdef-font-size-math — Stylo's servo build has no `math` size
-fn replace_math_size(font: &str, size: &str) -> Option<String> {
-    let mut input = Parser::new(font);
-    let start = input.position();
-    loop {
-        input.skip_whitespace();
-        let before = input.slice_from(start);
-        if input
-            .try_parse(|input| input.expect_ident_matching("math"))
-            .is_ok()
-        {
-            let rest = &font[input.slice_from(start).len()..];
-            return Some(format!("{before}{size}{rest}"));
-        }
-        input.next().ok()?;
+// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font — `math` is `medium` when the canvas is disconnected
+pub fn use_medium_for_math(block: &mut PropertyDeclarationBlock) {
+    let is_math = block.declarations().iter().any(|declaration| {
+        matches!(
+            declaration,
+            PropertyDeclaration::FontSize(SpecifiedFontSize::Keyword(info))
+                if info.kw == FontSizeKeyword::Math
+        )
+    });
+    if is_math {
+        block.push(
+            PropertyDeclaration::FontSize(SpecifiedFontSize::medium()),
+            Importance::Normal,
+        );
     }
 }
 
 // https://drafts.csswg.org/css-font-loading/#find-the-matching-font-faces
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font
 #[must_use]
-pub fn font_declarations(font: &str, math_size: &str) -> Option<PropertyDeclarationBlock> {
-    let mut block =
-        parse_font(font).or_else(|| parse_font(&replace_math_size(font, math_size)?))?;
+pub fn font_declarations(font: &str) -> Option<PropertyDeclarationBlock> {
+    let mut block = parse_font(font)?;
     keep_generic_quotes(font, &mut block);
     Some(block)
 }
@@ -292,7 +292,7 @@ pub fn requested_families(font: &str) -> Option<Vec<RequestedFamily>> {
     if is_system_font(font) {
         return Some(Vec::new());
     }
-    let block = font_declarations(font, "medium")?;
+    let block = font_declarations(font)?;
     let families = block
         .declarations()
         .iter()

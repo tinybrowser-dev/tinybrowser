@@ -49,8 +49,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use net::{
-    Destination, DialFailure, DialKind, DialOutcome, DialRequest, Navigation, ReferrerRequest,
-    Request, ResponseBody, isomorphic_decode, isomorphic_encode,
+    AncestorMixedContent, Destination, DialFailure, DialKind, DialOutcome, DialRequest, Navigation,
+    ReferrerRequest, Request, ResponseBody, isomorphic_decode, isomorphic_encode,
 };
 use url::Url;
 
@@ -208,7 +208,7 @@ pub struct Initiator<'a> {
 }
 
 // https://www.w3.org/TR/mixed-content/#upgrade-algorithm — an upgradeable image request rewrites an http URL to https unless its host is an IP address.
-// https://www.w3.org/TR/mixed-content/#should-block-fetch — dials carry Destination::Document only for top-level navigations, which the algorithm exempts; ancestor navigables are not consulted.
+// https://www.w3.org/TR/mixed-content/#should-block-fetch — dials carry Destination::Document only for top-level navigations, which the algorithm exempts.
 // https://www.w3.org/TR/mixed-content/#categorize-settings-object — only an https initiator restricts mixed content; http://127.0.0.1 and http://localhost are potentially trustworthy for secure contexts, not mixed-content-prohibiting contexts.
 fn initiator_restricts_mixed_content(initiator: &url::Origin) -> bool {
     matches!(initiator, url::Origin::Tuple(scheme, _, _) if scheme == "https")
@@ -218,12 +218,12 @@ fn request_restricts_mixed_content(request: &DialRequest, initiator: &url::Origi
     if matches!(request.destination, Destination::Document { .. }) {
         return false;
     }
-    if matches!(request.destination, Destination::Iframe)
-        && let Some(ancestor) = request.ancestor_restricts_mixed_content
-    {
-        return ancestor;
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes — a frame load is mixed content for its ancestors, whichever document started it.
+    let restricted_by_ancestor = request.ancestor_mixed_content == AncestorMixedContent::Restricted;
+    if matches!(request.destination, Destination::Iframe) {
+        return restricted_by_ancestor;
     }
-    initiator_restricts_mixed_content(initiator)
+    restricted_by_ancestor || initiator_restricts_mixed_content(initiator)
 }
 
 fn mixed_content_url(

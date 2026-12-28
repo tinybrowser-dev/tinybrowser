@@ -3134,6 +3134,8 @@ impl JsRealm {
                             .push_back(RealmRequest::WebSocketFail { target, id });
                         return true;
                     }
+                    let ancestor_restricts_mixed_content =
+                        csp_world.borrow().doc().ancestor_restricts_mixed_content();
                     open_outbox
                         .borrow_mut()
                         .push_back(RealmRequest::WebSocketOpen(WebSocketOpenRequest {
@@ -3141,6 +3143,7 @@ impl JsRealm {
                             target,
                             url,
                             initiator: initiator.clone(),
+                            ancestor_restricts_mixed_content,
                             protocols,
                         }));
                     true
@@ -4488,11 +4491,7 @@ fn install_stream_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
             };
             let world = beacon_world.borrow();
             let doc = world.doc();
-            let https_initiator = matches!(
-                &doc.origin,
-                url::Origin::Tuple(scheme, _, _) if scheme == "https"
-            );
-            if !https_initiator || doc.policy.csp.upgrades_insecure_requests() {
+            if !doc.restricts_mixed_content() || doc.policy.csp.upgrades_insecure_requests() {
                 return false;
             }
             url::Url::parse(&url)

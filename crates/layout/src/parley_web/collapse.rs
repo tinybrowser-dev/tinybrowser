@@ -1,15 +1,15 @@
 use std::range::Range;
 
 use parley::{
-    BaseDirection, Brush, CollapsedSpace, FloatedBox, InlineBox, StyleProperty, StyleRunBuilder,
-    TextStyle, TextWrapMode, VerticalAlign, WhiteSpaceCollapse,
+    Brush, CollapsedSpace, FloatedBox, InlineBox, StyleProperty, StyleRunBuilder, TextStyle,
+    TextWrapMode, VerticalAlign, WhiteSpaceCollapse,
 };
 
 use super::INLINE_BOX_CHAR;
-use super::bidi::TextDirection;
+use super::bidi::is_formatting_code;
 use super::builder::TextAnchor;
-use super::line_breaks::{BreakRules, InlineEdge, InlineSide, StyledRun};
-use super::offset_map::{TextOffsetMap, TextOffsetMapBuilder, UnitKind};
+use super::line_breaks::{BreakRules, EdgeKind, InlineEdge, InlineSide, StyledRun, WrapBoundary};
+use super::offset_map::{TextOffsetMapBuilder, UnitKind};
 
 #[must_use]
 pub fn is_segment_break(c: char) -> bool {
@@ -57,10 +57,11 @@ fn collapsed_space(space: CollapsedSpace) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SpanStyle {
     pub(crate) style: u16,
     pub(crate) breaks: BreakRules,
+    pub(crate) letter_spaced: bool,
 }
 
 // https://drafts.csswg.org/css-inline-3/#transverse-alignment — the text stays in the same inline box, so its alignment isn't applied again
@@ -91,8 +92,13 @@ enum Held {
         inner: SpanStyle,
         outer: SpanStyle,
         side: InlineSide,
-        direction: TextDirection,
+        rtl: bool,
         inline_box: InlineBox,
+    },
+    Control {
+        c: char,
+        style: SpanStyle,
+        side: InlineSide,
     },
     Float(FloatedBox),
     Anchor(TextAnchor),
@@ -112,10 +118,14 @@ pub(crate) struct TransformedText<'a> {
 
 pub(crate) struct CollapsedText {
     pub(crate) text: String,
-    pub(crate) map: TextOffsetMap,
+    pub(crate) map: TextOffsetMapBuilder,
     pub(crate) runs: Vec<StyledRun>,
     pub(crate) edges: Vec<InlineEdge>,
+    pub(crate) edge_boxes: Vec<InlineBox>,
+    pub(crate) boxes: Vec<InlineBox>,
+    pub(crate) floats: Vec<FloatedBox>,
     pub(crate) anchors: Vec<usize>,
+    pub(crate) wrap_boundaries: Vec<(TextAnchor, WrapBoundary)>,
 }
 
 pub(crate) struct Collapser {
@@ -123,12 +133,15 @@ pub(crate) struct Collapser {
     text: String,
     runs: Vec<StyledRun>,
     edges: Vec<InlineEdge>,
+    edge_boxes: Vec<InlineBox>,
+    boxes: Vec<InlineBox>,
+    floats: Vec<FloatedBox>,
     after_forced_break: bool,
     after_collapsible_space: bool,
     pending: Option<PendingWhiteSpace>,
     held: Vec<Held>,
     anchors: Vec<usize>,
-    base_direction: BaseDirection,
+    wrap_boundaries: Vec<(TextAnchor, WrapBoundary)>,
     next_change: usize,
     wrappable_style: Option<(u16, u16)>,
 }
@@ -141,12 +154,15 @@ impl Collapser {
             text,
             runs: Vec::new(),
             edges: Vec::new(),
+            edge_boxes: Vec::new(),
+            boxes: Vec::new(),
+            floats: Vec::new(),
             after_forced_break: true,
             after_collapsible_space: false,
             pending: None,
             held: Vec::new(),
             anchors: Vec::new(),
-            base_direction: BaseDirection::Auto,
+            wrap_boundaries: Vec::new(),
             next_change: 0,
             wrappable_style: None,
         }
@@ -203,14 +219,9 @@ impl Collapser {
         );
     }
 
-    pub(crate) fn push_line_break(
-        &mut self,
-        runs: &mut StyleRunBuilder<'_, impl Brush>,
-        style: SpanStyle,
-        node: u64,
-    ) {
+    pub(crate) fn push_line_break(&mut self, style: SpanStyle, node: u64) {
         self.map.begin_node(node);
-        self.discard_pending(runs);
+        self.discard_pending();
         let start = self.text.len();
         self.map.push(UnitKind::Identity, 0, start);
         self.text.push('\n');
@@ -220,34 +231,22 @@ impl Collapser {
         self.map.end_node(1, self.text.len());
     }
 
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "preserves layout/paint helper signature across callers"
-    )]
     pub(crate) fn push_inline_box(
         &mut self,
         runs: &mut StyleRunBuilder<'_, impl Brush>,
         style: SpanStyle,
         node: u64,
-        inline_box: InlineBox,
-    ) -> usize {
+        mut inline_box: InlineBox,
+    ) {
         self.map.begin_node(node);
-        self.flush(runs, None);
-        let index = self.text.len();
-        self.map.push(UnitKind::Variable, 0, index);
-        self.push_box_char(runs, style, &inline_box);
+        self.flush(runs);
+        inline_box.index = self.text.len();
+        self.map.push(UnitKind::Variable, 0, inline_box.index);
+        self.push_box_char(style);
+        self.boxes.push(inline_box);
         self.after_forced_break = false;
         self.after_collapsible_space = false;
         self.map.end_node(1, self.text.len());
-        index
-    }
-
-    pub(crate) fn base_direction(&self) -> BaseDirection {
-        self.base_direction
-    }
-
-    pub(crate) fn set_base_direction(&mut self, base_direction: BaseDirection) {
-        self.base_direction = base_direction;
     }
 
     // https://drafts.csswg.org/css-text-3/#white-space-phase-2 — an edge waits for the next content, because a collapsible space before it is dropped at the end of a line
@@ -256,16 +255,21 @@ impl Collapser {
         inner: SpanStyle,
         outer: SpanStyle,
         side: InlineSide,
-        direction: TextDirection,
+        rtl: bool,
         inline_box: InlineBox,
     ) {
         self.held.push(Held::Edge {
             inner,
             outer,
             side,
-            direction,
+            rtl,
             inline_box,
         });
+    }
+
+    // https://drafts.csswg.org/css-writing-modes-4/#bidi-control-codes-injection-table
+    pub(crate) fn push_bidi_control(&mut self, style: SpanStyle, side: InlineSide, c: char) {
+        self.held.push(Held::Control { c, style, side });
     }
 
     pub(crate) fn push_anchor(&mut self) -> TextAnchor {
@@ -277,69 +281,55 @@ impl Collapser {
         anchor
     }
 
-    fn place_held(
-        &mut self,
-        runs: &mut StyleRunBuilder<'_, impl Brush>,
-        next: Option<TextDirection>,
-    ) {
-        if self.held.is_empty() {
-            return;
-        }
-        let held = std::mem::take(&mut self.held);
-        let previous = self
-            .text
-            .chars()
-            .rev()
-            .take_while(|&c| !is_segment_break(c))
-            .find_map(TextDirection::of);
-        let base = match self.base_direction {
-            BaseDirection::Ltr => TextDirection::Ltr,
-            BaseDirection::Rtl => TextDirection::Rtl,
-            BaseDirection::Auto => previous.or(next).unwrap_or(TextDirection::Ltr),
-        };
-        // https://drafts.csswg.org/css-writing-modes-4/#bidi-algo — an inline box edge is reordered with the content next to it, while Parley treats its box as a neutral character
-        // https://www.unicode.org/reports/tr9/#N1
-        let needs_mark = previous.unwrap_or(base) != next.unwrap_or(base);
-        // https://drafts.csswg.org/css-writing-modes-4/#bidi-box-model — an edge of a box with the base direction is already on its side
-        let mark_of = |content: Option<TextDirection>, own: TextDirection| {
-            content.filter(|&content| needs_mark && content != base && own == content)
-        };
-        let is_side = |held: &Held, wanted: InlineSide| matches!(held, Held::Edge { side, .. } if *side == wanted);
-        let first_start = held
-            .iter()
-            .position(|held| is_side(held, InlineSide::Start));
-        let last_end = held
-            .iter()
-            .take(first_start.unwrap_or(held.len()))
-            .rposition(|held| is_side(held, InlineSide::End));
-        for (position, held) in held.into_iter().enumerate() {
+    pub(crate) fn push_wrap_boundary(&mut self, side: InlineSide, outer_wrap: bool) {
+        let anchor = self.push_anchor();
+        self.wrap_boundaries.push((
+            anchor,
+            WrapBoundary {
+                index: 0,
+                side,
+                outer_wrap,
+            },
+        ));
+    }
+
+    fn place_held(&mut self) {
+        for held in std::mem::take(&mut self.held) {
             match held {
                 Held::Edge {
                     inner,
                     outer,
                     side,
-                    direction: own,
+                    rtl,
                     inline_box,
                 } => {
-                    if Some(position) == first_start
-                        && let Some(direction) = mark_of(next, own)
-                    {
-                        self.push_mark(outer, side, direction);
-                    }
+                    let index = self.text.len();
                     self.edges.push(InlineEdge {
-                        index: self.text.len(),
+                        index,
                         side,
-                        outer_wrap: outer.breaks.wrap,
-                        is_mark: false,
+                        style: inner,
+                        outer,
+                        kind: EdgeKind::Box { rtl },
                     });
-                    self.push_box_char(runs, inner, &inline_box);
-                    if Some(position) == last_end
-                        && let Some(direction) = mark_of(previous, own)
-                    {
-                        self.push_mark(outer, side, direction);
-                    }
+                    self.edge_boxes.push(InlineBox {
+                        index,
+                        ..inline_box
+                    });
+                    self.push_box_char(inner);
                 }
-                Held::Float(floated_box) => runs.push_floated_box(FloatedBox {
+                Held::Control { c, style, side } => {
+                    let index = self.text.len();
+                    self.edges.push(InlineEdge {
+                        index,
+                        side,
+                        style,
+                        outer: style,
+                        kind: EdgeKind::Control,
+                    });
+                    self.text.push(c);
+                    self.push_run(style, index);
+                }
+                Held::Float(floated_box) => self.floats.push(FloatedBox {
                     index: self.text.len(),
                     ..floated_box
                 }),
@@ -348,36 +338,15 @@ impl Collapser {
         }
     }
 
-    fn push_mark(&mut self, outer: SpanStyle, side: InlineSide, direction: TextDirection) {
-        let index = self.text.len();
-        self.edges.push(InlineEdge {
-            index,
-            side,
-            outer_wrap: outer.breaks.wrap,
-            is_mark: true,
-        });
-        self.text.push(direction.mark());
-        self.push_run(outer, index);
-    }
-
-    fn discard_pending(&mut self, runs: &mut StyleRunBuilder<'_, impl Brush>) {
+    fn discard_pending(&mut self) {
         self.pending = None;
-        self.place_held(runs, None);
+        self.place_held();
     }
 
-    fn push_box_char(
-        &mut self,
-        runs: &mut StyleRunBuilder<'_, impl Brush>,
-        style: SpanStyle,
-        inline_box: &InlineBox,
-    ) {
+    fn push_box_char(&mut self, style: SpanStyle) {
         let index = self.text.len();
         self.text.push(INLINE_BOX_CHAR);
         self.push_run(style, index);
-        runs.push_inline_box(InlineBox {
-            index,
-            ..inline_box.clone()
-        });
     }
 
     fn push_run(&mut self, style: SpanStyle, start: usize) {
@@ -387,15 +356,10 @@ impl Collapser {
         });
     }
 
-    pub(crate) fn push_floated_box(
-        &mut self,
-        runs: &mut StyleRunBuilder<'_, impl Brush>,
-        node: u64,
-        floated_box: FloatedBox,
-    ) {
+    pub(crate) fn push_floated_box(&mut self, node: u64, floated_box: FloatedBox) {
         self.map_out_of_flow_box(node);
         if self.held.is_empty() {
-            runs.push_floated_box(FloatedBox {
+            self.floats.push(FloatedBox {
                 index: self.text.len(),
                 ..floated_box
             });
@@ -416,14 +380,26 @@ impl Collapser {
         self.map.end_node(1, index);
     }
 
-    pub(crate) fn finish(mut self, runs: &mut StyleRunBuilder<'_, impl Brush>) -> CollapsedText {
-        self.discard_pending(runs);
+    pub(crate) fn finish(mut self) -> CollapsedText {
+        let holds_edge = self
+            .held
+            .iter()
+            .any(|held| matches!(held, Held::Edge { .. }));
+        if self.text.is_empty() && !holds_edge {
+            self.held
+                .retain(|held| !matches!(held, Held::Control { .. }));
+        }
+        self.discard_pending();
         CollapsedText {
             text: self.text,
-            map: self.map.finish(),
+            map: self.map,
             runs: self.runs,
             edges: self.edges,
+            edge_boxes: self.edge_boxes,
+            boxes: self.boxes,
+            floats: self.floats,
             anchors: self.anchors,
+            wrap_boundaries: self.wrap_boundaries,
         }
     }
 
@@ -438,9 +414,9 @@ impl Collapser {
         let mode = white_space.collapse;
         if !is_collapsible(mode, ' ') && !is_collapsible(mode, '\n') {
             if text.starts_with(is_segment_break) {
-                self.discard_pending(runs);
+                self.discard_pending();
             }
-            self.flush(runs, TextDirection::of_text(text));
+            self.flush(runs);
             self.commit(
                 style,
                 text,
@@ -459,12 +435,12 @@ impl Collapser {
                 .unwrap_or(rest.len());
             if run_len > 0 {
                 if self.pending.is_none() && !self.held.is_empty() {
-                    self.place_held(runs, TextDirection::of_text(rest));
+                    self.place_held();
                 }
                 self.collapse_run(changes, pos, c.len_utf8(), run_len, style, white_space);
                 pos += run_len;
             } else if is_segment_break(c) {
-                self.discard_pending(runs);
+                self.discard_pending();
                 self.commit(
                     style,
                     text,
@@ -473,17 +449,35 @@ impl Collapser {
                     UnitKind::Identity,
                 );
                 pos += c.len_utf8();
+            } else if is_formatting_code(c) {
+                // https://drafts.csswg.org/css-text-3/#white-space-phase-1 — white space collapses as if the bidi formatting characters were not there
+                let len = rest.find(|c| !is_formatting_code(c)).unwrap_or(rest.len());
+                self.flush(runs);
+                let state = (self.after_forced_break, self.after_collapsible_space);
+                self.commit(
+                    style,
+                    text,
+                    changes,
+                    Range::from(pos..pos + len),
+                    UnitKind::Identity,
+                );
+                (self.after_forced_break, self.after_collapsible_space) = state;
+                pos += len;
             } else {
                 let mut len = content_len(rest, mode);
                 if white_space.collapsed_space == " " {
                     while rest.as_bytes().get(len) == Some(&b' ') {
-                        match content_len(&rest[len + 1..], mode) {
+                        let after_space = &rest[len + 1..];
+                        if after_space.starts_with(is_formatting_code) {
+                            break;
+                        }
+                        match content_len(after_space, mode) {
                             0 => break,
                             after => len += 1 + after,
                         }
                     }
                 }
-                self.flush(runs, TextDirection::of_text(rest));
+                self.flush(runs);
                 self.commit(
                     style,
                     text,
@@ -548,13 +542,13 @@ impl Collapser {
         wrappable
     }
 
-    fn flush(&mut self, runs: &mut StyleRunBuilder<'_, impl Brush>, next: Option<TextDirection>) {
+    fn flush(&mut self, runs: &mut StyleRunBuilder<'_, impl Brush>) {
         if let Some(pending) = self.pending.take()
             && !self.after_forced_break
         {
             self.push_pending_space(runs, &pending);
         }
-        self.place_held(runs, next);
+        self.place_held();
     }
 
     fn push_pending_space(
@@ -571,6 +565,7 @@ impl Collapser {
                     wrap: true,
                     ..pending.style.breaks
                 },
+                letter_spaced: pending.style.letter_spaced,
             }
         } else {
             pending.style

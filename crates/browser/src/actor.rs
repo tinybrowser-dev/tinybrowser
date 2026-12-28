@@ -504,7 +504,7 @@ enum NavigationCommand {
         reply: ReplySender<()>,
     },
     Goto {
-        request: GotoRequest,
+        request: Box<GotoRequest>,
         reply: ReplySender<GotoOutcome>,
     },
     SettlePageNavigation {
@@ -543,7 +543,7 @@ impl NavigationCommand {
                 reply,
             } => answer(reply, tab.import_history(entries, current_index).await),
             Self::Goto { request, reply } => {
-                let _result = reply.send(tab.goto_command(request).await);
+                let _result = reply.send(tab.goto_command(*request).await);
             }
             Self::SettlePageNavigation { navigation, reply } => {
                 drain_renderer_events(tab, server, waiters).await;
@@ -922,6 +922,7 @@ impl TabHandle {
             .and_then(|spec| Url::parse(spec).ok())
             .map(|referrer_url| NavigationInitiator {
                 origin: web_origin::from_url(&referrer_url),
+                client: web_origin::from_url(&referrer_url),
                 referrer: Some(referrer_url),
                 referrer_policy: net::ReferrerPolicy::UnsafeUrl,
                 secure_context: true,
@@ -930,14 +931,14 @@ impl TabHandle {
             });
         self.ask(|reply| {
             Command::Navigate(NavigationCommand::Goto {
-                request: GotoRequest {
+                request: Box::new(GotoRequest {
                     starter: NavigationStarter::Client,
                     purpose: NavigationPurpose::Navigate,
                     id: NavigationId::mint(),
                     url: url.to_owned(),
                     navigation: renderer::NavigationPayload::get(),
                     initiator,
-                },
+                }),
                 reply,
             })
         })
@@ -981,14 +982,14 @@ impl TabHandle {
     ) -> Result<GotoOutcome, TabError> {
         self.ask(|reply| {
             Command::Navigate(NavigationCommand::Goto {
-                request: GotoRequest {
+                request: Box::new(GotoRequest {
                     starter: NavigationStarter::Page,
                     purpose,
                     id: NavigationId::mint(),
                     url: url.to_owned(),
                     navigation,
                     initiator: Some(initiator),
-                },
+                }),
                 reply,
             })
         })
@@ -1486,14 +1487,14 @@ impl TabHandle {
             return self
                 .ask(|reply| {
                     Command::Navigate(NavigationCommand::Goto {
-                        request: GotoRequest {
+                        request: Box::new(GotoRequest {
                             starter: NavigationStarter::Client,
                             purpose: NavigationPurpose::Navigate,
                             id: navigation,
                             url: url.to_owned(),
                             navigation: renderer::NavigationPayload::get(),
                             initiator: None,
-                        },
+                        }),
                         reply,
                     })
                 })
@@ -1715,6 +1716,8 @@ impl Drop for TabTask {
 #[derive(Clone, Debug)]
 pub(crate) struct NavigationInitiator {
     pub(crate) origin: url::Origin,
+    // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-requests — cookies follow the client of the request, which differs from its origin when a document reloads itself
+    pub(crate) client: url::Origin,
     pub(crate) referrer: Option<Url>,
     pub(crate) referrer_policy: net::ReferrerPolicy,
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
@@ -1748,6 +1751,14 @@ impl ReloadCache {
             Self::Bypass => net::RequestCache::Reload,
         }
     }
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadSource {
+    Document,
+    // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis#name-reload-navigations
+    UserAgent,
 }
 
 // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/loader/navigation_url_loader_impl.cc — a history traversal shows the stored response without validating it
@@ -4012,6 +4023,7 @@ impl Tab {
                 DownloadSource::Hyperlink {
                     network: self.network.clone(),
                     initiator: Box::new(NavigationInitiator {
+                        client: origin.clone(),
                         origin,
                         secure_context: referrer
                             .as_ref()
@@ -4522,7 +4534,12 @@ impl Tab {
                 self.sync_outgoing_name();
             }
             return self
-                .reload_frame(NavigationId::mint(), caller, ReloadCache::Revalidate)
+                .reload_frame(
+                    NavigationId::mint(),
+                    caller,
+                    ReloadCache::Revalidate,
+                    ReloadSource::Document,
+                )
                 .await;
         }
         let Some(target_step) = self.history.target_step(step) else {
@@ -4705,6 +4722,7 @@ impl Tab {
         let referrer = self.history.request(entry).referrer?;
         Some(NavigationInitiator {
             origin: web_origin::from_url(&referrer),
+            client: web_origin::from_url(&referrer),
             secure_context: referrer.scheme() == "https",
             referrer: Some(referrer),
             referrer_policy: net::ReferrerPolicy::UnsafeUrl,
@@ -4713,11 +4731,28 @@ impl Tab {
         })
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload — the request keeps the initiator origin and the referrer of the history entry, and the reloading document is its client
+    fn reload_initiator(
+        &self,
+        entry: EntryId,
+        source: ReloadSource,
+    ) -> Option<NavigationInitiator> {
+        let initiator = self.history_initiator(entry)?;
+        Some(match source {
+            ReloadSource::Document => NavigationInitiator {
+                client: self.document_origin.clone(),
+                ..initiator
+            },
+            ReloadSource::UserAgent => initiator,
+        })
+    }
+
     async fn reload_frame(
         &mut self,
         navigation: NavigationId,
         frame: FrameId,
         cache: ReloadCache,
+        source: ReloadSource,
     ) -> Result<(), TabError> {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
         let permit = self
@@ -4740,7 +4775,7 @@ impl Tab {
                 return self.mount_local(None, url, html, tab, permit).await;
             }
             let request = NavigationRequest {
-                initiator: self.history_initiator(entry),
+                initiator: self.reload_initiator(entry, source),
                 navigation: self
                     .history
                     .request(entry)
@@ -5314,7 +5349,9 @@ impl InspectionCommand {
                 cache,
                 reply,
             } => {
-                let result = tab.reload_frame(navigation, frame, cache).await;
+                let result = tab
+                    .reload_frame(navigation, frame, cache, ReloadSource::UserAgent)
+                    .await;
                 let _result = reply.send(result);
             }
             Self::PromptToUnload { frame, reply } => {

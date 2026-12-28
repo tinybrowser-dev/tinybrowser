@@ -3473,14 +3473,6 @@ impl Engine {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
-    fn ancestor_restricts_mixed_content(&self, child: FrameId) -> bool {
-        let parent = self.runtime.shared.lock().tree.parent(child);
-        self.ancestor_urls(parent)
-            .iter()
-            .any(|ancestor| ancestor.scheme() == "https")
-    }
-
     fn load_frame_url(
         &mut self,
         child: FrameId,
@@ -3587,8 +3579,6 @@ impl Engine {
             .get(&initiator)
             .map(|document| document.world().borrow().doc().policy.cross_origin_isolated);
         let partition_key = self.navigation_partition_key(initiator, url, top_level_navigation);
-        let ancestor_restricts_mixed_content =
-            (!top_level_navigation).then(|| self.ancestor_restricts_mixed_content(child));
         let mut request = crate::protocol::DialRequest::new(
             crate::protocol::RequestPolicy::FrameLoad,
             url,
@@ -3600,8 +3590,6 @@ impl Engine {
             request.destination = net::Destination::Document {
                 user_activated: navigation.user_activated,
             };
-        } else {
-            request.ancestor_restricts_mixed_content = ancestor_restricts_mixed_content;
         }
         request.referrer = referrer;
         request.method.clone_from(&navigation.method);

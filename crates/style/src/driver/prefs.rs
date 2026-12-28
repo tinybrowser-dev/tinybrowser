@@ -9,6 +9,8 @@ pub fn init_stylo_prefs() {
         // <https://drafts.csswg.org/selectors-4/#the-nth-child-pseudo>).
         style_config::set_pref!("layout.css.has-selector.enabled", true);
         style_config::set_pref!("layout.css.nth-child-of.enabled", true);
+        // https://drafts.csswg.org/css-backgrounds-4/#valdef-background-clip-border-area
+        style_config::set_pref!("layout.css.background-clip.border-area.enabled", true);
         style_config::set_pref!("layout.css.background-clip.text.enabled", true);
         style_config::set_pref!("layout.css.webkit-text-fill-color.enabled", true);
         style_config::set_pref!("layout.css.columns.enabled", true);

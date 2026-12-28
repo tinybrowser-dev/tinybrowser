@@ -1,5 +1,5 @@
-use super::ElementCx;
-use kurbo::{BezPath, Circle, Ellipse, Point, Rect, Shape, SvgArc, Vec2};
+use super::{ElementCx, insets_from_taffy_rect};
+use kurbo::{Affine, BezPath, Circle, Ellipse, Point, Rect, Shape, SvgArc, Vec2};
 use servo_style::values::computed::basic_shape::{BasicShape, ClipPath};
 use servo_style::values::computed::{Angle, CSSPixelLength, LengthPercentage};
 use servo_style::values::generics::basic_shape::{
@@ -8,6 +8,8 @@ use servo_style::values::generics::basic_shape::{
     ShapeBox, ShapeGeometryBox,
 };
 use servo_style::values::generics::position::{GenericPosition, GenericPositionOrAuto};
+
+const ARC_TOLERANCE: f64 = 0.1;
 
 impl ElementCx<'_, '_> {
     pub(super) fn css_clip_rect(&self) -> Option<Rect> {
@@ -43,12 +45,25 @@ impl ElementCx<'_, '_> {
             ClipPath::None | ClipPath::Url(_) => None,
             ClipPath::Shape(basic_shape, geometry_box) => {
                 let reference_box = self.resolve_geometry_box(*geometry_box);
-                Self::basic_shape_to_path(basic_shape, reference_box)
+                let mut path = Self::basic_shape_to_path(basic_shape, reference_box)?;
+                path.apply_affine(Affine::scale(self.scale));
+                Some(path)
             }
-            ClipPath::Box(geometry_box) => {
-                let reference_box = self.resolve_geometry_box(*geometry_box);
-                Some(Rect::from(reference_box).into_path(0.1))
-            }
+            // https://drafts.fxtf.org/css-masking-1/#valdef-clip-path-geometry-box
+            ClipPath::Box(geometry_box) => Some(match geometry_box {
+                ShapeGeometryBox::ElementDependent
+                | ShapeGeometryBox::StrokeBox
+                | ShapeGeometryBox::ViewBox
+                | ShapeGeometryBox::ShapeBox(ShapeBox::BorderBox) => self.frame.border_box_path(),
+                // https://drafts.csswg.org/css-shapes-1/#valdef-shape-box-margin-box
+                ShapeGeometryBox::ShapeBox(ShapeBox::MarginBox) => self.frame.margin_box_path(
+                    insets_from_taffy_rect(self.margin.map(|side| f64::from(side) * self.scale)),
+                ),
+                ShapeGeometryBox::ShapeBox(ShapeBox::PaddingBox) => self.frame.padding_box_path(),
+                ShapeGeometryBox::FillBox | ShapeGeometryBox::ShapeBox(ShapeBox::ContentBox) => {
+                    self.frame.content_box_path()
+                }
+            }),
         }
     }
 
@@ -57,12 +72,21 @@ impl ElementCx<'_, '_> {
             ShapeGeometryBox::ElementDependent
             | ShapeGeometryBox::StrokeBox
             | ShapeGeometryBox::ViewBox
-            | ShapeGeometryBox::ShapeBox(ShapeBox::BorderBox | ShapeBox::MarginBox) => {
+            | ShapeGeometryBox::ShapeBox(ShapeBox::BorderBox) => ReferenceBox {
+                x: 0.0,
+                y: 0.0,
+                width: self.frame.border_box.width() / self.scale,
+                height: self.frame.border_box.height() / self.scale,
+            },
+            ShapeGeometryBox::ShapeBox(ShapeBox::MarginBox) => {
+                let margin = self.margin.map(f64::from);
                 ReferenceBox {
-                    x: 0.0,
-                    y: 0.0,
-                    width: self.frame.border_box.width() / self.scale,
-                    height: self.frame.border_box.height() / self.scale,
+                    x: -margin.left,
+                    y: -margin.top,
+                    width: self.frame.border_box.width() / self.scale + margin.left + margin.right,
+                    height: self.frame.border_box.height() / self.scale
+                        + margin.top
+                        + margin.bottom,
                 }
             }
             ShapeGeometryBox::ShapeBox(ShapeBox::PaddingBox) => {
@@ -100,13 +124,13 @@ impl ElementCx<'_, '_> {
             GenericBasicShape::Circle(circle) => {
                 let (cx, cy) = resolve_position(&circle.position, w, h, ox, oy);
                 let r = resolve_shape_radius(&circle.radius, w, h, cx - ox, cy - oy);
-                Some(Circle::new(Point::new(cx, cy), r).into_path(0.1))
+                Some(Circle::new(Point::new(cx, cy), r).into_path(ARC_TOLERANCE))
             }
             GenericBasicShape::Ellipse(ellipse) => {
                 let (cx, cy) = resolve_position(&ellipse.position, w, h, ox, oy);
                 let rx = resolve_shape_radius(&ellipse.semiaxis_x, w, h, cx - ox, cy - oy);
                 let ry = resolve_shape_radius(&ellipse.semiaxis_y, h, w, cy - oy, cx - ox);
-                Some(Ellipse::new(Point::new(cx, cy), (rx, ry), 0.0).into_path(0.1))
+                Some(Ellipse::new(Point::new(cx, cy), (rx, ry), 0.0).into_path(ARC_TOLERANCE))
             }
             GenericBasicShape::Polygon(polygon) => {
                 let mut path = BezPath::new();
@@ -140,7 +164,7 @@ impl ElementCx<'_, '_> {
                 let x1 = (ox + w - right).max(x0);
                 let y1 = (oy + h - bottom).max(y0);
 
-                Some(kurbo::Rect::new(x0, y0, x1, y1).into_path(0.1))
+                Some(kurbo::Rect::new(x0, y0, x1, y1).into_path(ARC_TOLERANCE))
             }
             GenericBasicShape::PathOrShape(path_or_shape) => match path_or_shape {
                 GenericPathOrShapeFunction::Path(path) => svg_path_to_bezpath(

@@ -803,6 +803,7 @@ import {
       host.__tbSetNativeValue(element, exposed);
       setCaret(element, start + text.length);
       fireInput(element, inputType, data);
+      host.__tbRevealTextControlCaret(element);
       return;
     }
     const value = element.value.slice(0, start) + text + element.value.slice(end);
@@ -810,6 +811,7 @@ import {
     host.__tbSetNativeValue(element, value);
     setCaret(element, start + text.length);
     fireInput(element, inputType, data);
+    host.__tbRevealTextControlCaret(element);
   };
   const contentEditableHost = (doc = document) => {
     const element = focusedElement(activeDocument(doc));
@@ -902,6 +904,8 @@ import {
       insertFragment(endOfContents(element), text);
     }
     fireInput(element, inputType, data, dataTransfer);
+    const caret = selectedRange(element);
+    if (caret !== null) host.__tbRevealRangeCaret(caret.endContainer, caret.endOffset);
   };
   const insertText = (text, doc = document) => {
     const element = textControl(doc);

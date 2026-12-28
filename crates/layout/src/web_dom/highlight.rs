@@ -66,19 +66,26 @@ impl WebDocMut<'_> {
         let Some(id) = self.doc.base.get_focussed_node_id() else {
             return;
         };
-        let Some(selection) = self.recorded_text_selection(id) else {
+        let Some(selected) = self.sync_text_control_selection(id) else {
             return;
         };
-        let Some(editor) = self
-            .base
-            .layout()
-            .text_input_data(id)
-            .map(|input| &input.editor)
-        else {
-            return;
-        };
+        if !selected.is_empty() {
+            let colors = Collector {
+                base: DocRef::new(self.nodes, &self.doc.base),
+                colors: HashMap::new(),
+                highlights,
+            }
+            .colors(id);
+            highlights.text_input = Some((id, colors));
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#textFieldSelection
+    pub(super) fn sync_text_control_selection(&mut self, id: NodeId) -> Option<Range<usize>> {
+        let selection = self.recorded_text_selection(id)?;
+        let editor = &self.base.layout().text_input_data(id)?.editor;
         if editor.is_composing() {
-            return;
+            return None;
         }
         let start = byte_offset(editor.raw_text(), selection.start);
         let end = byte_offset(editor.raw_text(), selection.end);
@@ -88,15 +95,7 @@ impl WebDocMut<'_> {
             (start, end)
         };
         self.base.sync_text_input_selection(id, anchor, focus);
-        if start != end {
-            let colors = Collector {
-                base: DocRef::new(self.nodes, &self.doc.base),
-                colors: HashMap::new(),
-                highlights,
-            }
-            .colors(id);
-            highlights.text_input = Some((id, colors));
-        }
+        Some(start..end)
     }
 }
 

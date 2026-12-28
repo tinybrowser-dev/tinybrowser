@@ -1638,6 +1638,13 @@ impl Document {
         // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
         let current = self.world.borrow().partition_key();
         default_partition_key(&mut dial.req, current);
+        // https://www.w3.org/TR/mixed-content/#categorize-settings-object
+        let ancestor_restricts = self.world.borrow().doc().ancestor_restricts_mixed_content();
+        dial.req.ancestor_mixed_content = if ancestor_restricts {
+            net::AncestorMixedContent::Restricted
+        } else {
+            net::AncestorMixedContent::Allowed
+        };
         if self
             .world
             .borrow()

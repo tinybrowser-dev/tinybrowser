@@ -63,6 +63,7 @@ fn ax_node(node: &AxNode) -> Result<cdp::AxNode, DispatchError> {
         name: node
             .name
             .as_ref()
+            .filter(|_| !node.ignored)
             .map(|name| ax_value(cdp::AxValueType::ComputedString, json!(name))),
         description: node
             .description

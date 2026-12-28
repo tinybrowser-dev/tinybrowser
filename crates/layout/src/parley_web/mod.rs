@@ -17,6 +17,8 @@ pub use text_transform::{
 
 pub const INLINE_BOX_CHAR: char = '\u{FFFC}';
 
+pub(crate) use bidi::is_formatting_code;
+
 pub(crate) fn is_inline_edge_char(c: char) -> bool {
-    c == INLINE_BOX_CHAR || bidi::TextDirection::is_mark(c)
+    c == INLINE_BOX_CHAR || is_formatting_code(c)
 }

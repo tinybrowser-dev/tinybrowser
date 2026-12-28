@@ -245,6 +245,7 @@ impl NetworkHost for HostServices {
             target: request.target,
             url: request.url,
             initiator: request.initiator,
+            ancestor_restricts_mixed_content: request.ancestor_restricts_mixed_content,
             protocols: request.protocols,
         })
     }

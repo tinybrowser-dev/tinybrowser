@@ -146,6 +146,22 @@ impl ElementCx<'_, '_> {
         self.draw_border_frame(scene, &self.frame, sides);
     }
 
+    // https://drafts.csswg.org/css-backgrounds-4/#valdef-background-clip-border-area
+    pub(super) fn draw_border_area(&self, scene: &mut impl PaintScene) {
+        let border = self.style.get_border();
+        let sides = [
+            border.border_top_style,
+            border.border_right_style,
+            border.border_bottom_style,
+            border.border_left_style,
+        ]
+        .map(|style| BorderSide {
+            style,
+            color: Color::BLACK,
+        });
+        self.draw_border_frame(scene, &self.frame, sides);
+    }
+
     fn draw_border_frame(
         &self,
         scene: &mut impl PaintScene,

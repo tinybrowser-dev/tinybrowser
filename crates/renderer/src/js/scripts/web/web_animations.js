@@ -131,8 +131,32 @@ const EFFECT_MEMBERS = __tbArray.concat(
     ['pseudoElement', toPseudoElement],
   ],
 );
+// https://drafts.csswg.org/scroll-animations-1/#dictdef-timelinerangeoffset — no CSSNumericValue exists without CSS Typed OM, so no value can be an offset.
+const RANGE_OFFSET_MEMBERS = [
+  ['offset', () => { throw new TypeError('offset is not a CSSNumericValue'); }],
+  ['rangeName', toNullable(__tbIDLString)],
+];
+// https://drafts.csswg.org/scroll-animations-1/#dom-keyframeanimationoptions-rangestart — a range has no effect on the monotonic timelines that exist here.
+const toAnimationRange = value => {
+  let range;
+  if (value === null || typeof value === 'object' || typeof value === 'function') {
+    const { rangeName = null } = __tbIDLDictionary(value, RANGE_OFFSET_MEMBERS);
+    if (rangeName === null) return value;
+    range = `${rangeName} 0px`;
+  } else {
+    range = __tbIDLString(value);
+  }
+  if (!host.__tb_is_animation_range(range)) throw new TypeError(`Invalid animation range: ${range}`);
+  return value;
+};
 const ANIMATE_MEMBERS = __tbArray.concat(
-  EFFECT_MEMBERS, [['id', __tbIDLString], ['timeline', toNullable(toTimeline)]],
+  EFFECT_MEMBERS,
+  [
+    ['id', __tbIDLString],
+    ['rangeEnd', toAnimationRange],
+    ['rangeStart', toAnimationRange],
+    ['timeline', toNullable(toTimeline)],
+  ],
 );
 const toEffectOptions = (value, members) => {
   if (value === undefined || value === null || typeof value === 'object' || typeof value === 'function') {

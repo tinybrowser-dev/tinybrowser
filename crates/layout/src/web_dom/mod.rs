@@ -10,6 +10,7 @@ pub mod insertion;
 pub mod namespaces;
 pub mod range;
 pub mod range_geometry;
+pub mod reveal_caret;
 pub mod serialization;
 pub mod slots;
 pub mod text;

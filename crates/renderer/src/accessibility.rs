@@ -3,7 +3,9 @@
 // https://www.w3.org/TR/wai-aria-1.2/
 // https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/
 
-use std::collections::{HashMap, HashSet};
+mod name;
+
+use std::collections::HashMap;
 
 use layout::{CopyStyleGetters, NodeData};
 use servo_style::properties::generated::longhands::visibility::computed_value::T as StyloVisibility;
@@ -13,7 +15,10 @@ use layout::documents::{ElementReference, ReferenceKey, ReferenceSource};
 use layout::web_dom::forms::{self, collapse_whitespace};
 use layout::web_dom::input::{self, InputType};
 use layout::web_dom::text;
-use layout::web_dom::tree::{NodeId, attr, html_namespace, in_reflection_scope};
+use layout::web_dom::tree::{
+    NodeId, attr, first_element_with_id, html_namespace, in_reflection_scope, root_of,
+    shadow_including_inclusive_descendants, shadow_including_root,
+};
 
 const MAX_AX_NODES: usize = 16_384;
 
@@ -34,26 +39,34 @@ pub fn build_ax_tree(
     let max_nodes = options.max_nodes.map_or(MAX_AX_NODES, |limit| {
         usize::try_from(limit).unwrap_or(usize::MAX)
     });
-    let id_map = index_element_ids(parsed.base(), root);
-    let label_map = index_for_labels(parsed.base(), root);
-    let mut builder = AxBuilder {
-        parsed: parsed.reborrow(),
-        focused,
-        base_url,
-        include_ignored: options.include_ignored,
-        include_text: options.include_text,
-        max_nodes,
-        id_map,
-        label_map,
-        nodes: Vec::new(),
-        truncated: false,
-    };
+    let mut builder = AxBuilder::new(parsed, root, focused, base_url);
+    builder.include_ignored = options.include_ignored;
+    builder.include_text = options.include_text;
+    builder.max_nodes = max_nodes;
     let mut roots = Vec::new();
     builder.visit(root, None, Hidden::default(), &mut roots);
     BuiltAxTree {
         nodes: builder.nodes,
         truncated: builder.truncated,
     }
+}
+
+// https://w3c.github.io/webdriver/#get-computed-label — an ignored node has a role and a name too when it is asked for by itself.
+pub fn build_ax_node(
+    parsed: &mut crate::documents::ParsedMut<'_>,
+    node: NodeId,
+    focused: Option<NodeId>,
+    base_url: Option<&url::Url>,
+) -> Option<AxNode> {
+    let mut builder = AxBuilder::new(parsed, node, focused, base_url);
+    if let Some(Kind::Container { html, local }) = builder.kind(node) {
+        let (mut ax, _) = builder.container(node, Hidden::default(), html, &local);
+        ax.name = builder.compute_name(node);
+        return Some(ax);
+    }
+    builder.max_nodes = 1;
+    builder.visit(node, None, Hidden::default(), &mut Vec::new());
+    builder.nodes.into_iter().next().map(|(_, ax)| ax)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -75,10 +88,36 @@ struct AxBuilder<'a> {
     include_ignored: bool,
     include_text: bool,
     max_nodes: usize,
-    id_map: HashMap<String, NodeId>,
-    label_map: HashMap<String, Vec<NodeId>>,
+    id_map: HashMap<(NodeId, String), NodeId>,
+    label_map: HashMap<(NodeId, String), Vec<NodeId>>,
     nodes: Vec<(NodeId, AxNode)>,
     truncated: bool,
+}
+
+impl<'a> AxBuilder<'a> {
+    fn new(
+        parsed: &'a mut crate::documents::ParsedMut<'_>,
+        root: NodeId,
+        focused: Option<NodeId>,
+        base_url: Option<&'a url::Url>,
+    ) -> Self {
+        // https://www.w3.org/TR/accname-1.2/#comp_labelledby — a name can come from an element outside the requested subtree.
+        let scope = shadow_including_root(parsed.base(), root);
+        let id_map = index_element_ids(parsed.base(), scope);
+        let label_map = index_for_labels(parsed.base(), scope);
+        Self {
+            parsed: parsed.reborrow(),
+            focused,
+            base_url,
+            include_ignored: true,
+            include_text: true,
+            max_nodes: MAX_AX_NODES,
+            id_map,
+            label_map,
+            nodes: Vec::new(),
+            truncated: false,
+        }
+    }
 }
 
 impl AxBuilder<'_> {
@@ -203,6 +242,37 @@ impl AxBuilder<'_> {
         local: &str,
         out: &mut Vec<String>,
     ) {
+        let (ax, child_hidden) = self.container(node, hidden, html, local);
+        if ax.ignored && !self.include_ignored {
+            self.visit_children(node, parent_ax, child_hidden, out);
+            return;
+        }
+        if !self.reserve() {
+            return;
+        }
+        let ax_id = (self.nodes.len() + 1).to_string();
+        self.nodes.push((
+            node,
+            AxNode {
+                node_id: ax_id.clone(),
+                parent_id: parent_ax.map(str::to_owned),
+                ..ax
+            },
+        ));
+        let index = self.nodes.len() - 1;
+        let mut children = Vec::new();
+        self.visit_children(node, Some(&ax_id), child_hidden, &mut children);
+        self.nodes[index].1.child_ids = children;
+        out.push(ax_id);
+    }
+
+    fn container(
+        &mut self,
+        node: NodeId,
+        hidden: Hidden,
+        html: bool,
+        local: &str,
+    ) -> (AxNode, Hidden) {
         let base = self.base();
         let display_none = is_display_none(base, node);
         let aria_hidden = is_aria_hidden(base, node);
@@ -216,7 +286,7 @@ impl AxBuilder<'_> {
         let name = if ignored {
             None
         } else {
-            self.compute_name(node, html, local, role)
+            self.compute_name(node)
         };
         let description = if ignored {
             None
@@ -229,34 +299,19 @@ impl AxBuilder<'_> {
             suppressed,
             visibility: !visible,
         };
-        if ignored && !self.include_ignored {
-            self.visit_children(node, parent_ax, child_hidden, out);
-            return;
-        }
-        if !self.reserve() {
-            return;
-        }
-        let ax_id = (self.nodes.len() + 1).to_string();
-        self.nodes.push((
-            node,
-            AxNode {
-                node_id: ax_id.clone(),
-                ignored,
-                role: role.to_owned(),
-                name,
-                description,
-                value,
-                properties,
-                parent_id: parent_ax.map(str::to_owned),
-                child_ids: Vec::new(),
-                backend_dom_node_id: None,
-            },
-        ));
-        let index = self.nodes.len() - 1;
-        let mut children = Vec::new();
-        self.visit_children(node, Some(&ax_id), child_hidden, &mut children);
-        self.nodes[index].1.child_ids = children;
-        out.push(ax_id);
+        let ax = AxNode {
+            node_id: "1".to_owned(),
+            ignored,
+            role: role.to_owned(),
+            name,
+            description,
+            value,
+            properties,
+            parent_id: None,
+            child_ids: Vec::new(),
+            backend_dom_node_id: None,
+        };
+        (ax, child_hidden)
     }
 
     fn visit_children(
@@ -270,45 +325,6 @@ impl AxBuilder<'_> {
         for child in children {
             self.visit(child, parent_ax, hidden, out);
         }
-    }
-
-    // https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_te
-    fn compute_name(&self, node: NodeId, html: bool, local: &str, role: &str) -> Option<String> {
-        let base = self.base();
-        let labels = self.referenced_elements(node, "aria-labelledby");
-        if let Some(name) = self.referenced_names(labels, &mut HashSet::new()) {
-            return Some(name);
-        }
-        if let Some(label) = semantic_attr(base, node, "aria-label") {
-            let label = collapse_whitespace(label);
-            if !label.is_empty() {
-                return Some(label);
-            }
-        }
-        if let Some(name) = self.native_name(node, html, local) {
-            return Some(name);
-        }
-        if name_from_content(role) {
-            let text = self.content_text(node, None, false);
-            if !text.is_empty() {
-                return Some(text);
-            }
-        }
-        if let Some(title) = attr(base, node, "title") {
-            let title = collapse_whitespace(title);
-            if !title.is_empty() {
-                return Some(title);
-            }
-        }
-        if matches!(role, "textbox" | "searchbox")
-            && let Some(placeholder) = attr(base, node, "placeholder")
-        {
-            let placeholder = collapse_whitespace(placeholder);
-            if !placeholder.is_empty() {
-                return Some(placeholder);
-            }
-        }
-        None
     }
 
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#attr-associated-elements — the author's content attribute wins over the default from `ElementInternals`.
@@ -332,262 +348,11 @@ impl AxBuilder<'_> {
                 .copied()
                 .collect();
         }
+        let scope = root_of(base, node);
         ids.unwrap_or_default()
             .split_ascii_whitespace()
-            .filter_map(|id| self.id_map.get(id).copied())
+            .filter_map(|id| self.id_map.get(&(scope, id.to_owned())).copied())
             .collect()
-    }
-
-    // https://www.w3.org/TR/accname-1.2/#step-2b
-    fn referenced_names(
-        &self,
-        elements: Vec<NodeId>,
-        visited: &mut HashSet<NodeId>,
-    ) -> Option<String> {
-        let names: Vec<String> = elements
-            .into_iter()
-            .filter_map(|element| self.referenced_name(element, visited))
-            .filter(|name| !name.is_empty())
-            .collect();
-        (!names.is_empty()).then(|| names.join(" "))
-    }
-
-    // https://www.w3.org/TR/accname-1.2/#step-2b
-    fn referenced_name(&self, target: NodeId, visited: &mut HashSet<NodeId>) -> Option<String> {
-        if !visited.insert(target) {
-            return None;
-        }
-        let base = self.base();
-        let labels = self.referenced_elements(target, "aria-labelledby");
-        if let Some(name) = self.referenced_names(labels, visited) {
-            return Some(name);
-        }
-        if let Some(label) = semantic_attr(base, target, "aria-label") {
-            let label = collapse_whitespace(label);
-            if !label.is_empty() {
-                return Some(label);
-            }
-        }
-        let (html, local) = element_kind(base, target);
-        if let Some(name) = self.native_name(target, html, local.as_deref().unwrap_or("")) {
-            return Some(name);
-        }
-        let text = self.content_text(target, None, true);
-        if !text.is_empty() {
-            return Some(text);
-        }
-        attr(base, target, "title")
-            .map(collapse_whitespace)
-            .filter(|title| !title.is_empty())
-    }
-
-    fn compute_description(&self, node: NodeId) -> Option<String> {
-        let base = self.base();
-        let descriptions = self.referenced_elements(node, "aria-describedby");
-        if let Some(description) = self.referenced_names(descriptions, &mut HashSet::new()) {
-            return Some(description);
-        }
-        semantic_attr(base, node, "aria-description")
-            .map(collapse_whitespace)
-            .filter(|description| !description.is_empty())
-    }
-
-    // https://www.w3.org/TR/html-aam-1.0/#accessible-name-and-description-computation
-    fn native_name(&self, node: NodeId, html: bool, local: &str) -> Option<String> {
-        let base = self.base();
-        if !html {
-            return None;
-        }
-        if is_labelable(local) || forms::is_form_associated_custom(base, node) {
-            let target = node;
-            let mut parts = Vec::new();
-            if let Some(id) = attr(base, node, "id")
-                && let Some(labels) = self.label_map.get(id)
-            {
-                for &label in labels {
-                    if forms::labeled_control(base, label) == Some(target) {
-                        let text = self.content_text(label, Some(node), false);
-                        if !text.is_empty() {
-                            parts.push(text);
-                        }
-                    }
-                }
-            }
-            if let Some(label) = enclosing_label_for(base, node)
-                && let Some(text) = self.label_text(label, node)
-            {
-                parts.push(text);
-            }
-            if let Some(text) = self.fieldset_legend_name(node) {
-                parts.push(text);
-            }
-            if !parts.is_empty() {
-                return Some(parts.join(" "));
-            }
-        }
-        match local {
-            "figure" => first_child_text(self, base, node, "figcaption"),
-            "table" => first_child_text(self, base, node, "caption"),
-            "option" => {
-                if let Some(label) = attr(base, node, "label")
-                    && !collapse_whitespace(label).is_empty()
-                {
-                    return Some(collapse_whitespace(label));
-                }
-                let text = forms::option_text(base, node);
-                (!text.is_empty()).then_some(text)
-            }
-            "img" | "area" => attr(base, node, "alt")
-                .map(collapse_whitespace)
-                .filter(|alt| !alt.is_empty()),
-            "input" => {
-                let kind = input::input_type(base, node).unwrap_or(InputType::Text);
-                match kind {
-                    InputType::Image => attr(base, node, "alt")
-                        .map(collapse_whitespace)
-                        .filter(|alt| !alt.is_empty()),
-                    InputType::Submit => Some(input_label(base, node, "Submit")),
-                    InputType::Reset => Some(input_label(base, node, "Reset")),
-                    InputType::Button => attr(base, node, "value")
-                        .map(collapse_whitespace)
-                        .filter(|value| !value.is_empty()),
-                    InputType::Hidden
-                    | InputType::Text
-                    | InputType::Search
-                    | InputType::Tel
-                    | InputType::Url
-                    | InputType::Email
-                    | InputType::Password
-                    | InputType::Date
-                    | InputType::Month
-                    | InputType::Week
-                    | InputType::Time
-                    | InputType::DatetimeLocal
-                    | InputType::Number
-                    | InputType::Range
-                    | InputType::Color
-                    | InputType::Checkbox
-                    | InputType::Radio
-                    | InputType::File => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn label_text(&self, label: NodeId, skip: NodeId) -> Option<String> {
-        let text = self.content_text(label, Some(skip), false);
-        (!text.is_empty()).then_some(text)
-    }
-
-    fn fieldset_legend_name(&self, node: NodeId) -> Option<String> {
-        let base = self.base();
-        let mut cursor = base
-            .get_node(node)
-            .and_then(|node| node.flat_parent(base.tree()));
-        while let Some(current) = cursor {
-            if is_html_element(base, current, "fieldset") {
-                let legend = base
-                    .get_node(current)?
-                    .children_iter(base.tree())
-                    .find(|&child| is_html_element(base, child, "legend"))?;
-                if contains_node(base, legend, node) {
-                    return None;
-                }
-                return self.label_text(legend, node);
-            }
-            cursor = base
-                .get_node(current)
-                .and_then(|node| node.flat_parent(base.tree()));
-        }
-        None
-    }
-
-    fn content_text(&self, root: NodeId, skip: Option<NodeId>, include_hidden: bool) -> String {
-        let base = self.base();
-        let mut out = String::new();
-        let mut stack = vec![(root, true)];
-        while let Some((current, is_root)) = stack.pop() {
-            if Some(current) == skip && !is_root {
-                continue;
-            }
-            let Some(tree) = base.get_node(current) else {
-                continue;
-            };
-            match &tree.data {
-                NodeData::Text(text) => {
-                    if is_root {
-                        continue;
-                    }
-                    out.push_str(text.content.as_lossy_str());
-                    out.push(' ');
-                }
-                NodeData::Element(element) => {
-                    if !is_root && is_pruned(base, current) {
-                        continue;
-                    }
-                    if !include_hidden
-                        && !is_root
-                        && (is_aria_hidden(base, current)
-                            || text::html_hidden(base, current)
-                            || is_display_none(base, current))
-                    {
-                        continue;
-                    }
-                    if !include_hidden
-                        && !is_root
-                        && !is_visible(base, current)
-                        && !has_visible_descendant(base, current)
-                    {
-                        continue;
-                    }
-                    let html = element.name.ns == html_namespace();
-                    let local = element.name.local.as_str();
-                    if html {
-                        match local {
-                            "input" => {
-                                let value = input::current_value(self.parsed.as_ref(), current);
-                                if input::input_type(base, current) == Some(InputType::Password) {
-                                    out.push_str(&"\u{2022}".repeat(value.chars().count()));
-                                } else {
-                                    out.push_str(&value);
-                                }
-                                out.push(' ');
-                                continue;
-                            }
-                            "textarea" => {
-                                out.push_str(&forms::textarea_api_value(base, current));
-                                out.push(' ');
-                                continue;
-                            }
-                            "select" => {
-                                out.push_str(&selected_option_text(base, current));
-                                out.push(' ');
-                                continue;
-                            }
-                            "img" | "area" => {
-                                if let Some(alt) = attr(base, current, "alt") {
-                                    out.push_str(alt);
-                                    out.push(' ');
-                                }
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                    for child in tree.flat_children(base.tree()).rev() {
-                        stack.push((child, false));
-                    }
-                }
-                NodeData::ShadowRoot { .. } | NodeData::Fragment { .. } => {
-                    for child in tree.flat_children(base.tree()).rev() {
-                        stack.push((child, false));
-                    }
-                }
-                _ => {}
-            }
-        }
-        collapse_whitespace(&out)
     }
 
     // https://www.w3.org/TR/core-aam-1.2/#state_prop_def
@@ -1006,110 +771,108 @@ fn native_role(
             ("generic", None)
         };
     }
-    native_html_role(base, node, local, aria_level)
+    if matches!(local, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+        let level = i64::from(local.as_bytes()[1] - b'0');
+        return ("heading", Some(aria_level.unwrap_or(level)));
+    }
+    (native_html_role(base, node, local), None)
 }
 
-fn native_html_role(
-    base: layout::DocRef<'_>,
-    node: NodeId,
-    local: &str,
-    aria_level: Option<i64>,
-) -> (&'static str, Option<i64>) {
-    let heading = |level: i64| ("heading", Some(aria_level.unwrap_or(level)));
+fn native_html_role(base: layout::DocRef<'_>, node: NodeId, local: &str) -> &'static str {
     match local {
         "a" | "area" => {
             if attr(base, node, "href").is_some() {
-                ("link", None)
+                "link"
             } else {
-                ("generic", None)
+                "generic"
             }
         }
-        "button" => ("button", None),
+        "button" => "button",
         "summary" => {
             if first_summary_child(base, node) {
-                ("button", None)
+                "button"
             } else {
-                ("generic", None)
+                "generic"
             }
         }
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => heading(i64::from(local.as_bytes()[1] - b'0')),
         "img" => {
             if attr(base, node, "alt").is_some_and(str::is_empty) {
-                ("none", None)
+                "none"
             } else {
-                ("image", None)
+                "image"
             }
         }
-        "input" => (input_role(base, node), None),
-        "textarea" => ("textbox", None),
+        "input" => input_role(base, node),
+        "textarea" => "textbox",
         "select" => {
             let multiple = attr(base, node, "multiple").is_some()
                 || attr(base, node, "size")
                     .and_then(|value| value.parse::<u32>().ok())
                     .is_some_and(|size| size > 1);
-            (if multiple { "listbox" } else { "combobox" }, None)
+            if multiple { "listbox" } else { "combobox" }
         }
-        "option" => ("option", None),
-        "nav" => ("navigation", None),
-        "main" => ("main", None),
-        "header" => {
-            if inside_sectioning(base, node) {
-                ("generic", None)
+        "option" => "option",
+        "nav" => "navigation",
+        "main" => "main",
+        "header" | "footer"
+            if is_inside(base, node, &["article", "aside", "main", "nav", "section"]) =>
+        {
+            "generic"
+        }
+        "header" => "banner",
+        "footer" => "contentinfo",
+        // https://www.w3.org/TR/html-aam-1.0/#el-aside
+        "aside" => {
+            if is_inside(base, node, &["article", "aside", "nav", "section"]) && !named(base, node)
+            {
+                "generic"
             } else {
-                ("banner", None)
+                "complementary"
             }
         }
-        "footer" => {
-            if inside_sectioning(base, node) {
-                ("generic", None)
-            } else {
-                ("contentinfo", None)
-            }
-        }
-        "aside" => ("complementary", None),
         "form" => {
             if named(base, node) {
-                ("form", None)
+                "form"
             } else {
-                ("generic", None)
+                "generic"
             }
         }
-        "article" => ("article", None),
+        "article" => "article",
         "section" => {
             if named(base, node) {
-                ("region", None)
+                "region"
             } else {
-                ("generic", None)
+                "generic"
             }
         }
-        "ul" | "ol" | "menu" | "dl" => ("list", None),
+        "ul" | "ol" | "menu" | "dir" | "dl" => "list",
         "li" => {
-            if inside_list(base, node) {
-                ("listitem", None)
+            if is_list_item(base, node) {
+                "listitem"
             } else {
-                ("generic", None)
+                "generic"
             }
         }
-        "table" => ("table", None),
-        "tr" => ("row", None),
-        "th" => ("columnheader", None),
-        "td" => ("cell", None),
-        "thead" | "tbody" | "tfoot" => ("rowgroup", None),
-        "caption" | "figcaption" => ("caption", None),
-        "figure" => ("figure", None),
-        "fieldset" | "details" => ("group", None),
-        "dialog" => ("dialog", None),
-        "progress" => ("progressbar", None),
-        "meter" => ("meter", None),
-        "output" => ("status", None),
-        "search" => ("search", None),
-        "blockquote" => ("blockquote", None),
-        "dt" => ("term", None),
-        "dd" => ("definition", None),
-        "iframe" => ("Iframe", None),
-        "hr" => ("separator", None),
-        "p" => ("paragraph", None),
-        _ => ("generic", None),
+        "table" => "table",
+        "tr" => "row",
+        "th" => header_cell_role(base, node),
+        "td" => "cell",
+        "thead" | "tbody" | "tfoot" => "rowgroup",
+        "caption" | "figcaption" => "caption",
+        "figure" => "figure",
+        "fieldset" | "details" | "optgroup" => "group",
+        "dialog" => "dialog",
+        "progress" => "progressbar",
+        "meter" => "meter",
+        "output" => "status",
+        "search" => "search",
+        "blockquote" => "blockquote",
+        "dt" => "term",
+        "dd" => "definition",
+        "iframe" => "Iframe",
+        "hr" => "separator",
+        "p" => "paragraph",
+        _ => "generic",
     }
 }
 
@@ -1140,7 +903,7 @@ fn input_role(base: layout::DocRef<'_>, node: NodeId) -> &'static str {
     }
 }
 
-// https://www.w3.org/TR/wai-aria-1.2/#role_definitions
+// https://w3c.github.io/aria/#role_definitions
 fn concrete_role(token: &str) -> Option<&'static str> {
     let role = token.to_ascii_lowercase();
     Some(match role.as_str() {
@@ -1206,11 +969,14 @@ fn concrete_role(token: &str) -> Option<&'static str> {
         "search" => "search",
         "searchbox" => "searchbox",
         "separator" => "separator",
+        "sectionfooter" => "sectionfooter",
+        "sectionheader" => "sectionheader",
         "slider" => "slider",
         "spinbutton" => "spinbutton",
         "status" => "status",
         "strong" => "strong",
         "subscript" => "subscript",
+        "suggestion" => "suggestion",
         "superscript" => "superscript",
         "switch" => "switch",
         "tab" => "tab",
@@ -1274,47 +1040,78 @@ fn has_global_aria(base: layout::DocRef<'_>, node: NodeId) -> bool {
 }
 
 fn named(base: layout::DocRef<'_>, node: NodeId) -> bool {
+    let references = || {
+        let scope = root_of(base, node);
+        semantic_attr(base, node, "aria-labelledby").is_some_and(|ids| {
+            ids.split_ascii_whitespace()
+                .any(|id| first_element_with_id(base, scope, id).is_some())
+        })
+    };
     semantic_attr(base, node, "aria-label")
         .is_some_and(|value| !collapse_whitespace(value).is_empty())
-        || semantic_attr(base, node, "aria-labelledby")
-            .is_some_and(|value| !value.trim().is_empty())
+        || references()
         || attr(base, node, "title").is_some_and(|value| !collapse_whitespace(value).is_empty())
 }
 
-// https://html.spec.whatwg.org/multipage/sections.html#sectioning-content
-fn inside_sectioning(base: layout::DocRef<'_>, node: NodeId) -> bool {
-    let mut cursor = base
-        .get_node(node)
-        .and_then(|node| node.flat_parent(base.tree()));
-    while let Some(current) = cursor {
-        if is_html_element_any(
-            base,
-            current,
-            &["article", "aside", "main", "nav", "section"],
-        ) {
-            return true;
-        }
-        cursor = base
-            .get_node(current)
-            .and_then(|node| node.flat_parent(base.tree()));
-    }
-    false
+fn is_inside(base: layout::DocRef<'_>, node: NodeId, locals: &[&str]) -> bool {
+    flat_ancestors(base, node).any(|ancestor| is_html_element_any(base, ancestor, locals))
 }
 
-// https://html.spec.whatwg.org/multipage/grouping-content.html#the-li-element
-fn inside_list(base: layout::DocRef<'_>, node: NodeId) -> bool {
-    let mut cursor = base
-        .get_node(node)
-        .and_then(|node| node.flat_parent(base.tree()));
-    while let Some(current) = cursor {
-        if is_html_element_any(base, current, &["ul", "ol", "menu"]) {
-            return true;
-        }
-        cursor = base
-            .get_node(current)
-            .and_then(|node| node.flat_parent(base.tree()));
+fn flat_ancestors(base: layout::DocRef<'_>, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    let parent = move |id| base.get_node(id)?.flat_parent(base.tree());
+    std::iter::successors(parent(node), move |&id| parent(id))
+}
+
+// https://www.w3.org/TR/html-aam-1.0/#el-li
+fn is_list_item(base: layout::DocRef<'_>, node: NodeId) -> bool {
+    let explicit = |id| {
+        semantic_attr(base, id, "role")?
+            .split_ascii_whitespace()
+            .find_map(concrete_role)
+    };
+    let list = flat_ancestors(base, node).find(|&ancestor| {
+        explicit(ancestor) == Some("list")
+            || is_html_element_any(base, ancestor, &["ul", "ol", "menu"])
+    });
+    if let Some(list) = list {
+        return !matches!(explicit(list), Some("none" | "presentation"));
     }
-    false
+    // https://www.w3.org/TR/wai-aria-1.2/#aria-owns
+    let Some(id) = attr(base, node, "id") else {
+        return false;
+    };
+    let owner = shadow_including_inclusive_descendants(base, root_of(base, node)).find(|owner| {
+        attr(base, owner.id, "aria-owns")
+            .is_some_and(|owned| owned.split_ascii_whitespace().any(|owned| owned == id))
+    });
+    owner.is_some_and(|owner| {
+        explicit(owner.id) == Some("list")
+            || is_html_element_any(base, owner.id, &["ul", "ol", "menu"])
+    })
+}
+
+// https://www.w3.org/TR/html-aam-1.0/#el-th
+// https://html.spec.whatwg.org/multipage/tables.html#column-header
+fn header_cell_role(base: layout::DocRef<'_>, node: NodeId) -> &'static str {
+    let scope = attr(base, node, "scope").map(str::to_ascii_lowercase);
+    match scope.as_deref() {
+        Some("row" | "rowgroup") => return "rowheader",
+        Some("col" | "colgroup") => return "columnheader",
+        _ => {}
+    }
+    let in_data_row = base
+        .get_node(node)
+        .and_then(|tree| tree.parent)
+        .is_some_and(|row| {
+            base.tree()
+                .children(row)
+                .any(|cell| is_html_element(base, cell, "td"))
+        });
+    if in_data_row {
+        "rowheader"
+    } else {
+        "columnheader"
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-details-element
@@ -1432,35 +1229,6 @@ fn push_string(props: &mut Vec<AxProperty>, name: &str, value: String) {
     });
 }
 
-fn input_label(base: layout::DocRef<'_>, node: NodeId, default: &str) -> String {
-    attr(base, node, "value").map_or_else(|| default.to_owned(), collapse_whitespace)
-}
-
-fn first_child_text(
-    builder: &AxBuilder<'_>,
-    base: layout::DocRef<'_>,
-    node: NodeId,
-    local: &str,
-) -> Option<String> {
-    let child = base
-        .get_node(node)?
-        .children_iter(base.tree())
-        .find(|&child| is_html_element(base, child, local))?;
-    let text = builder.content_text(child, None, false);
-    (!text.is_empty()).then_some(text)
-}
-
-fn selected_option_text(base: layout::DocRef<'_>, select: NodeId) -> String {
-    forms::select_options(base, select)
-        .into_iter()
-        .find(|option| {
-            base.get_node(*option)
-                .and_then(|tree| tree.data.downcast_element())
-                .is_some_and(layout::ElementData::selectedness)
-        })
-        .map_or_else(String::new, |option| forms::option_text(base, option))
-}
-
 fn element_kind(base: layout::DocRef<'_>, node: NodeId) -> (bool, Option<String>) {
     base.get_node(node)
         .and_then(|tree| tree.data.downcast_element())
@@ -1488,19 +1256,6 @@ fn is_html_element_any(base: layout::DocRef<'_>, node: NodeId, locals: &[&str]) 
         })
 }
 
-fn contains_node(base: layout::DocRef<'_>, root: NodeId, node: NodeId) -> bool {
-    let mut stack = vec![root];
-    while let Some(current) = stack.pop() {
-        if current == node {
-            return true;
-        }
-        if let Some(tree) = base.get_node(current) {
-            stack.extend(tree.children_iter(base.tree()));
-        }
-    }
-    false
-}
-
 fn enclosing_label_for(base: layout::DocRef<'_>, node: NodeId) -> Option<NodeId> {
     let mut cursor = base
         .get_node(node)
@@ -1526,65 +1281,32 @@ fn is_labelable(local: &str) -> bool {
     )
 }
 
-fn name_from_content(role: &str) -> bool {
-    matches!(
-        role,
-        "button"
-            | "link"
-            | "heading"
-            | "option"
-            | "listitem"
-            | "cell"
-            | "columnheader"
-            | "rowheader"
-            | "row"
-            | "gridcell"
-            | "tab"
-            | "menuitem"
-            | "menuitemcheckbox"
-            | "menuitemradio"
-            | "checkbox"
-            | "radio"
-            | "switch"
-            | "treeitem"
-            | "tooltip"
-    )
-}
-
-fn index_element_ids(base: layout::DocRef<'_>, root: NodeId) -> HashMap<String, NodeId> {
+fn index_element_ids(base: layout::DocRef<'_>, root: NodeId) -> HashMap<(NodeId, String), NodeId> {
     let mut map = HashMap::new();
-    let mut stack = vec![root];
-    while let Some(current) = stack.pop() {
-        if is_pruned(base, current) {
-            continue;
-        }
-        if let Some(id) = attr(base, current, "id")
+    for node in shadow_including_inclusive_descendants(base, root) {
+        if let Some(id) = attr(base, node.id, "id")
             && !id.is_empty()
         {
-            map.entry(id.to_owned()).or_insert(current);
-        }
-        if let Some(tree) = base.get_node(current) {
-            stack.extend(tree.flat_children(base.tree()).rev());
+            map.entry((root_of(base, node.id), id.to_owned()))
+                .or_insert(node.id);
         }
     }
     map
 }
 
-fn index_for_labels(base: layout::DocRef<'_>, root: NodeId) -> HashMap<String, Vec<NodeId>> {
-    let mut map: HashMap<String, Vec<NodeId>> = HashMap::new();
-    let mut stack = vec![root];
-    while let Some(current) = stack.pop() {
-        if is_pruned(base, current) {
-            continue;
-        }
-        if is_html_element(base, current, "label")
-            && let Some(target) = attr(base, current, "for")
+fn index_for_labels(
+    base: layout::DocRef<'_>,
+    root: NodeId,
+) -> HashMap<(NodeId, String), Vec<NodeId>> {
+    let mut map: HashMap<(NodeId, String), Vec<NodeId>> = HashMap::new();
+    for node in shadow_including_inclusive_descendants(base, root) {
+        if is_html_element(base, node.id, "label")
+            && let Some(target) = attr(base, node.id, "for")
             && !target.is_empty()
         {
-            map.entry(target.to_owned()).or_default().push(current);
-        }
-        if let Some(tree) = base.get_node(current) {
-            stack.extend(tree.flat_children(base.tree()).rev());
+            map.entry((root_of(base, node.id), target.to_owned()))
+                .or_default()
+                .push(node.id);
         }
     }
     map

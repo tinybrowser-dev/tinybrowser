@@ -12,7 +12,7 @@ use servo_style::selector_parser::PseudoElement;
 use servo_style::servo_arc::Arc as ServoArc;
 use servo_style::stylesheets::{CssRuleType, Origin};
 use servo_style::values::generics::easing::BeforeFlag;
-use servo_style::values::specified::TimingFunction;
+use servo_style::values::specified::{AnimationRangeStart, TimingFunction};
 use style::DocumentUrlExt as _;
 use style::driver::author_parser_context;
 pub use style::driver::script_animations::{CompositeOperation, EffectProgress};
@@ -70,6 +70,17 @@ impl BaseDocument {
     pub fn serialize_easing(&self, easing: &str) -> Option<String> {
         self.parse_easing(easing)
             .map(|easing| easing.to_css_string())
+    }
+
+    // https://drafts.csswg.org/scroll-animations-1/#dom-keyframeanimationoptions-rangestart — like Chromium, a length that depends on the font is invalid
+    pub fn is_animation_range(&self, range: &str) -> bool {
+        let url_data = self.url.url_extra_data();
+        let mut context =
+            author_parser_context(&url_data, CssRuleType::Style, QuirksMode::NoQuirks);
+        context.parsing_mode = ParsingMode::DISALLOW_COMPUTATIONALLY_DEPENDENT;
+        Parser::new(range)
+            .parse_entirely(|input| AnimationRangeStart::parse(&context, input))
+            .is_ok()
     }
 
     // https://drafts.csswg.org/css-easing-2/#easing-functions

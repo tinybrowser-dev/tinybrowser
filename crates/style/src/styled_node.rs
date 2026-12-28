@@ -212,25 +212,16 @@ impl StyledNodeExt for Node {
 
         // https://drafts.csswg.org/css-contain-2/#containment-layout
         // https://drafts.csswg.org/css-contain-2/#containment-paint
-        if self
-            .containment(styles)
+        self.containment(styles)
             .intersects(Contain::LAYOUT | Contain::PAINT)
-        {
-            return true;
-        }
-
-        if style.get_box().isolation == Isolation::Isolate {
-            return true;
-        }
-
-        if style.get_effects().mix_blend_mode
-            != servo_style::computed_values::mix_blend_mode::T::Normal
-        {
-            return true;
-        }
-
-        false
     }
+
+    // https://drafts.csswg.org/css-color-4/#transparency
+    // https://drafts.fxtf.org/filter-effects-1/#FilterProperty
+    // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty
+    // https://drafts.fxtf.org/css-masking-1/#the-clip-path
+    // https://drafts.fxtf.org/css-masking-1/#the-mask-image
+    // https://drafts.fxtf.org/compositing-1/#csscompositingrules_CSS
 
     fn applies_atomic_paint_effect(&self, styles: &crate::StyleTable) -> bool {
         use servo_style::values::computed::basic_shape::ClipPath;
@@ -245,7 +236,13 @@ impl StyledNodeExt for Node {
         }
 
         let effects = style.get_effects();
-        if !effects.filter.0.is_empty() {
+        if !effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty() {
+            return true;
+        }
+
+        if effects.mix_blend_mode != servo_style::computed_values::mix_blend_mode::T::Normal
+            || style.get_box().isolation == Isolation::Isolate
+        {
             return true;
         }
 

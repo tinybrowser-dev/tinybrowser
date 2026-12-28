@@ -20,8 +20,8 @@ use servo_style::{
     },
     values::{
         computed::{
-            BackgroundRepeat, Gradient as StyloGradient, Image as ComputedImage, LengthPercentage,
-            background::BackgroundSize,
+            BackgroundRepeat, Color as StyloColor, Gradient as StyloGradient,
+            Image as ComputedImage, LengthPercentage, background::BackgroundSize,
         },
         generics::image::GenericImage,
         specified::background::BackgroundRepeatKeyword,
@@ -65,6 +65,33 @@ impl From<StyloBackgroundOrigin> for BoxModelBox {
     }
 }
 
+// https://drafts.csswg.org/css-backgrounds-4/#background-clip
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ClipMask {
+    text: bool,
+    border_area: bool,
+}
+
+impl ClipMask {
+    const NONE: Self = Self {
+        text: false,
+        border_area: false,
+    };
+
+    fn of(clip: StyloBackgroundClip) -> Self {
+        Self {
+            text: matches!(
+                clip,
+                StyloBackgroundClip::Text | StyloBackgroundClip::BorderAreaText
+            ),
+            border_area: matches!(
+                clip,
+                StyloBackgroundClip::BorderArea | StyloBackgroundClip::BorderAreaText
+            ),
+        }
+    }
+}
+
 pub(super) struct ImageLayerStyles<'a> {
     pub stylo_image: &'a ComputedImage,
     pub image_data: Option<&'a ImageResourceData>,
@@ -73,7 +100,7 @@ pub(super) struct ImageLayerStyles<'a> {
     pub repeat: &'a BackgroundRepeat,
     pub size: &'a BackgroundSize,
     pub clip: BoxModelBox,
-    pub text_clip: bool,
+    pub clip_mask: ClipMask,
     pub origin: BoxModelBox,
     pub attachment: StyloBackgroundAttachment,
 }
@@ -92,7 +119,7 @@ impl<'a> ImageLayerStyles<'a> {
             repeat: get_cyclic(&bg_styles.background_repeat.0, idx),
             size: get_cyclic(&bg_styles.background_size.0, idx),
             clip: (*get_cyclic(&bg_styles.background_clip.0, idx)).into(),
-            text_clip: *get_cyclic(&bg_styles.background_clip.0, idx) == StyloBackgroundClip::Text,
+            clip_mask: ClipMask::of(*get_cyclic(&bg_styles.background_clip.0, idx)),
             origin: (*get_cyclic(&bg_styles.background_origin.0, idx)).into(),
             attachment: *get_cyclic(&bg_styles.background_attachment.0, idx),
         }
@@ -111,7 +138,7 @@ impl<'a> ImageLayerStyles<'a> {
             repeat: get_cyclic(&svg_styles.mask_repeat.0, idx),
             size: get_cyclic(&svg_styles.mask_size.0, idx),
             clip: (*get_cyclic(&svg_styles.mask_clip.0, idx)).into(),
-            text_clip: false,
+            clip_mask: ClipMask::NONE,
             origin: (*get_cyclic(&svg_styles.mask_origin.0, idx)).into(),
             attachment: StyloBackgroundAttachment::Scroll,
         }
@@ -131,23 +158,20 @@ impl ElementCx<'_, '_> {
         // https://drafts.csswg.org/css-backgrounds-3/#background-painting-area
         let canvas = self.canvas_background_paint_area.is_some();
 
-        let mut text_run = !canvas && last_clip == StyloBackgroundClip::Text;
-        if text_run {
-            self.begin_text_clip_group(scene);
-        }
+        let mask_of = |mask: ClipMask| if canvas { ClipMask::NONE } else { mask };
+        let mut mask = mask_of(ClipMask::of(last_clip));
+        self.begin_clip_mask_group(scene, mask);
         if canvas || self.context.canvas_background_node_id != Some(self.node.id) {
             self.draw_solid_bg(scene, &background_clip_path);
         }
 
         for idx in (0..layer_count).rev() {
             let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
-            if !canvas && layer.text_clip != text_run {
-                if text_run {
-                    self.end_text_clip_group(scene);
-                } else {
-                    self.begin_text_clip_group(scene);
-                }
-                text_run = layer.text_clip;
+            let layer_mask = mask_of(layer.clip_mask);
+            if layer_mask != mask {
+                self.end_clip_mask_group(scene, mask);
+                self.begin_clip_mask_group(scene, layer_mask);
+                mask = layer_mask;
             }
             if layer_paints_nothing(&layer) {
                 continue;
@@ -165,12 +189,13 @@ impl ElementCx<'_, '_> {
                 },
             );
         }
-        if text_run {
-            self.end_text_clip_group(scene);
-        }
+        self.end_clip_mask_group(scene, mask);
     }
 
-    fn begin_text_clip_group(&self, scene: &mut impl PaintScene) {
+    fn begin_clip_mask_group(&self, scene: &mut impl PaintScene, mask: ClipMask) {
+        if mask == ClipMask::NONE {
+            return;
+        }
         scene.push_layer(
             Fill::NonZero,
             Mix::Normal,
@@ -182,7 +207,10 @@ impl ElementCx<'_, '_> {
         );
     }
 
-    fn end_text_clip_group(&self, scene: &mut impl PaintScene) {
+    fn end_clip_mask_group(&self, scene: &mut impl PaintScene, mask: ClipMask) {
+        if mask == ClipMask::NONE {
+            return;
+        }
         scene.push_layer(
             Fill::NonZero,
             BlendMode::new(Mix::Normal, Compose::DestIn),
@@ -192,13 +220,18 @@ impl ElementCx<'_, '_> {
             None,
             None,
         );
-        match self.inline_text {
-            Some(mask) => self
-                .context
-                .draw_inline_text_mask(scene, self.node.id, mask),
-            None => self
-                .context
-                .draw_text_mask(scene, self.node.id, self.transform, true),
+        if mask.border_area {
+            self.draw_border_area(scene);
+        }
+        if mask.text {
+            match self.inline_text {
+                Some(mask) => self
+                    .context
+                    .draw_inline_text_mask(scene, self.node.id, mask),
+                None => self
+                    .context
+                    .draw_text_mask(scene, self.node.id, self.transform, true),
+            }
         }
         scene.pop_layer();
         scene.pop_layer();
@@ -242,8 +275,8 @@ impl ElementCx<'_, '_> {
             GenericImage::LightDark(_)
             | GenericImage::PaintWorklet(_)
             | GenericImage::CrossFade(_)
-            | GenericImage::Image(_)
             | GenericImage::ImageSet(_) => {}
+            GenericImage::Image(color) => self.draw_color_image_layer(scene, color, layer),
         }
     }
 
@@ -695,11 +728,62 @@ impl ElementCx<'_, '_> {
         }
     }
 
+    // https://drafts.csswg.org/css-images-4/#color-images
+    fn draw_color_image_layer(
+        &self,
+        scene: &mut impl PaintScene,
+        color: &StyloColor,
+        layer: &ImageLayerStyles,
+    ) {
+        let color = color
+            .resolve_to_absolute(&self.style.clone_color())
+            .as_srgb_color();
+        self.for_each_generated_tile(layer, |tile_rect, transform| {
+            scene.fill(
+                peniko::Fill::NonZero,
+                transform,
+                color,
+                None,
+                &tile_rect,
+                AntiAliasing::Enabled,
+            );
+        });
+    }
+
     fn draw_gradient_layer(
         &self,
         scene: &mut impl PaintScene,
         gradient: &StyloGradient,
         layer: &ImageLayerStyles,
+    ) {
+        let bounding_box = self.frame.border_box.bounding_box();
+        let current_color = self.style.clone_color();
+        let mut brush = None;
+        self.for_each_generated_tile(layer, |tile_rect, transform| {
+            let (gradient, gradient_transform) = brush.get_or_insert_with(|| {
+                to_peniko_gradient(
+                    gradient,
+                    tile_rect,
+                    bounding_box,
+                    self.scale,
+                    &current_color,
+                )
+            });
+            scene.fill(
+                peniko::Fill::NonZero,
+                transform,
+                anyrender::Paint::Gradient(&*gradient),
+                *gradient_transform,
+                &tile_rect,
+                AntiAliasing::Enabled,
+            );
+        });
+    }
+
+    fn for_each_generated_tile(
+        &self,
+        layer: &ImageLayerStyles,
+        mut paint_tile: impl FnMut(Rect, Affine),
     ) {
         let (origin_rect, base_transform, clip_rect) = self.layer_areas(layer);
         let (bg_pos, bg_size) =
@@ -731,18 +815,6 @@ impl ElementCx<'_, '_> {
         }
 
         let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
-        let bounding_box = self.frame.border_box.bounding_box();
-        let current_color = self.style.clone_color();
-
-        let (gradient, gradient_transform) = to_peniko_gradient(
-            gradient,
-            tile_rect,
-            bounding_box,
-            self.scale,
-            &current_color,
-        );
-        let brush = anyrender::Paint::Gradient(&gradient);
-
         let transform = base_transform.pre_translate(Vec2 {
             x: x.translate,
             y: y.translate,
@@ -750,18 +822,12 @@ impl ElementCx<'_, '_> {
 
         for hc in 0..y.count {
             for wc in 0..x.count {
-                let transform = transform.pre_translate(Vec2 {
-                    x: f64::from(wc) * x.stride,
-                    y: f64::from(hc) * y.stride,
-                });
-
-                scene.fill(
-                    peniko::Fill::NonZero,
-                    transform,
-                    brush.clone(),
-                    gradient_transform,
-                    &tile_rect,
-                    AntiAliasing::Enabled,
+                paint_tile(
+                    tile_rect,
+                    transform.pre_translate(Vec2 {
+                        x: f64::from(wc) * x.stride,
+                        y: f64::from(hc) * y.stride,
+                    }),
                 );
             }
         }

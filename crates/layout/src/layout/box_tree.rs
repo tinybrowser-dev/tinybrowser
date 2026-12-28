@@ -27,6 +27,7 @@ pub struct BoxSlot {
     pub anonymous_blocks: ThinVec<NodeId>,
     pub paint_children: Option<ThinVec<NodeId>>,
     pub stacking_context: Option<Box<StackingContext>>,
+    pub inline_groups: Option<Box<StackingContext>>,
     pub sc_contribution_cache: ThinVec<HoistedPaintChild>,
     pub layout_data: Option<Box<LayoutData>>,
     pub inline_layout_data: Option<Box<TextLayout>>,
@@ -47,6 +48,7 @@ impl Default for BoxSlot {
             anonymous_blocks: ThinVec::new(),
             paint_children: None,
             stacking_context: None,
+            inline_groups: None,
             sc_contribution_cache: ThinVec::new(),
             layout_data: None,
             inline_layout_data: None,
@@ -479,6 +481,16 @@ impl LayoutTable {
     pub fn stacking_context(&self, id: NodeId) -> Option<&StackingContext> {
         self.get(id)
             .and_then(|slot| slot.stacking_context.as_deref())
+    }
+
+    #[inline]
+    pub fn painted_contexts(&self, id: NodeId) -> impl Iterator<Item = &StackingContext> {
+        self.get(id).into_iter().flat_map(|slot| {
+            slot.stacking_context
+                .as_deref()
+                .into_iter()
+                .chain(slot.inline_groups.as_deref())
+        })
     }
 
     #[inline]

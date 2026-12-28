@@ -1149,7 +1149,8 @@ fn open_websocket(
         return Ok(());
     }
     // https://www.w3.org/TR/mixed-content/#should-block-fetch
-    let secure_client = secure_context::is_potentially_trustworthy(&initiator_url(&initiator));
+    let secure_client = open.ancestor_restricts_mixed_content
+        || secure_context::is_potentially_trustworthy(&initiator_url(&initiator));
     if secure_client && !secure_context::is_potentially_trustworthy(&open.url) {
         fail_websocket(assignment, open.target, open.id);
         return Ok(());
@@ -1449,6 +1450,7 @@ fn window_initiator(
         referrer_policy
     };
     Ok(crate::actor::NavigationInitiator {
+        client: origin.clone(),
         origin,
         referrer,
         referrer_policy,

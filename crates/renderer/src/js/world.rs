@@ -1084,6 +1084,8 @@ pub(crate) enum GlobalKind {
 pub(crate) struct ParentContext {
     pub(crate) origin: url::Origin,
     pub(crate) first_party: bool,
+    // https://www.w3.org/TR/mixed-content/#categorize-settings-object
+    pub(crate) restricts_mixed_content: bool,
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
@@ -1249,6 +1251,19 @@ impl DocumentData {
         } else {
             requested
         }
+    }
+
+    // https://www.w3.org/TR/mixed-content/#categorize-settings-object
+    pub(crate) fn ancestor_restricts_mixed_content(&self) -> bool {
+        self.parent_context
+            .as_ref()
+            .is_some_and(|parent| parent.restricts_mixed_content)
+    }
+
+    // https://www.w3.org/TR/mixed-content/#categorize-settings-object
+    pub(crate) fn restricts_mixed_content(&self) -> bool {
+        matches!(&self.origin, url::Origin::Tuple(scheme, _, _) if scheme == "https")
+            || self.ancestor_restricts_mixed_content()
     }
 
     // https://privacycg.github.io/storage-access/#first-party-site-context
@@ -2923,15 +2938,17 @@ impl World {
 
     // https://privacycg.github.io/storage-access/#first-party-site-context
     pub(crate) fn set_parent_context(&mut self, parent: &Self) {
-        let (origin, first_party) = {
+        let context = {
             let parent_doc = parent.doc.borrow();
-            (parent_doc.origin.clone(), parent_doc.first_party)
+            ParentContext {
+                origin: parent_doc.origin.clone(),
+                first_party: parent_doc.first_party,
+                restricts_mixed_content: parent_doc.document_url.scheme() == "https"
+                    || parent_doc.restricts_mixed_content(),
+            }
         };
         let mut doc = self.doc.borrow_mut();
-        doc.parent_context = Some(ParentContext {
-            origin,
-            first_party,
-        });
+        doc.parent_context = Some(context);
         doc.refresh_first_party();
     }
 

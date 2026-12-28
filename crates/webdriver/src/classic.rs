@@ -6,9 +6,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 mod request;
 
 use browser::{
-    ActionElementRef, ActionOriginError, BrowserHandle, Cookie, CookieDomain, DirectCookie,
-    FrameId, GotoOutcome, InputEvent, NewTabOptions, PointerActionProps, PromptBehavior,
-    PromptEvent, PromptKind, RemoteValue, RenderRequest, SameSite, ScreenshotClip,
+    ActionElementRef, ActionOriginError, AxNode, BrowserHandle, Cookie, CookieDomain, DirectCookie,
+    DomReply, DomRequest, FrameId, GotoOutcome, InputEvent, NewTabOptions, PointerActionProps,
+    PromptBehavior, PromptEvent, PromptKind, RemoteValue, RenderRequest, SameSite, ScreenshotClip,
     ScreenshotFormat, ScreenshotRequest, ScriptFailure, TabError, TabEvent, TabHandle, TabId,
     TabPlacement, WindowBounds, WindowStateRequest,
 };
@@ -1721,14 +1721,31 @@ async fn element_enabled(
     read_element_bool(sessions, session, element, body).await
 }
 
+async fn element_ax_node(
+    sessions: &Mutex<Sessions>,
+    session: &str,
+    element: &str,
+) -> Result<AxNode, Reply> {
+    let (snapshot, remote) = locate_element(sessions, session, element).await?;
+    let reply = snapshot
+        .tab
+        .dom(snapshot.frame, DomRequest::GetAxNode { node: remote })
+        .await
+        .map_err(|err| error(500, "unknown error", &err.to_string()))?;
+    let DomReply::AxNode { node } = reply else {
+        return Err(error(500, "unknown error", "unexpected reply to GetAxNode"));
+    };
+    node.ok_or_else(|| stale_element("element not found"))
+}
+
 // https://w3c.github.io/webdriver/#get-computed-role
 async fn element_computed_role(
     sessions: &Mutex<Sessions>,
     session: &str,
     element: &str,
 ) -> CommandResult {
-    let body = "const explicit=el.getAttribute('role');if(explicit)return explicit.trim().split(/\\s+/)[0];const tag=(el.tagName||'').toLowerCase();const map={a:el.hasAttribute('href')?'link':'generic',button:'button',input:el.type==='checkbox'?'checkbox':el.type==='radio'?'radio':'textbox',textarea:'textbox',select:'combobox',img:'img',nav:'navigation',main:'main',header:'banner',footer:'contentinfo',aside:'complementary',h1:'heading',h2:'heading',h3:'heading',h4:'heading',h5:'heading',h6:'heading',ul:'list',ol:'list',li:'listitem',table:'table',tr:'row',td:'cell',th:'columnheader',form:'form',dialog:'dialog'};return map[tag]||'generic';";
-    read_element_string(sessions, session, element, body).await
+    let node = element_ax_node(sessions, session, element).await?;
+    Ok(json!(node.role))
 }
 
 // https://w3c.github.io/webdriver/#get-computed-label
@@ -1737,8 +1754,8 @@ async fn element_computed_label(
     session: &str,
     element: &str,
 ) -> CommandResult {
-    let body = "const aria=el.getAttribute('aria-label');if(aria)return aria;const labelledby=el.getAttribute('aria-labelledby');if(labelledby){return labelledby.split(/\\s+/).map(id=>{const t=document.getElementById(id);return t?(t.textContent||'').trim():'';}).filter(Boolean).join(' ');}if(el.id){const lbl=document.querySelector('label[for=\"'+CSS.escape(el.id)+'\"]');if(lbl)return (lbl.textContent||'').trim();}const alt=el.getAttribute('alt');if(alt)return alt;const title=el.getAttribute('title');if(title)return title;return (el.textContent||'').trim();";
-    read_element_string(sessions, session, element, body).await
+    let node = element_ax_node(sessions, session, element).await?;
+    Ok(json!(node.name.unwrap_or_default()))
 }
 
 // https://w3c.github.io/webdriver/#element-click

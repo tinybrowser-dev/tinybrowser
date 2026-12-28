@@ -370,6 +370,48 @@ pub(crate) fn font_features(font_styles: &stylo::Font) -> Vec<parley::FontFeatur
     features
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BidiControls {
+    pub(crate) start: &'static str,
+    pub(crate) end: &'static str,
+}
+
+// https://drafts.csswg.org/css-writing-modes-4/#bidi-control-codes-injection-table
+pub(crate) fn bidi_controls(
+    direction: stylo::Direction,
+    unicode_bidi: stylo::UnicodeBidi,
+) -> Option<BidiControls> {
+    let rtl = direction == stylo::Direction::Rtl;
+    let by_direction = |left_to_right, right_to_left| {
+        if rtl { right_to_left } else { left_to_right }
+    };
+    let (start, end) = match unicode_bidi {
+        stylo::UnicodeBidi::Normal => return None,
+        stylo::UnicodeBidi::Embed => (by_direction("\u{202A}", "\u{202B}"), "\u{202C}"),
+        stylo::UnicodeBidi::Isolate => (by_direction("\u{2066}", "\u{2067}"), "\u{2069}"),
+        stylo::UnicodeBidi::BidiOverride => (by_direction("\u{202D}", "\u{202E}"), "\u{202C}"),
+        stylo::UnicodeBidi::IsolateOverride => (
+            by_direction("\u{2068}\u{202D}", "\u{2068}\u{202E}"),
+            "\u{202C}\u{2069}",
+        ),
+        stylo::UnicodeBidi::Plaintext => ("\u{2068}", "\u{2069}"),
+    };
+    Some(BidiControls { start, end })
+}
+
+// https://drafts.csswg.org/css-writing-modes-4/#bidi-control-codes-injection-table — a block container only overrides, since its embedding is the paragraph itself
+pub(crate) fn root_bidi_controls(
+    direction: stylo::Direction,
+    unicode_bidi: stylo::UnicodeBidi,
+) -> Option<BidiControls> {
+    match unicode_bidi {
+        stylo::UnicodeBidi::BidiOverride | stylo::UnicodeBidi::IsolateOverride => {
+            bidi_controls(direction, stylo::UnicodeBidi::BidiOverride)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn base_direction(
     direction: stylo::Direction,
     unicode_bidi: stylo::UnicodeBidi,
