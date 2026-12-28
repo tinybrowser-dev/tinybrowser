@@ -5,8 +5,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use layout::node::Attribute;
-use layout::{CustomElementRegistry, Node, NodeData, is_valid_custom_element_name};
-use markup5ever::{LocalName, Prefix, QualName};
+use layout::{
+    Atom, CustomElementRegistry, ElementData, Node, NodeData, is_valid_custom_element_name,
+};
+use markup5ever::{LocalName, Prefix, QualName, ns};
 use rquickjs::{Array, Ctx, Exception, Function, Object, Persistent, Result, Value};
 
 use super::attributes::attribute_ns_value;
@@ -328,9 +330,8 @@ fn engines<'js>(ctx: &Ctx<'js>) -> Result<Vec<Hooks<'js>>> {
 }
 
 fn is_candidate(node: &Node) -> bool {
-    node.element_data().is_some_and(|element| {
-        element.name.ns == html_namespace() && is_valid_custom_element_name(&element.name.local)
-    })
+    node.element_data()
+        .is_some_and(ElementData::may_have_custom_element_definition)
 }
 
 // https://dom.spec.whatwg.org/#concept-shadow-including-tree-order
@@ -710,11 +711,11 @@ pub(super) fn create_element<'js>(
     ctx: &Ctx<'js>,
     document: NodeId,
     name: QualName,
-    is: bool,
+    is: Option<&str>,
     registry: Option<CustomElementRegistry>,
 ) -> Result<Value<'js>> {
     let may_be_defined = name.ns == html_namespace()
-        && is_valid_custom_element_name(&name.local)
+        && (is.is_some() || is_valid_custom_element_name(&name.local))
         && crate::js::reactions::any_defined(ctx)?;
     if may_be_defined {
         let used = match registry {
@@ -728,20 +729,16 @@ pub(super) fn create_element<'js>(
                 nullable(ctx, name.prefix.as_deref())?,
                 object,
                 false,
+                nullable(ctx, is)?,
             ))?;
             if !element.is_undefined() {
                 return Ok(element);
             }
         }
     }
-    let is = is && name.ns == html_namespace();
-    let element = new_element(ctx, document, name, registry)?;
+    let element = new_element(ctx, document, name, registry, is)?;
     if may_be_defined {
         upgrade(ctx, &[element])?;
-    }
-    // https://dom.spec.whatwg.org/#concept-create-element — an element with an is value waits for its definition.
-    if is {
-        mark_defined(ctx, element, false)?;
     }
     wrap_node(ctx, element)
 }
@@ -761,6 +758,7 @@ pub(super) fn new_element(
     document: NodeId,
     name: QualName,
     registry: Option<CustomElementRegistry>,
+    is: Option<&str>,
 ) -> Result<NodeId> {
     let (_, documents) = shared(ctx)?;
     let mut documents = documents.borrow_mut();
@@ -771,6 +769,9 @@ pub(super) fn new_element(
     let mut mutator = parsed.mutate();
     let node = mutator.create_element(name, Vec::new());
     mutator.set_custom_element_registry(node, registry);
+    if let Some(is) = is {
+        mutator.set_is_value(node, Atom::from(is));
+    }
     Ok(node)
 }
 
@@ -826,9 +827,15 @@ pub(crate) fn construct_for_token(
         return Ok(None);
     };
     let engine = own_engine(ctx)?;
-    let defined: bool = engine
-        .get::<_, Function>("defines")?
-        .call((object.clone(), name.local.as_str()))?;
+    let is_value = attributes
+        .iter()
+        .find(|attribute| attribute.name.ns == ns!() && attribute.name.local.as_str() == "is")
+        .map(|attribute| attribute.value.as_lossy_str());
+    let defined: bool = engine.get::<_, Function>("defines")?.call((
+        object.clone(),
+        name.local.as_str(),
+        nullable(ctx, is_value)?,
+    ))?;
     if !defined {
         return Ok(None);
     }
@@ -851,6 +858,7 @@ pub(crate) fn construct_for_token(
             nullable(ctx, name.prefix.as_deref())?,
             object,
             stack_is_empty,
+            nullable(ctx, is_value)?,
         ));
         let element = element.and_then(|element: Value| {
             append_attributes(ctx, node_of(ctx, &element)?, attributes)?;
@@ -896,10 +904,13 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbCustomElementRegistryOf", 1, wrap_registry_of),
             ("__tbRegisterCustomElementRegistry", 2, wrap_register),
             ("__tbNoteCustomDefined", 1, wrap_note_defined),
-            ("__tbUpgradeCandidates", 3, wrap_upgrade_candidates),
+            ("__tbUpgradeCandidates", 4, wrap_upgrade_candidates),
             ("__tbInitializeCustomElementRegistry", 2, wrap_initialize),
-            ("__tbCreateCustomElement", 2, wrap_create_custom_element),
+            ("__tbCreateCustomElement", 3, wrap_create_custom_element),
             ("__tbCreateFailedElement", 4, wrap_create_failed_element),
+            ("__tbCreateBuiltInElement", 5, wrap_create_built_in_element),
+            ("__tbIsValueOf", 1, wrap_is_value_of),
+            ("__tbHTMLElementInterface", 1, wrap_element_interface),
             ("__tbAcceptConstructed", 5, wrap_accept_constructed),
             ("__tbCustomElementAttributes", 1, wrap_attributes),
             ("__tbSetDefined", 1, wrap_set_defined),
@@ -913,7 +924,7 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
                 2,
                 wrap_report_constructor_error
             ),
-            ("__tbFallbackPrototype", 1, wrap_fallback_prototype),
+            ("__tbFallbackPrototype", 2, wrap_fallback_prototype),
             ("__tbValidCustomElementName", 1, wrap_valid_name),
         ],
     );
@@ -1037,7 +1048,7 @@ fn with_registry(
     ctx: &Ctx<'_>,
     id: RegistryId,
     elements: Vec<NodeId>,
-    local_name: Option<&str>,
+    definition: Option<(&str, &str)>,
 ) -> Result<Vec<NodeId>> {
     let (_, documents) = shared(ctx)?;
     let mut found = Vec::new();
@@ -1051,7 +1062,11 @@ fn with_registry(
             else {
                 continue;
             };
-            if local_name.is_some_and(|name| data.name.local.as_str() != name) {
+            // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-define
+            if definition.is_some_and(|(name, local_name)| {
+                data.name.local.as_str() != local_name
+                    || (name != local_name && data.is_value().is_none_or(|is| &**is != name))
+            }) {
                 continue;
             }
             data.custom_element_registry()
@@ -1069,6 +1084,7 @@ fn upgrade_candidates<'js>(
     ctx: Ctx<'js>,
     id: i32,
     root: Value<'js>,
+    name: Option<String>,
     local_name: Option<String>,
 ) -> Result<Array<'js>> {
     let id = RegistryId::decode(id);
@@ -1101,7 +1117,12 @@ fn upgrade_candidates<'js>(
     };
     wrap_all(
         &ctx,
-        &with_registry(&ctx, id, elements, local_name.as_deref())?,
+        &with_registry(
+            &ctx,
+            id,
+            elements,
+            name.as_deref().zip(local_name.as_deref()),
+        )?,
     )
 }
 
@@ -1187,7 +1208,12 @@ fn initialize<'js>(ctx: Ctx<'js>, id: i32, root: Value<'js>) -> Result<Array<'js
 }
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#html-element-constructors
-fn create_custom_element(ctx: Ctx<'_>, name: String, id: i32) -> Result<Value<'_>> {
+fn create_custom_element(
+    ctx: Ctx<'_>,
+    name: String,
+    id: i32,
+    is: Option<String>,
+) -> Result<Value<'_>> {
     let document = world(&ctx)?.borrow().main_document_root();
     let Some(document) = document else {
         return Err(Exception::throw_type(&ctx, "the window has no document"));
@@ -1197,6 +1223,7 @@ fn create_custom_element(ctx: Ctx<'_>, name: String, id: i32) -> Result<Value<'_
         document,
         html_name(None, &name),
         Some(RegistryId::decode(id).registry()),
+        is.as_deref(),
     )?;
     wrap_node(&ctx, element)
 }
@@ -1223,10 +1250,49 @@ fn create_failed_element<'js>(
         document,
         html_name(prefix, &name),
         Some(RegistryId::decode(id).registry()),
+        None,
     )?;
     let element = wrap_node(&ctx, element)?;
     become_unknown(&ctx, &element)?;
     Ok(element)
+}
+
+// https://dom.spec.whatwg.org/#concept-create-element
+fn create_built_in_element<'js>(
+    ctx: Ctx<'js>,
+    document: Value<'js>,
+    name: String,
+    prefix: Option<String>,
+    id: i32,
+    is: String,
+) -> Result<Value<'js>> {
+    let document = node_of(&ctx, &document)?;
+    let element = new_element(
+        &ctx,
+        document,
+        html_name(prefix, &name),
+        Some(RegistryId::decode(id).registry()),
+        Some(&is),
+    )?;
+    wrap_node(&ctx, element)
+}
+
+// https://dom.spec.whatwg.org/#concept-element-is-value
+fn is_value_of<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Value<'js>> {
+    let element = node_of(&ctx, &element)?;
+    let (_, documents) = shared(&ctx)?;
+    let documents = documents.borrow();
+    let is_value = documents
+        .parsed_of(element)
+        .and_then(|parsed| parsed.base().get_node(element))
+        .and_then(Node::element_data)
+        .and_then(ElementData::is_value);
+    nullable(&ctx, is_value.map(|is| &**is))
+}
+
+// https://html.spec.whatwg.org/multipage/dom.html#elements-in-the-dom%3Aelement-interface
+fn element_interface(_ctx: Ctx<'_>, local_name: String) -> &'static str {
+    super::html_element_interface(&local_name)
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#htmlunknownelement
@@ -1349,11 +1415,17 @@ fn report_constructor_error<'js>(ctx: Ctx<'js>, constructor: Function<'js>, erro
 }
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#html-element-constructors
-fn fallback_prototype<'js>(ctx: Ctx<'js>, new_target: Function<'js>) -> Result<Object<'js>> {
+fn fallback_prototype<'js>(
+    ctx: Ctx<'js>,
+    new_target: Function<'js>,
+    interface: String,
+) -> Result<Object<'js>> {
     let home = world(&new_target.realm()?)?;
-    let prototype = home.borrow().brand("HTMLElement");
+    let prototype = home.borrow().brand(&interface);
     prototype
-        .ok_or_else(|| Exception::throw_internal(&ctx, "the realm has no HTMLElement prototype"))?
+        .ok_or_else(|| {
+            Exception::throw_internal(&ctx, "the realm has no prototype for the interface")
+        })?
         .restore(&ctx)
 }
 
@@ -1370,14 +1442,17 @@ crate::js::host_fn::host_fn!(wrap_agent = agent(ctx) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_registry_of = registry_of(ctx, node: Value<'js>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_register = register(ctx, object: Object<'js>, scoped: bool) -> try i32);
 crate::js::host_fn::host_fn!(wrap_note_defined = note_defined(ctx, form_associated: bool) -> try ());
-crate::js::host_fn::host_fn!(wrap_upgrade_candidates = upgrade_candidates(ctx, id: i32, root: Value<'js>, local_name: Option<String>) -> try Array<'js>);
+crate::js::host_fn::host_fn!(wrap_upgrade_candidates = upgrade_candidates(ctx, id: i32, root: Value<'js>, name: Option<String>, local_name: Option<String>) -> try Array<'js>);
 crate::js::host_fn::host_fn!(wrap_initialize = initialize(ctx, id: i32, root: Value<'js>) -> try Array<'js>);
-crate::js::host_fn::host_fn!(wrap_create_custom_element = create_custom_element(ctx, name: String, id: i32) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_create_custom_element = create_custom_element(ctx, name: String, id: i32, is: Option<String>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_create_failed_element = create_failed_element(ctx, document: Value<'js>, name: String, prefix: Option<String>, id: i32) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_create_built_in_element = create_built_in_element(ctx, document: Value<'js>, name: String, prefix: Option<String>, id: i32, is: String) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_is_value_of = is_value_of(ctx, element: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_element_interface = element_interface(ctx, local_name: String) -> &'static str);
 crate::js::host_fn::host_fn!(wrap_accept_constructed = accept_constructed(ctx, result: Value<'js>, document: Value<'js>, name: String, prefix: Option<String>, id: i32) -> try ());
 crate::js::host_fn::host_fn!(wrap_attributes = attributes(ctx, element: Value<'js>) -> try Array<'js>);
 crate::js::host_fn::host_fn!(wrap_set_defined = set_defined(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_report_constructor_error = report_constructor_error(ctx, constructor: Function<'js>, error: Value<'js>) -> ());
-crate::js::host_fn::host_fn!(wrap_fallback_prototype = fallback_prototype(ctx, new_target: Function<'js>) -> try Object<'js>);
+crate::js::host_fn::host_fn!(wrap_fallback_prototype = fallback_prototype(ctx, new_target: Function<'js>, interface: String) -> try Object<'js>);
 crate::js::host_fn::host_fn!(wrap_microtask_checkpoint = microtask_checkpoint(ctx) -> ());
 crate::js::host_fn::host_fn!(wrap_valid_name = valid_name(ctx, name: String) -> bool);

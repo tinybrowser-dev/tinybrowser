@@ -344,7 +344,7 @@ impl<'js> document_generated::Document<'js> for JsNode {
         let document = self.handle.0;
         let name = html_element_name(&ctx, document, &arg_0.to_string()?)?;
         let (is, registry) = flatten_creation_options(&ctx, document, options)?;
-        custom_elements::create_element(&ctx, document, name, is, registry)
+        custom_elements::create_element(&ctx, document, name, is.as_deref(), registry)
     }
 
     // https://dom.spec.whatwg.org/#dom-document-createelementns
@@ -364,7 +364,7 @@ impl<'js> document_generated::Document<'js> for JsNode {
             NodeContext::Element,
         )?;
         let (is, registry) = flatten_creation_options(&ctx, document, options)?;
-        custom_elements::create_element(&ctx, document, name, is, registry)
+        custom_elements::create_element(&ctx, document, name, is.as_deref(), registry)
     }
 
     // https://dom.spec.whatwg.org/#dom-document-createtextnode
@@ -1831,11 +1831,11 @@ fn flatten_creation_options(
     ctx: &Ctx<'_>,
     document: NodeId,
     options: document_generated::DOMStringOrElementCreationOptions,
-) -> Result<(bool, Option<CustomElementRegistry>)> {
+) -> Result<(Option<String>, Option<CustomElementRegistry>)> {
     let document_generated::DOMStringOrElementCreationOptions::ElementCreationOptions(options) =
         options
     else {
-        return Ok((false, None));
+        return Ok((None, None));
     };
     let registry =
         custom_elements::requested_or_null(ctx, document, &options.custom_element_registry)?;
@@ -1846,7 +1846,7 @@ fn flatten_creation_options(
             "is and customElementRegistry cannot be combined",
         ));
     }
-    Ok((options.is.is_some(), registry))
+    Ok((options.is, registry))
 }
 
 fn html_element_name(ctx: &Ctx<'_>, document: NodeId, tag: &str) -> Result<QualName> {

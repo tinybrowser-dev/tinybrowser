@@ -400,7 +400,7 @@ fn delete_at(ctx: &Ctx<'_>, scope: NodeId, kind: &CollectionKind, index: i32) ->
 // https://html.spec.whatwg.org/multipage/tables.html#create-a-table-element
 fn create_table_element(ctx: &Ctx<'_>, owner: NodeId, local: &str) -> Result<NodeId> {
     let name = QualName::new(None, html_namespace(), LocalName::from(local));
-    super::super::custom_elements::new_element(ctx, owner, name, None)
+    super::super::custom_elements::new_element(ctx, owner, name, None, None)
 }
 
 // https://dom.spec.whatwg.org/#concept-node-pre-insert

@@ -15,6 +15,7 @@ pub enum ImportSnapshot {
         // https://html.spec.whatwg.org/multipage/input.html#input-element-cloning-steps
         form_state: crate::FormControlState,
         // https://dom.spec.whatwg.org/#concept-node-adopt — an adopted element keeps its custom element state, a cloned one does not.
+        is_value: Option<crate::Atom>,
         custom_element: Option<Box<crate::CustomElementState>>,
         custom_element_registry: crate::CustomElementRegistry,
         children: Vec<ImportSnapshot>,
@@ -127,6 +128,7 @@ pub fn import_snapshot(
                 name,
                 attributes,
                 form_state: element.form_state().cloned().unwrap_or_default(),
+                is_value: element.is_value().cloned(),
                 custom_element: (shadow_roots == ShadowRoots::All)
                     .then(|| element.custom_element().cloned().map(Box::new))
                     .flatten(),
@@ -177,6 +179,7 @@ pub fn materialize_import(
             name,
             attributes,
             form_state,
+            is_value,
             custom_element,
             custom_element_registry,
             children,
@@ -193,6 +196,7 @@ pub fn materialize_import(
                 .and_then(|node| node.element_data_mut())
             {
                 element.adopt_cloned_state(form_state.clone());
+                element.set_is_value(is_value.clone());
                 element.set_custom_element(custom_element.as_deref().cloned());
                 element.set_custom_element_registry(registry);
             }

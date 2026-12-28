@@ -178,6 +178,20 @@ fn serialize_html_element(
 ) {
     output.push_str("<");
     push_html_element_name(output, name);
+    let is_value = doc
+        .base()
+        .get_node(id)
+        .and_then(crate::Node::element_data)
+        .and_then(crate::ElementData::is_value);
+    if let Some(is_value) = is_value
+        && !attributes.iter().any(|attribute| {
+            attribute.name.ns.as_str().is_empty() && attribute.name.local.as_str() == "is"
+        })
+    {
+        output.push_str(" is=\"");
+        push_escaped_html_attribute(output, &crate::DomString::from(&**is_value));
+        output.push_str("\"");
+    }
     if serializes_registry(doc, id, name, attributes) {
         output.push_str(" customelementregistry=\"\"");
     }

@@ -460,9 +460,13 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
         let intended_parent = self.intended_parent(intended_parent);
         let registry = self.registry_for_token(&name, &attrs, intended_parent);
         let attrs: Vec<_> = attrs.into_iter().map(html5ever_to_dom_attr).collect();
+        let is_value = attrs
+            .iter()
+            .find(|attr| attr.name.ns == ns!() && attr.name.local.as_str() == "is")
+            .map(|attr| attr.value.as_lossy_str());
         let constructed = if self.fragment_registry.is_none()
             && name.ns == ns!(html)
-            && is_valid_custom_element_name(&name.local)
+            && (is_valid_custom_element_name(&name.local) || is_value.is_some())
         {
             let document = self
                 .document_mutator

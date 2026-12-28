@@ -45,7 +45,16 @@ import {
   // https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-definition
   function definitionFor(element) {
     const registry = registryOf(element);
-    return registry === null ? undefined : registries.get(registry).definitions.get(localNameOf(element));
+    if (registry === null) return undefined;
+    return findDefinition(registries.get(registry), localNameOf(element), host.__tbIsValueOf(element));
+  }
+
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-definition
+  function findDefinition(registry, localName, is) {
+    const autonomous = registry.definitions.get(localName);
+    if (autonomous !== undefined && autonomous.localName === localName) return autonomous;
+    const builtIn = is === null ? undefined : registry.definitions.get(is);
+    return builtIn !== undefined && builtIn.localName === localName ? builtIn : undefined;
   }
 
   // https://html.spec.whatwg.org/multipage/custom-elements.html#enqueue-a-custom-element-callback-reaction
@@ -204,7 +213,7 @@ import {
   }
 
   // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-define
-  function readDefinition(name, constructor) {
+  function readDefinition(name, localName, constructor) {
     const { prototype } = constructor;
     if (!isObject(prototype)) throw new TypeError('custom element prototype must be an object');
     const callbacks = __tbObjectCreate(null);
@@ -217,14 +226,26 @@ import {
     return {
       __proto__: null,
       name,
+      localName,
       constructor,
       observed,
       callbacks,
-      formAssociated,
+      // https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
+      formAssociated: formAssociated && name === localName,
       disableInternals: includes(disabledFeatures, 'internals'),
       disableShadow: includes(disabledFeatures, 'shadow'),
       constructionStack: [],
     };
+  }
+
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-define
+  function extendedLocalName(registry, extendsName) {
+    if (registry.scoped) throw notSupported('a scoped registry cannot define customized built-in elements');
+    if (isValidName(extendsName)) throw notSupported('a custom element cannot be extended by name');
+    if (host.__tbHTMLElementInterface(extendsName) === 'HTMLUnknownElement') {
+      throw notSupported('the extended element is not a known HTML element');
+    }
+    return extendsName;
   }
 
   // https://html.spec.whatwg.org/multipage/custom-elements.html#elementdefinitionoptions
@@ -286,12 +307,12 @@ import {
       if (!isValidName(name)) throw new DOMException('invalid custom element name', 'SyntaxError');
       if (registry.definitions.has(name)) throw notSupported('the name is already defined');
       if (registry.constructors.has(constructor)) throw notSupported('the constructor is already defined');
-      if (extendsName !== undefined) throw notSupported('customized built-in elements are not supported');
+      const localName = extendsName === undefined ? name : extendedLocalName(registry, extendsName);
       if (registry.definitionIsRunning) throw notSupported('another definition is running');
       let definition;
       registry.definitionIsRunning = true;
       try {
-        definition = readDefinition(name, constructor);
+        definition = readDefinition(name, localName, constructor);
       } finally {
         registry.definitionIsRunning = false;
       }
@@ -300,7 +321,7 @@ import {
         registry.definitions.set(name, definition);
         registry.constructors.set(constructor, definition);
         host.__tbNoteCustomDefined(definition.formAssociated);
-        const candidates = host.__tbUpgradeCandidates(registry.id, null, name);
+        const candidates = host.__tbUpgradeCandidates(registry.id, null, name, localName);
         for (let index = 0; index < candidates.length; index++) {
           enqueueReaction(candidates[index], upgradeReaction, [definition]);
         }
@@ -347,7 +368,7 @@ import {
     upgrade(root) {
       const registry = registryRecord(this);
       requireNode(root);
-      withReactions(() => upgradeAll(host.__tbUpgradeCandidates(registry.id, root, null)));
+      withReactions(() => upgradeAll(host.__tbUpgradeCandidates(registry.id, root, null, null)));
     }
 
     initialize(root) {
@@ -355,6 +376,20 @@ import {
       requireNode(root);
       withReactions(() => upgradeAll(host.__tbInitializeCustomElementRegistry(registry.id, root)));
     }
+  }
+
+  // https://dom.spec.whatwg.org/#concept-create-element
+  function createBuiltIn(document, definition, prefix, registry, stackIsEmpty) {
+    const { name, localName } = definition;
+    const element = host.__tbCreateBuiltInElement(document, localName, prefix, registry.id, name);
+    try {
+      upgradeElement(element, definition);
+    } catch (error) {
+      host.__tbReportConstructorError(definition.constructor, error);
+    } finally {
+      if (stackIsEmpty) host.__tbPerformMicrotaskCheckpoint();
+    }
+    return element;
   }
 
   function upgradeAll(candidates) {
@@ -371,15 +406,24 @@ import {
   __tbDefineGlobalAttribute('customElements', () => customElements);
 
   // https://html.spec.whatwg.org/multipage/dom.html#htmlconstructor
-  host.__tbConstructCustomElement = newTarget => {
+  function checkInterface(definition, interfaceName) {
+    const expected = definition.name === definition.localName
+      ? 'HTMLElement' : host.__tbHTMLElementInterface(definition.localName);
+    if (interfaceName !== expected) throw new TypeError('Illegal constructor');
+  }
+
+  // https://html.spec.whatwg.org/multipage/dom.html#htmlconstructor
+  host.__tbConstructCustomElement = (newTarget, interfaceName) => {
     const registry = activeConstructors.get(newTarget) ?? ownRegistry;
     const definition = registry.constructors.get(newTarget);
     if (definition === undefined) throw new TypeError('Illegal constructor');
+    checkInterface(definition, interfaceName);
     let { prototype } = newTarget;
-    if (!isObject(prototype)) prototype = host.__tbFallbackPrototype(newTarget);
+    if (!isObject(prototype)) prototype = host.__tbFallbackPrototype(newTarget, interfaceName);
     const { constructionStack } = definition;
     if (constructionStack.length === 0) {
-      const element = host.__tbCreateCustomElement(definition.name, registry.id);
+      const { name, localName } = definition;
+      const element = host.__tbCreateCustomElement(localName, registry.id, name === localName ? null : name);
       __tbSetPrototypeOf(element, prototype);
       associateWithForms(element, definition);
       becomeCustom(element, definition);
@@ -460,13 +504,18 @@ import {
 
     upgrade: upgradeAll,
 
-    defines(registry, name) { return registries.get(registry).definitions.has(name); },
+    defines(registry, localName, is) {
+      return findDefinition(registries.get(registry), localName, is) !== undefined;
+    },
 
     // https://dom.spec.whatwg.org/#concept-create-element
-    create(document, name, prefix, registryObject, stackIsEmpty) {
+    create(document, name, prefix, registryObject, stackIsEmpty, is) {
       const registry = registries.get(registryObject);
-      const definition = registry.definitions.get(name);
+      const definition = findDefinition(registry, name, is);
       if (definition === undefined) return undefined;
+      if (definition.name !== name) {
+        return createBuiltIn(document, definition, prefix, registry, stackIsEmpty);
+      }
       try {
         let element;
         try {
@@ -498,7 +547,7 @@ import {
   host.__tbClaimInternals = element => {
     const definition = definitionFor(element);
     const state = elements.get(element)?.state;
-    if (definition === undefined || definition.disableInternals || attachedInternals.has(element)
+    if (host.__tbIsValueOf(element) !== null || definition === undefined || definition.disableInternals || attachedInternals.has(element)
         || (state !== 'precustomized' && state !== 'custom')) {
       throw notSupported('the element cannot have internals attached');
     }

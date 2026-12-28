@@ -975,6 +975,16 @@ impl<'doc> DocumentMutator<'doc> {
         self.doc.mark_ancestors_dirty(node_id);
     }
 
+    // https://dom.spec.whatwg.org/#concept-element-is-value
+    pub fn set_is_value(&mut self, node_id: NodeId, is_value: Atom) {
+        self.doc
+            .snapshot_node_and(node_id, ElementState::DEFINED, |node| {
+                if let Some(element) = node.element_data_mut() {
+                    element.set_is_value(Some(is_value));
+                }
+            });
+    }
+
     // https://dom.spec.whatwg.org/#concept-element-defined
     pub fn set_defined(&mut self, node_id: NodeId, defined: bool) {
         self.doc

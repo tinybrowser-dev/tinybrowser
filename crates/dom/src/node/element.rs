@@ -35,6 +35,8 @@ pub struct ElementRareData {
     pub form_state: FormControlState,
     pub shadow_root: Option<NodeId>,
     pub template_contents: Option<NodeId>,
+    // https://dom.spec.whatwg.org/#concept-element-is-value
+    pub is_value: Option<Atom>,
     pub custom_element: Option<CustomElementState>,
     pub custom_element_registry: CustomElementRegistry,
 }
@@ -45,6 +47,7 @@ impl ElementRareData {
             && self.user_agent_part.is_none()
             && self.shadow_root.is_none()
             && self.template_contents.is_none()
+            && self.is_value.is_none()
             && self.custom_element.is_none()
             && self.custom_element_registry == CustomElementRegistry::Global
     }
@@ -265,6 +268,7 @@ impl Clone for ElementData {
                 // https://dom.spec.whatwg.org/#concept-node-clone
                 shadow_root: None,
                 template_contents: rare.template_contents,
+                is_value: rare.is_value.clone(),
                 // https://dom.spec.whatwg.org/#concept-node-clone
                 custom_element: None,
                 // https://dom.spec.whatwg.org/#clone-a-single-node
@@ -282,10 +286,7 @@ impl Clone for ElementData {
             special_data: self.special_data.clone(),
             rare,
             element_state: (self.element_state - ElementState::DEFINED)
-                | initially_defined(
-                    &self.name,
-                    !self.element_state.contains(ElementState::DEFINED),
-                ),
+                | initially_defined(&self.name, self.is_value().is_some()),
         }
     }
 }
@@ -343,10 +344,12 @@ impl ElementData {
             .find(|attr| attr.name.expanded() == nsname!("class"))
             .map_or_default(|attr| parse_classes(attr.value.as_lossy_str()));
 
-        let is = attrs
+        // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
+        let is_value = attrs
             .iter()
-            .any(|attr| attr.name.ns == ns!() && attr.name.local.as_str() == "is");
-        let defined = initially_defined(&name, is);
+            .find(|attr| attr.name.ns == ns!() && attr.name.local.as_str() == "is")
+            .map(|attr| Atom::from(attr.value.as_lossy_str()));
+        let defined = initially_defined(&name, is_value.is_some());
         let mut data = ElementData {
             name,
             id: id_attr_atom,
@@ -358,6 +361,9 @@ impl ElementData {
             rare: None,
             element_state: defined,
         };
+        if is_value.is_some() {
+            data.set_is_value(is_value);
+        }
         // https://html.spec.whatwg.org/multipage/input.html#concept-fe-value
         // <https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-selectedness>).
         data.seed_from_attributes();
@@ -415,6 +421,30 @@ impl ElementData {
     #[must_use]
     pub fn template_contents(&self) -> Option<NodeId> {
         self.rare.as_deref().and_then(|rare| rare.template_contents)
+    }
+
+    // https://dom.spec.whatwg.org/#concept-element-is-value
+    #[inline]
+    #[must_use]
+    pub fn is_value(&self) -> Option<&Atom> {
+        self.rare.as_deref().and_then(|rare| rare.is_value.as_ref())
+    }
+
+    // https://dom.spec.whatwg.org/#create-an-element-internal
+    pub fn set_is_value(&mut self, is_value: Option<Atom>) {
+        self.element_state.remove(ElementState::DEFINED);
+        self.element_state
+            .insert(initially_defined(&self.name, is_value.is_some()));
+        if is_value.is_some() || self.rare.is_some() {
+            self.ensure_rare().is_value = is_value;
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-definition
+    #[must_use]
+    pub fn may_have_custom_element_definition(&self) -> bool {
+        self.name.ns == ns!(html)
+            && (is_valid_custom_element_name(&self.name.local) || self.is_value().is_some())
     }
 
     pub fn set_template_contents(&mut self, contents: Option<NodeId>) {
