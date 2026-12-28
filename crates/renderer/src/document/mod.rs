@@ -803,6 +803,8 @@ pub(crate) struct Document {
     // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigable
     new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
     load_fired: bool,
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end — set when the removal of a frame leaves nothing that delays the load event
+    load_undelayed: bool,
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
     dom_content_loaded_fired: bool,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
@@ -1230,6 +1232,7 @@ impl Document {
             frame_traversals: None,
             new_frames,
             load_fired: false,
+            load_undelayed: false,
             dom_content_loaded_fired: false,
             pending_document_end: false,
             loading_stopped: false,
@@ -3442,6 +3445,7 @@ impl Document {
         }
         self.cancel_document_body();
         self.load_fired = false;
+        self.load_undelayed = false;
         self.dom_content_loaded_fired = false;
         self.pending_document_end = false;
         self.loading_stopped = false;
@@ -3559,6 +3563,7 @@ impl Document {
         // https://drafts.csswg.org/cssom-view/#run-the-resize-steps — a resize of the previous document is not a change of the new one
         self.viewport_changes.resize_pending = false;
         self.load_fired = false;
+        self.load_undelayed = false;
         self.dom_content_loaded_fired = false;
         self.pending_document_end = false;
         self.loading_stopped = false;
@@ -6374,7 +6379,7 @@ impl Document {
         if self.world.borrow().main_ready_state() == ReadyState::Loading {
             return false;
         }
-        if self.load_delay.is_pending() || self.frame_load_unstarted() {
+        if self.load_delayed() {
             return false;
         }
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — UA task-queue choice: timers already due run before the queued load event.
@@ -6941,6 +6946,17 @@ impl Document {
             {
                 doc.state.iframe_load = crate::js::world::IframeLoadState::Idle;
             }
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end — Chromium looks for the end of the load when it detaches a frame, so a page that inserts the frame again in the same task still loads
+    pub(crate) fn frame_removed(&mut self, container: crate::dom::tree::NodeId) {
+        if self.frame_loads.take_pending(container).is_some()
+            && !self.load_delay.is_pending()
+            && self.dom_content_loaded_fired
+        {
+            self.load_undelayed = true;
         }
     }
 

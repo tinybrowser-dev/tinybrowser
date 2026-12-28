@@ -22,6 +22,10 @@ impl LoadDelay {
     pub(crate) fn is_pending(&self) -> bool {
         self.pending.get() != 0
     }
+
+    pub(crate) fn count(&self) -> usize {
+        self.pending.get()
+    }
 }
 
 pub(crate) struct LoadDelayGuard {
@@ -66,6 +70,14 @@ impl FrameLoads {
 
     pub(crate) fn queue_event(&mut self, container: NodeId, delay: LoadDelayGuard) {
         self.finished.push_back((container, delay));
+    }
+
+    pub(crate) fn delaying(&self) -> usize {
+        self.pending
+            .values()
+            .chain(self.finished.iter().map(|(_, delay)| delay))
+            .filter(|delay| delay.pending.is_some())
+            .count()
     }
 
     pub(crate) fn has_event(&self) -> bool {

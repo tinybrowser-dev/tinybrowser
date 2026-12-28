@@ -130,13 +130,17 @@ impl Document {
         }) || self.world.borrow().has_container_navigations()
     }
 
+    // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
+    pub(in crate::document) fn load_delayed(&self) -> bool {
+        if self.load_undelayed {
+            return self.load_delay.count() > self.frame_loads.delaying();
+        }
+        self.load_delay.is_pending() || self.frame_load_unstarted()
+    }
+
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     pub(crate) fn load_ready(&self) -> bool {
-        if self.load_fired
-            || self.loading_stopped
-            || self.parser_end_waiting
-            || self.load_delay.is_pending()
-            || self.frame_load_unstarted()
+        if self.load_fired || self.loading_stopped || self.parser_end_waiting || self.load_delayed()
         {
             return false;
         }

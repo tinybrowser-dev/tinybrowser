@@ -925,3 +925,23 @@ fn a_lazy_iframe_loads_when_it_comes_near_the_viewport_or_becomes_eager() {
         })
     );
 }
+
+// https://html.spec.whatwg.org/multipage/parsing.html#the-end — the removal of the last iframe that loads ends the wait for the load event, also when the page inserts it again at once
+#[test]
+fn a_page_loads_when_its_only_iframe_moves_in_each_of_its_loads() {
+    const PAGE: &[u8] = b"<!doctype html><body><script>
+let moves = 0;
+const move = () => {
+    if (++moves < 100) document.body.append(document.querySelector('iframe'));
+};
+onload = () => { globalThis.moves_before_load = moves; };
+</script>
+<iframe srcdoc=\"<script>onload = () => parent.eval('move()');</script>\"></iframe>";
+    let server = TestServer::start(vec![("/", ok("text/html", PAGE))], None);
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-frame-moves",
+        &format!("http://{}/", server.address()),
+    );
+    let before = evaluate(&mut client, &session, "moves_before_load");
+    assert!(before.as_u64().is_some_and(|moves| moves < 5), "{before}");
+}
