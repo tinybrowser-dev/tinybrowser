@@ -213,20 +213,6 @@ impl Agent {
         )
     }
 
-    // https://cookiestore.spec.whatwg.org/#set-a-cookie
-    pub fn set_script_cookie_partition(
-        &self,
-        write: &crate::ScriptCookieWrite,
-        uri: &Url,
-        partition_key: Option<&str>,
-    ) {
-        let origin = uri.origin();
-        self.jar().store_cookie_store_write(
-            write,
-            &self.fetch_op(uri, &origin, RetrievalKind::NonHttp, partition_key),
-        );
-    }
-
     pub fn set_cookie(&self, value: &str, uri: &Url) {
         let _stored = self.set_cookie_partition(value, uri, None);
     }
@@ -248,22 +234,6 @@ impl Agent {
             uri,
             &origin,
             RetrievalKind::Http,
-            partition_key,
-        ))
-    }
-
-    // https://cookiestore.spec.whatwg.org/#query-cookies
-    #[must_use]
-    pub fn script_cookie_records_partition(
-        &self,
-        uri: &Url,
-        partition_key: Option<&str>,
-    ) -> Vec<crate::Cookie> {
-        let origin = uri.origin();
-        self.jar().records_for_and_touch(&self.fetch_op(
-            uri,
-            &origin,
-            RetrievalKind::NonHttp,
             partition_key,
         ))
     }
