@@ -5690,13 +5690,14 @@ async fn reseed_random(tab: &mut Tab, seed: u64) -> Result<(), TabError> {
 async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::ScheduleState>) {
     // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a worker starting in another renderer is work this tab's paused-clock host must not skip past, so it reports as worker activity.
     let pending = tab.partition.service_workers.has_pending_work();
+    let navigating = usize::from(tab.navigation.active().is_some());
     if !tab.binding.is_attached() {
         answer(
             reply,
             Ok(renderer::ScheduleState {
                 next_task_nanos: None,
                 next_frame_nanos: None,
-                pending_dials: 0,
+                pending_dials: navigating,
                 pending_images: false,
                 active_workers: pending,
             }),
@@ -5708,6 +5709,7 @@ async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::Schedu
         .await
         .map(|mut schedule| {
             schedule.active_workers |= pending;
+            schedule.pending_dials += navigating;
             schedule
         });
     answer(reply, schedule);
