@@ -11,7 +11,10 @@ const PAGE: &[u8] = b"<!doctype html>\
     <a href=/ aria-labelledby=hidden>link</a>\
     <label>Amount <input value=5></label>\
     <img alt='A cat' src=missing.png>\
-    <nav title=Main></nav>";
+    <nav title=Main></nav>\
+    <section role=doc-chapter aria-label=One></section>\
+    <svg><a href=/ aria-label=Map><rect width=9 height=9 /></a>\
+    <g><title>Legend</title><circle r=4 /></g></svg>";
 
 #[test]
 fn the_accessibility_tree_has_computed_roles_and_names() {
@@ -33,6 +36,9 @@ fn the_accessibility_tree_has_computed_roles_and_names() {
         ["textbox", "Amount"],
         ["image", "A cat"],
         ["navigation", "Main"],
+        ["doc-chapter", "One"],
+        ["link", "Map"],
+        ["group", "Legend"],
     ] {
         assert!(named.contains(&expected), "{expected:?} in {named:?}");
     }

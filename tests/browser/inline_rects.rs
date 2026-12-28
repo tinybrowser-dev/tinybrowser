@@ -180,3 +180,20 @@ fn letter_spacing_skips_inline_box_edges_and_formatting_characters() {
         serde_json::json!([6, 0])
     );
 }
+
+// https://drafts.csswg.org/cssom-view/#dom-range-getclientrects
+#[test]
+fn text_that_loses_its_box_has_no_client_rects() {
+    let mut page = Page::open(
+        "tinybrowser-emptied-text",
+        b"<!doctype html><div id=host>a<p>b</p></div>",
+    );
+    assert_eq!(
+        page.evaluate(
+            "(() => { const text = host.firstChild; const range = document.createRange(); \
+             range.selectNodeContents(text); const count = () => range.getClientRects().length; \
+             const before = count(); text.data = ''; return [before, count()]; })()"
+        ),
+        serde_json::json!([1, 0])
+    );
+}

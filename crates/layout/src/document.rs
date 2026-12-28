@@ -1842,7 +1842,18 @@ impl DocMut<'_> {
             self.deallocate_anonymous_block(nested_id);
         }
 
-        self.remove_node_from_tree(anon_id);
+        let Some(Node {
+            data: NodeData::AnonymousBlock(anonymous),
+            ..
+        }) = self.remove_node_from_tree(anon_id)
+        else {
+            return;
+        };
+        for &child in &anonymous.children {
+            if self.layout.layout_parent(child) == Some(anon_id) {
+                self.layout.set_layout_parent(child, None);
+            }
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc

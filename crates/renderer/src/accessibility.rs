@@ -765,17 +765,48 @@ fn native_role(
     aria_level: Option<i64>,
 ) -> (&'static str, Option<i64>) {
     if !html {
-        return if local == "svg" {
-            ("graphics-document", None)
-        } else {
-            ("generic", None)
-        };
+        return (svg_role(base, node, local), None);
     }
     if matches!(local, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
         let level = i64::from(local.as_bytes()[1] - b'0');
         return ("heading", Some(aria_level.unwrap_or(level)));
     }
     (native_html_role(base, node, local), None)
+}
+
+// https://w3c.github.io/svg-aam/#mapping_role_table
+fn svg_role(base: layout::DocRef<'_>, node: NodeId, local: &str) -> &'static str {
+    match local {
+        "svg" => "graphics-document",
+        "a" if svg_link(base, node) => "link",
+        "a" | "g" | "foreignObject" if svg_included(base, node) => "group",
+        "image" if svg_included(base, node) => "image",
+        "circle" | "ellipse" | "line" | "path" | "polygon" | "polyline" | "rect"
+            if svg_included(base, node) =>
+        {
+            "graphics-symbol"
+        }
+        _ => "generic",
+    }
+}
+
+fn svg_link(base: layout::DocRef<'_>, node: NodeId) -> bool {
+    base.get_node(node)
+        .and_then(|tree| tree.data.downcast_element())
+        .is_some_and(|element| element.svg_href().is_some())
+}
+
+// https://w3c.github.io/svg-aam/#include_elements
+fn svg_included(base: layout::DocRef<'_>, node: NodeId) -> bool {
+    named(base, node)
+        || base.get_node(node).is_some_and(|tree| {
+            tree.children_iter(base.tree()).any(|child| {
+                let (html, local) = element_kind(base, child);
+                !html
+                    && matches!(local.as_deref(), Some("title" | "desc"))
+                    && !collapse_whitespace(&raw_text(base, child)).is_empty()
+            })
+        })
 }
 
 fn native_html_role(base: layout::DocRef<'_>, node: NodeId, local: &str) -> &'static str {
@@ -995,8 +1026,56 @@ fn concrete_role(token: &str) -> Option<&'static str> {
         "graphics-document" => "graphics-document",
         "graphics-object" => "graphics-object",
         "graphics-symbol" => "graphics-symbol",
-        _ => return None,
+        _ => return dpub_role(&role),
     })
+}
+
+// https://www.w3.org/TR/dpub-aria-1.1/#role_definitions
+fn dpub_role(token: &str) -> Option<&'static str> {
+    const ROLES: [&str; 41] = [
+        "doc-abstract",
+        "doc-acknowledgments",
+        "doc-afterword",
+        "doc-appendix",
+        "doc-backlink",
+        "doc-biblioentry",
+        "doc-bibliography",
+        "doc-biblioref",
+        "doc-chapter",
+        "doc-colophon",
+        "doc-conclusion",
+        "doc-cover",
+        "doc-credit",
+        "doc-credits",
+        "doc-dedication",
+        "doc-endnote",
+        "doc-endnotes",
+        "doc-epigraph",
+        "doc-epilogue",
+        "doc-errata",
+        "doc-example",
+        "doc-footnote",
+        "doc-foreword",
+        "doc-glossary",
+        "doc-glossref",
+        "doc-index",
+        "doc-introduction",
+        "doc-noteref",
+        "doc-notice",
+        "doc-pagebreak",
+        "doc-pagefooter",
+        "doc-pageheader",
+        "doc-pagelist",
+        "doc-part",
+        "doc-preface",
+        "doc-prologue",
+        "doc-pullquote",
+        "doc-qna",
+        "doc-subtitle",
+        "doc-tip",
+        "doc-toc",
+    ];
+    ROLES.into_iter().find(|role| *role == token)
 }
 
 // https://www.w3.org/TR/wai-aria-1.2/#presentation

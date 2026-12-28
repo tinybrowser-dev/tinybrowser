@@ -235,8 +235,13 @@ impl AxBuilder<'_> {
             let title = base
                 .get_node(node)?
                 .children_iter(base.tree())
-                .find(|&child| element_kind(base, child) == (false, Some("title".to_owned())))?;
-            return author_text(Some(&super::raw_text(base, title)));
+                .find(|&child| element_kind(base, child) == (false, Some("title".to_owned())))
+                .and_then(|title| author_text(Some(&super::raw_text(base, title))));
+            return title.or_else(|| {
+                (local == "a")
+                    .then(|| author_text(xlink_title(base, node)))
+                    .flatten()
+            });
         }
         if (is_labelable(local) || forms::is_form_associated_custom(base, node))
             && let Some(text) = self.labels_text(node, step, path)
@@ -445,6 +450,19 @@ fn is_subtree_hidden(base: DocRef<'_>, node: NodeId) -> bool {
     is_aria_hidden(base, node) || text::html_hidden(base, node) || is_display_none(base, node)
 }
 
+// https://www.w3.org/TR/SVG2/linking.html#XLinkTitleAttribute
+fn xlink_title(base: DocRef<'_>, node: NodeId) -> Option<&str> {
+    base.get_node(node)?
+        .data
+        .downcast_element()?
+        .attrs()
+        .iter()
+        .find(|attr| {
+            &*attr.name.ns == "http://www.w3.org/1999/xlink" && &*attr.name.local == "title"
+        })
+        .map(|attr| attr.value.as_lossy_str())
+}
+
 fn button_label(base: DocRef<'_>, node: NodeId, default: &str) -> String {
     attr(base, node, "value").map_or_else(|| default.to_owned(), collapse_whitespace)
 }
@@ -485,5 +503,9 @@ fn allows_name_from_content(role: &str) -> bool {
             | "switch"
             | "treeitem"
             | "tooltip"
+            | "doc-backlink"
+            | "doc-biblioref"
+            | "doc-glossref"
+            | "doc-noteref"
     )
 }
