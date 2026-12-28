@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::fixture::{TestServer, evaluate, ok, open_page, poll_until, server};
+use crate::fixture::{Page, TestServer, evaluate, ok, open_page, poll_until, server};
 
 // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
 // https://url.spec.whatwg.org/#concept-url-blob-entry
@@ -175,4 +175,38 @@ worker.onmessage = event => { window.outcome = event.data; };
     poll_until("the worker's imports", || {
         (evaluate(&mut client, &session, "window.outcome") == expected).then_some(())
     });
+}
+
+// https://tc39.es/ecma402/#sec-intl.numberformat.prototype.formattoparts
+#[test]
+fn a_formatted_number_splits_into_its_parts() {
+    let mut page = Page::open("tinybrowser-number-parts", b"<!doctype html>");
+    let parts = page.evaluate(
+        "const parts = (locale, options, value) => new Intl.NumberFormat(locale, options)\
+           .formatToParts(value).map(({ type, value }) => [type, value]);\
+         [parts('en-US', { style: 'currency', currency: 'USD' }, -1234.5),\
+          parts('en-US', { style: 'currency', currency: 'JPY' }, 5000.4),\
+          parts('en-US', { style: 'percent' }, 0.25)]",
+    );
+    assert_eq!(
+        parts,
+        json!([
+            [
+                ["minusSign", "-"],
+                ["currency", "$"],
+                ["integer", "1"],
+                ["group", ","],
+                ["integer", "234"],
+                ["decimal", "."],
+                ["fraction", "50"]
+            ],
+            [
+                ["currency", "¥"],
+                ["integer", "5"],
+                ["group", ","],
+                ["integer", "000"]
+            ],
+            [["integer", "25"], ["percentSign", "%"]]
+        ])
+    );
 }
