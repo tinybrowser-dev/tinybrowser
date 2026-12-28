@@ -105,7 +105,7 @@ impl Document {
         if !self.tasks.is_empty() || self.frame_loads.has_event() || self.dials.has_queued() {
             return true;
         }
-        if !self.frame_traversals.is_empty() || self.world.borrow().has_frame_navigations() {
+        if self.frame_traversals.is_some() || self.world.borrow().has_frame_navigations() {
             return true;
         }
         if self.world.borrow().has_outbox_work() {
@@ -694,10 +694,7 @@ impl Document {
                 handling,
             } => self.apply_fragment_navigation(&old_url, &url, handling),
             RealmRequest::Record(event) => self.record_event(RendererEvent::Browser(*event)),
-            RealmRequest::HistoryTraverse { delta } => {
-                // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
-                self.frame_traversals.push(delta);
-            }
+            RealmRequest::HistoryTraverse { delta, step } => self.queue_traversal(delta, step),
             RealmRequest::StopLoading => self.stop_loading(),
             RealmRequest::CspViolation(Some(target), violations) => {
                 self.fire_csp_violations(target, &violations);

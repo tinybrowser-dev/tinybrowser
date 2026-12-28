@@ -2,16 +2,23 @@
 
 use super::Document;
 use crate::protocol::{
-    BrowserEvent, PersistedState, RendererEvent, ScrollOffset, ScrollPositionData,
+    BrowserEvent, DocumentRestore, PersistedState, RendererEvent, ScrollOffset, ScrollPositionData,
     ScrollRestoration,
 };
 use crate::scroll_position::{self, RestoreAttempt};
 
 impl Document {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-persisted-state
-    pub(crate) fn restore_persisted(&mut self, persisted: &PersistedState) {
+    pub(crate) fn restore(&mut self, restore: &DocumentRestore) {
+        let DocumentRestore {
+            state,
+            persisted,
+            nested,
+        } = restore;
         let world = self.world.borrow();
         let mut doc = world.doc_mut();
+        doc.history.state.clone_from(state);
+        doc.parsed_frames.nested.clone_from(nested);
         doc.history.restoration = persisted.restoration;
         doc.scroll_restore = match persisted.restoration {
             ScrollRestoration::Auto => persisted.scroll.clone(),
@@ -19,12 +26,12 @@ impl Document {
         };
     }
 
-    pub(crate) fn persisted_state(&self) -> PersistedState {
+    pub(super) fn forget_restored(&mut self) {
         let world = self.world.borrow();
-        PersistedState {
-            restoration: world.doc().history.restoration,
-            scroll: world.scroll_position_data(),
-        }
+        let mut doc = world.doc_mut();
+        doc.parsed_frames = crate::js::world::ParsedFrames::default();
+        doc.history.restoration = ScrollRestoration::Auto;
+        doc.scroll_restore = None;
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data — the attempt repeats until the content reaches the position, loading ends, or something else scrolls the document.

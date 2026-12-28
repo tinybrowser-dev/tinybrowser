@@ -3579,12 +3579,7 @@ fn install_history_host_functions(
         "__tbHistoryTraverse",
         Func::from(move |delta: i32| {
             if let Some(traverse_world) = traverse_world.upgrade() {
-                traverse_world.borrow().queue_scroll_report();
-                traverse_world
-                    .borrow()
-                    .outbox
-                    .borrow_mut()
-                    .push_back(RealmRequest::HistoryTraverse { delta });
+                traverse_world.borrow().queue_traversal(delta);
             }
         }),
     )?;

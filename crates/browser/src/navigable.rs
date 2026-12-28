@@ -19,6 +19,15 @@ impl NavigableUrl {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc — a child navigable also shows srcdoc documents.
+    pub(crate) fn from_child_url(url: Url) -> Result<Self, Url> {
+        if url.scheme() == "about" && url.path() == "srcdoc" {
+            Ok(Self(url))
+        } else {
+            Self::from_url(url)
+        }
+    }
+
     // https://url.spec.whatwg.org/#concept-url-parser
     #[must_use]
     pub fn parse(spec: &str) -> Option<Self> {

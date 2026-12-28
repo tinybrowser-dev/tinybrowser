@@ -335,7 +335,7 @@ pub(crate) enum DialContext {
         sandbox: crate::protocol::SandboxFlags,
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
         from_container: bool,
-        persisted: crate::protocol::PersistedState,
+        restore: crate::protocol::DocumentRestore,
     },
     DocumentResource {
         id: u64,
@@ -490,6 +490,19 @@ fn object_resource_type(
         net::mime::parse_mime_type(&crate::sniff::sniff_mime(body, None, false, false))
     });
     tentative.filter(|mime| !octet_stream(mime))
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state
+struct FrameCommit {
+    restore: crate::protocol::DocumentRestore,
+    request: crate::protocol::DocumentRequest,
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue
+pub(crate) struct QueuedTraversals {
+    pub(crate) deltas: Vec<i32>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-current-session-history-step — when the first of them was queued.
+    pub(crate) step: u64,
 }
 
 fn frame_host(new_frames: &Rc<RefCell<Vec<CreatedFrame>>>) -> crate::js::world::ChildFrameHost {
@@ -768,7 +781,7 @@ pub(crate) struct Document {
     initial_blank: InitialBlank,
     // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
     frame_loads: FrameLoads,
-    frame_traversals: Vec<i32>,
+    frame_traversals: Option<QueuedTraversals>,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigable
     new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
     load_fired: bool,
@@ -1196,7 +1209,7 @@ impl Document {
             modulepreload_mutation_generation: 0,
             initial_blank: InitialBlank::new(),
             frame_loads: FrameLoads::default(),
-            frame_traversals: Vec::new(),
+            frame_traversals: None,
             new_frames,
             load_fired: false,
             dom_content_loaded_fired: false,
@@ -1413,6 +1426,22 @@ impl Document {
         std::mem::take(&mut *self.new_frames.borrow_mut())
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
+    pub(crate) fn parsed_frame_position(&self, container: crate::dom::tree::NodeId) -> Option<u32> {
+        self.world.borrow().doc().parsed_frames.position(container)
+    }
+
+    pub(crate) fn take_nested_navigable(
+        &mut self,
+        position: u32,
+    ) -> Option<crate::protocol::NestedNavigable> {
+        self.world
+            .borrow()
+            .doc_mut()
+            .parsed_frames
+            .take_nested(position)
+    }
+
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     #[must_use]
     pub(crate) fn inherited_url(&self) -> Url {
@@ -1563,8 +1592,19 @@ impl Document {
         self.world.borrow_mut().take_frame_navigations(oldest_task)
     }
 
-    pub(crate) fn take_frame_traversals(&mut self) -> Vec<i32> {
-        std::mem::take(&mut self.frame_traversals)
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
+    pub(in crate::document) fn queue_traversal(&mut self, delta: i32, step: u64) {
+        self.frame_traversals
+            .get_or_insert_with(|| QueuedTraversals {
+                deltas: Vec::new(),
+                step,
+            })
+            .deltas
+            .push(delta);
+    }
+
+    pub(crate) fn take_frame_traversals(&mut self) -> Option<QueuedTraversals> {
+        self.frame_traversals.take()
     }
 
     pub(crate) fn take_stream_publish(&mut self) -> Option<bool> {
@@ -1663,7 +1703,7 @@ impl Document {
             context: DialContext::FrameLoad {
                 embedder,
                 sandbox: navigation.sandbox,
-                persisted: navigation.persisted.clone(),
+                restore: navigation.restore.clone(),
                 from_container: matches!(
                     navigation.target,
                     crate::js::world::NavigationTarget::Container(_)
@@ -1744,7 +1784,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document — a failed or blocked navigation shows an inline document of an opaque origin, so the embedder's contentDocument is null.
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — only a null document leaves the session history alone, so the error document adds its entry.
     pub(crate) fn load_error_document(&mut self, url: &Url) {
-        self.record_navigated(url);
+        self.record_navigated(url, crate::protocol::DocumentRequest::default());
         self.load_about_blank(
             Some(&about_blank()),
             &about_blank(),
@@ -2006,7 +2046,7 @@ impl Document {
         url: &str,
         history: &crate::protocol::HistorySnapshot,
     ) -> Result<(), TabError> {
-        let state = history.state.as_deref();
+        let state = history.restore.state.as_deref();
         let url = Url::parse(url).map_err(|_| TabError::InvalidUrl {
             spec: url.to_owned(),
         })?;
@@ -2034,7 +2074,7 @@ impl Document {
         {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
-            doc.history.restoration = history.persisted.restoration;
+            doc.history.restoration = history.restore.persisted.restoration;
             doc.scroll_restore = None;
         }
         self.queue_hash_change(&previous_url, &url);
@@ -2042,7 +2082,7 @@ impl Document {
         if let Some(state) = restored_state {
             self.fire_js(|js| js.fire_popstate(&state));
         }
-        self.restore_traversed_scroll(&history.persisted, before);
+        self.restore_traversed_scroll(&history.restore.persisted, before);
         Ok(())
     }
 
@@ -2732,7 +2772,7 @@ impl Document {
     pub(crate) fn mount(&mut self, mount: &Mount) {
         // https://w3c.github.io/hr-time/#dfn-time-origin
         self.begin_navigation();
-        self.set_history_state(mount.head.history.state.clone());
+        self.set_history_state(mount.head.history.restore.state.clone());
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
         self.set_document_referrer(mount.head.referrer.clone());
         self.install_tab_state(&mount.tab);
@@ -2949,7 +2989,7 @@ impl Document {
             shared.tree.top_level(self.frame) == self.frame
         };
         self.response.stage_head(head, top_level);
-        self.restore_persisted(&head.history.persisted);
+        self.restore(&head.history.restore);
         // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
         self.decoder = Some(dial::ResponseDecoder::new(
             head.content_type
@@ -2986,7 +3026,11 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
-    pub(crate) fn record_navigated(&mut self, url: &Url) {
+    pub(crate) fn record_navigated(
+        &mut self,
+        url: &Url,
+        request: crate::protocol::DocumentRequest,
+    ) {
         let outgoing_name = {
             let shared = self.shared.lock();
             crate::protocol::ContextName::parse(shared.tree.name(self.frame))
@@ -2994,6 +3038,7 @@ impl Document {
         self.record_event(RendererEvent::Browser(BrowserEvent::Navigated {
             url: url.to_string(),
             outgoing_name,
+            request,
         }));
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
         self.shared.lock().history.commit(self.frame);
@@ -3459,7 +3504,7 @@ impl Document {
             .borrow_mut()
             .retain(|_, slot| matches!(slot, crate::js::world::EvaluationSlot::Complete(_)));
         self.end_network_activity();
-        self.restore_persisted(&crate::protocol::PersistedState::default());
+        self.forget_restored();
         self.load_delay = LoadDelay::default();
         self.events.retain(|(_, event)| {
             !matches!(
@@ -4687,7 +4732,7 @@ impl Document {
             DialContext::FrameLoad {
                 embedder,
                 sandbox,
-                persisted,
+                restore,
                 from_container,
             } => {
                 let mut outcome = outcome;
@@ -4711,7 +4756,18 @@ impl Document {
                         &ancestors,
                         req.required_csp.as_deref(),
                         &request_origin,
-                        persisted,
+                        FrameCommit {
+                            restore,
+                            request: crate::protocol::DocumentRequest::sent(
+                                crate::protocol::NavigationPayload {
+                                    method: req.method.clone(),
+                                    body: req.body.clone(),
+                                    content_type: req.content_type.clone(),
+                                },
+                                &outcome.final_method,
+                                outcome.referrer.clone(),
+                            ),
+                        },
                     )
                 };
                 let referrer = outcome.referrer.clone();
@@ -4875,7 +4931,7 @@ impl Document {
         ancestors: &[Url],
         required_csp: Option<&str>,
         request_origin: &url::Origin,
-        persisted: crate::protocol::PersistedState,
+        commit: FrameCommit,
     ) -> Option<ResponseHead> {
         let url = &outcome.final_url;
         let mut head = ResponseHead::http(
@@ -4885,7 +4941,7 @@ impl Document {
             &outcome.headers,
             outcome.address_space,
         );
-        head.history.persisted = persisted;
+        head.history.restore = commit.restore;
         // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
         if self.csp_bypassed() {
             head.bypass_csp();
@@ -4929,7 +4985,7 @@ impl Document {
                 http_head.policy.required_csp = Some(required.to_owned());
             }
         }
-        self.record_navigated(url);
+        self.record_navigated(url, commit.request);
         Some(head)
     }
 

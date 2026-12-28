@@ -413,6 +413,7 @@ pub(crate) struct NavOutcome {
     pub status: u16,
     pub status_text: String,
     pub final_url: Url,
+    pub final_method: net::Method,
     pub headers: Vec<(String, String)>,
     pub request_meta: Option<RequestMeta>,
     pub dnr: Option<Box<DnrDocument>>,
@@ -1477,6 +1478,7 @@ impl TabNetworkHandle {
         let document = self.dnr_document(dnr, &nav, &final_method);
         let body = response.into_body().await;
         Ok(NavStep::Done(Box::new(NavOutcome {
+            final_method,
             head: nav.head,
             body: NavBody::Stream(body),
             status: nav.status,
@@ -1565,6 +1567,7 @@ impl TabNetworkHandle {
             headers: served.headers.clone(),
         };
         Ok(NavOutcome {
+            final_method: net::Method::GET,
             head,
             body: NavBody::Bytes(served.body),
             status: 200,
@@ -1686,6 +1689,7 @@ impl TabNetworkHandle {
             headers: resp.headers.clone(),
         };
         NavOutcome {
+            final_method: method,
             head,
             body: NavBody::Bytes(resp.body),
             status: resp.status,
@@ -1865,6 +1869,7 @@ impl TabNetworkHandle {
             headers: outcome.headers.clone(),
         };
         NavOutcome {
+            final_method: outcome.final_method,
             head,
             body,
             status: outcome.status,

@@ -1807,14 +1807,7 @@ impl Apply for command::NavigateFragment {
 
 impl Apply for command::HistoryTraverseFrame {
     fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
-        engine.traverse_frame_history(
-            self.frame,
-            self.entry,
-            &self.url,
-            &self.history,
-            self.same_document,
-            self.cache,
-        )
+        engine.traverse_frame_history(self.frame, self.entry, &self.url, &self.history, &self.step)
     }
 }
 

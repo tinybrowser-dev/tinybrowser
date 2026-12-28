@@ -939,6 +939,7 @@ fn process_inserted(world: &Rc<RefCell<World>>, nodes: Vec<NodeId>) {
         .iter()
         .filter(|node| matches!(node.kind, InsertedKind::Iframe))
     {
+        world.borrow().doc_mut().parsed_frames.insert(node.id);
         crate::js::world::World::materialize_iframe(world, node.id);
     }
     // https://html.spec.whatwg.org/multipage/semantics.html#the-base-element

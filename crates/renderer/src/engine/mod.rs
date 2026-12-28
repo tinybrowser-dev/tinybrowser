@@ -36,8 +36,9 @@ use crate::js::{
 };
 use crate::messaging::{Delivery, SharedHandle};
 use crate::protocol::{
-    BrowserEvent, BrowserServices, EntryId, ExecutionTarget, FrameId, MainNavigationHistory, Mount,
-    NestedHistory, RendererEvent, ResponseHead, TabError, UnloadCheck, Viewport,
+    BrowserEvent, BrowserServices, EntryId, ExecutionTarget, FrameHistoryStep, FrameId,
+    MainNavigationHistory, Mount, NavigationPayload, NestedHistory, NestedLoad, NestedNavigable,
+    RendererEvent, ResponseHead, TabError, UnloadCheck, Viewport,
 };
 use crate::storage::PendingStorageEvent;
 use crate::worker::{
@@ -58,11 +59,19 @@ struct PendingWorkerScript {
     deadline: Option<Instant>,
 }
 
+// https://html.spec.whatwg.org/multipage/document-sequences.html#content-navigable
+struct ChildPlace {
+    frame: FrameId,
+    parent: FrameId,
+    container: crate::dom::tree::NodeId,
+    sandbox: crate::protocol::SandboxFlags,
+}
+
 #[derive(Default)]
 struct PendingWork {
     removed_containers: Vec<crate::dom::tree::NodeId>,
     navigations: Vec<(FrameId, FrameNavigation)>,
-    traversals: Vec<(FrameId, Vec<i32>)>,
+    traversals: Vec<(FrameId, crate::document::QueuedTraversals)>,
     streams: Vec<(FrameId, bool)>,
 }
 
@@ -962,35 +971,30 @@ impl Engine {
                     });
                 self.runtime.services.frame_created(frame, parent, sandbox);
                 self.frames.insert(frame, document);
-                self.seed_frame_history(frame);
-                // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
-                let srcdoc = self
+                // https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
+                let position = self
                     .frames
                     .get(&parent)
-                    .and_then(|document| document.frame_srcdoc(container));
-                if let Some(markup) = srcdoc {
-                    let navigation =
-                        FrameNavigation::srcdoc(NavigationTarget::Container(container), markup)
-                            .with_sandbox(sandbox);
-                    let sequence = self.next_event_sequence();
-                    self.navigate_frame(frame, parent, &navigation);
-                    self.record_navigation(frame, parent, &navigation, true, sequence);
-                } else {
-                    let src = self
-                        .frames
-                        .get(&parent)
-                        .and_then(|document| document.frame_src(container));
-                    if let Some(src) = src {
-                        let navigation =
-                            FrameNavigation::get(NavigationTarget::Container(container), src)
-                                .with_referrer_policy(self.frames.get(&parent).map_or_default(
-                                    |document| document.frame_referrer_policy(container),
-                                ))
-                                .with_sandbox(sandbox);
-                        let sequence = self.next_event_sequence();
-                        self.navigate_frame(frame, parent, &navigation);
-                        self.record_navigation(frame, parent, &navigation, true, sequence);
-                    }
+                    .and_then(|document| document.parsed_frame_position(container));
+                let nested = position.and_then(|position| {
+                    self.frames
+                        .get_mut(&parent)
+                        .and_then(|document| document.take_nested_navigable(position))
+                });
+                self.seed_frame_history(
+                    frame,
+                    position,
+                    nested.as_ref().map(|nested| nested.navigable),
+                );
+                let place = ChildPlace {
+                    frame,
+                    parent,
+                    container,
+                    sandbox,
+                };
+                match nested {
+                    Some(nested) => self.load_restored_child(&place, nested),
+                    None => self.load_new_child(&place),
                 }
                 if let Some(document) = self.frames.get_mut(&parent) {
                     document.mark_frame_load_pending(container);
@@ -998,6 +1002,77 @@ impl Engine {
                 self.publish_frame_document(container, frame);
             }
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
+    fn attribute_navigation(&self, place: &ChildPlace) -> Option<FrameNavigation> {
+        let parent = self.frames.get(&place.parent)?;
+        let target = NavigationTarget::Container(place.container);
+        // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
+        let navigation = match parent.frame_srcdoc(place.container) {
+            Some(markup) => FrameNavigation::srcdoc(target, markup),
+            None => FrameNavigation::get(target, parent.frame_src(place.container)?)
+                .with_referrer_policy(parent.frame_referrer_policy(place.container)),
+        };
+        Some(navigation.with_sandbox(place.sandbox))
+    }
+
+    fn load_new_child(&mut self, place: &ChildPlace) {
+        let Some(navigation) = self.attribute_navigation(place) else {
+            return;
+        };
+        let sequence = self.next_event_sequence();
+        self.navigate_frame(place.frame, place.parent, &navigation);
+        self.record_navigation(place.frame, place.parent, &navigation, true, sequence);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#populating-a-session-history-entry
+    fn load_restored_child(&mut self, place: &ChildPlace, nested: NestedNavigable) {
+        let attributes = self.attribute_navigation(place);
+        let attributes_url = attributes.as_ref().map_or_else(
+            || Some(about_blank()),
+            |navigation| self.navigation_url(place.parent, navigation),
+        );
+        let shows_attributes = attributes_url.is_some_and(|url| url.as_str() == nested.url);
+        if nested.load == NestedLoad::Attributes && !shows_attributes {
+            self.load_new_child(place);
+            return;
+        }
+        let navigation =
+            match attributes {
+                Some(navigation) if shows_attributes => Some(navigation),
+                _ if nested.url == about_blank().as_str() => None,
+                _ => Some(
+                    FrameNavigation::get(NavigationTarget::Frame(place.frame), nested.url.clone())
+                        .with_referrer_policy(self.frames.get(&place.parent).map_or_default(
+                            |document| document.frame_referrer_policy(place.container),
+                        ))
+                        .with_sandbox(place.sandbox),
+                ),
+            };
+        let entry = if let Some(mut navigation) = navigation {
+            let Ok(url) = Url::parse(&nested.url) else {
+                return;
+            };
+            if nested.load == NestedLoad::Entry {
+                // https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag
+                navigation.kind = NavigationKind::Traverse;
+                navigation.cache = net::RequestCache::ForceCache;
+            }
+            navigation.restore = nested.restore;
+            self.navigate_frame(place.frame, place.parent, &navigation);
+            self.history_entry(place.frame, &navigation, &url)
+        } else {
+            let Some(document) = self.frames.get_mut(&place.frame) else {
+                return;
+            };
+            document.restore(&nested.restore);
+            FrameHistoryEntry {
+                navigation: None,
+                state: Some(document.local_document_state()),
+            }
+        };
+        self.entry_cache.insert(nested.entry, entry);
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
@@ -1171,8 +1246,40 @@ impl Engine {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#session-history-entry
-    fn seed_frame_history(&mut self, frame: FrameId) {
-        self.record_frame_history(frame, None, false, false, None);
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
+    fn seed_frame_history(
+        &mut self,
+        frame: FrameId,
+        position: Option<u32>,
+        restores: Option<FrameId>,
+    ) {
+        {
+            let history = &mut self.runtime.shared.lock().history;
+            match restores {
+                Some(retained) => history.restore_frame(retained, frame),
+                None => history.add_frame(frame),
+            }
+        }
+        let entry = self.next_history_entry_id();
+        self.entry_cache.insert(
+            entry,
+            FrameHistoryEntry {
+                navigation: None,
+                state: None,
+            },
+        );
+        self.pending_events.push((
+            frame,
+            BrowserEvent::FrameAdded {
+                url: self.frames.get(&frame).map_or_else(
+                    || about_blank().to_string(),
+                    |document| document.url().to_string(),
+                ),
+                entry,
+                position,
+                restores,
+            },
+        ));
     }
 
     fn navigation_url(&self, initiator: FrameId, navigation: &FrameNavigation) -> Option<Url> {
@@ -1224,9 +1331,7 @@ impl Engine {
         };
         // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
         if frame == FrameId::MAIN {
-            let history = if navigation.kind == NavigationKind::Reload {
-                MainNavigationHistory::Reload
-            } else if replace {
+            let history = if replace {
                 MainNavigationHistory::Replace
             } else {
                 MainNavigationHistory::Auto
@@ -1256,14 +1361,7 @@ impl Engine {
         if url.scheme() == "javascript" {
             return;
         }
-        let snapshot = url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc");
-        self.record_frame_history(
-            frame,
-            Some(navigation.clone()),
-            snapshot,
-            replace,
-            Some((url, sequence)),
-        );
+        self.record_frame_history(frame, navigation, &url, replace, sequence);
     }
 
     fn next_history_entry_id(&mut self) -> EntryId {
@@ -1281,10 +1379,10 @@ impl Engine {
     fn record_frame_history(
         &mut self,
         frame: FrameId,
-        navigation: Option<FrameNavigation>,
-        snapshot: bool,
+        navigation: &FrameNavigation,
+        url: &Url,
         replace: bool,
-        started: Option<(Url, u64)>,
+        sequence: u64,
     ) {
         if frame == FrameId::MAIN {
             return;
@@ -1294,13 +1392,8 @@ impl Engine {
         {
             self.entry_cache.insert(entry_id, entry);
         }
-        let state = snapshot
-            .then(|| self.frames.get(&frame).map(Document::local_document_state))
-            .flatten();
-        let entry = FrameHistoryEntry { navigation, state };
-        let pending = started
-            .as_ref()
-            .is_some_and(|(url, _)| matches!(url.scheme(), "http" | "https"));
+        let entry = self.history_entry(frame, navigation, url);
+        let pending = matches!(url.scheme(), "http" | "https");
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
         {
             let handling = if replace {
@@ -1309,10 +1402,10 @@ impl Engine {
                 crate::protocol::HistoryHandling::Push
             };
             let history = &mut self.runtime.shared.lock().history;
-            match &started {
-                Some(_) if pending => history.expect_commit(frame, handling),
-                Some(_) => history.navigate(frame, handling),
-                None => history.add_frame(frame),
+            if pending {
+                history.expect_commit(frame, handling);
+            } else {
+                history.navigate(frame, handling);
             }
         }
         let entry_id = self.next_history_entry_id();
@@ -1322,27 +1415,31 @@ impl Engine {
             self.pending_entries.remove(&frame);
             self.entry_cache.insert(entry_id, entry);
         }
-        match started {
-            Some((url, sequence)) => self.navigation_events.push((
-                sequence,
-                frame,
-                BrowserEvent::NavigationStarted {
-                    url: url.to_string(),
-                    replace,
-                    entry: entry_id,
-                    pending,
-                },
-            )),
-            None => self.pending_events.push((
-                frame,
-                BrowserEvent::FrameAdded {
-                    url: self.frames.get(&frame).map_or_else(
-                        || about_blank().to_string(),
-                        |document| document.url().to_string(),
-                    ),
-                    entry: entry_id,
-                },
-            )),
+        self.navigation_events.push((
+            sequence,
+            frame,
+            BrowserEvent::NavigationStarted {
+                url: url.to_string(),
+                replace,
+                entry: entry_id,
+                pending,
+            },
+        ));
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#session-history-entry
+    fn history_entry(
+        &self,
+        frame: FrameId,
+        navigation: &FrameNavigation,
+        url: &Url,
+    ) -> FrameHistoryEntry {
+        let state = (url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc"))
+            .then(|| self.frames.get(&frame).map(Document::local_document_state))
+            .flatten();
+        FrameHistoryEntry {
+            navigation: Some(navigation.clone()),
+            state,
         }
     }
 
@@ -1374,8 +1471,7 @@ impl Engine {
         entry: EntryId,
         url: &str,
         history: &crate::protocol::HistorySnapshot,
-        same_document: bool,
-        reload: Option<net::RequestCache>,
+        step: &FrameHistoryStep,
     ) {
         if frame == FrameId::MAIN {
             return;
@@ -1385,21 +1481,25 @@ impl Engine {
         if let Some(document) = self.frames.get_mut(&frame) {
             document.cancel_frame_navigation();
         }
-        if same_document && reload.is_none() {
-            let Some(document) = self.frames.get_mut(&frame) else {
-                return;
-            };
-            let _ = document.traverse_history(url, history);
-            return;
-        }
         // https://fetch.spec.whatwg.org/#concept-request-reload-navigation-flag
         // https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag
-        let cache = reload.unwrap_or(net::RequestCache::ForceCache);
-        let kind = if reload.is_some() {
-            NavigationKind::Reload
-        } else {
-            NavigationKind::Traverse
+        let (kind, cache, resource) = match step {
+            FrameHistoryStep::SameDocument => {
+                if let Some(document) = self.frames.get_mut(&frame) {
+                    let _ = document.traverse_history(url, history);
+                }
+                return;
+            }
+            FrameHistoryStep::Traverse => (
+                NavigationKind::Traverse,
+                net::RequestCache::ForceCache,
+                None,
+            ),
+            FrameHistoryStep::Reload { cache, resource } => {
+                (NavigationKind::Reload, *cache, resource.clone())
+            }
         };
+        let payload = resource.unwrap_or_else(NavigationPayload::get);
         let cached = self
             .entry_cache
             .get(&entry)
@@ -1408,16 +1508,29 @@ impl Engine {
             let shared = self.runtime.shared.lock();
             (shared.tree.parent(frame), shared.tree.container(frame))
         };
+        // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
+        let sandbox = embedder
+            .zip(container)
+            .and_then(|(embedder, container)| {
+                let embedder = self.frames.get(&embedder)?;
+                Some(crate::document::sandboxing_flags(
+                    &embedder.world(),
+                    container,
+                ))
+            })
+            .unwrap_or_default();
         let Some((navigation, state)) = cached else {
             if !url.is_empty()
                 && let Ok(parsed) = Url::parse(url)
                 && matches!(parsed.scheme(), "http" | "https" | "about")
             {
                 let mut navigation =
-                    FrameNavigation::get(NavigationTarget::Frame(frame), url.into());
+                    FrameNavigation::get(NavigationTarget::Frame(frame), String::new());
+                navigation.request(url, payload);
+                navigation.sandbox = sandbox;
                 navigation.cache = cache;
                 navigation.kind = kind;
-                navigation.persisted.clone_from(&history.persisted);
+                navigation.restore.clone_from(&history.restore);
                 self.navigate_frame(frame, embedder.unwrap_or(frame), &navigation);
                 return;
             }
@@ -1426,7 +1539,8 @@ impl Engine {
             }
             return;
         };
-        if let Some(state) = state {
+        if let Some(mut state) = state {
+            state.sandbox = sandbox;
             let Some(document) = self.frames.get_mut(&frame) else {
                 return;
             };
@@ -1434,8 +1548,7 @@ impl Engine {
                 .as_ref()
                 .and_then(|navigation| navigation.srcdoc.as_deref());
             document.restore_local_document(&state, srcdoc);
-            document.set_history_state(history.state.clone());
-            document.restore_persisted(&history.persisted);
+            document.restore(&history.restore);
             if let (Some(embedder), Some(container)) = (embedder, container) {
                 self.mark_frame_load_pending(container, embedder);
             }
@@ -1447,19 +1560,24 @@ impl Engine {
             if let NavigationReferrer::Client { policy } = &mut navigation.referrer {
                 *policy = None;
             }
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document — from the URL and the resource of the entry, which can differ from those the navigation asked for.
+            if navigation.srcdoc.is_none() {
+                navigation.request(url, payload);
+            }
+            navigation.sandbox = sandbox;
             navigation.cache = cache;
             navigation.kind = kind;
-            navigation.persisted.clone_from(&history.persisted);
+            navigation.restore.clone_from(&history.restore);
             self.navigate_frame(frame, embedder.unwrap_or(frame), &navigation);
         } else if let Some(document) = self.frames.get_mut(&frame) {
-            document.set_history_state(history.state.clone());
+            document.set_history_state(history.restore.state.clone());
         }
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-persisted-state — a document loaded without a response takes the state from the navigation.
     fn restore_local_entry(&mut self, frame: FrameId, navigation: &FrameNavigation) {
         if let Some(document) = self.frames.get_mut(&frame) {
-            document.restore_persisted(&navigation.persisted);
+            document.restore(&navigation.restore);
         }
     }
 
@@ -1535,7 +1653,7 @@ impl Engine {
         if frame == FrameId::MAIN {
             document.begin_navigation();
         }
-        document.set_history_state(head.history.state.clone());
+        document.set_history_state(head.history.restore.state.clone());
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
         document.set_document_referrer(head.referrer.clone());
         document.install_tab_state(tab);
@@ -2392,14 +2510,13 @@ impl Engine {
         entry: EntryId,
         url: &str,
         history: &crate::protocol::HistorySnapshot,
-        same_document: bool,
-        reload: Option<net::RequestCache>,
+        step: &FrameHistoryStep,
     ) -> Result<(), TabError> {
         if !self.frames.contains_key(&frame) {
             return Err(TabError::UnknownFrame { frame: frame.get() });
         }
         self.adopt_joint_history(&history.joint);
-        self.install_frame_history(frame, entry, url, history, same_document, reload);
+        self.install_frame_history(frame, entry, url, history, step);
         Ok(())
     }
 
@@ -2807,11 +2924,15 @@ impl Engine {
                 self.remove_subtree(container, NestedHistory::Destroyed);
             }
             self.apply_navigations(navigations);
-            self.deferred_events.extend(
-                traversals
-                    .into_iter()
-                    .map(|(frame, deltas)| (frame, BrowserEvent::HistoryTraversal { deltas })),
-            );
+            let step = self.runtime.shared.lock().history.current_step();
+            self.deferred_events
+                .extend(traversals.into_iter().map(|(frame, queued)| {
+                    let event = BrowserEvent::HistoryTraversal {
+                        deltas: queued.deltas,
+                        steps_since: step.saturating_sub(queued.step),
+                    };
+                    (frame, event)
+                }));
             self.publish_streams(streams);
             self.apply_deliveries(deliveries);
             self.flush_embedder_csp();
@@ -2837,9 +2958,8 @@ impl Engine {
                     .into_iter()
                     .map(|navigation| (frame, navigation)),
             );
-            let deltas = document.take_frame_traversals();
-            if !deltas.is_empty() {
-                work.traversals.push((frame, deltas));
+            if let Some(queued) = document.take_frame_traversals() {
+                work.traversals.push((frame, queued));
             }
             if let Some(closed) = document.take_stream_publish() {
                 work.streams.push((frame, closed));
@@ -3379,7 +3499,7 @@ impl Engine {
                     .get_mut(&child)
                     .filter(|document| !document.is_initial_blank())
                 {
-                    document.record_navigated(url);
+                    document.record_navigated(url, crate::protocol::DocumentRequest::default());
                 }
                 self.keep_initial_blank(child, initiator, required_csp.as_deref());
             }
@@ -3652,7 +3772,7 @@ impl Engine {
         if let Some(document) = self.frames.get_mut(&child) {
             // https://html.spec.whatwg.org/multipage/browsers.html#determining-navigation-params-policy-container
             let head = ResponseHead::local(url.clone(), Some(content_type), Some(policy));
-            document.record_navigated(url);
+            document.record_navigated(url, crate::protocol::DocumentRequest::default());
             document.set_document_referrer(referrer);
             document.install_frame_response(&head, &body, None);
         }
@@ -3685,7 +3805,7 @@ impl Engine {
         if let Some(document) = self.frames.get_mut(&child) {
             // https://html.spec.whatwg.org/multipage/browsers.html#determining-navigation-params-policy-container
             let head = ResponseHead::local(url.clone(), Some(blob.content_type), Some(policy));
-            document.record_navigated(url);
+            document.record_navigated(url, crate::protocol::DocumentRequest::default());
             document.set_document_referrer(referrer);
             document.install_frame_response(&head, &blob.contents, Some(origin));
         }
@@ -3752,9 +3872,7 @@ impl Engine {
             navigation.sandbox = crate::document::sandboxing_flags(&embedder.world(), container);
         }
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload — a reload adds no entry.
         let replace = navigation.replace
-            || navigation.kind == NavigationKind::Reload
             || self
                 .frames
                 .get(&frame)
@@ -3763,12 +3881,6 @@ impl Engine {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — a newer navigation replaces one still waiting on its unload check.
         self.pending_unloads
             .retain(|pending| pending.frame != frame);
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload — the entry stays, so its new document restores what the old one showed.
-        if navigation.kind == NavigationKind::Reload
-            && let Some(document) = self.frames.get(&frame)
-        {
-            navigation.persisted = document.persisted_state();
-        }
         Some(ChosenNavigation {
             initiator,
             frame,
@@ -5190,11 +5302,16 @@ mod messaging_tests {
         );
         let blank = crate::protocol::HistorySnapshot {
             joint: joint(1),
-            state: None,
-            persisted: crate::protocol::PersistedState::default(),
+            restore: crate::protocol::DocumentRestore::default(),
         };
         engine
-            .traverse_frame_history(child, child_entries[2], "about:blank", &blank, false, None)
+            .traverse_frame_history(
+                child,
+                child_entries[2],
+                "about:blank",
+                &blank,
+                &crate::FrameHistoryStep::Traverse,
+            )
             .expect("traverse");
         let _ready = engine.drain_ready();
         assert_eq!(
@@ -5914,7 +6031,7 @@ mod messaging_tests {
         assert!(
             matches!(
                 history.get(1),
-                Some(crate::protocol::BrowserEvent::HistoryTraversal { deltas }) if deltas[..] == [-1]
+                Some(crate::protocol::BrowserEvent::HistoryTraversal { deltas, steps_since: 0 }) if deltas[..] == [-1]
             ),
             "the back follows it: {history:?}"
         );

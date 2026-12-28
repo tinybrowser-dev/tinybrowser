@@ -17,6 +17,7 @@ pub(crate) struct TabHistory {
     pending_commits: HashMap<FrameId, HistoryHandling>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the navigable a "replace" navigation is loading into now.
     replacing: Option<FrameId>,
+    last_commit: Option<(FrameId, HistoryHandling)>,
 }
 
 impl TabHistory {
@@ -25,8 +26,18 @@ impl TabHistory {
         self.joint.length()
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-current-session-history-step
+    pub(crate) fn current_step(&self) -> u64 {
+        self.joint.current_step
+    }
+
     pub(crate) fn add_frame(&mut self, frame: FrameId) {
         self.joint.add_frame(frame);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
+    pub(crate) fn restore_frame(&mut self, retained: FrameId, frame: FrameId) {
+        self.joint.restore_frame(retained, frame);
     }
 
     pub(crate) fn remove_frame(&mut self, frame: FrameId) {
@@ -44,11 +55,10 @@ impl TabHistory {
         self.replacing = frame;
     }
 
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — replacing an entry drops its document state with the nested histories; a new top-level document keeps none here.
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — replacing an entry drops its document state with the nested histories.
     pub(crate) fn nested_history_on_unload(&self, owner: FrameId) -> NestedHistory {
-        if owner == FrameId::MAIN
-            || self.replacing == Some(owner)
-            || self.pending_commits.get(&owner) == Some(&HistoryHandling::Replace)
+        if self.replacing == Some(owner)
+            || self.last_commit == Some((owner, HistoryHandling::Replace))
         {
             NestedHistory::Destroyed
         } else {
@@ -81,7 +91,11 @@ impl TabHistory {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     pub(crate) fn commit(&mut self, frame: FrameId) {
-        if let Some(handling) = self.pending_commits.remove(&frame) {
+        self.last_commit = self
+            .pending_commits
+            .remove(&frame)
+            .map(|handling| (frame, handling));
+        if let Some((frame, handling)) = self.last_commit {
             self.joint.navigate(frame, handling);
         }
     }
@@ -95,6 +109,7 @@ impl TabHistory {
     pub(crate) fn mount(&mut self, snapshot: &JointHistorySnapshot) {
         self.published_revision = snapshot.revision;
         self.pending_commits.clear();
+        self.last_commit = None;
         self.joint = snapshot.history.clone();
     }
 
@@ -133,6 +148,10 @@ impl DocumentHistory {
 
     pub(crate) fn length(&self) -> usize {
         self.shared.lock().history.length()
+    }
+
+    pub(crate) fn current_step(&self) -> u64 {
+        self.shared.lock().history.current_step()
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps

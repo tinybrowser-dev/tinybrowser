@@ -526,7 +526,8 @@ fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Obj
                 return Ok(());
             };
             require_same_origin_location(&ctx, &reload_owner)?;
-            navigate_scripted_reload(&ctx, &reload_owner)
+            queue_scripted_reload(&reload_owner);
+            Ok(())
         }),
     )?;
     let tostring_owner = Rc::downgrade(world);
@@ -574,23 +575,10 @@ fn navigate_scripted_location<'js>(
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-reload
-fn navigate_scripted_reload(ctx: &Ctx<'_>, owner: &Rc<RefCell<World>>) -> Result<()> {
-    if !owner.borrow().has_browsing_context() {
-        return Ok(());
+fn queue_scripted_reload(owner: &Rc<RefCell<World>>) {
+    if owner.borrow().has_browsing_context() {
+        owner.borrow().queue_traversal(0);
     }
-    let caller = super::world(ctx)?;
-    let source = caller.borrow().frame();
-    let user_activated = caller.borrow().user_activation_active();
-    let current = owner.borrow().doc().document_url.as_str().to_owned();
-    navigate_location(
-        owner,
-        current,
-        source,
-        user_activated,
-        NavigationKind::Reload,
-        true,
-    );
-    Ok(())
 }
 
 // https://webidl.spec.whatwg.org/#es-operations

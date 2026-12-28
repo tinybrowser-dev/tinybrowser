@@ -905,3 +905,274 @@ fn a_meta_refresh_in_served_html_replaces_its_entry() {
         assert_redirect(&mut page, link, 2);
     }
 }
+
+fn open_nested_pages() -> (TestServer, cdp::Client, String, crate::fixture::Fixture) {
+    let named = |name: &str| {
+        let page = format!("<!doctype html><script>window.__marker = '{name}';</script>");
+        ok("text/html", page.as_bytes())
+    };
+    let server = TestServer::start(
+        vec![
+            (
+                "/",
+                ok(
+                    "text/html",
+                    b"<!doctype html><iframe id=a src=/middle></iframe><iframe id=b srcdoc='<p>b'></iframe>\
+                      <form method=post action=/posted></form>",
+                ),
+            ),
+            (
+                "/middle",
+                ok("text/html", b"<!doctype html><iframe id=c src=/first></iframe>"),
+            ),
+            ("/first", named("first")),
+            ("/second", named("second")),
+            ("/other", named("other")),
+            ("/posted", named("posted")),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (fixture, client, session) = open_page("tinybrowser-nested-history", &format!("{origin}/"));
+    (server, client, session, fixture)
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
+// https://github.com/whatwg/html/issues/12872
+#[test]
+fn going_back_to_a_page_restores_what_its_iframes_showed() {
+    let (_server, mut client, session, _fixture) = open_nested_pages();
+    let nested = "a.contentWindow.c.contentWindow";
+    let shown = format!(
+        "[{nested}.__marker, {nested}.location.hash, JSON.stringify({nested}.history.state), \
+          b.contentDocument?.body.textContent, b.contentWindow.location.hash, history.length].join()"
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        &shown,
+        &serde_json::json!("first,,null,b,,1"),
+    );
+    evaluate(
+        &mut client,
+        &session,
+        &format!("{nested}.location.href = '/second'"),
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        &shown,
+        &serde_json::json!("second,,null,b,,2"),
+    );
+    evaluate(
+        &mut client,
+        &session,
+        &format!("{nested}.history.pushState({{n: 1}}, '', '#deep')"),
+    );
+    let deep = serde_json::json!("second,#deep,{\"n\":1},b,,3");
+    wait_for_value(&mut client, &session, &shown, &deep);
+
+    for back in ["history.back()", "history.back()"] {
+        go_to(&mut client, &session, "location.href = '/other'", "/other");
+        assert_eq!(evaluate(&mut client, &session, "history.length"), 4);
+        go_to(&mut client, &session, back, "/");
+        let after = serde_json::json!("second,#deep,{\"n\":1},b,,4");
+        wait_for_value(&mut client, &session, &shown, &after);
+    }
+
+    evaluate(&mut client, &session, "history.go(-2)");
+    wait_for_value(
+        &mut client,
+        &session,
+        &shown,
+        &serde_json::json!("first,,null,b,,4"),
+    );
+    evaluate(&mut client, &session, "history.go(1)");
+    wait_for_value(
+        &mut client,
+        &session,
+        &shown,
+        &serde_json::json!("second,,null,b,,4"),
+    );
+
+    go_to(&mut client, &session, "location.reload()", "/");
+    wait_for_value(
+        &mut client,
+        &session,
+        &shown,
+        &serde_json::json!("first,,null,b,,4"),
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
+#[test]
+fn a_reload_or_a_traversal_of_an_iframe_applies_its_current_sandbox() {
+    let (_server, mut client, session, _fixture) = open_nested_pages();
+    let shown = "[c.contentDocument === null, c.contentWindow.length, history.length].join()";
+    let scripted = "c.contentWindow.__marker";
+    evaluate(
+        &mut client,
+        &session,
+        "window.c = document.body.appendChild(document.createElement('iframe'));\
+         c.src = '/first';",
+    );
+    wait_for_value(&mut client, &session, scripted, &serde_json::json!("first"));
+    evaluate(
+        &mut client,
+        &session,
+        "c.contentWindow.history.pushState(1, '', '#x')",
+    );
+    evaluate(
+        &mut client,
+        &session,
+        "c.contentWindow.location.href = '/second'",
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        scripted,
+        &serde_json::json!("second"),
+    );
+    evaluate(&mut client, &session, "c.sandbox = ''; history.back()");
+    wait_for_value(&mut client, &session, shown, &serde_json::json!("true,0,3"));
+    evaluate(
+        &mut client,
+        &session,
+        "c.sandbox = 'allow-same-origin allow-scripts'; history.go(1)",
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        scripted,
+        &serde_json::json!("second"),
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
+#[test]
+fn a_new_srcdoc_document_is_a_step_of_the_joint_history() {
+    let (_server, mut client, session, _fixture) = open_nested_pages();
+    let text = "b.contentDocument?.body.textContent";
+    wait_for_value(&mut client, &session, text, &serde_json::json!("b"));
+    evaluate(
+        &mut client,
+        &session,
+        "b.contentWindow.location.href = '/other'",
+    );
+    let marker = "b.contentWindow.__marker";
+    wait_for_value(&mut client, &session, marker, &serde_json::json!("other"));
+    evaluate(&mut client, &session, "b.srcdoc = '<p>two'");
+    wait_for_value(&mut client, &session, text, &serde_json::json!("two"));
+    evaluate(&mut client, &session, "location.hash = '#x'");
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 4);
+    evaluate(&mut client, &session, "history.go(-2)");
+    wait_for_value(&mut client, &session, marker, &serde_json::json!("other"));
+    evaluate(&mut client, &session, "history.go(1)");
+    wait_for_value(&mut client, &session, text, &serde_json::json!("two"));
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 4);
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state-resource
+#[test]
+fn a_reload_sends_the_form_of_a_posted_page_again() {
+    let (server, mut client, session, _fixture) = open_nested_pages();
+    go_to(
+        &mut client,
+        &session,
+        "document.forms[0].submit()",
+        "/posted",
+    );
+    let referrer = evaluate(&mut client, &session, "document.referrer");
+    go_to(&mut client, &session, "location.reload()", "/posted");
+    assert_eq!(
+        evaluate(&mut client, &session, "document.referrer"),
+        referrer
+    );
+    for head in server.wait_count("/posted", 2) {
+        assert!(head.starts_with("POST /posted "), "{head}");
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-replace
+#[test]
+fn replacing_a_page_with_another_site_adds_no_step() {
+    let (_server, mut client, session, _fixture, other_site) = open_tall_pages();
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 1);
+    go_to(
+        &mut client,
+        &session,
+        &format!("location.replace('{other_site}/other')"),
+        "/other",
+    );
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 1);
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#sync-navigation-steps-queue-jumping-examples
+#[test]
+fn a_traversal_counts_from_the_step_it_was_queued_in() {
+    let (_server, mut client, session, _fixture) = open_nested_pages();
+    evaluate(
+        &mut client,
+        &session,
+        "location.hash = '#1'; location.hash = '#2';\
+         window.log = [];\
+         addEventListener('popstate', () => log.push(location.hash));\
+         history.back(); location.hash = '#3';",
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        "log.join()",
+        &serde_json::json!("#3,#1"),
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps
+#[test]
+fn a_full_history_forgets_its_oldest_steps() {
+    let (_server, mut client, session, _fixture) = open_nested_pages();
+    evaluate(
+        &mut client,
+        &session,
+        "for (let i = 1; i <= 200; i++) history.pushState(i, '');\
+         history.length",
+    );
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 128);
+    evaluate(&mut client, &session, "history.go(-127)");
+    wait_for_value(
+        &mut client,
+        &session,
+        "history.state",
+        &serde_json::json!(73),
+    );
+    assert_eq!(evaluate(&mut client, &session, "history.length"), 128);
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#restorable-scrollable-regions
+#[test]
+fn going_back_restores_the_scroll_position_of_a_shadow_tree() {
+    let page = b"<!doctype html><div id=host><template shadowrootmode=open>\
+        <div style='height:100px;overflow:auto'><p style='height:900px'></div></template></div>";
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", page)),
+            ("/other", ok("text/html", b"<!doctype html>")),
+        ],
+        None,
+    );
+    let origin = format!("http://{}", server.address());
+    let (_fixture, mut client, session) =
+        open_page("tinybrowser-shadow-scroll", &format!("{origin}/"));
+    let scroller = "host.shadowRoot.querySelector('div')";
+    evaluate(
+        &mut client,
+        &session,
+        &format!("{scroller}.scrollTop = 300"),
+    );
+    go_to(&mut client, &session, "location.href = '/other'", "/other");
+    go_to(&mut client, &session, "history.back()", "/");
+    assert_eq!(
+        evaluate(&mut client, &session, &format!("{scroller}.scrollTop")),
+        300
+    );
+}

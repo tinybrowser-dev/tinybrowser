@@ -789,7 +789,7 @@ pub(crate) struct FrameNavigation {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the source chose historyHandling "replace".
     pub(crate) replace: bool,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-persisted-state — what the new document restores.
-    pub(crate) persisted: crate::protocol::PersistedState,
+    pub(crate) restore: crate::protocol::DocumentRestore,
 }
 
 impl FrameNavigation {
@@ -809,7 +809,7 @@ impl FrameNavigation {
             planned: None,
             cache: net::RequestCache::Default,
             replace: false,
-            persisted: crate::protocol::PersistedState::default(),
+            restore: crate::protocol::DocumentRestore::default(),
         }
     }
 
@@ -818,6 +818,19 @@ impl FrameNavigation {
         let mut navigation = Self::get(target, String::new());
         navigation.srcdoc = Some(markup);
         navigation
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
+    pub(crate) fn request(&mut self, url: &str, payload: crate::protocol::NavigationPayload) {
+        let crate::protocol::NavigationPayload {
+            method,
+            body,
+            content_type,
+        } = payload;
+        url.clone_into(&mut self.spec);
+        self.method = method;
+        self.body = body;
+        self.content_type = content_type;
     }
 
     pub(crate) fn with_kind(mut self, kind: NavigationKind) -> Self {
@@ -1137,8 +1150,38 @@ pub(crate) enum DocumentLifecycle {
     CompletelyLoaded,
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history — an iframe the parser inserts takes the history of the one at the same place in the document this one repopulates.
+#[derive(Default)]
+pub(crate) struct ParsedFrames {
+    positions: HashMap<NodeId, u32>,
+    pub(crate) nested: Vec<crate::protocol::NestedNavigable>,
+}
+
+impl ParsedFrames {
+    pub(crate) fn insert(&mut self, container: NodeId) {
+        let next = u32::try_from(self.positions.len()).unwrap_or(u32::MAX);
+        self.positions.entry(container).or_insert(next);
+    }
+
+    pub(crate) fn position(&self, container: NodeId) -> Option<u32> {
+        self.positions.get(&container).copied()
+    }
+
+    pub(crate) fn take_nested(
+        &mut self,
+        position: u32,
+    ) -> Option<crate::protocol::NestedNavigable> {
+        let index = self
+            .nested
+            .iter()
+            .position(|nested| nested.position == position)?;
+        Some(self.nested.swap_remove(index))
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/dom.html#document
 pub(crate) struct DocumentData {
+    pub(crate) parsed_frames: ParsedFrames,
     pub(crate) document: Option<u32>,
     pub(crate) owned: HashSet<u32>,
     pub(crate) pending_frames: Vec<(FrameId, NodeId)>,
@@ -1515,6 +1558,8 @@ pub(crate) enum RealmRequest {
     },
     HistoryTraverse {
         delta: i32,
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-current-session-history-step — when the traversal was queued.
+        step: u64,
     },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
     StopLoading,
@@ -2043,6 +2088,7 @@ impl World {
             document: None,
             owned: HashSet::new(),
             pending_frames: Vec::new(),
+            parsed_frames: ParsedFrames::default(),
             referrer_url: document_url.clone(),
             document_referrer: None,
             creation_url: document_url.clone(),
@@ -3530,6 +3576,16 @@ impl World {
                     crate::protocol::BrowserEvent::ScrollPositionChanged { scroll },
                 )));
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload — a delta of zero.
+    pub(crate) fn queue_traversal(&self, delta: i32) {
+        self.queue_scroll_report();
+        let step = self.doc.borrow().history.current_step();
+        self.outbox
+            .borrow_mut()
+            .push_back(RealmRequest::HistoryTraverse { delta, step });
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-the-fragment-identifier
