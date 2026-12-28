@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::node::element::is_first_summary_child;
 use super::{
     LegacyNullString, commit_user_change, events, host_node_id, owning_world, webdriver_element,
     webdriver_node, webdriver_node_reference, world, world_for_node, wrap_node,
@@ -118,6 +117,8 @@ pub(crate) fn is_focusable_in(base: layout::DocRef<'_>, node: NodeId) -> bool {
         return false;
     };
     if !is_connected(base, node)
+        || (tree.is_in_user_agent_shadow(base.tree())
+            && tree.summarized_details(base.tree()).is_none())
         || base.actually_disabled(node)
         || delegating_shadow_root(base, node).is_some()
     {
@@ -148,9 +149,7 @@ pub(crate) fn is_focusable_in(base: layout::DocRef<'_>, node: NodeId) -> bool {
         "input" => !is_hidden_input(base, node),
         "a" => attr(base, node, "href").is_some(),
         "button" | "select" | "textarea" => true,
-        "summary" => tree
-            .parent
-            .is_some_and(|parent| is_first_summary_child(base, parent, node)),
+        "summary" => tree.summarized_details(base.tree()).is_some(),
         _ => false,
     }
 }
@@ -163,7 +162,9 @@ fn is_rendered(base: layout::DocRef<'_>, node: NodeId) -> bool {
         if display.eq_ignore_ascii_case("none") {
             return false;
         }
-        cursor = base.get_node(current).and_then(|tree| tree.parent);
+        cursor = base
+            .get_node(current)
+            .and_then(|tree| tree.flat_parent(base.tree()));
     }
     true
 }
@@ -284,6 +285,10 @@ fn has_activation(base: layout::DocRef<'_>, node: NodeId) -> bool {
     let Some(element) = tree.data.downcast_element() else {
         return false;
     };
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-file-upload-control — the control itself is activated, not its rendering
+    if tree.is_in_user_agent_shadow(base.tree()) && tree.summarized_details(base.tree()).is_none() {
+        return false;
+    }
     // https://svgwg.org/svg2-draft/interact.html#SVGLinkElementEventHandling
     let svg_anchor =
         element.name.ns == crate::dom::tree::svg_namespace() && element.name.local.as_str() == "a";
@@ -311,10 +316,7 @@ fn has_activation(base: layout::DocRef<'_>, node: NodeId) -> bool {
         "button" | "label" => true,
         "a" | "area" => attr(base, node, "href").is_some(),
         // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-summary-element:activation-behavior
-        "summary" => base
-            .get_node(node)
-            .and_then(|tree| tree.parent)
-            .is_some_and(|parent| is_first_summary_child(base, parent, node)),
+        "summary" => tree.summarized_details(base.tree()).is_some(),
         _ => false,
     }
 }
@@ -737,6 +739,20 @@ fn focus_if_focusable<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<bool> {
     Ok(true)
 }
 
+// https://html.spec.whatwg.org/multipage/interactive-elements.html#summary-for-its-parent-details
+fn summarizes_details<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<bool> {
+    let Some(node) = host_node_id(&ctx, &element) else {
+        return Ok(false);
+    };
+    let world = world_for_node(&ctx, node)?;
+    let world = world.borrow();
+    Ok(world.document(node).is_some_and(|parsed| {
+        let base = parsed.base();
+        base.get_node(node)
+            .is_some_and(|node| node.summarized_details(base.tree()).is_some())
+    }))
+}
+
 // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
 fn focused_element<'js>(ctx: Ctx<'js>, document: Value<'js>) -> Result<Value<'js>> {
     let Some(document) = host_node_id(&ctx, &document) else {
@@ -1142,13 +1158,13 @@ fn toggle_details(ctx: &Ctx<'_>, summary: NodeId) -> Result<()> {
             return Ok(());
         };
         let base = parsed.base();
-        let Some(parent) = base.get_node(summary).and_then(|tree| tree.parent) else {
+        let Some(details) = base
+            .get_node(summary)
+            .and_then(|summary| summary.summarized_details(base.tree()))
+        else {
             return Ok(());
         };
-        if !is_first_summary_child(base, parent, summary) {
-            return Ok(());
-        }
-        parent
+        details
     };
     let open = world
         .borrow()
@@ -1484,6 +1500,7 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbIsConnected", 1, wrap_node_is_connected),
             ("__tbMouseFocus", 1, wrap_mouse_focus),
             ("__tbFocusedElement", 1, wrap_focused_element),
+            ("__tbSummarizesDetails", 1, wrap_summarizes_details),
             ("__tbArmKeyPress", 1, wrap_arm_key_press),
             ("__tbTakeKeyPress", 1, wrap_take_key_press),
             (
@@ -1551,10 +1568,10 @@ fn webdriver_shadow_root<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Valu
         return Ok(Value::new_null(ctx));
     };
     let world = world_for_node(&ctx, node)?;
-    let shadow = world
-        .borrow()
-        .document(node)
-        .and_then(|parsed| parsed.base().get_node(node)?.element_data()?.shadow_root());
+    let shadow = world.borrow().document(node).and_then(|parsed| {
+        let base = parsed.base();
+        base.get_node(node)?.author_shadow_root(base.tree())
+    });
     match shadow {
         Some(shadow) => wrap_node(&ctx, shadow),
         None => Ok(Value::new_null(ctx)),
@@ -1903,6 +1920,7 @@ crate::js::host_fn::host_fn!(wrap_set_hover = set_hover(ctx, document: Value<'js
 crate::js::host_fn::host_fn!(wrap_flat_parent = flat_parent(ctx, element: Value<'js>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_node_is_connected = node_is_connected(ctx, element: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_mouse_focus = mouse_focus(ctx, element: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_summarizes_details = summarizes_details(ctx, element: Value<'js>) -> try bool);
 crate::js::host_fn::host_fn!(wrap_focused_element = focused_element(ctx, document: Value<'js>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_arm_key_press = arm_key_press(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_take_key_press = take_key_press(ctx, element: Value<'js>) -> try bool);

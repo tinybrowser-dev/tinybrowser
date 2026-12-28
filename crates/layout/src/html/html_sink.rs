@@ -681,6 +681,7 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
             manual_slot_assignment: value("shadowrootslotassignment")
                 .is_some_and(|mode| mode.eq_ignore_ascii_case("manual")),
             declarative: true,
+            user_agent: false,
             custom_element_registry,
         };
         self.document_mutator

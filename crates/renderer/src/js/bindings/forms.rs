@@ -632,6 +632,7 @@ pub(super) fn set_input_files<'js>(
     };
     let world_rc = world(&ctx)?;
     let mut stored = Vec::new();
+    let mut names = Vec::new();
     if let Some(object) = files.as_object() {
         let length = object.get::<_, f64>("length").unwrap_or(0.0);
         if length.is_finite() && length > 0.0 {
@@ -645,7 +646,8 @@ pub(super) fn set_input_files<'js>(
                 let Ok(file) = object.get::<_, Value>(index.to_string()) else {
                     continue;
                 };
-                if !file.is_undefined() && !file.is_null() {
+                if let Some(object) = file.as_object() {
+                    names.push(object.get::<_, String>("name")?);
                     stored.push(Persistent::save(&ctx, file));
                 }
             }
@@ -654,6 +656,7 @@ pub(super) fn set_input_files<'js>(
     let mut world = world_rc.borrow_mut();
     world.set_input_files(node, stored);
     world.set_input_file_list(node, Persistent::save(&ctx, files.clone()));
+    world.label_file_input(node, &names);
     Ok(())
 }
 

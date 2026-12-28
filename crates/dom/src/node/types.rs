@@ -275,16 +275,82 @@ impl Node {
         matches!(&self.data, NodeData::ShadowRoot { init, .. } if init.manual_slot_assignment)
     }
 
+    fn is_user_agent_shadow_root(&self) -> bool {
+        matches!(&self.data, NodeData::ShadowRoot { init, .. } if init.user_agent)
+    }
+
+    #[must_use]
+    pub fn is_in_user_agent_shadow(&self, tree: &crate::NodeTree) -> bool {
+        let mut parent = self.parent;
+        while let Some(id) = parent {
+            let node = &tree[id];
+            if node.is_user_agent_shadow_root() {
+                return true;
+            }
+            parent = node.parent;
+        }
+        false
+    }
+
+    // https://dom.spec.whatwg.org/#concept-element-shadow-root
+    #[must_use]
+    pub fn author_shadow_root(&self, tree: &crate::NodeTree) -> Option<NodeId> {
+        self.element_data()?
+            .shadow_root()
+            .filter(|&root| !tree[root].is_user_agent_shadow_root())
+    }
+
+    fn is_html(&self, local: &LocalName) -> bool {
+        self.element_data()
+            .is_some_and(|el| el.name.ns == markup5ever::ns!(html) && el.name.local == *local)
+    }
+
+    fn first_summary_child(&self, tree: &crate::NodeTree) -> Option<NodeId> {
+        self.children_iter(tree)
+            .find(|&child| tree[child].is_html(&local_name!("summary")))
+    }
+
+    // https://html.spec.whatwg.org/multipage/interactive-elements.html#summary-for-its-parent-details
+    #[must_use]
+    pub fn summarized_details(&self, tree: &crate::NodeTree) -> Option<NodeId> {
+        if !self.is_html(&local_name!("summary")) {
+            return None;
+        }
+        let parent = &tree[self.parent?];
+        if parent.is_html(&local_name!("details")) {
+            return (parent.first_summary_child(tree) == Some(self.id)).then_some(parent.id);
+        }
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements
+        let NodeData::ShadowRoot { host, init } = &tree[parent.parent?].data else {
+            return None;
+        };
+        let details = &tree[*host];
+        (init.user_agent && details.first_summary_child(tree).is_none()).then_some(details.id)
+    }
+
+    // https://dom.spec.whatwg.org/#slotable-name
+    fn slottable_name(&self, tree: &crate::NodeTree, shadow_root: &Self) -> Option<&str> {
+        match &self.data {
+            // https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements
+            NodeData::Element(_) if shadow_root.is_user_agent_shadow_root() => {
+                if self.summarized_details(tree).is_some() {
+                    Some(MAIN_SUMMARY_SLOT)
+                } else {
+                    Some("")
+                }
+            }
+            NodeData::Element(el) => Some(el.attr(local_name!("slot")).unwrap_or("")),
+            NodeData::Text(_) => Some(""),
+            _ => None,
+        }
+    }
+
     // https://dom.spec.whatwg.org/#find-a-slot
     #[must_use]
     pub fn assigned_slot_id(&self, tree: &crate::NodeTree) -> Option<NodeId> {
         let parent_id = self.parent?;
         let sr_id = tree[parent_id].element_data()?.shadow_root()?;
-        let desired = match &self.data {
-            NodeData::Element(el) => el.attr(local_name!("slot")).unwrap_or(""),
-            NodeData::Text(_) => "",
-            _ => return None,
-        };
+        let desired = self.slottable_name(tree, &tree[sr_id])?;
         if tree[sr_id].has_manual_slot_assignment() {
             return Self::first_slot(tree, sr_id, |slot| {
                 slot.manually_assigned_nodes().contains(&self.id)
@@ -327,11 +393,7 @@ impl Node {
         }
         tree[host_id]
             .children_iter(tree)
-            .filter(|&child_id| match &tree[child_id].data {
-                NodeData::Element(el) => el.attr(local_name!("slot")).unwrap_or("") == desired,
-                NodeData::Text(_) => desired.is_empty(),
-                _ => false,
-            })
+            .filter(|&child_id| tree[child_id].slottable_name(tree, &tree[sr_id]) == Some(desired))
             .collect()
     }
 
@@ -723,6 +785,9 @@ pub enum NodeData {
     },
 }
 
+// https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements
+pub const MAIN_SUMMARY_SLOT: &str = "internal-main-summary";
+
 // https://dom.spec.whatwg.org/#interface-shadowroot
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[expect(
@@ -736,6 +801,8 @@ pub struct ShadowRootInit {
     pub clonable: bool,
     pub manual_slot_assignment: bool,
     pub declarative: bool,
+    // https://html.spec.whatwg.org/multipage/rendering.html#widgets
+    pub user_agent: bool,
     // https://dom.spec.whatwg.org/#shadowroot-custom-element-registry
     pub custom_element_registry: CustomElementRegistry,
 }

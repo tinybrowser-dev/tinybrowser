@@ -20,8 +20,18 @@ pub fn parse_classes(value: &str) -> ThinVec<Atom> {
     value.split_ascii_whitespace().map(Atom::from).collect()
 }
 
+// https://drafts.csswg.org/css-pseudo-4/#element-backed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserAgentPart {
+    // https://drafts.csswg.org/css-pseudo-4/#file-selector-button-pseudo
+    FileSelectorButton,
+    // https://drafts.csswg.org/css-pseudo-4/#details-content-pseudo
+    DetailsContent,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ElementRareData {
+    pub user_agent_part: Option<UserAgentPart>,
     pub form_state: FormControlState,
     pub shadow_root: Option<NodeId>,
     pub template_contents: Option<NodeId>,
@@ -32,6 +42,7 @@ pub struct ElementRareData {
 impl ElementRareData {
     fn is_default(&self) -> bool {
         self.form_state.is_default()
+            && self.user_agent_part.is_none()
             && self.shadow_root.is_none()
             && self.template_contents.is_none()
             && self.custom_element.is_none()
@@ -250,6 +261,7 @@ impl Clone for ElementData {
             let cloned = ElementRareData {
                 // https://html.spec.whatwg.org/multipage/input.html#input-element-cloning-steps
                 form_state: rare.form_state.clone(),
+                user_agent_part: rare.user_agent_part,
                 // https://dom.spec.whatwg.org/#concept-node-clone
                 shadow_root: None,
                 template_contents: rare.template_contents,
@@ -286,7 +298,6 @@ pub enum SpecialElementType {
     Canvas,
     TextInput,
     CheckboxInput,
-    FileInput,
     #[default]
     None,
 }
@@ -298,7 +309,6 @@ pub enum SpecialElementData {
     CheckboxInput,
     // https://html.spec.whatwg.org/multipage/scripting.html#manually-assigned-nodes
     Slot(Vec<NodeId>),
-    FileInput(FileData),
     #[default]
     None,
 }
@@ -308,7 +318,6 @@ impl Clone for SpecialElementData {
         match self {
             Self::Canvas(data) => Self::Canvas(data.clone()),
             Self::CheckboxInput => Self::CheckboxInput,
-            Self::FileInput(data) => Self::FileInput(data.clone()),
             Self::ObjectImage | Self::Slot(_) | Self::None => Self::None,
         }
     }
@@ -384,6 +393,16 @@ impl ElementData {
     #[must_use]
     pub fn shadow_root(&self) -> Option<NodeId> {
         self.rare.as_deref().and_then(|rare| rare.shadow_root)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn user_agent_part(&self) -> Option<UserAgentPart> {
+        self.rare.as_deref().and_then(|rare| rare.user_agent_part)
+    }
+
+    pub fn set_user_agent_part(&mut self, part: UserAgentPart) {
+        self.ensure_rare().user_agent_part = Some(part);
     }
 
     pub fn set_shadow_root(&mut self, shadow_root: Option<NodeId>) {
@@ -878,21 +897,6 @@ impl ElementData {
         Some(((value - minimum) / (maximum - minimum)).clamp(0.0, 1.0))
     }
 
-    #[must_use]
-    pub fn file_data(&self) -> Option<&FileData> {
-        match &self.special_data {
-            SpecialElementData::FileInput(data) => Some(data),
-            _ => None,
-        }
-    }
-
-    pub fn file_data_mut(&mut self) -> Option<&mut FileData> {
-        match &mut self.special_data {
-            SpecialElementData::FileInput(data) => Some(data),
-            _ => None,
-        }
-    }
-
     pub fn flush_is_focussable(&mut self) {
         // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
         let disabled = self.element_state.contains(ElementState::DISABLED);
@@ -972,34 +976,7 @@ impl std::fmt::Debug for SpecialElementData {
             SpecialElementData::Canvas(_) => f.write_str("NodeSpecificData::Canvas"),
             SpecialElementData::CheckboxInput => f.write_str("NodeSpecificData::CheckboxInput"),
             SpecialElementData::Slot(_) => f.write_str("NodeSpecificData::Slot"),
-            SpecialElementData::FileInput(_) => f.write_str("NodeSpecificData::FileInput"),
             SpecialElementData::None => f.write_str("NodeSpecificData::None"),
         }
     }
 }
-
-mod file_data {
-    use std::ops::{Deref, DerefMut};
-    use std::path::PathBuf;
-
-    #[derive(Clone, Debug)]
-    pub struct FileData(pub Vec<PathBuf>);
-    impl Deref for FileData {
-        type Target = Vec<PathBuf>;
-
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
-    impl DerefMut for FileData {
-        fn deref_mut(&mut self) -> &mut Self::Target {
-            &mut self.0
-        }
-    }
-    impl From<Vec<PathBuf>> for FileData {
-        fn from(files: Vec<PathBuf>) -> Self {
-            Self(files)
-        }
-    }
-}
-pub use file_data::FileData;

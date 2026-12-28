@@ -1133,3 +1133,139 @@ fn anchors_and_their_neighbours_reflect_their_attributes() {
         ])
     );
 }
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-file-upload-control
+// https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-button
+const CONTROL_RENDERING_PAGE: &[u8] = b"<!doctype html><meta charset=utf-8>
+<style>button { width: 300px; height: 90px } span { display: none }</style>
+<form id=form><input id=file type=file><input id=clear type=reset value=Clear></form>
+<div id=log></div>";
+
+#[test]
+fn the_rendering_of_a_control_is_hidden_from_scripts_and_author_styles() {
+    let mut page = Page::open("forms-control-shadow", CONTROL_RENDERING_PAGE);
+    assert_eq!(
+        page.evaluate(
+            "[file, clear].flatMap(input => [input.childNodes.length, input.textContent, \
+             input.innerHTML, input.shadowRoot]).concat(document.querySelectorAll('form *').length)"
+        ),
+        json!([0, "", "", null, 0, "", "", null, 2])
+    );
+    let empty = page.evaluate("[file.offsetWidth, file.offsetHeight]");
+    assert!(empty[0].as_f64() > Some(100.0), "{empty}");
+    assert!(empty[1].as_f64() < Some(40.0), "{empty}");
+    page.evaluate(
+        "const list = new DataTransfer(); \
+         list.items.add(new File(['x'], 'a-name-much-longer-than-the-empty-label.txt')); \
+         file.files = list.files",
+    );
+    let named = page.evaluate("[file.offsetWidth, file.files.length]");
+    assert!(named[0].as_f64() > empty[0].as_f64(), "{named} {empty}");
+    assert_eq!(named[1], 1);
+    page.evaluate("form.reset()");
+    assert_eq!(
+        page.evaluate("[file.offsetWidth, file.files.length]"),
+        json!([empty[0], 0])
+    );
+
+    page.evaluate(
+        "document.addEventListener('click', event => { \
+         log.textContent = [event.target.id, event.composedPath()[0].id, \
+         document.activeElement.id] })",
+    );
+    let point = page.evaluate(
+        "(() => { const box = file.getBoundingClientRect(); \
+         return [box.left + 10, box.top + box.height / 2] })()",
+    );
+    page.mouse_at("mousePressed", &point, 1);
+    page.mouse_at("mouseReleased", &point, 1);
+    assert_eq!(page.evaluate("log.textContent"), "file,file,file");
+
+    page.evaluate(
+        "document.head.append(Object.assign(document.createElement('style'), \
+         { textContent: 'input::file-selector-button { margin-right: 100px } \
+           input:required::file-selector-button { color: rgb(1, 2, 3) }' }))",
+    );
+    let wide = page.evaluate("file.offsetWidth");
+    assert_eq!(wide.as_f64(), empty[0].as_f64().map(|width| width + 100.0));
+    page.evaluate("file.required = true");
+    assert_eq!(
+        page.evaluate(
+            "(() => { const style = getComputedStyle(file, '::file-selector-button'); \
+             return [style.marginRight, style.color] })()"
+        ),
+        json!(["100px", "rgb(1, 2, 3)"])
+    );
+    page.evaluate("document.querySelector('style:last-of-type').remove()");
+
+    assert_eq!(
+        page.evaluate(
+            "(() => { const host = document.body.appendChild(document.createElement('div')); \
+             const root = host.attachShadow({ mode: 'open' }); \
+             host.id = 'parts'; \
+             root.innerHTML = '<style>::file-selector-button { margin-left: 3px }</style>' + \
+             '<input type=file part=input>'; \
+             document.head.append(Object.assign(document.createElement('style'), \
+             { textContent: '#parts::part(input)::file-selector-button { margin-top: 5px }' })); \
+             const style = getComputedStyle(root.lastChild, '::file-selector-button'); \
+             return [style.marginLeft, style.marginTop] })()"
+        ),
+        json!(["3px", "5px"])
+    );
+
+    let width = page.evaluate("clear.offsetWidth");
+    page.evaluate("clear.value = 'A label that is a lot longer'");
+    assert!(page.evaluate("clear.offsetWidth").as_f64() > width.as_f64());
+    page.evaluate("file.type = 'text'");
+    assert_eq!(
+        page.evaluate("(() => { file.type = 'file'; return file.offsetWidth })()"),
+        empty[0]
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements
+const DETAILS_PAGE: &[u8] = b"<!doctype html><meta charset=utf-8>
+<style>* { margin: 0 } summary { height: 200px } body { font: 16px/20px sans-serif }</style>
+<details id=plain><p id=content>Text</p></details>
+<details id=titled><summary id=first>One</summary><summary id=second>Two</summary></details>";
+
+#[test]
+fn a_details_element_without_a_summary_shows_the_default_one() {
+    let mut page = Page::open("forms-default-summary", DETAILS_PAGE);
+    assert_eq!(
+        page.evaluate(
+            "[plain.offsetHeight, content.offsetHeight, plain.childNodes.length, \
+             plain.shadowRoot, plain.innerText, titled.offsetHeight, second.offsetHeight]"
+        ),
+        json!([20, 0, 1, null, "", 200, 0])
+    );
+    page.click("#plain");
+    assert_eq!(
+        page.evaluate("[plain.open, plain.offsetHeight, content.offsetTop, plain.innerText]"),
+        json!([true, 40, 20, "Text"])
+    );
+    page.evaluate("plain.open = false; plain.prepend(document.createElement('summary'))");
+    assert_eq!(page.evaluate("plain.offsetHeight"), 200);
+    page.evaluate("plain.firstChild.remove(); plain.focus()");
+    assert_eq!(page.evaluate("plain.offsetHeight"), 20);
+
+    page.evaluate("second.after(first)");
+    assert_eq!(
+        page.evaluate("[first.offsetHeight, second.offsetHeight]"),
+        json!([0, 200])
+    );
+    let press = |page: &mut Page, key: &str, code: u32, text: &str, modifiers: u32| {
+        page.input(
+            "Input.dispatchKeyEvent",
+            &json!({"type": "keyDown", "key": key, "code": key, "text": text,
+                "modifiers": modifiers, "windowsVirtualKeyCode": code}),
+        );
+        page.evaluate("[document.activeElement.id, plain.open]")
+    };
+    assert_eq!(press(&mut page, "Tab", 9, "", 0), json!(["second", false]));
+    assert_eq!(press(&mut page, "Tab", 9, "", 8), json!(["plain", false]));
+    assert_eq!(
+        press(&mut page, "Enter", 13, "\r", 0),
+        json!(["plain", true])
+    );
+}

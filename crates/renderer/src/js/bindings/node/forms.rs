@@ -547,9 +547,7 @@ impl JsNode {
                                 "a file input's value can only be set to the empty string",
                             ));
                         }
-                        world_rc
-                            .borrow_mut()
-                            .set_input_files(self.handle.0, Vec::new());
+                        world_rc.borrow_mut().clear_input_files(self.handle.0);
                         Ok(())
                     }
                 }
@@ -1283,7 +1281,7 @@ pub(in crate::js::bindings) fn reset_form(ctx: &Ctx<'_>, form: NodeId) -> Result
         return Ok(());
     }
     let world_rc = world(ctx)?;
-    let (document, controls, outputs) = {
+    let (document, controls, outputs, file_inputs) = {
         let world = world_rc.borrow();
         let Some(mut parsed) = world.document_mut(form) else {
             return Ok(());
@@ -1296,8 +1294,13 @@ pub(in crate::js::bindings) fn reset_form(ctx: &Ctx<'_>, form: NodeId) -> Result
             }
         }
         let mut outputs = Vec::new();
+        let mut file_inputs = Vec::new();
         for control in &controls {
-            if crate::dom::tree::is_html_element(parsed.base(), *control, "input") {
+            if crate::dom::input::input_type(parsed.base(), *control)
+                == Some(crate::dom::input::InputType::File)
+            {
+                file_inputs.push(*control);
+            } else if crate::dom::tree::is_html_element(parsed.base(), *control, "input") {
                 crate::dom::input::sync_sanitized_value(&mut parsed.doc_mut(), *control);
             } else if crate::dom::tree::is_html_element(parsed.base(), *control, "select") {
                 crate::dom::forms::reset_select_selectedness(&mut parsed.view_mut(), *control);
@@ -1319,7 +1322,7 @@ pub(in crate::js::bindings) fn reset_form(ctx: &Ctx<'_>, form: NodeId) -> Result
                 outputs.push((*control, text));
             }
         }
-        (parsed.id, controls, outputs)
+        (parsed.id, controls, outputs, file_inputs)
     };
     // https://html.spec.whatwg.org/multipage/input.html#the-input-element
     {
@@ -1327,6 +1330,9 @@ pub(in crate::js::bindings) fn reset_form(ctx: &Ctx<'_>, form: NodeId) -> Result
         for control in controls {
             let id = control;
             world.clear_control_edit_state(id);
+            if file_inputs.contains(&id) {
+                world.clear_input_files(id);
+            }
             if outputs.iter().any(|(output, _)| *output == control) {
                 // https://html.spec.whatwg.org/multipage/form-elements.html#the-output-element
                 world.with_control_mut(id, |state| {

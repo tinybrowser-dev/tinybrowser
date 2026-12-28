@@ -16,7 +16,7 @@ use crate::stylo_taffy::CopyStyleGetters;
 use crate::util::ImageType;
 use crate::{
     Attribute, BaseDocument, DocMut, DocRef, ElementData, FormControlState, Node, NodeData,
-    QualName, local_name, nsname, qual_name,
+    QualName, local_name, nsname,
 };
 use dom::shadow_host::is_valid_shadow_host;
 use dom::shell::Viewport;
@@ -61,7 +61,7 @@ enum SpecialOp {
     UnloadStylesheet(NodeId),
     UnloadStylesheetPi(NodeId),
     LoadCustomPaintSource(NodeId),
-    ProcessButtonInput(NodeId),
+    ProcessControl(NodeId),
 }
 
 pub struct DocumentMutator<'doc> {
@@ -489,13 +489,21 @@ impl<'doc> DocumentMutator<'doc> {
         self.set_attribute_dom(node_id, name, crate::DomString::from(value));
     }
 
+    pub fn set_attribute_dom(&mut self, node_id: NodeId, name: QualName, value: crate::DomString) {
+        let changed = Self::is_control_attribute(&name).then(|| name.clone());
+        self.write_attribute(node_id, name, value);
+        if let Some(changed) = changed {
+            self.update_user_agent_shadow(node_id, &changed);
+        }
+    }
+
     #[expect(
         clippy::needless_pass_by_value,
         clippy::nonminimal_bool,
         clippy::too_many_lines,
         reason = "CSS layout/paint geometry and multi-branch spec rules"
     )]
-    pub fn set_attribute_dom(&mut self, node_id: NodeId, name: QualName, value: crate::DomString) {
+    fn write_attribute(&mut self, node_id: NodeId, name: QualName, value: crate::DomString) {
         let quirks = self.doc.quirks_mode();
         let no_namespace = name.ns == markup5ever::ns!();
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
@@ -742,12 +750,20 @@ impl<'doc> DocumentMutator<'doc> {
         }
     }
 
+    pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
+        let changed = Self::is_control_attribute(&name).then(|| name.clone());
+        self.erase_attribute(node_id, name);
+        if let Some(changed) = changed {
+            self.update_user_agent_shadow(node_id, &changed);
+        }
+    }
+
     #[expect(
         clippy::needless_pass_by_value,
         clippy::too_many_lines,
         reason = "CSS layout/paint geometry and multi-branch spec rules"
     )]
-    pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
+    fn erase_attribute(&mut self, node_id: NodeId, name: QualName) {
         let quirks = self.doc.quirks_mode();
         let no_namespace = name.ns == markup5ever::ns!();
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
@@ -1809,7 +1825,7 @@ impl DocumentMutator<'_> {
                 SpecialOp::UnloadStylesheet(node_id) => self.unload_stylesheet(node_id),
                 SpecialOp::UnloadStylesheetPi(node_id) => self.unload_pi_stylesheet(node_id),
                 SpecialOp::LoadCustomPaintSource(node_id) => self.load_custom_paint_src(node_id),
-                SpecialOp::ProcessButtonInput(node_id) => self.process_button_input(node_id),
+                SpecialOp::ProcessControl(node_id) => self.process_control(node_id),
             }
         }
 
@@ -1862,10 +1878,10 @@ impl DocumentMutator<'_> {
                     if element.name.expanded() == nsname!(html:"object") {
                         self.eager_op_queue.push(SpecialOp::LoadObject(node_id));
                     }
-                    self.eager_op_queue
-                        .push(SpecialOp::ProcessButtonInput(node_id));
+                    self.eager_op_queue.push(SpecialOp::ProcessControl(node_id));
                     self.form_nodes.insert(node_id);
                 }
+                "details" => self.eager_op_queue.push(SpecialOp::ProcessControl(node_id)),
                 _ => {}
             }
         });
@@ -1929,7 +1945,6 @@ impl DocumentMutator<'_> {
                 }
                 SpecialElementData::CheckboxInput => {}
                 SpecialElementData::Slot(_) => {}
-                SpecialElementData::FileInput(_) => {}
                 SpecialElementData::None => {}
             }
         });
@@ -1971,7 +1986,9 @@ impl DocumentMutator<'_> {
     // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
     pub fn attach_shadow_root(&mut self, host: NodeId, init: ShadowRootInit) -> NodeId {
         let id = self.doc.create_node(NodeData::ShadowRoot { host, init });
-        self.doc.styles.ensure_shadow_styles(id);
+        if !init.user_agent {
+            self.doc.styles.ensure_shadow_styles(id);
+        }
         self.doc.shadow_roots.push(id);
         if let Some(element) = self.doc.nodes[host].element_data_mut() {
             element.set_shadow_root(Some(id));
@@ -2717,7 +2734,7 @@ impl DocumentMutator<'_> {
         }
     }
 
-    fn process_button_input(&mut self, target_id: NodeId) {
+    fn process_control(&mut self, target_id: NodeId) {
         let node = &self.doc.nodes[target_id];
         let Some(data) = node.element_data() else {
             return;
@@ -2729,7 +2746,6 @@ impl DocumentMutator<'_> {
 
         let tagname = data.name.local.as_ref();
         let type_attr = data.attr(local_name!("type"));
-        let value = data.attr(local_name!("value"));
 
         if let ("input", Some("checkbox" | "radio")) = (tagname, type_attr) {
             let element = self.doc.nodes[target_id].element_data_mut().unwrap();
@@ -2740,33 +2756,7 @@ impl DocumentMutator<'_> {
             return;
         }
 
-        if let Some(value) = value.filter(|_| data.is_button_input()) {
-            let value = value.to_string();
-            let id = self.create_text_node(&value);
-            self.append_children(target_id, &[id]);
-            return;
-        }
-        if let ("input", Some("file")) = (tagname, type_attr) {
-            let button_id = self.create_element(
-                qual_name!("button", html),
-                vec![
-                    Attribute {
-                        name: qual_name!("type", html),
-                        value: crate::DomString::from("button"),
-                    },
-                    Attribute {
-                        name: qual_name!("tabindex", html),
-                        value: crate::DomString::from("-1"),
-                    },
-                ],
-            );
-            let label_id = self.create_element(qual_name!("label", html), vec![]);
-            let text_id = self.create_text_node(crate::form::EMPTY_FILE_INPUT_LABEL);
-            let button_text_id = self.create_text_node("Browse");
-            self.append_children(target_id, &[button_id, label_id]);
-            self.append_children(label_id, &[text_id]);
-            self.append_children(button_id, &[button_text_id]);
-        }
+        self.build_user_agent_shadow(target_id);
     }
 }
 

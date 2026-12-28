@@ -874,7 +874,9 @@ fn not_rendered(base: layout::DocRef<'_>, node: crate::dom::tree::NodeId) -> boo
         if crate::dom::text::not_rendered(base, current) {
             return true;
         }
-        cursor = base.get_node(current).and_then(|tree| tree.parent);
+        cursor = base
+            .get_node(current)
+            .and_then(|tree| tree.flat_parent(base.tree()));
     }
     false
 }
@@ -886,10 +888,7 @@ fn node_flags(
     node: crate::dom::tree::NodeId,
     tree: &layout::Node,
 ) -> crate::NodeFlags {
-    let has_shadow_root = tree
-        .data
-        .downcast_element()
-        .is_some_and(|element| element.shadow_root().is_some());
+    let has_shadow_root = tree.author_shadow_root(base.tree()).is_some();
     let in_shadow_tree = matches!(
         base.get_node(crate::dom::tree::shadow_including_root(base, node))
             .map(|root| &root.data),

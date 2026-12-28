@@ -3091,28 +3091,6 @@ pub(super) fn reflect_limited_double(raw: Option<&str>, default: f64) -> f64 {
     }
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-pub(crate) fn is_first_summary_child(
-    base: layout::DocRef<'_>,
-    parent: NodeId,
-    node: NodeId,
-) -> bool {
-    if !crate::dom::tree::is_html_tag(base.get_node(parent).map(|tree| &tree.data), "details") {
-        return false;
-    }
-    base.get_node(parent).is_some_and(|parent| {
-        parent.children_iter(base.tree()).find_map(|child| {
-            base.get_node(child).and_then(|tree| {
-                tree.data.downcast_element().and_then(|element| {
-                    (element.name.ns == html_namespace()
-                        && element.name.local.as_str() == "summary")
-                        .then_some(child)
-                })
-            })
-        }) == Some(node)
-    })
-}
-
 // https://html.spec.whatwg.org/multipage/editing.html#writing-suggestions
 pub(super) fn writing_suggestions_value(base: layout::DocRef<'_>, node: NodeId) -> &'static str {
     let mut cursor = Some(node);
@@ -3163,10 +3141,7 @@ pub(super) fn tab_index_default(base: layout::DocRef<'_>, node: NodeId) -> i32 {
     }) {
         return 0;
     }
-    if element.name.local.as_str() == "summary"
-        && let Some(parent) = tree.parent
-        && is_first_summary_child(base, parent, node)
-    {
+    if tree.summarized_details(base.tree()).is_some() {
         return 0;
     }
     match element.name.local.as_str() {

@@ -1319,19 +1319,8 @@ fn inside_list(base: layout::DocRef<'_>, node: NodeId) -> bool {
 
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-details-element
 fn first_summary_child(base: layout::DocRef<'_>, node: NodeId) -> bool {
-    let Some(parent) = base
-        .get_node(node)
-        .and_then(|node| node.flat_parent(base.tree()))
-    else {
-        return false;
-    };
-    if !is_html_element(base, parent, "details") {
-        return false;
-    }
-    base.get_node(parent).and_then(|tree| {
-        tree.children_iter(base.tree())
-            .find(|&child| is_html_element(base, child, "summary"))
-    }) == Some(node)
+    base.get_node(node)
+        .is_some_and(|node| node.summarized_details(base.tree()).is_some())
 }
 
 fn checked_state(
@@ -1398,13 +1387,11 @@ fn expanded_state(base: layout::DocRef<'_>, node: NodeId, local: &str) -> Option
     if local == "details" {
         return Some(attr(base, node, "open").is_some());
     }
-    if local == "summary"
-        && let Some(parent) = base
-            .get_node(node)
-            .and_then(|node| node.flat_parent(base.tree()))
-        && is_html_element(base, parent, "details")
+    if let Some(details) = base
+        .get_node(node)
+        .and_then(|node| node.summarized_details(base.tree()))
     {
-        return Some(attr(base, parent, "open").is_some());
+        return Some(attr(base, details, "open").is_some());
     }
     None
 }

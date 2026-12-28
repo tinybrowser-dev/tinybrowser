@@ -1065,6 +1065,8 @@ fn computed_pseudo_element(code: i32) -> Option<servo_style::selector_parser::Ps
         4 => Some(PseudoElement::FirstLine),
         5 => Some(PseudoElement::FirstLetter),
         7 => Some(PseudoElement::Placeholder),
+        8 => Some(PseudoElement::FileSelectorButton),
+        9 => Some(PseudoElement::DetailsContent),
         _ => None,
     }
 }
@@ -1080,6 +1082,8 @@ fn parse_pseudo_element(text: String) -> i32 {
         ComputedPseudoElement::Cascaded(PseudoElement::FirstLine) => 4,
         ComputedPseudoElement::Cascaded(PseudoElement::FirstLetter) => 5,
         ComputedPseudoElement::Cascaded(PseudoElement::Placeholder) => 7,
+        ComputedPseudoElement::Cascaded(PseudoElement::FileSelectorButton) => 8,
+        ComputedPseudoElement::Cascaded(PseudoElement::DetailsContent) => 9,
         ComputedPseudoElement::Unsupported => 6,
         ComputedPseudoElement::Cascaded(_) | ComputedPseudoElement::Invalid => -1,
     }

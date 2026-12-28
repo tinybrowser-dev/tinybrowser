@@ -1565,6 +1565,7 @@ impl JsNode {
                 super::element::element_generated::SlotAssignmentMode::Manual
             ),
             declarative: false,
+            user_agent: false,
             custom_element_registry: registry,
         };
         let owner = world(&ctx)?;

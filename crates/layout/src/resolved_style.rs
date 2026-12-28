@@ -656,6 +656,9 @@ impl DocRef<'_> {
         if !node.flags.is_in_document() {
             return String::new();
         }
+        if let Some(part) = self.user_agent_part(node_id, pseudo) {
+            return self.resolved_style_value(part, property_name);
+        }
         if !pseudo.is_eager() && pseudo != PseudoElement::Placeholder {
             return String::new();
         }
@@ -703,6 +706,21 @@ impl DocRef<'_> {
         canonicalize_computed_alignment(property_name, css)
     }
 
+    // https://drafts.csswg.org/css-pseudo-4/#element-backed
+    fn user_agent_part(&self, host: NodeId, pseudo: PseudoElement) -> Option<NodeId> {
+        let part = match pseudo {
+            PseudoElement::FileSelectorButton => dom::UserAgentPart::FileSelectorButton,
+            PseudoElement::DetailsContent => dom::UserAgentPart::DetailsContent,
+            _ => return None,
+        };
+        let root = self.get_node(host)?.element_data()?.shadow_root()?;
+        self.nodes[root].children_iter(self.nodes).find(|&child| {
+            self.nodes[child]
+                .element_data()
+                .is_some_and(|element| element.user_agent_part() == Some(part))
+        })
+    }
+
     // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
     pub fn computed_style_property_names(
         &self,
@@ -714,6 +732,9 @@ impl DocRef<'_> {
         };
         if !node.flags.is_in_document() {
             return Vec::new();
+        }
+        if let Some(part) = pseudo.and_then(|pseudo| self.user_agent_part(node_id, pseudo)) {
+            return self.computed_style_property_names(part, None);
         }
         let style = match pseudo {
             Some(pseudo) => {
@@ -873,19 +894,15 @@ fn simple_pseudo_element(colons: usize, name: &str) -> ComputedPseudoElement {
         (2, "selection") => ComputedPseudoElement::Cascaded(PseudoElement::Selection),
         (_, "first-line") => ComputedPseudoElement::Cascaded(PseudoElement::FirstLine),
         (_, "first-letter") => ComputedPseudoElement::Cascaded(PseudoElement::FirstLetter),
+        (2, "file-selector-button") => {
+            ComputedPseudoElement::Cascaded(PseudoElement::FileSelectorButton)
+        }
+        (2, "details-content") => ComputedPseudoElement::Cascaded(PseudoElement::DetailsContent),
         (2, "placeholder") => ComputedPseudoElement::Cascaded(PseudoElement::Placeholder),
         (
             2,
-            "backdrop"
-            | "details-content"
-            | "marker"
-            | "file-selector-button"
-            | "color-swatch"
-            | "grammar-error"
-            | "spelling-error"
-            | "view-transition"
-            | "target-text"
-            | "cue",
+            "backdrop" | "marker" | "color-swatch" | "grammar-error" | "spelling-error"
+            | "view-transition" | "target-text" | "cue",
         ) => ComputedPseudoElement::Unsupported,
         _ => ComputedPseudoElement::Invalid,
     }

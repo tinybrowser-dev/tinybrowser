@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use crate::damage::compute_layout_damage;
 use crate::styled_node::StyledNodeExt;
 use crate::{StyleSlot, StyleTable};
-use dom::{FlatChildren, Node, NodeData, NodeId, NodeTree};
+use dom::{FlatChildren, Node, NodeData, NodeId, NodeTree, UserAgentPart};
 use markup5ever::{LocalName, LocalNameStaticSet, Namespace, NamespaceStaticSet, local_name, ns};
 use selectors::bloom::BLOOM_HASH_MASK;
 use selectors::{
@@ -379,6 +379,15 @@ impl selectors::Element for StyleNode<'_> {
 
     fn is_pseudo_element(&self) -> bool {
         matches!(self.data, NodeData::AnonymousBlock(_))
+            || self.implemented_pseudo_element().is_some()
+    }
+
+    // https://drafts.csswg.org/selectors-4/#originating-element
+    fn pseudo_element_originating_element(&self) -> Option<Self> {
+        if self.implemented_pseudo_element().is_some() {
+            return self.containing_shadow_host();
+        }
+        selectors::Element::parent_element(self)
     }
 
     fn prev_sibling_element(&self) -> Option<Self> {
@@ -518,6 +527,9 @@ impl selectors::Element for StyleNode<'_> {
         pe: &PseudoElement,
         _context: &mut MatchingContext<Self::Impl>,
     ) -> bool {
+        if let Some(part) = self.implemented_pseudo_element() {
+            return part == *pe;
+        }
         let pseudo = match self.style_slot().and_then(|s| s.stylo_element_data.get()) {
             Some(el) => el
                 .styles
@@ -957,6 +969,16 @@ impl<'a> TElement for StyleNode<'a> {
     fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
         let id = self.node().data.downcast_element()?.shadow_root()?;
         Some(self.with(id))
+    }
+
+    // https://drafts.csswg.org/css-pseudo-4/#element-backed
+    fn implemented_pseudo_element(&self) -> Option<PseudoElement> {
+        self.element_data()?
+            .user_agent_part()
+            .map(|part| match part {
+                UserAgentPart::FileSelectorButton => PseudoElement::FileSelectorButton,
+                UserAgentPart::DetailsContent => PseudoElement::DetailsContent,
+            })
     }
 
     fn containing_shadow(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {

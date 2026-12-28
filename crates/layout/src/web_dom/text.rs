@@ -1129,7 +1129,7 @@ fn being_rendered(base: DocRef<'_>, node: NodeId) -> bool {
                 return false;
             }
         }
-        cursor = tree.parent;
+        cursor = tree.flat_parent(base.tree());
     }
     base.get_node(root)
         .is_some_and(|tree| matches!(tree.data, NodeData::Document(_)))

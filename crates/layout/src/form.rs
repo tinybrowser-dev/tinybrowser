@@ -10,8 +10,6 @@ use dom::request::{Entry, EntryValue, FormData};
 use std::fmt::Display;
 use style_dom::ElementState;
 
-pub(crate) const EMPTY_FILE_INPUT_LABEL: &str = "No File Selected";
-
 impl BaseDocument {
     pub fn form_owner(&self, node_id: NodeId) -> Option<NodeId> {
         self.controls_to_form.get(&node_id).copied()
@@ -45,80 +43,6 @@ impl DocMut<'_> {
             self.controls_to_form.insert(node_id, final_owner_id);
         } else {
             self.controls_to_form.remove(&node_id);
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-owner
-    pub fn reset_form(&mut self, form_id: NodeId) {
-        if !self
-            .get_node(form_id)
-            .is_some_and(|node| node.data.is_element_with_tag_name(&local_name!("form")))
-        {
-            return;
-        }
-
-        let controls: Vec<_> = self
-            .controls_to_form
-            .iter()
-            .filter_map(|(&id, &owner)| (owner == form_id).then_some(id))
-            .collect();
-        let mut changed = false;
-        for id in controls {
-            let Some(node) = self.get_node(id).filter(|node| node.flags.is_in_document()) else {
-                continue;
-            };
-            let Some(element) = node.element_data() else {
-                continue;
-            };
-            if let Some(input) = self.layout.text_input_data(id) {
-                let value = if element.name.local == local_name!("textarea") {
-                    node.text_content(self.nodes)
-                } else {
-                    element.attr(local_name!("value")).unwrap_or("").to_string()
-                };
-                if input.editor.raw_text() != value {
-                    let doc = &mut *self.doc;
-                    let input = doc.layout.text_input_data_mut(id).unwrap();
-                    input.set_text(
-                        &mut doc.font_ctx.lock().unwrap(),
-                        &mut doc.layout_ctx,
-                        &value,
-                    );
-                    self.clamp_text_input_scroll(id);
-                    changed = true;
-                }
-            } else if let Some(checked) = element.checkbox_input_checked() {
-                let default_checked = element.has_attr(local_name!("checked"));
-                if checked != default_checked {
-                    self.snapshot_node_and(id, ElementState::CHECKED, |node| {
-                        node.element_data_mut()
-                            .unwrap()
-                            .store_checkedness(default_checked, crate::node::Dirtiness::Keep);
-                    });
-                    self.mark_ancestors_dirty(id);
-                    changed = true;
-                }
-            }
-
-            if self.nodes[id]
-                .element_data()
-                .is_some_and(|element| element.file_data().is_some())
-            {
-                let label_text = self.nodes[id]
-                    .child_at(self.nodes, 1)
-                    .and_then(|label_id| self.nodes[label_id].first_child_id());
-                self.nodes[id].element_data_mut().unwrap().special_data =
-                    crate::node::SpecialElementData::None;
-                let mut mutator = self.mutate();
-                mutator.clear_attribute(id, crate::qual_name!("value", html));
-                if let Some(text_id) = label_text {
-                    mutator.set_node_text(text_id, EMPTY_FILE_INPUT_LABEL);
-                }
-                changed = true;
-            }
-        }
-        if changed {
-            self.request_redraw();
         }
     }
 
@@ -199,7 +123,7 @@ impl DocRef<'_> {
         form_id: NodeId,
         submitter_id: Option<NodeId>,
     ) -> FormData {
-        self.form_data_from_entries(self.form_entry_list(form_id, submitter_id))
+        Self::form_data_from_entries(self.form_entry_list(form_id, submitter_id))
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm
@@ -535,7 +459,7 @@ impl DocRef<'_> {
         false
     }
 
-    fn form_data_from_entries(&self, entries: Vec<FormEntry>) -> FormData {
+    fn form_data_from_entries(entries: Vec<FormEntry>) -> FormData {
         let mut form_data = FormData::new();
         for entry in entries {
             match entry.value {
@@ -543,32 +467,10 @@ impl DocRef<'_> {
                     name: entry.name,
                     value: EntryValue::String(value),
                 }),
-                FormEntryValue::File(node_id) => {
-                    let files = self
-                        .get_node(node_id)
-                        .and_then(|node| node.element_data())
-                        .and_then(|element| element.file_data());
-                    if let Some(files) = files {
-                        if files.is_empty() {
-                            form_data.0.push(Entry {
-                                name: entry.name,
-                                value: EntryValue::EmptyFile,
-                            });
-                        } else {
-                            for path in files.iter() {
-                                form_data.0.push(Entry {
-                                    name: entry.name.clone(),
-                                    value: EntryValue::File(path.clone()),
-                                });
-                            }
-                        }
-                    } else {
-                        form_data.0.push(Entry {
-                            name: entry.name,
-                            value: EntryValue::EmptyFile,
-                        });
-                    }
-                }
+                FormEntryValue::File(_) => form_data.0.push(Entry {
+                    name: entry.name,
+                    value: EntryValue::EmptyFile,
+                }),
             }
         }
         form_data

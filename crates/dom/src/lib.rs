@@ -28,8 +28,8 @@ pub use markup5ever::{
 pub use node::{
     AnonymousBlockData, Attribute, Attributes, CanvasData, CustomElementRegistry,
     CustomElementState, Dirtiness, DisplayOuter, DocumentData, ElementData, ElementRareData,
-    FileData, FormControlState, Node, NodeData, NodeFlags, NodeKind, ShadowRootInit,
-    SpecialElementData, SpecialElementType, TextNodeData, VerticalLines,
+    FormControlState, Node, NodeData, NodeFlags, NodeKind, ShadowRootInit, SpecialElementData,
+    SpecialElementType, TextNodeData, UserAgentPart, VerticalLines,
 };
 pub use node_id::NodeId;
 pub use node_map::NodeMap;

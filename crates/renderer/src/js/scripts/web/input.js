@@ -655,11 +655,8 @@ import {
     switch (node.localName) {
       case 'button':
         return 'button';
-      case 'summary': {
-        const details = node.parentElement;
-        return details && details.localName === 'details'
-          && details.querySelector(':scope > summary') === node ? 'button' : null;
-      }
+      case 'summary':
+        return host.__tbSummarizesDetails(node) ? 'button' : null;
       case 'input':
         return BUTTON_TYPES.has(node.type) ? 'button' : TOGGLE_TYPES.has(node.type) ? 'toggle' : null;
       case 'a':

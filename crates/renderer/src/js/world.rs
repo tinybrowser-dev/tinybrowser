@@ -4365,6 +4365,24 @@ impl World {
         self.doc.borrow_mut().input_files.insert(id, files);
     }
 
+    // https://html.spec.whatwg.org/multipage/input.html#dom-input-value-filename
+    // https://html.spec.whatwg.org/multipage/input.html#the-input-element:concept-form-reset-control
+    pub(crate) fn clear_input_files(&mut self, id: NodeId) {
+        {
+            let mut doc = self.doc.borrow_mut();
+            doc.input_files.remove(&id);
+            doc.input_file_list.remove(&id);
+        }
+        self.label_file_input(id, &[]);
+    }
+
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-file-upload-control
+    pub(crate) fn label_file_input(&self, id: NodeId, names: &[String]) {
+        if let Some(mut parsed) = self.document_mut(id) {
+            parsed.mutate().set_file_input_label(id, names);
+        }
+    }
+
     pub(crate) fn input_files(&self, id: NodeId) -> Option<Vec<Persistent<Value<'static>>>> {
         self.doc.borrow().input_files.get(&id).cloned()
     }

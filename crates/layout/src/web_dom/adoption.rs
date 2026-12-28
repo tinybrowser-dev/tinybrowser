@@ -69,7 +69,7 @@ fn shadow_root_snapshot(
     let NodeData::ShadowRoot { init, .. } = &shadow.data else {
         return None;
     };
-    if shadow_roots == ShadowRoots::Clonable && !init.clonable {
+    if init.user_agent || (shadow_roots == ShadowRoots::Clonable && !init.clonable) {
         return None;
     }
     Some(ShadowRootSnapshot {
@@ -468,7 +468,7 @@ fn change_owner(
             NodeData::ShadowRoot { init, .. } => {
                 init.custom_element_registry =
                     registries.of_shadow_root(init.custom_element_registry);
-                target.adopt_shadow_root(id);
+                target.adopt_shadow_root(id, *init);
                 registries.of_shadow_children(init.custom_element_registry)
             }
             _ => registries,

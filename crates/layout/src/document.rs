@@ -1420,26 +1420,6 @@ impl DocMut<'_> {
             self.mark_ancestors_dirty(i);
         }
     }
-
-    pub fn toggle_details_open(&mut self, details_id: NodeId) {
-        use crate::qual_name;
-
-        let node = &self.nodes[details_id];
-        if !node.data.is_element_with_tag_name(&local_name!("details")) {
-            return;
-        }
-        let is_open = node.data.has_attr(local_name!("open"));
-
-        let mut mutator = self.mutate();
-        if is_open {
-            mutator.clear_attribute(details_id, qual_name!("open"));
-        } else {
-            mutator.set_attribute(details_id, qual_name!("open"), "");
-        }
-        drop(mutator);
-
-        self.request_redraw();
-    }
 }
 
 impl BaseDocument {
@@ -2072,8 +2052,10 @@ impl BaseDocument {
     }
 
     // https://dom.spec.whatwg.org/#concept-node-adopt
-    pub(crate) fn adopt_shadow_root(&mut self, shadow_root: NodeId) {
-        self.styles.ensure_shadow_styles(shadow_root);
+    pub(crate) fn adopt_shadow_root(&mut self, shadow_root: NodeId, init: crate::ShadowRootInit) {
+        if !init.user_agent {
+            self.styles.ensure_shadow_styles(shadow_root);
+        }
         self.shadow_roots.push(shadow_root);
     }
 
