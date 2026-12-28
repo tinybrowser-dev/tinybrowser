@@ -349,12 +349,20 @@ enum NavigationStarter {
     Page,
 }
 
+// https://url.spec.whatwg.org/#concept-url-blob-entry — a URL record keeps the blob URL entry it named when it was parsed
+#[derive(Clone, Debug)]
+pub(crate) struct PageUrl {
+    pub(crate) url: Url,
+    pub(crate) blob: Option<webstorage::NavigationBlob>,
+}
+
 struct GotoRequest {
     starter: NavigationStarter,
     purpose: NavigationPurpose,
     // https://w3c.github.io/webdriver-bidi/#type-browsingContext-Navigation
     id: NavigationId,
     url: String,
+    blob: Option<webstorage::NavigationBlob>,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submit-as-entity-body
     navigation: renderer::NavigationPayload,
     initiator: Option<NavigationInitiator>,
@@ -936,6 +944,7 @@ impl TabHandle {
                     purpose: NavigationPurpose::Navigate,
                     id: NavigationId::mint(),
                     url: url.to_owned(),
+                    blob: None,
                     navigation: renderer::NavigationPayload::get(),
                     initiator,
                 }),
@@ -948,7 +957,7 @@ impl TabHandle {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     pub(crate) async fn goto_from(
         &self,
-        url: &str,
+        url: PageUrl,
         initiator: NavigationInitiator,
         navigation: renderer::NavigationPayload,
     ) -> Result<GotoOutcome, TabError> {
@@ -960,7 +969,7 @@ impl TabHandle {
     pub(crate) async fn open_from(
         &self,
         source: (TabId, FrameId),
-        url: &str,
+        url: PageUrl,
         initiator: NavigationInitiator,
         navigation: renderer::NavigationPayload,
     ) -> Result<GotoOutcome, TabError> {
@@ -976,7 +985,7 @@ impl TabHandle {
     async fn goto_for(
         &self,
         purpose: NavigationPurpose,
-        url: &str,
+        PageUrl { url, blob }: PageUrl,
         initiator: NavigationInitiator,
         navigation: renderer::NavigationPayload,
     ) -> Result<GotoOutcome, TabError> {
@@ -986,7 +995,8 @@ impl TabHandle {
                     starter: NavigationStarter::Page,
                     purpose,
                     id: NavigationId::mint(),
-                    url: url.to_owned(),
+                    url: url.into(),
+                    blob,
                     navigation,
                     initiator: Some(initiator),
                 }),
@@ -1492,6 +1502,7 @@ impl TabHandle {
                             purpose: NavigationPurpose::Navigate,
                             id: navigation,
                             url: url.to_owned(),
+                            blob: None,
                             navigation: renderer::NavigationPayload::get(),
                             initiator: None,
                         }),
@@ -1769,6 +1780,7 @@ struct NavigationRequest {
     starter: NavigationStarter,
     purpose: NavigationPurpose,
     url: NavigableUrl,
+    blob: Option<webstorage::NavigationBlob>,
     navigation: renderer::NavigationPayload,
     // https://fetch.spec.whatwg.org/#concept-request-cache-mode
     cache: net::RequestCache,
@@ -1784,6 +1796,7 @@ impl NavigationRequest {
             starter: NavigationStarter::Client,
             purpose: NavigationPurpose::Navigate,
             url,
+            blob: None,
             navigation: renderer::NavigationPayload::get(),
             cache,
             initiator: None,
@@ -2438,10 +2451,13 @@ impl Tab {
 
     fn begin_navigation(
         &mut self,
-        request: NavigationRequest,
+        mut request: NavigationRequest,
         phase: NavigationPhase,
         _unload: UnloadPermit,
     ) {
+        if request.blob.is_none() {
+            request.blob = self.navigation_blob(&request.url);
+        }
         self.traversal = None;
         self.renderer_commit = RendererCommit::Auto;
         self.nav_epoch = self.nav_epoch.saturating_add(1);
@@ -2451,6 +2467,13 @@ impl Tab {
             epoch: self.nav_epoch,
             phase,
         }));
+    }
+
+    // https://w3c.github.io/FileAPI/#blob-url-resolve
+    fn navigation_blob(&self, url: &NavigableUrl) -> Option<webstorage::NavigationBlob> {
+        (url.scheme() == "blob")
+            .then(|| self.partition.object_urls.resolve_navigation(url.as_str()))
+            .flatten()
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -2476,6 +2499,7 @@ impl Tab {
                 return Err(TabError::InvalidUrl { spec: request.url });
             }
         };
+        let blob = request.blob.or_else(|| self.navigation_blob(&url));
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
         if request.navigation.method == net::Method::GET && self.navigates_to_fragment(&url) {
             self.requested_navigations.insert(FrameId::MAIN, request.id);
@@ -2504,6 +2528,7 @@ impl Tab {
             starter: request.starter,
             purpose: request.purpose,
             url,
+            blob,
             navigation: request.navigation,
             cache,
             initiator: request.initiator,
@@ -2996,7 +3021,7 @@ impl Tab {
 
     // https://fetch.spec.whatwg.org/#data-url-processor
     // https://w3c.github.io/FileAPI/#blob-url-resolve
-    fn take_data_navigation(&mut self) -> Option<(NavigationId, NavigableUrl, NavigationPhase)> {
+    fn take_data_navigation(&mut self) -> Option<ActiveNavigation> {
         let local = self.navigation.active().is_some_and(|nav| {
             nav.phase != NavigationPhase::Fetching
                 && (matches!(nav.request.url.scheme(), "data" | "blob")
@@ -3005,23 +3030,25 @@ impl Tab {
         if !local {
             return None;
         }
-        self.navigation
-            .take_active()
-            .map(|nav| (nav.request.id, nav.request.url, nav.phase))
+        self.navigation.take_active()
     }
 
     async fn run_data_navigation(
         &mut self,
-        nav_id: NavigationId,
-        url: NavigableUrl,
-        phase: NavigationPhase,
+        ActiveNavigation { request, phase, .. }: ActiveNavigation,
     ) {
+        let NavigationRequest {
+            id: nav_id,
+            url,
+            blob,
+            ..
+        } = request;
         self.committing_nav = Some(nav_id);
         if phase == NavigationPhase::Accepted {
             self.record_navigation_began(nav_id, FrameId::MAIN, url.to_string())
                 .await;
         }
-        let mounted = self.commit_data_navigation(url).await;
+        let mounted = self.commit_data_navigation(url, blob).await;
         if mounted {
             self.navigation.clear_failure();
         }
@@ -3035,8 +3062,8 @@ impl Tab {
     }
 
     fn decode_local_navigation(
-        &self,
         url: &NavigableUrl,
+        blob: Option<webstorage::NavigationBlob>,
     ) -> Option<(String, Vec<u8>, Option<url::Origin>)> {
         if url.scheme() == "about" && url.path() == "blank" {
             return Some((
@@ -3046,18 +3073,24 @@ impl Tab {
             ));
         }
         if url.scheme() == "blob" {
-            let (body, content_type, origin) = self
-                .partition
-                .object_urls
-                .resolve_navigation(url.as_str())?;
-            return Some((content_type, body, origin));
+            let blob = blob?;
+            return Some((
+                blob.content_type.to_string(),
+                blob.contents.to_vec(),
+                blob.origin,
+            ));
         }
         let (content_type, body) = renderer::decode_data_url_bounded(url.as_str())?;
         Some((content_type, body, None))
     }
 
-    async fn commit_data_navigation(&mut self, url: NavigableUrl) -> bool {
-        let Some((content_type, body, blob_origin)) = self.decode_local_navigation(&url) else {
+    async fn commit_data_navigation(
+        &mut self,
+        url: NavigableUrl,
+        blob: Option<webstorage::NavigationBlob>,
+    ) -> bool {
+        let Some((content_type, body, blob_origin)) = Self::decode_local_navigation(&url, blob)
+        else {
             self.navigation = Navigation::Failed;
             return false;
         };
@@ -4013,8 +4046,7 @@ impl Tab {
         }
         let source = match NavigableUrl::from_url(url.clone()) {
             Ok(local) if matches!(local.scheme(), "data" | "blob") => DownloadSource::Local {
-                body: self
-                    .decode_local_navigation(&local)
+                body: Self::decode_local_navigation(&local, self.navigation_blob(&local))
                     .map(|(_, body, _)| body),
                 suggested_filename: download::suggested_filename(None, filename, &url),
             },
@@ -4962,8 +4994,8 @@ async fn coordinator_loop(
     let mut waiters = Vec::new();
     let mut delivery_rx = Some(delivery_rx);
     loop {
-        if let Some((nav_id, url, phase)) = tab.take_data_navigation() {
-            tab.run_data_navigation(nav_id, url, phase).await;
+        if let Some(navigation) = tab.take_data_navigation() {
+            tab.run_data_navigation(navigation).await;
             continue;
         }
         tab.launch_navigation().await;

@@ -65,6 +65,8 @@ struct ChildPlace {
     parent: FrameId,
     container: crate::dom::tree::NodeId,
     sandbox: crate::protocol::SandboxFlags,
+    // https://url.spec.whatwg.org/#concept-url-blob-entry — of the src the insertion parsed
+    blob: Option<crate::js::world::BlobUrlEntry>,
 }
 
 #[derive(Default)]
@@ -956,6 +958,7 @@ impl Engine {
                 let CreatedFrame {
                     frame,
                     container,
+                    blob,
                     mut document,
                 } = created;
                 if !self.runtime.shared.lock().tree.is_alive(frame) {
@@ -991,6 +994,7 @@ impl Engine {
                     parent,
                     container,
                     sandbox,
+                    blob,
                 };
                 match nested {
                     Some(nested) => self.load_restored_child(&place, nested),
@@ -1012,7 +1016,8 @@ impl Engine {
         let navigation = match parent.frame_srcdoc(place.container) {
             Some(markup) => FrameNavigation::srcdoc(target, markup),
             None => FrameNavigation::get(target, parent.frame_src(place.container)?)
-                .with_referrer_policy(parent.frame_referrer_policy(place.container)),
+                .with_referrer_policy(parent.frame_referrer_policy(place.container))
+                .with_blob(place.blob.clone()),
         };
         Some(navigation.with_sandbox(place.sandbox))
     }
@@ -1047,6 +1052,11 @@ impl Engine {
                         .with_referrer_policy(self.frames.get(&place.parent).map_or_default(
                             |document| document.frame_referrer_policy(place.container),
                         ))
+                        .with_blob(
+                            self.frames
+                                .get(&place.parent)
+                                .and_then(|document| document.blob_url_entry(&nested.url)),
+                        )
                         .with_sandbox(place.sandbox),
                 ),
             };
@@ -2504,7 +2514,12 @@ impl Engine {
         if self.check_unload(frame) == UnloadCheck::Canceled {
             return Err(TabError::NavigationCanceled);
         }
-        let navigation = FrameNavigation::get(NavigationTarget::Frame(frame), spec.to_owned());
+        let blob = self
+            .frames
+            .get(&frame)
+            .and_then(|document| document.blob_url_entry(spec));
+        let navigation =
+            FrameNavigation::get(NavigationTarget::Frame(frame), spec.to_owned()).with_blob(blob);
         if let Some(chosen) = self.choose_navigable(frame, navigation) {
             self.commit_navigation(&chosen);
         }
@@ -3784,10 +3799,10 @@ impl Engine {
         required_csp: Option<String>,
     ) {
         // https://fetch.spec.whatwg.org/#scheme-fetch
-        let Some(blob) = self
-            .frames
-            .get(&parent)
-            .and_then(|document| document.object_url(url.as_str()))
+        let Some(blob) = navigation
+            .blob
+            .as_ref()
+            .and_then(|entry| entry.record_of(url))
         else {
             if let Some(document) = self.frames.get_mut(&child) {
                 document.load_error_document(url);
@@ -3800,7 +3815,8 @@ impl Engine {
         let referrer = self.local_frame_referrer(parent, navigation, url);
         if let Some(document) = self.frames.get_mut(&child) {
             // https://html.spec.whatwg.org/multipage/browsers.html#determining-navigation-params-policy-container
-            let head = ResponseHead::local(url.clone(), Some(blob.content_type), Some(policy));
+            let head =
+                ResponseHead::local(url.clone(), Some(blob.content_type.clone()), Some(policy));
             document.record_navigated(url, crate::protocol::DocumentRequest::default());
             document.set_document_referrer(referrer);
             document.install_frame_response(&head, &blob.contents, Some(origin));

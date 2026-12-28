@@ -1644,6 +1644,7 @@ impl BrowserTask {
             popup_sandbox,
             opener_assignment,
         } = request;
+        let target_url = url.as_ref().map(|page| page.url.clone());
         let user_context = source.map_or_else(UserContextId::default_context, |tab| {
             self.tabs.user_context(tab)
         });
@@ -1682,7 +1683,7 @@ impl BrowserTask {
         if let Some(opener_tab) = opener_tab {
             self.context.copy_session(opener_tab, id);
         }
-        if let (Some(source_tab), Some(target_url)) = (source, url.as_ref()) {
+        if let (Some(source_tab), Some(target_url)) = (source, target_url.as_ref()) {
             self.context.extension_api().created_navigation_target(
                 source_tab,
                 source_frame,
@@ -1691,14 +1692,14 @@ impl BrowserTask {
             );
         }
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — mark the popup navigation pending before any await point so paused-clock hosts cannot fast-forward past it while adopting the popup renderer.
-        let pending_navigation = url
+        let pending_navigation = target_url
             .as_ref()
             .filter(|target| target.as_str() != "about:blank")
             .map(|_| handle.begin_pending_navigation());
         // https://html.spec.whatwg.org/multipage/browsers.html#process-isolation
         // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context — only a popup that keeps its opener shares the opener's browsing context group, so only it may adopt the opener's renderer; a noopener popup starts a new group and its own renderer.
         let local = if opener_tab.is_some() {
-            self.adopt_local_popup(&handle, url.as_ref(), opener_assignment)
+            self.adopt_local_popup(&handle, target_url.as_ref(), opener_assignment)
                 .await
         } else {
             None
@@ -1711,10 +1712,10 @@ impl BrowserTask {
                 let _result = match source {
                     Some(tab) => {
                         handle
-                            .open_from((tab, source_frame), url.as_str(), initiator, payload)
+                            .open_from((tab, source_frame), url, initiator, payload)
                             .await
                     }
-                    None => handle.goto_from(url.as_str(), initiator, payload).await,
+                    None => handle.goto_from(url, initiator, payload).await,
                 };
             });
         }

@@ -51,6 +51,8 @@ pub(crate) use crate::js::ScriptValue;
 pub(crate) struct CreatedFrame {
     pub(crate) frame: FrameId,
     pub(crate) container: crate::dom::tree::NodeId,
+    // https://url.spec.whatwg.org/#concept-url-blob-entry — of the src the insertion parsed
+    pub(crate) blob: Option<crate::js::world::BlobUrlEntry>,
     pub(crate) document: Document,
 }
 
@@ -598,11 +600,25 @@ fn materialize_iframe_document(
             .borrow_mut()
             .set_frame_document(container, root);
     }
+    let blob = frame_blob_entry(world_rc, container);
     new_frames.borrow_mut().push(CreatedFrame {
         frame,
         container,
+        blob,
         document,
     });
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#shared-attribute-processing-steps-for-iframe-and-frame-elements — the insertion parses src, so the blob URL entry is the one of that moment
+fn frame_blob_entry(
+    world_rc: &Rc<RefCell<World>>,
+    container: crate::dom::tree::NodeId,
+) -> Option<crate::js::world::BlobUrlEntry> {
+    let world = world_rc.borrow();
+    let src = world.document(container).and_then(|parsed| {
+        crate::dom::tree::attr(parsed.base(), container, "src").map(str::to_owned)
+    })?;
+    world.blob_url_entry(&src)
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
@@ -1326,10 +1342,10 @@ impl Document {
         self.world.borrow().encoding_parse_url(spec)
     }
 
-    // https://w3c.github.io/FileAPI/#blob-url-obtain-object
+    // https://url.spec.whatwg.org/#concept-url-blob-entry
     #[must_use]
-    pub(crate) fn object_url(&self, url: &str) -> Option<crate::protocol::BlobRecord> {
-        self.world.borrow().object_url(url)
+    pub(crate) fn blob_url_entry(&self, spec: &str) -> Option<crate::js::world::BlobUrlEntry> {
+        self.world.borrow().blob_url_entry(spec)
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
@@ -1410,9 +1426,11 @@ impl Document {
                     .borrow_mut()
                     .set_frame_document(container, root);
             }
+            let blob = frame_blob_entry(&self.world, container);
             loaded.push(CreatedFrame {
                 frame,
                 container,
+                blob,
                 document,
             });
         }

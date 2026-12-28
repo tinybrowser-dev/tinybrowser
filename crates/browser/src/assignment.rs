@@ -291,6 +291,16 @@ impl Assignment {
     }
 }
 
+impl Assignment {
+    // https://url.spec.whatwg.org/#concept-url-blob-entry
+    pub(crate) fn page_url(&self, url: url::Url) -> crate::actor::PageUrl {
+        let blob = (url.scheme() == "blob")
+            .then(|| self.partition.object_urls.resolve_navigation(url.as_str()))
+            .flatten();
+        crate::actor::PageUrl { url, blob }
+    }
+}
+
 impl Drop for Assignment {
     fn drop(&mut self) {
         logging::debug!(

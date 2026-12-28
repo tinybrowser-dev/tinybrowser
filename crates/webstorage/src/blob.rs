@@ -24,6 +24,14 @@ pub struct BlobRecord {
     pub content_type: String,
 }
 
+// https://url.spec.whatwg.org/#concept-url-blob-entry — what a navigation keeps of the entry its URL named, so that a later revocation does not affect it
+#[derive(Clone, Debug)]
+pub struct NavigationBlob {
+    pub contents: Arc<[u8]>,
+    pub content_type: Arc<str>,
+    pub origin: Option<url::Origin>,
+}
+
 // https://w3c.github.io/FileAPI/#blob-url-obtain-object
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlobRequester {
@@ -194,14 +202,14 @@ impl<Owner: Copy + Eq, TopLevelSite: Eq> ObjectUrlStore<Owner, TopLevelSite> {
 
     // https://w3c.github.io/FileAPI/#blob-url-resolve
     #[must_use]
-    pub fn resolve_navigation(&self, url: &str) -> Option<(Vec<u8>, String, Option<url::Origin>)> {
+    pub fn resolve_navigation(&self, url: &str) -> Option<NavigationBlob> {
         let table = self.lock();
         let entry = table.entries.get(object_url_key(url))?;
-        Some((
-            entry.contents.to_vec(),
-            entry.content_type.to_string(),
-            entry.environment.origin.clone(),
-        ))
+        Some(NavigationBlob {
+            contents: Arc::clone(&entry.contents),
+            content_type: Arc::clone(&entry.content_type),
+            origin: entry.environment.origin.clone(),
+        })
     }
 
     // https://w3c.github.io/FileAPI/#dfn-revokeObjectURL

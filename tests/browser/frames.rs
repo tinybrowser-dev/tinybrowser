@@ -211,6 +211,56 @@ fn a_moved_iframe_gets_a_new_window_unless_move_before_moves_it() {
 // https://w3c.github.io/FileAPI/#dfn-revokeObjectURL
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
 #[test]
+fn a_navigation_keeps_the_blob_its_url_named_when_the_url_is_revoked() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-blob-revoke");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const channel = new BroadcastChannel('blob');
+             const starts = {
+                 src: url => { frame.src = url; },
+                 inserted: url => {
+                     const inserted = document.createElement('iframe');
+                     inserted.src = url;
+                     document.body.append(inserted);
+                 },
+                 location: url => { frame.contentWindow.location = url; },
+                 open: url => { open(url); },
+                 disowned: url => {
+                     const popup = open();
+                     popup.opener = null;
+                     if (popup.opener !== null) throw new Error('the popup keeps its opener');
+                     popup.location = url;
+                 },
+                 link: url => {
+                     const link = document.createElement('a');
+                     link.href = url;
+                     link.target = '_blank';
+                     document.body.append(link);
+                     link.click();
+                 },
+             };
+             const shown = [];
+             for (const [name, start] of Object.entries(starts)) {
+                 const message = new Promise(resolve => {
+                     channel.onmessage = event => resolve(event.data);
+                     setTimeout(resolve, 3000, name + ' showed nothing');
+                 });
+                 const page = `<script>new BroadcastChannel('blob').postMessage('${name}')</script>`;
+                 const url = URL.createObjectURL(new Blob([page], { type: 'text/html' }));
+                 start(url);
+                 URL.revokeObjectURL(url);
+                 shown.push(await message);
+             }
+             return shown;"
+        ),
+        json!(["src", "inserted", "location", "open", "disowned", "link"])
+    );
+}
+
+// https://github.com/whatwg/html/issues/11562
+#[test]
 fn the_later_of_a_reload_and_a_navigation_wins() {
     let (_server, _fixture, mut client, session) = open_blank("tinybrowser-reload-order");
     assert_eq!(

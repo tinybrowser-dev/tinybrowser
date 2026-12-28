@@ -765,11 +765,25 @@ pub(crate) enum NavigationKind {
     Traverse,
 }
 
+// https://url.spec.whatwg.org/#concept-url-blob-entry — the entry a blob: URL named when it was parsed; a later revocation does not affect it
+#[derive(Clone)]
+pub(crate) struct BlobUrlEntry {
+    key: String,
+    record: Arc<crate::protocol::BlobRecord>,
+}
+
+impl BlobUrlEntry {
+    pub(crate) fn record_of(&self, url: &Url) -> Option<Arc<crate::protocol::BlobRecord>> {
+        (webstorage::object_url_key(url.as_str()) == self.key).then(|| Arc::clone(&self.record))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct FrameNavigation {
     pub(crate) kind: NavigationKind,
     pub(crate) target: NavigationTarget,
     pub(crate) spec: String,
+    pub(crate) blob: Option<BlobUrlEntry>,
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
     pub(crate) srcdoc: Option<String>,
     pub(crate) method: net::Method,
@@ -798,6 +812,7 @@ impl FrameNavigation {
             kind: NavigationKind::Navigate,
             target,
             spec,
+            blob: None,
             srcdoc: None,
             method: net::Method::GET,
             body: Vec::new(),
@@ -853,6 +868,11 @@ impl FrameNavigation {
                 .trim_start_matches(|c: char| c <= ' ')
                 .get(..11)
                 .is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"))
+    }
+
+    pub(crate) fn with_blob(mut self, blob: Option<BlobUrlEntry>) -> Self {
+        self.blob = blob;
+        self
     }
 
     pub(crate) fn with_sandbox(mut self, sandbox: SandboxFlags) -> Self {
@@ -3965,7 +3985,7 @@ impl World {
         None
     }
 
-    pub(crate) fn queue_frame_navigation(&mut self, navigation: FrameNavigation) {
+    pub(crate) fn queue_frame_navigation(&mut self, mut navigation: FrameNavigation) {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
         if let Some(frame) = self.navigation_destination(&navigation) {
             let other = (Some(frame) != self.frame())
@@ -3980,6 +4000,14 @@ impl World {
                 target.cancel_queued_reload();
             }
         }
+        navigation.blob = match navigation
+            .source
+            .filter(|source| Some(*source) != self.frame())
+            .and_then(|source| self.frame_world(source))
+        {
+            Some(source) => source.borrow().blob_url_entry(&navigation.spec),
+            None => self.blob_url_entry(&navigation.spec),
+        };
         self.runtime
             .registry
             .borrow_mut()
@@ -4609,6 +4637,21 @@ impl World {
         self.runtime
             .services
             .resolve_object_url(scope, &origin, requester, url)
+    }
+
+    // https://url.spec.whatwg.org/#concept-url-parser — step 3 sets the blob URL entry
+    pub(crate) fn blob_url_entry(&self, spec: &str) -> Option<BlobUrlEntry> {
+        let trimmed = spec.trim_start_matches(|c: char| c <= ' ');
+        let scheme = trimmed.get(..5)?;
+        if !scheme.eq_ignore_ascii_case("blob:") {
+            return None;
+        }
+        let url = self.encoding_parse_url(spec)?;
+        let record = Arc::new(self.object_url(url.as_str())?);
+        Some(BlobUrlEntry {
+            key: webstorage::object_url_key(url.as_str()).to_owned(),
+            record,
+        })
     }
 
     pub(crate) fn object_url_bytes(&self, url: &str) -> Option<Vec<u8>> {

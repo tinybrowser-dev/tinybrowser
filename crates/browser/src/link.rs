@@ -1524,7 +1524,7 @@ fn plan_window_open(
             let Some(url) = navigable_popup_url(url) else {
                 return Ok(WindowOpenPlan::Refused);
             };
-            Some(url)
+            Some(assignment.page_url(url))
         }
         None => None,
     };
@@ -1711,8 +1711,9 @@ impl WindowRouter<'_> {
             } else {
                 let initiator = window_initiator(&context.tabs, assignment, source, opener)?;
                 if let Ok(handle) = context.browser.tab(target) {
+                    let url = assignment.page_url(url);
                     rt::spawn(async move {
-                        let _result = handle.goto_from(url.as_str(), initiator, payload).await;
+                        let _result = handle.goto_from(url, initiator, payload).await;
                     });
                 }
             }
@@ -3317,10 +3318,10 @@ impl ServiceContext {
                             window_initiator(&self.tabs, assignment, source, opener).ok()?;
                         if let Ok(handle) = self.browser.tab(target) {
                             let guard = handle.begin_pending_navigation();
+                            let url = assignment.page_url(url);
                             rt::spawn(async move {
                                 let _guard = guard;
-                                let _result =
-                                    handle.goto_from(url.as_str(), initiator, payload).await;
+                                let _result = handle.goto_from(url, initiator, payload).await;
                             });
                         }
                     }

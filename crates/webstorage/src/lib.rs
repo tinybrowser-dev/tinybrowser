@@ -4,8 +4,8 @@
 mod blob;
 
 pub use blob::{
-    BlobEnvironment, BlobRecord, BlobRequester, MAX_OBJECT_URL_BYTES, ObjectUrlError,
-    ObjectUrlStore, object_url_key,
+    BlobEnvironment, BlobRecord, BlobRequester, MAX_OBJECT_URL_BYTES, NavigationBlob,
+    ObjectUrlError, ObjectUrlStore, object_url_key,
 };
 
 use rt::SyncMutex;

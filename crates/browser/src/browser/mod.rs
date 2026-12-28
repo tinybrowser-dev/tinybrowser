@@ -162,7 +162,7 @@ impl NewTabOptions {
 }
 
 pub(crate) struct OpenWindowOptions {
-    pub(crate) url: Option<Url>,
+    pub(crate) url: Option<crate::actor::PageUrl>,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submit-as-entity-body
     pub(crate) payload: renderer::NavigationPayload,
     pub(crate) target: renderer::TargetName,
