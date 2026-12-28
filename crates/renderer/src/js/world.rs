@@ -845,6 +845,16 @@ impl FrameNavigation {
         self
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url — it keeps the document unless the script returns a string
+    fn runs_javascript(&self) -> bool {
+        self.srcdoc.is_none()
+            && self
+                .spec
+                .trim_start_matches(|c: char| c <= ' ')
+                .get(..11)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"))
+    }
+
     pub(crate) fn with_sandbox(mut self, sandbox: SandboxFlags) -> Self {
         self.sandbox = sandbox;
         self
@@ -3957,30 +3967,17 @@ impl World {
 
     pub(crate) fn queue_frame_navigation(&mut self, navigation: FrameNavigation) {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-        let target = match &navigation.target {
-            NavigationTarget::Frame(frame) => Some(*frame),
-            NavigationTarget::Container(container) => self.frame_for_container(*container),
-            NavigationTarget::Target(_) => None,
-        };
-        let destination = target.or_else(|| match &navigation.target {
-            NavigationTarget::Target(name) => self.frame().and_then(|current| {
-                self.runtime
-                    .shared
-                    .lock()
-                    .tree
-                    .choose_navigable(name, current)
-            }),
-            NavigationTarget::Frame(_) | NavigationTarget::Container(_) => None,
-        });
-        if let Some(frame) = destination {
-            let unloading = if Some(frame) == self.frame() {
-                self.is_unloading()
-            } else {
-                self.frame_world(frame)
-                    .is_some_and(|world| world.borrow().is_unloading())
-            };
-            if unloading {
+        if let Some(frame) = self.navigation_destination(&navigation) {
+            let other = (Some(frame) != self.frame())
+                .then(|| self.frame_world(frame))
+                .flatten();
+            let other = other.as_ref().map(|world| world.borrow());
+            let target = other.as_deref().unwrap_or(self);
+            if target.is_unloading() {
                 return;
+            }
+            if !navigation.runs_javascript() {
+                target.cancel_queued_reload();
             }
         }
         self.runtime
@@ -3993,6 +3990,49 @@ impl World {
             .state
             .frame_navigations
             .push(navigation);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
+    // https://github.com/whatwg/html/issues/11562 — the later of a reload and a navigation wins, as in Chromium and Firefox
+    pub(crate) fn queue_reload(&self) {
+        if let Some(frame) = self.frame() {
+            self.cancel_queued_navigations(frame);
+            let embedder = self.runtime.shared.lock().tree.parent(frame);
+            if let Some(embedder) = embedder.and_then(|embedder| self.frame_world(embedder)) {
+                embedder.borrow().cancel_queued_navigations(frame);
+            }
+        }
+        self.queue_traversal(0);
+    }
+
+    fn cancel_queued_navigations(&self, frame: FrameId) {
+        let mut navigations = std::mem::take(&mut self.doc.borrow_mut().state.frame_navigations);
+        navigations.retain(|navigation| {
+            navigation.runs_javascript() || self.navigation_destination(navigation) != Some(frame)
+        });
+        self.doc.borrow_mut().state.frame_navigations = navigations;
+    }
+
+    fn cancel_queued_reload(&self) {
+        self.outbox
+            .borrow_mut()
+            .retain(|request| !matches!(request, RealmRequest::HistoryTraverse { delta: 0, .. }));
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+    fn navigation_destination(&self, navigation: &FrameNavigation) -> Option<FrameId> {
+        match &navigation.target {
+            NavigationTarget::Frame(frame) => Some(*frame),
+            NavigationTarget::Container(container) => self.frame_for_container(*container),
+            NavigationTarget::Target(name) => {
+                let current = self.frame()?;
+                self.runtime
+                    .shared
+                    .lock()
+                    .tree
+                    .choose_navigable(name, current)
+            }
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation

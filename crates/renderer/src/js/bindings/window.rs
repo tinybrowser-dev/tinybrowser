@@ -577,7 +577,7 @@ fn navigate_scripted_location<'js>(
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-reload
 fn queue_scripted_reload(owner: &Rc<RefCell<World>>) {
     if owner.borrow().has_browsing_context() {
-        owner.borrow().queue_traversal(0);
+        owner.borrow().queue_reload();
     }
 }
 

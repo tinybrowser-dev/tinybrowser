@@ -3654,7 +3654,13 @@ fn install_history_host_functions(
         "__tbHistoryTraverse",
         Func::from(move |delta: i32| {
             if let Some(traverse_world) = traverse_world.upgrade() {
-                traverse_world.borrow().queue_traversal(delta);
+                let world = traverse_world.borrow();
+                // https://html.spec.whatwg.org/multipage/nav-history-apis.html#delta-traverse — "If delta is 0, then reload"
+                if delta == 0 {
+                    world.queue_reload();
+                } else {
+                    world.queue_traversal(delta);
+                }
             }
         }),
     )?;

@@ -211,6 +211,44 @@ fn a_moved_iframe_gets_a_new_window_unless_move_before_moves_it() {
 // https://w3c.github.io/FileAPI/#dfn-revokeObjectURL
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
 #[test]
+fn the_later_of_a_reload_and_a_navigation_wins() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-reload-order");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const show = async () => {
+                 frame.src = '/form';
+                 await loaded();
+                 return frame.contentWindow;
+             };
+             const orders = {
+                 submitLast: page => { page.location.reload(); page.document.forms[0].submit(); },
+                 reloadLast: page => { page.document.forms[0].submit(); page.location.reload(); },
+                 locationLast: page => { page.history.go(0); page.location = '/child'; },
+                 srcThenReload: page => { frame.src = '/child'; page.location.reload(); },
+             };
+             const ended = {};
+             for (const [name, order] of Object.entries(orders)) {
+                 order(await show());
+                 await loaded();
+                 await new Promise(resolve => setTimeout(resolve, 100));
+                 ended[name] = frame.contentWindow.location.pathname;
+             }
+             return ended;"
+        ),
+        json!({
+            "submitLast": "/child",
+            "reloadLast": "/form",
+            "locationLast": "/child",
+            "srcThenReload": "/form"
+        })
+    );
+}
+
+// https://w3c.github.io/beacon/#sec-sendBeacon-method
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+#[test]
 fn many_short_lived_iframes_fit_in_one_task_and_send_their_beacons() {
     let server = blank_server();
     let (_fixture, mut client) =
