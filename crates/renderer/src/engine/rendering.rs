@@ -65,7 +65,7 @@ impl Engine {
         }
         for frame in &documents {
             if let Some(document) = self.frames.get_mut(frame) {
-                document.update_animations_and_send_events();
+                document.update_animations_and_send_events(now);
             }
         }
         // https://html.spec.whatwg.org/multipage/fullscreen.html#run-the-fullscreen-steps — no fullscreen element is exposed by this engine.

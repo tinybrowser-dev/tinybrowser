@@ -197,6 +197,7 @@ impl LayoutPassState<'_> {
         };
         let root_wm = self.layout_wm_of(dom_node_id(root));
         let scale = self.viewport.scale();
+        self.doc.doc.layout.sticky_mut().clear();
         self.physicalise_and_round_inner(root, root_wm, viewport, Point::ZERO, Point::ZERO, scale);
     }
 
@@ -239,6 +240,7 @@ impl LayoutPassState<'_> {
             &mut self.doc.doc.layout,
             rounded.content_box_subpixel_offset,
         );
+        self.doc.collect_sticky_boxes(dom_id);
         for index in 0..self.child_count(node_id) {
             let child = self.get_child_id(node_id, index);
             if !self.is_out_of_flow(child) {
@@ -398,8 +400,9 @@ impl DocRef<'_> {
                 break;
             }
             let unrounded = self.layout.unrounded_layout(id);
-            pos.x += unrounded.location.x;
-            pos.y += unrounded.location.y;
+            let sticky = self.layout.sticky().offset(id);
+            pos.x += unrounded.location.x + sticky.x;
+            pos.y += unrounded.location.y + sticky.y;
             if id != node_id {
                 let scroll = self.layout.scroll_offset(id);
                 pos.x -= scroll.x as f32;
@@ -423,8 +426,9 @@ impl DocRef<'_> {
             placer_size,
             overflow.x.is_scroll_container() || overflow.y.is_scroll_container(),
         );
-        pos.x += layout.location.x;
-        pos.y += layout.location.y;
+        let sticky = self.layout.sticky().offset(node_id);
+        pos.x += layout.location.x + sticky.x;
+        pos.y += layout.location.y + sticky.y;
         (pos, layout, transformed)
     }
 
@@ -470,8 +474,9 @@ impl DocRef<'_> {
             (logical.location, logical.size)
         };
         let scroll = self.layout.scroll_offset(placer_id);
-        pos.x += location.x - scroll.x as f32;
-        pos.y += location.y - scroll.y as f32;
+        let sticky = self.layout.sticky().offset(placer_id);
+        pos.x += location.x + sticky.x - scroll.x as f32;
+        pos.y += location.y + sticky.y - scroll.y as f32;
         (pos, self.layout.layout_data(placer_id).writing_mode, size)
     }
 }

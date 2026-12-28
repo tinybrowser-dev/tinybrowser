@@ -34,7 +34,7 @@ const KEY_CODEPOINTS: Readonly<Record<string, string>> = {
   Meta: "\uE03D",
 };
 
-// https://w3c.github.io/uievents/#event-modifier-initializers
+// https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchKeyEvent
 const MODIFIER_BITS: Readonly<Record<string, number>> = {
   Alt: 1,
   Control: 2,

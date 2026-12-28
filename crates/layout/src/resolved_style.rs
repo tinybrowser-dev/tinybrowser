@@ -22,6 +22,7 @@ use servo_style::values::resolved;
 use servo_style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::DocumentUrlExt;
 use style_traits::{CssStringWriter, ParsingMode, ToCss};
+use taffy::AbsoluteAxis;
 
 use dom::NodeId;
 use url::Url;
@@ -34,7 +35,7 @@ fn format_px(px: f32) -> String {
     CSSPixelLength::new(px).to_css_string()
 }
 
-fn resolve_inset<P>(val: &GenericInset<P, LengthPercentage>, basis: f32) -> Option<f32> {
+pub(crate) fn resolve_inset<P>(val: &GenericInset<P, LengthPercentage>, basis: f32) -> Option<f32> {
     match val {
         GenericInset::LengthPercentage(lp) => Some(lp.resolve(CSSPixelLength::new(basis)).px()),
         _ => None,
@@ -47,9 +48,20 @@ fn format_matrix_component(v: f64) -> String {
     format!("{rounded}")
 }
 
-fn format_matrix(m: &euclid::default::Transform3D<f64>, is_3d: bool) -> String {
+// https://drafts.csswg.org/css-transforms-2/#serialization-of-the-computed-value — Chromium and Firefox look at the matrix, so a 3D function with a flat result is a matrix().
+fn format_matrix(m: &euclid::default::Transform3D<f64>) -> String {
     let c = format_matrix_component;
-    if is_3d {
+    if m.is_2d() {
+        format!(
+            "matrix({}, {}, {}, {}, {}, {})",
+            c(m.m11),
+            c(m.m12),
+            c(m.m21),
+            c(m.m22),
+            c(m.m41),
+            c(m.m42)
+        )
+    } else {
         format!(
             "matrix3d({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
             c(m.m11),
@@ -68,16 +80,6 @@ fn format_matrix(m: &euclid::default::Transform3D<f64>, is_3d: bool) -> String {
             c(m.m42),
             c(m.m43),
             c(m.m44)
-        )
-    } else {
-        format!(
-            "matrix({}, {}, {}, {}, {}, {})",
-            c(m.m11),
-            c(m.m12),
-            c(m.m21),
-            c(m.m22),
-            c(m.m41),
-            c(m.m42)
         )
     }
 }
@@ -580,19 +582,18 @@ impl DocRef<'_> {
                     }
                     // https://drafts.csswg.org/css-position-3/#sticky-pos
                     Position::Sticky => {
-                        let (scrollport_width, scrollport_height) =
-                            self.scrollport_content_size(node_id);
                         let pos_styles = styles.get_position();
-                        let (inset, basis) = match property_name {
-                            "top" => (&pos_styles.top, scrollport_height),
-                            "bottom" => (&pos_styles.bottom, scrollport_height),
-                            "left" => (&pos_styles.left, scrollport_width),
-                            "right" => (&pos_styles.right, scrollport_width),
+                        let (inset, axis) = match property_name {
+                            "top" => (&pos_styles.top, AbsoluteAxis::Vertical),
+                            "bottom" => (&pos_styles.bottom, AbsoluteAxis::Vertical),
+                            "left" => (&pos_styles.left, AbsoluteAxis::Horizontal),
+                            "right" => (&pos_styles.right, AbsoluteAxis::Horizontal),
                             _ => unreachable!(),
                         };
                         match inset {
                             GenericInset::Auto => return "auto".to_string(),
                             GenericInset::LengthPercentage(value) => {
+                                let basis = self.sticky_inset_basis(node_id, axis);
                                 return format_used_px(
                                     value.resolve(CSSPixelLength::new(basis)).px(),
                                 );
@@ -626,10 +627,10 @@ impl DocRef<'_> {
                         self.layout.final_layout(node_id),
                         box_styles.transform_box,
                     );
-                    if let Ok((matrix, is_3d)) =
+                    if let Ok((matrix, _)) =
                         transform.to_transform_3d_matrix_f64(Some(&reference_box))
                     {
-                        return format_matrix(&matrix, is_3d);
+                        return format_matrix(&matrix);
                     }
                 }
             }
@@ -655,6 +656,9 @@ impl DocRef<'_> {
         };
         if !node.flags.is_in_document() {
             return String::new();
+        }
+        if let Some(part) = self.user_agent_part(node_id, pseudo) {
+            return self.resolved_style_value(part, property_name);
         }
         if !pseudo.is_eager() && pseudo != PseudoElement::Placeholder {
             return String::new();
@@ -703,6 +707,21 @@ impl DocRef<'_> {
         canonicalize_computed_alignment(property_name, css)
     }
 
+    // https://drafts.csswg.org/css-pseudo-4/#element-backed
+    fn user_agent_part(&self, host: NodeId, pseudo: PseudoElement) -> Option<NodeId> {
+        let part = match pseudo {
+            PseudoElement::FileSelectorButton => dom::UserAgentPart::FileSelectorButton,
+            PseudoElement::DetailsContent => dom::UserAgentPart::DetailsContent,
+            _ => return None,
+        };
+        let root = self.get_node(host)?.element_data()?.shadow_root()?;
+        self.nodes[root].children_iter(self.nodes).find(|&child| {
+            self.nodes[child]
+                .element_data()
+                .is_some_and(|element| element.user_agent_part() == Some(part))
+        })
+    }
+
     // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
     pub fn computed_style_property_names(
         &self,
@@ -714,6 +733,9 @@ impl DocRef<'_> {
         };
         if !node.flags.is_in_document() {
             return Vec::new();
+        }
+        if let Some(part) = pseudo.and_then(|pseudo| self.user_agent_part(node_id, pseudo)) {
+            return self.computed_style_property_names(part, None);
         }
         let style = match pseudo {
             Some(pseudo) => {
@@ -774,37 +796,6 @@ impl DocRef<'_> {
             );
         }
         false
-    }
-
-    // https://drafts.csswg.org/css-position-3/#sticky-pos
-    fn scrollport_content_size(&self, node_id: NodeId) -> (f32, f32) {
-        let root = self.try_root_element().map(|root| root.id);
-        let mut ancestor = self.get_node(node_id).and_then(|node| node.parent);
-        while let Some(id) = ancestor {
-            if Some(id) == root {
-                break;
-            }
-            let Some(node) = self.get_node(id) else { break };
-            if crate::scrolling::establishes_scrolling_box(self.nodes, &self.styles, node) {
-                let layout = self.layout.final_layout(id);
-                return (
-                    (layout.size.width
-                        - layout.border.left
-                        - layout.border.right
-                        - layout.padding.left
-                        - layout.padding.right)
-                        .max(0.0),
-                    (layout.size.height
-                        - layout.border.top
-                        - layout.border.bottom
-                        - layout.padding.top
-                        - layout.padding.bottom)
-                        .max(0.0),
-                );
-            }
-            ancestor = node.parent;
-        }
-        self.viewport().logical_size()
     }
 }
 
@@ -873,19 +864,15 @@ fn simple_pseudo_element(colons: usize, name: &str) -> ComputedPseudoElement {
         (2, "selection") => ComputedPseudoElement::Cascaded(PseudoElement::Selection),
         (_, "first-line") => ComputedPseudoElement::Cascaded(PseudoElement::FirstLine),
         (_, "first-letter") => ComputedPseudoElement::Cascaded(PseudoElement::FirstLetter),
+        (2, "file-selector-button") => {
+            ComputedPseudoElement::Cascaded(PseudoElement::FileSelectorButton)
+        }
+        (2, "details-content") => ComputedPseudoElement::Cascaded(PseudoElement::DetailsContent),
         (2, "placeholder") => ComputedPseudoElement::Cascaded(PseudoElement::Placeholder),
         (
             2,
-            "backdrop"
-            | "details-content"
-            | "marker"
-            | "file-selector-button"
-            | "color-swatch"
-            | "grammar-error"
-            | "spelling-error"
-            | "view-transition"
-            | "target-text"
-            | "cue",
+            "backdrop" | "marker" | "color-swatch" | "grammar-error" | "spelling-error"
+            | "view-transition" | "target-text" | "cue",
         ) => ComputedPseudoElement::Unsupported,
         _ => ComputedPseudoElement::Invalid,
     }

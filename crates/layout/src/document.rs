@@ -1,3 +1,4 @@
+use crate::Attribute;
 use crate::Dirtiness;
 use crate::LayoutNodeExt;
 use crate::NodeTree;
@@ -33,7 +34,7 @@ use dom::time::Timestamp;
 use linebender_resource_handle::Blob;
 use markup5ever::{LocalName, local_name};
 use parley::FontContext;
-use selectors::matching::{ElementSelectorFlags, QuirksMode};
+use selectors::matching::QuirksMode;
 use servo_style::Atom;
 use servo_style::animation::{AnimationSetKey, DocumentAnimationSet};
 use servo_style::attr::{AttrIdentifier, AttrValue};
@@ -53,8 +54,8 @@ use servo_style::{
     selector_parser::SnapshotMap,
     shared_lock::{Locked, SharedRwLock, StylesheetGuards},
     stylesheets::{
-        AllowImportRules, CssRule, CssRuleType, DocumentStyleSheet, FontFaceRule, Origin,
-        Stylesheet, StylesheetInDocument, UrlExtraData,
+        AllowImportRules, CssRuleType, DocumentStyleSheet, FontFaceRule, Origin, Stylesheet,
+        StylesheetInDocument, UrlExtraData,
     },
     stylist::Stylist,
 };
@@ -65,6 +66,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use style::driver::script_animations::ScriptAnimations;
 use style::{DocumentUrlExt, StyledNodeExt, from_style_quirks_mode, to_style_quirks_mode};
 use style_dom::ElementState;
 use url::Url;
@@ -83,6 +85,8 @@ pub enum FocusSource {
 pub struct BaseDocument {
     id: usize,
     pub(crate) url: DocumentUrl,
+    // https://dom.spec.whatwg.org/#concept-document-encoding
+    pub(crate) character_set: &'static encoding_rs::Encoding,
     pub(crate) url_extra_data: UrlExtraData,
     pub(crate) viewport: Viewport,
     pub(crate) media_type: MediaType,
@@ -117,6 +121,7 @@ pub struct BaseDocument {
 
     pub(crate) stylist: Stylist,
     pub(crate) animations: DocumentAnimationSet,
+    pub(crate) script_animations: ScriptAnimations,
     pub(crate) guard: SharedRwLock,
     pub(crate) snapshots: SnapshotMap,
 
@@ -171,8 +176,7 @@ pub struct BaseDocument {
     pub(crate) deferred_construction_nodes: Vec<ConstructionTask>,
 
     pub(crate) image_cache: HashMap<Url, HashMap<Option<dom::request::CorsSetting>, CachedImage>>,
-    pub(crate) pending_images:
-        HashMap<Url, HashMap<Option<dom::request::CorsSetting>, PendingImage>>,
+    pub(crate) pending_images: HashMap<ImageKey, PendingImage>,
     pub(crate) image_requests: HashMap<NodeId, ImageRequestState>,
     pub(crate) object_elements: HashMap<NodeId, Option<bool>>,
     pub(crate) image_request_generation: u64,
@@ -577,13 +581,13 @@ fn stylesheet_response_origin_clean(document: &url::Url, resolved: &str) -> bool
 pub struct ImageKey {
     pub url: Url,
     pub crossorigin: Option<dom::request::CorsSetting>,
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
+    pub referrer_policy: Option<dom::request::ReferrerPolicy>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ImageRequestState {
     pub key: Option<ImageKey>,
-    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
-    pub referrer_policy: Option<dom::request::ReferrerPolicy>,
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
     pub status: ImageRequestStatus,
     pub final_url: Option<Url>,
@@ -647,22 +651,16 @@ impl BaseDocument {
         key: &ImageKey,
         request_id: usize,
     ) -> Vec<(NodeId, ImageType)> {
-        let Some(by_crossorigin) = self.pending_images.get_mut(&key.url) else {
-            return Vec::new();
-        };
-        let matches = by_crossorigin
-            .get(&key.crossorigin)
-            .is_some_and(|pending| pending.request_id == request_id);
-        if !matches {
+        if self
+            .pending_images
+            .get(key)
+            .is_none_or(|pending| pending.request_id != request_id)
+        {
             return Vec::new();
         }
-        let waiters = by_crossorigin
-            .remove(&key.crossorigin)
-            .map_or_default(|pending| pending.waiters);
-        if by_crossorigin.is_empty() {
-            self.pending_images.remove(&key.url);
-        }
-        waiters
+        self.pending_images
+            .remove(key)
+            .map_or_default(|pending| pending.waiters)
     }
 
     pub(crate) fn notify_image_settled(&mut self, node: NodeId, outcome: ImageOutcome) {
@@ -714,10 +712,30 @@ impl BaseDocument {
                     media: import.media,
                     import_rule: import.import_rule,
                     import_depth: import.import_depth,
+                    environment_encoding: import.environment_encoding,
                 },
             );
         }
     }
+}
+
+fn snapshot_attribute(attr: &Attribute) -> (AttrIdentifier, AttrValue) {
+    let ident = AttrIdentifier {
+        local_name: GenericAtomIdent(attr.name.local.clone()),
+        name: GenericAtomIdent(attr.name.local.clone()),
+        namespace: GenericAtomIdent(attr.name.ns.clone()),
+        prefix: None,
+    };
+    let text = attr.value.as_lossy_str();
+    let value = match attr.name.local {
+        local_name!("id") => AttrValue::Atom(Atom::from(text)),
+        local_name!("class") => AttrValue::TokenList(
+            OnceLock::from(text.to_owned()),
+            text.split_ascii_whitespace().map(Atom::from).collect(),
+        ),
+        _ => AttrValue::String(text.to_owned()),
+    };
+    (ident, value)
 }
 
 impl DocMut<'_> {
@@ -738,6 +756,31 @@ impl DocMut<'_> {
         }
     }
 
+    // https://drafts.csswg.org/css-syntax-3/#input-byte-stream
+    fn parse_loaded_sheet(
+        &mut self,
+        bytes: &Bytes,
+        (protocol, environment): (
+            Option<&'static encoding_rs::Encoding>,
+            &'static encoding_rs::Encoding,
+        ),
+        url: &Url,
+        media: ServoArc<Locked<MediaList>>,
+        import_depth: usize,
+    ) -> ServoArc<Stylesheet> {
+        let (sheet, imports) = crate::net::parse_stylesheet_bytes(
+            bytes,
+            protocol,
+            environment,
+            url,
+            media,
+            &self.guard,
+            import_depth,
+        );
+        self.enqueue_import_requests(imports);
+        ServoArc::new(sheet)
+    }
+
     pub fn deliver_resource(
         &mut self,
         request_id: usize,
@@ -753,21 +796,19 @@ impl DocMut<'_> {
             PendingResourceKind::Stylesheet {
                 node_id,
                 request_url,
+                environment_encoding,
             } => {
                 let media = ServoArc::new(self.guard.wrap(MediaList::empty()));
-                let (sheet, imports) =
-                    crate::net::parse_stylesheet_bytes(&bytes, &request_url, media, &self.guard, 0);
-                self.enqueue_import_requests(imports);
+                let encodings = (info.charset, environment_encoding);
+                let sheet = self.parse_loaded_sheet(&bytes, encodings, &request_url, media, 0);
                 ResourceLoadResponse {
-                    request_id,
                     node_id: Some(node_id),
-                    request_url: request_url.to_string(),
-                    resolved_url: Some(resolved_url),
-                    image_key: None,
-                    object_generation: None,
-                    origin_clean: false,
-                    font_face: None,
-                    result: Ok(Resource::Css(DocumentStyleSheet(ServoArc::new(sheet)))),
+                    ..ResourceLoadResponse::new(
+                        request_id,
+                        &request_url,
+                        resolved_url,
+                        Ok(Resource::Css(DocumentStyleSheet(sheet))),
+                    )
                 }
             }
             PendingResourceKind::NestedStylesheet {
@@ -775,26 +816,17 @@ impl DocMut<'_> {
                 media,
                 import_rule,
                 import_depth,
+                environment_encoding,
             } => {
-                let (sheet, imports) = crate::net::parse_stylesheet_bytes(
-                    &bytes,
-                    &request_url,
-                    media,
-                    &self.guard,
-                    import_depth,
-                );
-                self.enqueue_import_requests(imports);
-                ResourceLoadResponse {
+                let encodings = (info.charset, environment_encoding);
+                let sheet =
+                    self.parse_loaded_sheet(&bytes, encodings, &request_url, media, import_depth);
+                ResourceLoadResponse::new(
                     request_id,
-                    node_id: None,
-                    request_url: request_url.to_string(),
-                    resolved_url: Some(resolved_url),
-                    image_key: None,
-                    object_generation: None,
-                    origin_clean: false,
-                    font_face: None,
-                    result: Ok(Resource::ImportedCss(import_rule, ServoArc::new(sheet))),
-                }
+                    &request_url,
+                    resolved_url,
+                    Ok(Resource::ImportedCss(import_rule, sheet)),
+                )
             }
             PendingResourceKind::FontFace {
                 node_id,
@@ -803,45 +835,43 @@ impl DocMut<'_> {
                 format,
                 overrides,
             } => ResourceLoadResponse {
-                request_id,
                 node_id,
-                request_url: request_url.to_string(),
-                resolved_url: Some(resolved_url),
-                image_key: None,
-                object_generation: None,
-                origin_clean: false,
                 font_face: Some(key),
-                result: crate::net::parse_font_bytes(format, overrides, bytes),
+                ..ResourceLoadResponse::new(
+                    request_id,
+                    &request_url,
+                    resolved_url,
+                    crate::net::parse_font_bytes(format, overrides, bytes),
+                )
             },
             PendingResourceKind::Image {
                 request_url,
                 kind,
                 key,
             } => ResourceLoadResponse {
-                request_id,
-                node_id: None,
-                request_url: request_url.to_string(),
-                resolved_url: Some(resolved_url),
                 image_key: Some(key),
-                object_generation: None,
                 origin_clean: info.origin_clean,
-                font_face: None,
-                result: crate::net::parse_image_bytes(kind, &self.font_ctx, bytes),
+                ..ResourceLoadResponse::new(
+                    request_id,
+                    &request_url,
+                    resolved_url,
+                    crate::net::parse_image_bytes(kind, &self.font_ctx, bytes),
+                )
             },
             PendingResourceKind::ObjectImage {
                 node_id,
                 request_url,
                 generation,
             } => ResourceLoadResponse {
-                request_id,
                 node_id: Some(node_id),
-                request_url: request_url.to_string(),
-                resolved_url: Some(resolved_url),
-                image_key: None,
                 object_generation: Some(generation),
                 origin_clean: info.origin_clean,
-                font_face: None,
-                result: crate::net::parse_image_bytes(ImageType::Image, &self.font_ctx, bytes),
+                ..ResourceLoadResponse::new(
+                    request_id,
+                    &request_url,
+                    resolved_url,
+                    crate::net::parse_image_bytes(ImageType::Image, &self.font_ctx, bytes),
+                )
             },
         };
         self.load_resource(response);
@@ -856,71 +886,38 @@ impl DocMut<'_> {
             PendingResourceKind::Stylesheet {
                 node_id,
                 request_url,
+                ..
             } => ResourceLoadResponse {
-                request_id,
                 node_id: Some(node_id),
-                request_url: request_url.to_string(),
-                resolved_url: Some(url),
-                image_key: None,
-                object_generation: None,
-                origin_clean: false,
-                font_face: None,
-                result: Err(error),
+                ..ResourceLoadResponse::new(request_id, &request_url, url, Err(error))
             },
-            PendingResourceKind::NestedStylesheet { request_url, .. } => ResourceLoadResponse {
-                request_id,
-                node_id: None,
-                request_url: request_url.to_string(),
-                resolved_url: Some(url),
-                image_key: None,
-                object_generation: None,
-                origin_clean: false,
-                font_face: None,
-                result: Err(error),
-            },
+            PendingResourceKind::NestedStylesheet { request_url, .. } => {
+                ResourceLoadResponse::new(request_id, &request_url, url, Err(error))
+            }
             PendingResourceKind::FontFace {
                 node_id,
                 request_url,
                 key,
                 ..
             } => ResourceLoadResponse {
-                request_id,
                 node_id,
-                request_url: request_url.to_string(),
-                resolved_url: Some(url),
-                image_key: None,
-                object_generation: None,
-                origin_clean: false,
                 font_face: Some(key),
-                result: Err(error),
+                ..ResourceLoadResponse::new(request_id, &request_url, url, Err(error))
             },
             PendingResourceKind::Image {
                 request_url, key, ..
             } => ResourceLoadResponse {
-                request_id,
-                node_id: None,
-                request_url: request_url.to_string(),
-                resolved_url: Some(url),
                 image_key: Some(key),
-                object_generation: None,
-                origin_clean: false,
-                font_face: None,
-                result: Err(error),
+                ..ResourceLoadResponse::new(request_id, &request_url, url, Err(error))
             },
             PendingResourceKind::ObjectImage {
                 node_id,
                 request_url,
                 generation,
             } => ResourceLoadResponse {
-                request_id,
                 node_id: Some(node_id),
-                request_url: request_url.to_string(),
-                resolved_url: Some(url),
-                image_key: None,
                 object_generation: Some(generation),
-                origin_clean: false,
-                font_face: None,
-                result: Err(error),
+                ..ResourceLoadResponse::new(request_id, &request_url, url, Err(error))
             },
         };
         self.load_resource(response);
@@ -1025,6 +1022,7 @@ impl BaseDocument {
         let mut doc = Self {
             id,
             doc_id,
+            character_set: config.character_set,
             quirks_mode: from_style_quirks_mode(quirks_mode),
             quirks_locked,
             geometry_generation: AtomicU64::new(1),
@@ -1045,6 +1043,7 @@ impl BaseDocument {
             root_node_id: NodeId::default(),
             stylist,
             animations: DocumentAnimationSet::default(),
+            script_animations: ScriptAnimations::default(),
             snapshots,
             nodes_to_id,
             viewport,
@@ -1290,6 +1289,14 @@ impl BaseDocument {
         self.url = parsed;
     }
 
+    pub const fn character_set(&self) -> &'static encoding_rs::Encoding {
+        self.character_set
+    }
+
+    pub const fn set_character_set(&mut self, encoding: &'static encoding_rs::Encoding) {
+        self.character_set = encoding;
+    }
+
     pub fn base_url(&self) -> &Url {
         &self.url
     }
@@ -1312,10 +1319,8 @@ impl BaseDocument {
 
     pub(crate) fn remove_pending_image_waiter(&mut self, node_id: NodeId) {
         let target = (node_id, ImageType::Image);
-        for by_crossorigin in self.pending_images.values_mut() {
-            for pending in by_crossorigin.values_mut() {
-                pending.waiters.retain(|entry| *entry != target);
-            }
+        for pending in self.pending_images.values_mut() {
+            pending.waiters.retain(|entry| *entry != target);
         }
     }
 
@@ -1428,26 +1433,6 @@ impl DocMut<'_> {
             });
             self.mark_ancestors_dirty(i);
         }
-    }
-
-    pub fn toggle_details_open(&mut self, details_id: NodeId) {
-        use crate::qual_name;
-
-        let node = &self.nodes[details_id];
-        if !node.data.is_element_with_tag_name(&local_name!("details")) {
-            return;
-        }
-        let is_open = node.data.has_attr(local_name!("open"));
-
-        let mut mutator = self.mutate();
-        if is_open {
-            mutator.clear_attribute(details_id, qual_name!("open"));
-        } else {
-            mutator.set_attribute(details_id, qual_name!("open"), "");
-        }
-        drop(mutator);
-
-        self.request_redraw();
     }
 }
 
@@ -1867,6 +1852,7 @@ impl DocMut<'_> {
         }
         self.snapshots.clear();
         self.animations = DocumentAnimationSet::default();
+        self.script_animations.clear_results();
         self.scroll_animations = ScrollAnimations::default();
         self.pending_scrolls.clear();
         self.pending_scrollends.clear();
@@ -2044,10 +2030,8 @@ impl DocMut<'_> {
         doc.deferred_construction_nodes
             .retain(|task| live(task.node_id));
         doc.pending_critical_resources.retain(|_, id| live(*id));
-        for by_cors in doc.pending_images.values_mut() {
-            for pending in by_cors.values_mut() {
-                pending.waiters.retain(|(id, _)| live(*id));
-            }
+        for pending in doc.pending_images.values_mut() {
+            pending.waiters.retain(|(id, _)| live(*id));
         }
         if doc.url_target.is_some_and(|id| !live(id)) {
             doc.url_target = None;
@@ -2081,8 +2065,10 @@ impl BaseDocument {
     }
 
     // https://dom.spec.whatwg.org/#concept-node-adopt
-    pub(crate) fn adopt_shadow_root(&mut self, shadow_root: NodeId) {
-        self.styles.ensure_shadow_styles(shadow_root);
+    pub(crate) fn adopt_shadow_root(&mut self, shadow_root: NodeId, init: crate::ShadowRootInit) {
+        if !init.user_agent {
+            self.styles.ensure_shadow_styles(shadow_root);
+        }
         self.shadow_roots.push(shadow_root);
     }
 
@@ -2108,10 +2094,8 @@ impl BaseDocument {
             .retain(|task| !gone.contains(&task.node_id));
         self.pending_critical_resources
             .retain(|_, id| !gone.contains(id));
-        for by_cors in self.pending_images.values_mut() {
-            for pending in by_cors.values_mut() {
-                pending.waiters.retain(|(id, _)| !gone.contains(id));
-            }
+        for pending in self.pending_images.values_mut() {
+            pending.waiters.retain(|(id, _)| !gone.contains(id));
         }
         if self.url_target.is_some_and(|id| gone.contains(&id)) {
             self.url_target = None;
@@ -2267,8 +2251,9 @@ impl DocMut<'_> {
 }
 
 impl BaseDocument {
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#encoding-parsing-a-url
     pub fn resolve_url(&self, raw: &str) -> Option<url::Url> {
-        self.url.resolve_relative(raw)
+        self.url.resolve_relative(raw, self.character_set)
     }
 }
 
@@ -2285,7 +2270,17 @@ impl DocRef<'_> {
 impl DocMut<'_> {
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
     /// <https://www.w3.org/TR/xml-stylesheet/>).
-    pub fn fetch_stylesheet(&mut self, owner: NodeId, url: url::Url, critical: bool) -> usize {
+    pub fn fetch_stylesheet(
+        &mut self,
+        owner: NodeId,
+        url: url::Url,
+        charset: Option<&str>,
+        critical: bool,
+    ) -> usize {
+        // https://drafts.csswg.org/css-syntax-3/#environment-encoding
+        let environment_encoding = charset
+            .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+            .unwrap_or(self.character_set);
         let element = self
             .get_node(owner)
             .is_some_and(|node| node.element_data().is_some())
@@ -2309,6 +2304,7 @@ impl DocMut<'_> {
             PendingResourceKind::Stylesheet {
                 node_id: owner,
                 request_url: url,
+                environment_encoding,
             },
         );
         if critical && self.resource_loading_enabled {
@@ -2363,7 +2359,7 @@ impl BaseDocument {
     }
 
     pub fn make_stylesheet(&mut self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
-        let loader = StylesheetLoader::new(0, None);
+        let loader = StylesheetLoader::new(0, None, self.character_set);
         let data = Stylesheet::from_str(
             css.as_ref(),
             self.url_extra_data.clone(),
@@ -2785,17 +2781,12 @@ impl BaseDocument {
 
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
     pub fn forget_unawaited_image_request(&mut self, key: &ImageKey) -> bool {
-        let Some(by_crossorigin) = self.pending_images.get_mut(&key.url) else {
-            return false;
-        };
-        let unawaited = by_crossorigin
-            .get(&key.crossorigin)
+        let unawaited = self
+            .pending_images
+            .get(key)
             .is_some_and(|pending| pending.waiters.is_empty());
         if unawaited {
-            by_crossorigin.remove(&key.crossorigin);
-            if by_crossorigin.is_empty() {
-                self.pending_images.remove(&key.url);
-            }
+            self.pending_images.remove(key);
         }
         unawaited
     }
@@ -2819,53 +2810,20 @@ impl BaseDocument {
         node_id: Option<NodeId>,
         cssom_sheet: u64,
     ) {
-        type SheetFontFace = (
-            ServoArc<Locked<FontFaceRule>>,
-            Option<String>,
-            Option<Vec<cssparser::UnicodeRange>>,
-            style::font_face_match::FaceDescriptors,
-            Option<url::Url>,
-        );
-        let faces: Vec<SheetFontFace> = {
+        let (rules, sheet_url) = {
             let guard = self.guard.read();
             let contents = sheet.contents(&guard);
-            let sheet_url = Some(contents.url_data.0.as_ref().clone());
-            contents
-                .rules(&guard)
-                .iter()
-                .filter_map(|rule| {
-                    let CssRule::FontFace(rule) = rule else {
-                        return None;
-                    };
-                    let descriptors = &rule.read_with(&guard).descriptors;
-                    Some((
-                        rule.clone(),
-                        descriptors
-                            .font_family
-                            .as_ref()
-                            .map(|family| family.name.to_ascii_lowercase().to_string()),
-                        descriptors.unicode_range.clone(),
-                        style::font_face_match::FaceDescriptors::from_descriptors(descriptors),
-                        sheet_url.clone(),
-                    ))
-                })
-                .collect()
+            (
+                crate::font_face_events::font_face_rules(
+                    contents.rules(&guard),
+                    self.stylist.device(),
+                    &guard,
+                ),
+                contents.url_data.0.as_ref().clone(),
+            )
         };
-        for (rule, family, unicode_range, descriptors, sheet_url) in faces {
-            let id = self.font_face_id(&rule, cssom_sheet);
-            self.queue_font_face(
-                crate::net::FontFaceLoadKey {
-                    id,
-                    rule,
-                    sheet_url,
-                    source_index: 0,
-                    cssom_sheet,
-                },
-                node_id,
-                family,
-                unicode_range,
-                descriptors,
-            );
+        for rule in rules {
+            self.load_font_face_rule(&rule, Some(sheet_url.clone()), node_id, cssom_sheet);
         }
     }
 
@@ -2895,6 +2853,8 @@ impl BaseDocument {
             descriptors,
             started: false,
             failed: false,
+            effective: true,
+            loaded: None,
         });
     }
 
@@ -2944,6 +2904,8 @@ impl DocMut<'_> {
     pub(crate) fn load_used_font_faces(&mut self) {
         use servo_style::values::computed::font::SingleFontFamily;
         use style::font_face_match::UsedFace;
+
+        self.order_font_faces();
 
         let mut unstarted_families: HashSet<&str> = HashSet::new();
         for face in &self.font_faces {
@@ -3042,7 +3004,7 @@ impl DocMut<'_> {
 
         let mut family_faces: HashMap<&str, Vec<usize>> = HashMap::new();
         for (index, face) in self.font_faces.iter().enumerate() {
-            if !face.failed {
+            if face.effective && !face.failed {
                 family_faces
                     .entry(face.family.as_str())
                     .or_default()
@@ -3114,7 +3076,6 @@ impl DocMut<'_> {
                 crate::net::font_face_source(&key.rule, &guard, index)
             };
             let Some(source) = source else { continue };
-            let crate::net::FontFaceSourceEntry::Url(url, format) = source;
             let overrides = {
                 let guard = self.guard.read();
                 crate::net::font_face_overrides(&key.rule, &guard)
@@ -3128,11 +3089,28 @@ impl DocMut<'_> {
                 );
                 return;
             };
-            self.set_font_face_loading(key.id);
+            let (url, format) = match source {
+                // https://drafts.csswg.org/css-fonts-4/#local-font-fallback
+                crate::net::FontFaceSourceEntry::Local(name) => {
+                    let Some(blob) =
+                        crate::text::local_fonts::find(&mut self.font_ctx.lock().unwrap(), &name)
+                    else {
+                        continue;
+                    };
+                    let font_key = crate::net::FontFaceLoadKey {
+                        source_index: index,
+                        ..key
+                    };
+                    self.install_font_face(font_key, node_id, blob, overrides, None);
+                    return;
+                }
+                crate::net::FontFaceSourceEntry::Url(url, format) => (url, format),
+            };
             let font_key = crate::net::FontFaceLoadKey {
                 source_index: index,
                 ..key
             };
+            self.set_font_face_loading(font_key.id);
             let request = crate::net::stamped_request(url.clone(), self.abort_signal.as_ref())
                 .kind(dom::request::RequestKind::Font)
                 .style_sheet(font_key.sheet_url.clone());
@@ -3153,6 +3131,59 @@ impl DocMut<'_> {
             crate::font_face_events::FontFaceLoadStatus::Error,
             None,
         );
+    }
+
+    // https://drafts.csswg.org/css-fonts-4/#src-desc
+    fn install_font_face(
+        &mut self,
+        key: crate::net::FontFaceLoadKey,
+        node_id: Option<NodeId>,
+        blob: Blob<u8>,
+        overrides: crate::net::FontFaceOverrides,
+        resolved_url: Option<String>,
+    ) {
+        let loaded = crate::net::LoadedFontFace { blob, overrides };
+        if !crate::font_face_events::register_font_face(
+            &mut self.font_ctx.lock().unwrap().collection,
+            &loaded,
+        ) {
+            self.load_font_face_sources(
+                crate::net::FontFaceLoadKey {
+                    source_index: key.source_index + 1,
+                    ..key
+                },
+                node_id,
+            );
+            return;
+        }
+        if let Some(position) = self
+            .font_faces
+            .iter()
+            .position(|face| face.key.id == key.id)
+        {
+            self.font_faces[position].loaded = Some(loaded);
+            self.register_font_faces_after(position);
+        }
+        self.record_font_face_settled(
+            key.id,
+            crate::font_face_events::FontFaceLoadStatus::Loaded,
+            resolved_url,
+        );
+        self.invalidate_fonts();
+    }
+
+    fn invalidate_fonts(&mut self) {
+        if let Some(root_id) = self.try_root_element().map(|root| root.id) {
+            self.set_restyle_hint(root_id, RestyleHint::recascade_subtree());
+        }
+        self.font_invalidation_pending = true;
+    }
+
+    // https://drafts.csswg.org/css-cascade-5/#layer-ordering
+    fn order_font_faces(&mut self) {
+        if self.doc.order_font_face_records() {
+            self.invalidate_fonts();
+        }
     }
 
     #[expect(
@@ -3278,53 +3309,15 @@ impl DocMut<'_> {
                 }
             }
             Resource::Font(bytes, overrides) => {
-                let font = Blob::new(Arc::new(bytes));
-
-                let unicode_range = overrides
-                    .descriptors
-                    .unicode_range
-                    .map(parley::fontique::UnicodeRangeSet::new);
-                let info_override = parley::fontique::FontInfoOverride {
-                    family_name: overrides.family_name.as_deref(),
-                    weight: overrides.descriptors.weight.map(|(min, _)| min),
-                    style: overrides.descriptors.style.map(|(min, _)| min),
-                    width: overrides.descriptors.width.map(|(min, _)| min),
-                    unicode_range: unicode_range.as_ref(),
-                    ..Default::default()
-                };
-
-                let mut global_font_ctx = self.font_ctx.lock().unwrap();
-                let families = global_font_ctx
-                    .collection
-                    .register_fonts(font, Some(info_override))
-                    .len();
-                drop(global_font_ctx);
-
-                if families == 0 {
-                    // https://drafts.csswg.org/css-fonts-4/#src-desc
-                    if let Some(key) = res.font_face {
-                        self.load_font_face_sources(
-                            crate::net::FontFaceLoadKey {
-                                source_index: key.source_index + 1,
-                                ..key
-                            },
-                            res.node_id,
-                        );
-                    }
-                    return;
-                }
                 if let Some(key) = res.font_face {
-                    self.record_font_face_settled(
-                        key.id,
-                        crate::font_face_events::FontFaceLoadStatus::Loaded,
+                    self.install_font_face(
+                        key,
+                        res.node_id,
+                        Blob::new(Arc::new(bytes)),
+                        overrides,
                         res.resolved_url,
                     );
                 }
-
-                if let Some(root_id) = self.try_root_element().map(|root| root.id) {
-                    self.set_restyle_hint(root_id, RestyleHint::recascade_subtree());
-                }
-                self.font_invalidation_pending = true;
             }
             Resource::None => {}
         }
@@ -3450,7 +3443,10 @@ impl DocMut<'_> {
     }
 
     fn snapshot_node_impl(&mut self, node_id: NodeId, changed_attr: Option<&LocalName>) {
-        if !self.styles.has_primary_styles(node_id) {
+        if !self.nodes[node_id].flags.is_in_document()
+            || !(self.styles.has_primary_styles(node_id)
+                || self.on_relative_selector_search_path(node_id))
+        {
             return;
         }
 
@@ -3463,86 +3459,30 @@ impl DocMut<'_> {
         self.mark_ancestors_dirty(node_id);
         self.has_changes = true;
 
-        let needs_attrs = changed_attr.is_some()
-            && self
+        let node = &self.nodes[node_id];
+        let snapshot =
+            self.doc
                 .snapshots
-                .get_mut(&opaque_node_id)
-                .is_none_or(|snapshot| snapshot.attrs.is_none());
-
-        let (attrs, changed_attrs) = if needs_attrs {
-            let node = &self.nodes[node_id];
-            let attrs: Option<Vec<_>> = node.attrs().map(|attrs| {
-                attrs
-                    .iter()
-                    .map(|attr| {
-                        let ident = AttrIdentifier {
-                            local_name: GenericAtomIdent(attr.name.local.clone()),
-                            name: GenericAtomIdent(attr.name.local.clone()),
-                            namespace: GenericAtomIdent(attr.name.ns.clone()),
-                            prefix: None,
-                        };
-
-                        let value_str = attr.value.as_lossy_str();
-                        let value = if attr.name.local == local_name!("id") {
-                            AttrValue::Atom(Atom::from(value_str))
-                        } else if attr.name.local == local_name!("class") {
-                            let classes =
-                                value_str.split_ascii_whitespace().map(Atom::from).collect();
-                            AttrValue::TokenList(OnceLock::from(value_str.to_owned()), classes)
-                        } else {
-                            AttrValue::String(value_str.to_owned())
-                        };
-
-                        (ident, value)
-                    })
-                    .collect()
-            });
-
-            let mut changed_attrs: Vec<_> = attrs
-                .as_ref()
-                .map_or_default(|attrs| attrs.iter().map(|attr| attr.0.name.clone()).collect());
-            if let Some(attr) = changed_attr
-                && !changed_attrs.iter().any(|name| name.0 == *attr)
-            {
-                changed_attrs.push(GenericAtomIdent(attr.clone()));
-            }
-
-            (attrs, changed_attrs)
-        } else {
-            (None, Vec::new())
+                .entry(opaque_node_id)
+                .or_insert_with(|| ServoElementSnapshot {
+                    state: Some(*node.element_state()),
+                    ..ServoElementSnapshot::default()
+                });
+        let Some(attr) = changed_attr else {
+            return;
         };
-
-        if let Some(snapshot) = self.snapshots.get_mut(&opaque_node_id) {
-            if needs_attrs {
-                snapshot.attrs = attrs;
-                snapshot.changed_attrs = changed_attrs;
-                snapshot.flags.insert(
-                    SnapshotFlags::CLASS_CHANGED
-                        | SnapshotFlags::ID_CHANGED
-                        | SnapshotFlags::OTHER_ATTRIBUTES_CHANGED,
-                );
-            } else if let Some(attr) = changed_attr
-                && !snapshot.changed_attrs.iter().any(|name| name.0 == *attr)
-            {
-                snapshot.changed_attrs.push(GenericAtomIdent(attr.clone()));
-            }
-        } else {
-            let state = *self.nodes[node_id].element_state();
-            self.doc.snapshots.insert(
-                opaque_node_id,
-                ServoElementSnapshot {
-                    state: Some(state),
-                    attrs,
-                    changed_attrs,
-                    flags: if needs_attrs {
-                        SnapshotFlags::CLASS_CHANGED
-                            | SnapshotFlags::ID_CHANGED
-                            | SnapshotFlags::OTHER_ATTRIBUTES_CHANGED
-                    } else {
-                        SnapshotFlags::empty()
-                    },
-                },
-            );
+        if snapshot.attrs.is_none() {
+            snapshot.attrs = node
+                .attrs()
+                .map(|attrs| attrs.iter().map(snapshot_attribute).collect());
+        }
+        snapshot.flags.insert(match *attr {
+            local_name!("id") => SnapshotFlags::ID_CHANGED,
+            local_name!("class") => SnapshotFlags::CLASS_CHANGED,
+            _ => SnapshotFlags::OTHER_ATTRIBUTES_CHANGED,
+        });
+        if !snapshot.changed_attrs.iter().any(|name| name.0 == *attr) {
+            snapshot.changed_attrs.push(GenericAtomIdent(attr.clone()));
         }
     }
 
@@ -3563,30 +3503,7 @@ impl DocMut<'_> {
             self.snapshot_node_state_only(node_id);
         }
         cb(&mut self.nodes[node_id]);
-        self.restyle_relative_selector_anchors(node_id);
-    }
-
-    // https://drafts.csswg.org/selectors/#relational
-    pub(crate) fn restyle_relative_selector_anchors(&mut self, node_id: NodeId) {
-        let mut current = Some(node_id);
-        while let Some(id) = current {
-            let node = &mut self.nodes[id];
-            current = node.parent;
-            if !matches!(
-                node.data,
-                NodeData::Element(_) | NodeData::AnonymousBlock(_) | NodeData::Document(_)
-            ) {
-                continue;
-            }
-            if self.styles.selector_flags(id).is_some_and(|flags| {
-                flags.get().intersects(
-                    ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
-                        | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
-                )
-            }) {
-                self.set_restyle_hint(id, RestyleHint::restyle_subtree());
-            }
-        }
+        self.invalidate_relative_selectors_for_change(node_id);
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-fragid
@@ -3886,7 +3803,7 @@ impl DocMut<'_> {
                 }
                 apply(self.nodes, id);
                 self.mark_ancestors_dirty(id);
-                self.restyle_relative_selector_anchors(id);
+                self.invalidate_relative_selectors_for_change(id);
             } else {
                 apply(self.nodes, id);
                 self.mark_ancestors_dirty(id);
@@ -4287,9 +4204,10 @@ impl DocMut<'_> {
     pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
         let prev = self.doc.viewport_scroll;
         self.doc.viewport_scroll = scroll;
-        self.doc.bump_geometry_generation();
-        if scroll != prev {
-            self.doc.note_fragment_tree_scrolled();
+        if scroll == prev {
+            self.doc.bump_geometry_generation();
+        } else {
+            self.note_scroll_position_changed();
         }
     }
 }

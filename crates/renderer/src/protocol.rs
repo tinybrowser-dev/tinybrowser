@@ -107,7 +107,8 @@ pub fn referrer_policy(policy: ::dom::request::ReferrerPolicy) -> net::ReferrerP
     }
 }
 
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps — UA-defined limits (640 KiB state, 64 KiB URL).
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps — UA-defined limits (128 steps, 640 KiB state, 64 KiB URL).
+pub const MAX_HISTORY_STEPS: usize = 128;
 pub const MAX_HISTORY_STATE_BYTES: usize = 640 * 1024;
 pub const MAX_HISTORY_URL_BYTES: usize = 64 * 1024;
 
@@ -491,6 +492,7 @@ pub enum BrowserEvent {
         url: String,
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
         outgoing_name: Option<ContextName>,
+        request: DocumentRequest,
     },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     NavigationStarted {
@@ -518,6 +520,9 @@ pub enum BrowserEvent {
     FrameAdded {
         url: String,
         entry: EntryId,
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history — the place of an iframe the parser inserted, among those of its document.
+        position: Option<u32>,
+        restores: Option<FrameId>,
     },
     // https://html.spec.whatwg.org/multipage/history.html#joint-session-history
     FrameRemoved {
@@ -538,6 +543,8 @@ pub enum BrowserEvent {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — the traversals one task asked for travel together, so the browser can tell which loads the later ones replace.
     HistoryTraversal {
         deltas: Vec<i32>,
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#sync-navigation-steps-queue-jumping-examples — the synchronous navigations this renderer finished after the first of these was queued.
+        steps_since: u64,
     },
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
     DocumentOpened,
@@ -1263,8 +1270,6 @@ impl ResponseHead {
 pub enum MainNavigationHistory {
     Auto,
     Replace,
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
-    Reload,
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
@@ -1333,8 +1338,40 @@ impl JointHistory {
                     .entry(frame)
                     .or_default()
                     .push(self.current_step);
+                while self.length() > MAX_HISTORY_STEPS {
+                    self.forget_first_step();
+                }
             }
             HistoryHandling::Replace => {}
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/navigation_controller_impl.cc — a full history drops its oldest step, and every navigable keeps the entry it shows in the next one.
+    fn forget_first_step(&mut self) {
+        let Some(second) = self.used_steps().into_iter().nth(1) else {
+            return;
+        };
+        for steps in self.frames.values_mut() {
+            if let Some(shown) = steps.iter().rposition(|step| *step <= second) {
+                steps.drain(..shown);
+                steps[0] = second;
+            }
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
+    pub fn restore_frame(&mut self, retained: FrameId, frame: FrameId) {
+        self.retained.remove(&retained);
+        match self.frames.remove(&retained) {
+            Some(steps) => {
+                self.frames.insert(frame, steps);
+            }
+            None => self.add_frame(frame),
+        }
+        for owner in self.retained.values_mut() {
+            if *owner == retained {
+                *owner = frame;
+            }
         }
     }
 
@@ -1376,8 +1413,34 @@ pub struct JointHistorySnapshot {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HistorySnapshot {
     pub joint: JointHistorySnapshot,
+    pub restore: DocumentRestore,
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DocumentRestore {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#she-classic-history-api-state
     pub state: Option<String>,
     pub persisted: PersistedState,
+    pub nested: Vec<NestedNavigable>,
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NestedNavigable {
+    pub navigable: FrameId,
+    pub position: u32,
+    pub entry: EntryId,
+    pub url: String,
+    pub load: NestedLoad,
+    pub restore: DocumentRestore,
+}
+
+// https://github.com/whatwg/html/issues/12872 — a traversal loads the entry the iframe showed, and a reload loads its attributes again, as in Chromium.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NestedLoad {
+    Entry,
+    Attributes,
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#persisted-user-state-restoration
@@ -1410,10 +1473,17 @@ pub struct ScrollOffset {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ElementScroll {
-    // https://dom.spec.whatwg.org/#concept-tree-index — the indices from the document node down to the element.
-    pub path: Vec<usize>,
+    pub path: Vec<TreeStep>,
     pub local_name: String,
     pub offset: ScrollOffset,
+}
+
+// https://dom.spec.whatwg.org/#concept-shadow-including-tree
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TreeStep {
+    // https://dom.spec.whatwg.org/#concept-tree-index
+    Child(usize),
+    ShadowRoot,
 }
 
 pub const MAX_SCROLL_REGIONS: usize = 256;
@@ -2141,6 +2211,44 @@ pub struct NavigationPayload {
     pub content_type: Option<String>,
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrameHistoryStep {
+    SameDocument,
+    Traverse,
+    Reload {
+        // https://fetch.spec.whatwg.org/#concept-request-cache-mode
+        cache: net::RequestCache,
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state-resource
+        resource: Option<NavigationPayload>,
+    },
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state — what a reload sends again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentRequest {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state-resource
+    pub resource: Option<NavigationPayload>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state-request-referrer
+    pub referrer: Option<Url>,
+}
+
+impl DocumentRequest {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching — a redirect that drops the body drops the resource with it.
+    #[must_use]
+    pub fn sent(
+        payload: NavigationPayload,
+        final_method: &net::Method,
+        referrer: Option<Url>,
+    ) -> Self {
+        let posted = payload.method == net::Method::POST && *final_method == net::Method::POST;
+        Self {
+            resource: posted.then_some(payload),
+            referrer,
+        }
+    }
+}
+
 impl NavigationPayload {
     #[must_use]
     pub fn get() -> Self {
@@ -2641,6 +2749,17 @@ pub struct ResolvedActionOrigin {
     pub from: [f64; 2],
 }
 
+bitflags::bitflags! {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchKeyEvent — the `modifiers` bit field
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Modifiers: u8 {
+        const ALT = 1;
+        const CONTROL = 2;
+        const META = 4;
+        const SHIFT = 8;
+    }
+}
+
 // https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerdown-action
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PointerActionProps {
@@ -2651,7 +2770,7 @@ pub struct PointerActionProps {
     pub twist: Option<f64>,
     pub altitude_angle: Option<f64>,
     pub azimuth_angle: Option<f64>,
-    pub modifiers: Option<u32>,
+    pub modifiers: Modifiers,
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
@@ -2689,12 +2808,12 @@ pub enum InputEvent {
     KeyDown {
         id: String,
         value: String,
-        modifiers: Option<u32>,
+        modifiers: Modifiers,
     },
     KeyUp {
         id: String,
         value: String,
-        modifiers: Option<u32>,
+        modifiers: Modifiers,
     },
     // https://w3c.github.io/uievents/#event-type-beforeinput
     InsertText {

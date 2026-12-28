@@ -23,6 +23,7 @@ export const __tbMath = Object.assign(Object.create(null), {
 });
 export const __tbDateNow = Date.now;
 export const __tbMaxSafeInteger = Number.MAX_SAFE_INTEGER;
+export const __tbPromiseThen = Promise.prototype.then;
 export const __tbSetConstructor = Set;
 export const __tbSetHas = Set.prototype.has;
 export const __tbSetAdd = Set.prototype.add;
@@ -256,4 +257,10 @@ __tbArray.filter = (array, callback) => {
     }
   }
   return result;
+};
+// https://tc39.es/ecma262/#sec-object-internal-methods-and-internal-slots
+const __tbClassId = host.__tbClassId;
+export const __tbClassTest = instance => {
+  const expected = __tbClassId(instance);
+  return value => __tbClassId(value) === expected;
 };

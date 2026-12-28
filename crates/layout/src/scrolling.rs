@@ -153,13 +153,13 @@ struct ScrollIntoViewGeometry {
 }
 
 #[derive(Clone, Copy)]
-struct LogicalAxis {
-    horizontal: bool,
-    reversed: bool,
+pub(crate) struct LogicalAxis {
+    pub(crate) horizontal: bool,
+    pub(crate) reversed: bool,
 }
 
 impl LogicalAxis {
-    fn block(writing_mode: WritingMode) -> Self {
+    pub(crate) fn block(writing_mode: WritingMode) -> Self {
         Self {
             horizontal: writing_mode.is_vertical(),
             reversed: matches!(
@@ -169,7 +169,7 @@ impl LogicalAxis {
         }
     }
 
-    fn inline(writing_mode: WritingMode) -> Self {
+    pub(crate) fn inline(writing_mode: WritingMode) -> Self {
         Self {
             horizontal: !writing_mode.is_vertical(),
             reversed: matches!(
@@ -306,6 +306,12 @@ impl DocRef<'_> {
 }
 
 impl DocMut<'_> {
+    pub(crate) fn note_scroll_position_changed(&mut self) {
+        self.update_sticky_offsets();
+        self.doc.bump_geometry_generation();
+        self.doc.note_fragment_tree_scrolled();
+    }
+
     pub(crate) fn clamp_node_scroll_offset(&mut self, node_id: NodeId) {
         let node = &self.nodes[node_id];
         let current = self.layout.scroll_offset(node_id);
@@ -324,14 +330,14 @@ impl DocMut<'_> {
         };
         if clamped != current {
             self.doc.layout.set_scroll_offset(node_id, clamped);
-            self.doc.bump_geometry_generation();
+            self.note_scroll_position_changed();
         }
     }
 
     pub(crate) fn reset_node_scroll_state(&mut self, node_id: NodeId) {
         if self.doc.layout.scroll_offset(node_id) != Point::ZERO {
             self.doc.layout.set_scroll_offset(node_id, Point::ZERO);
-            self.doc.bump_geometry_generation();
+            self.note_scroll_position_changed();
         }
         self.scroll_animations
             .abort_smooth(ScrollTarget::Node(node_id));
@@ -592,8 +598,7 @@ impl DocMut<'_> {
                     return false;
                 }
                 self.doc.layout.set_scroll_offset(node_id, offset);
-                self.doc.bump_geometry_generation();
-                self.doc.note_fragment_tree_scrolled();
+                self.note_scroll_position_changed();
 
                 self.note_scrolled(ScrollEventTarget::Element(node_id));
                 self.request_redraw();
@@ -850,6 +855,7 @@ impl DocMut<'_> {
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview
+    // https://drafts.csswg.org/css-position-3/#stickypos-scroll
     /// <https://drafts.csswg.org/cssom-view/#scroll-a-target-into-view>).
     pub fn scroll_into_view(
         &mut self,
@@ -941,7 +947,7 @@ impl DocMut<'_> {
             return;
         };
         let target_scroll = self.layout.scroll_offset(target_id);
-        let target_position = target.absolute_position(
+        let target_position = target.unshifted_position(
             self.nodes,
             &self.layout,
             target_scroll.x as f32,
@@ -960,7 +966,7 @@ impl DocMut<'_> {
         let Some(container) = self.nodes.get(container_id) else {
             return;
         };
-        let container_position = container.absolute_position(self.nodes, &self.layout, 0.0, 0.0);
+        let container_position = container.unshifted_position(self.nodes, &self.layout, 0.0, 0.0);
         let border = self.layout.final_layout(container_id).border;
         let scroll = self.layout.scroll_offset(container_id);
         let client_width = f64::from(container.client_width(&self.layout));
@@ -1003,7 +1009,7 @@ impl DocMut<'_> {
             return;
         };
         let target_scroll = self.layout.scroll_offset(target_id);
-        let target_position = target.absolute_position(
+        let target_position = target.unshifted_position(
             self.nodes,
             &self.layout,
             target_scroll.x as f32,

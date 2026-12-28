@@ -4,7 +4,7 @@ import {
   __tbIDLTypedArrayByteOffset, __tbIDLTypedArrayLength, __tbIDLTypedArrayTag, __tbInstallInterface,
 } from '../bindings.js';
 import {
-  ArrayBuffer, Boolean, Number, Object, RangeError, String, Symbol, TypeError, __tbApply,
+  ArrayBuffer, Boolean, Number, Object, RangeError, String, Symbol, TypeError, __tbApply, __tbClassTest,
   __tbGetOwnPropertyDescriptor, __tbIsArrayBufferView,
   __tbStringToLowerCase, __tbUint8Array,
 } from '../primordials.js';
@@ -16,14 +16,7 @@ const __tbBufferDetached = __tbGetOwnPropertyDescriptor(ArrayBuffer.prototype, '
 const __tbDataViewByteOffset = __tbGetOwnPropertyDescriptor(DataView.prototype, 'byteOffset').get;
 const __tbDataViewByteLength = __tbGetOwnPropertyDescriptor(DataView.prototype, 'byteLength').get;
 // https://webidl.spec.whatwg.org/#es-buffer-source-types
-export const __tbIsArrayBuffer = value => {
-  try {
-    __tbApply(__tbIDLBufferLength, value, []);
-    return true;
-  } catch {
-    return false;
-  }
-};
+export const __tbIsArrayBuffer = __tbClassTest(new ArrayBuffer(0));
 export const __tbIsBufferSource = value => __tbIsArrayBufferView(value) || __tbIsArrayBuffer(value);
 export const __tbBufferSource = value => {
   if (__tbIsArrayBufferView(value)) return __tbIDLBufferSource(value, false);

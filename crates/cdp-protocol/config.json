@@ -71,6 +71,7 @@
     "Network.enable",
     "Network.getAllCookies",
     "Network.getCookies",
+    "Network.getRequestPostData",
     "Network.getResponseBody",
     "Network.setBlockedURLs",
     "Network.setBypassServiceWorker",

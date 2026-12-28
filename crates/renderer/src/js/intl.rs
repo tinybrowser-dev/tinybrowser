@@ -21,6 +21,7 @@ use icu_datetime::{
 use icu_decimal::{
     DecimalFormatter,
     options::{DecimalFormatterOptions, GroupingStrategy},
+    parts,
 };
 use icu_experimental::{
     dimension::{
@@ -60,6 +61,24 @@ use crate::protocol::TimeZone;
 use crate::time_zone;
 
 type IntlProvider = LocaleFallbackProvider<BlobDataProvider>;
+
+const fn number_part(value: &'static str) -> Part {
+    Part {
+        category: "decimal",
+        value,
+    }
+}
+
+const NAN_PART: Part = number_part("nan");
+const INFINITY_PART: Part = number_part("infinity");
+const PERCENT_SIGN_PART: Part = number_part("percentSign");
+const CURRENCY_PART: Part = number_part("currency");
+const NUMBER_PARTS: [Part; 4] = [
+    parts::INTEGER,
+    parts::GROUP,
+    parts::DECIMAL,
+    parts::FRACTION,
+];
 
 struct NumberFormatInput {
     locale: String,
@@ -181,7 +200,7 @@ fn install_locale_functions(globals: &Object<'_>) -> Result<()> {
     Ok(())
 }
 
-fn install_number_functions(globals: &Object<'_>) -> Result<()> {
+fn install_number_functions<'js>(globals: &Object<'js>) -> Result<()> {
     globals.set(
         "__tbIntlCurrencyDigits",
         Func::from(|ctx: Ctx<'_>, currency: String| {
@@ -189,9 +208,9 @@ fn install_number_functions(globals: &Object<'_>) -> Result<()> {
         }),
     )?;
     globals.set(
-        "__tbIntlFormatNumber",
-        Func::from(|ctx: Ctx<'_>, args: Array<'_>| {
-            format_number_args(&ctx, &intl_data(&ctx)?.provider, &args)
+        "__tbIntlNumberParts",
+        Func::from(|ctx: Ctx<'js>, args: Array<'js>| {
+            number_parts_args(&ctx, &intl_data(&ctx)?.provider, &args)
         }),
     )?;
     globals.set(
@@ -362,7 +381,12 @@ fn canonicalize_locale(canonicalizer: &LocaleCanonicalizer, tag: &str) -> Option
     Some(locale.to_string())
 }
 
-fn format_number_args(ctx: &Ctx<'_>, provider: &IntlProvider, args: &Array<'_>) -> Result<String> {
+// https://tc39.es/ecma402/#sec-partitionnumberpattern
+fn number_parts_args<'js>(
+    ctx: &Ctx<'js>,
+    provider: &IntlProvider,
+    args: &Array<'js>,
+) -> Result<Value<'js>> {
     let number: f64 = args.get(1)?;
     let exact: String = args.get(2)?;
     let input = NumberFormatInput {
@@ -384,7 +408,8 @@ fn format_number_args(ctx: &Ctx<'_>, provider: &IntlProvider, args: &Array<'_>) 
         use_grouping: args.get(12)?,
         sign_display: args.get(13)?,
     };
-    format_number(ctx, provider, &input)
+    let parts = number_parts(ctx, provider, &input)?;
+    segments_array(ctx, parts)
 }
 
 fn format_date_time_args(
@@ -432,24 +457,109 @@ fn parse_exact_decimal(ctx: &Ctx<'_>, value: &str) -> Result<Decimal> {
         .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))
 }
 
-fn format_number(
+// https://tc39.es/ecma402/#sec-partitionnumberpattern
+fn number_parts(
     ctx: &Ctx<'_>,
     provider: &IntlProvider,
     input: &NumberFormatInput,
-) -> Result<String> {
+) -> Result<Vec<PartSegment>> {
     let locale = data_locale(ctx, &input.locale)?;
-    let mut decimal = match &input.value {
+    let (mut decimal, nonfinite) = match &input.value {
         NumberFormatValue::Number(value) if !value.is_finite() => {
-            return format_nonfinite(ctx, provider, input, locale, *value);
+            let mut placeholder = Decimal::from(0);
+            if value.is_sign_negative() && !value.is_nan() {
+                placeholder.set_sign(Sign::Negative);
+            }
+            let segment = if value.is_nan() {
+                PartSegment::new(NAN_PART, "NaN")
+            } else {
+                PartSegment::new(INFINITY_PART, "∞")
+            };
+            (placeholder, Some(segment))
         }
-        NumberFormatValue::Number(value) => {
+        NumberFormatValue::Number(value) => (
             Decimal::try_from_f64(*value, FloatPrecision::RoundTrip)
-                .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?
-        }
-        NumberFormatValue::Exact(value) => parse_exact_decimal(ctx, value)?,
+                .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?,
+            None,
+        ),
+        NumberFormatValue::Exact(value) => (parse_exact_decimal(ctx, value)?, None),
     };
     prepare_decimal(input, &mut decimal);
-    format_prepared_decimal(ctx, provider, input, locale, &decimal)
+    let grouping = if input.use_grouping {
+        GroupingStrategy::Auto
+    } else {
+        GroupingStrategy::Never
+    };
+    let formatter = DecimalFormatter::try_new_with_buffer_provider(
+        provider,
+        locale.clone().into(),
+        DecimalFormatterOptions::from(grouping),
+    )
+    .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+    let magnitude = decimal.clone().with_sign(Sign::None);
+    let digits = record_parts(ctx, formatter.format(&magnitude))?;
+    let number = nonfinite.map_or_else(|| digits.clone(), |segment| vec![segment]);
+    let (before, after) = match input.style.as_str() {
+        "currency" => currency_affixes(ctx, provider, locale, &decimal, input)?,
+        "percent" => percent_affixes(ctx, provider, locale, &decimal, &digits)?,
+        _ => split_affixes(ctx, record_parts(ctx, formatter.format(&decimal))?)?,
+    };
+    let mut recorder = PartRecorder::new();
+    push_affix(&mut recorder, &before);
+    recorder.parts.extend(number);
+    push_affix(&mut recorder, &after);
+    Ok(recorder.parts)
+}
+
+fn joined(segments: &[PartSegment]) -> String {
+    segments
+        .iter()
+        .map(|segment| segment.value.as_str())
+        .collect()
+}
+
+fn missing_digits(ctx: &Ctx<'_>) -> rquickjs::Error {
+    Exception::throw_internal(ctx, "the number pattern contains no digits")
+}
+
+fn split_affixes(ctx: &Ctx<'_>, segments: Vec<PartSegment>) -> Result<(String, String)> {
+    let is_number = |segment: &PartSegment| {
+        segment
+            .part
+            .is_some_and(|part| NUMBER_PARTS.contains(&part))
+    };
+    let first = segments.iter().position(is_number);
+    let last = segments.iter().rposition(is_number);
+    let (Some(first), Some(last)) = (first, last) else {
+        return Err(missing_digits(ctx));
+    };
+    Ok((joined(&segments[..first]), joined(&segments[last + 1..])))
+}
+
+// https://unicode.org/reports/tr35/tr35-numbers.html#Number_Patterns
+fn push_affix(recorder: &mut PartRecorder, affix: &str) {
+    let is_symbol = |character: char| {
+        !character.is_whitespace() && !matches!(character, '-' | '\u{2212}' | '+' | '%' | '(' | ')')
+    };
+    let symbol = affix
+        .find(is_symbol)
+        .zip(affix.rfind(is_symbol))
+        .map(|(first, last)| first..=last);
+    for (index, character) in affix.char_indices() {
+        let part = match character {
+            _ if symbol
+                .as_ref()
+                .is_some_and(|symbol| symbol.contains(&index)) =>
+            {
+                Some(CURRENCY_PART)
+            }
+            '-' | '\u{2212}' => Some(parts::MINUS_SIGN),
+            '+' => Some(parts::PLUS_SIGN),
+            '%' => Some(PERCENT_SIGN_PART),
+            _ => None,
+        };
+        recorder.push(part, character.encode_utf8(&mut [0; 4]));
+    }
 }
 
 fn prepare_decimal(input: &NumberFormatInput, decimal: &mut Decimal) {
@@ -488,83 +598,23 @@ fn prepare_decimal(input: &NumberFormatInput, decimal: &mut Decimal) {
     decimal.apply_sign_display(display);
 }
 
-fn format_prepared_decimal(
+fn percent_affixes(
     ctx: &Ctx<'_>,
     provider: &IntlProvider,
-    input: &NumberFormatInput,
     locale: Locale,
     decimal: &Decimal,
-) -> Result<String> {
-    match input.style.as_str() {
-        "currency" => format_currency(
-            ctx,
-            provider,
-            locale,
-            decimal,
-            &input.currency,
-            &input.currency_display,
-            &input.currency_sign,
-        ),
-        "percent" => {
-            let formatter = PercentFormatter::try_new_with_buffer_provider(
-                provider,
-                PercentFormatterPreferences::from(locale),
-                PercentFormatterOptions::default(),
-            )
-            .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
-            Ok(formatter.format(decimal).write_to_string().into_owned())
-        }
-        _ => {
-            let grouping = if input.use_grouping {
-                GroupingStrategy::Auto
-            } else {
-                GroupingStrategy::Never
-            };
-            let formatter = DecimalFormatter::try_new_with_buffer_provider(
-                provider,
-                locale.into(),
-                DecimalFormatterOptions::from(grouping),
-            )
-            .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
-            Ok(formatter.format(decimal).write_to_string().into_owned())
-        }
-    }
-}
-
-fn format_nonfinite(
-    ctx: &Ctx<'_>,
-    provider: &IntlProvider,
-    input: &NumberFormatInput,
-    locale: Locale,
-    value: f64,
-) -> Result<String> {
-    let mut placeholder = Decimal::from(0);
-    if value.is_sign_negative() {
-        placeholder.set_sign(Sign::Negative);
-    }
-    prepare_decimal(input, &mut placeholder);
-    let formatted = format_prepared_decimal(ctx, provider, input, locale.clone(), &placeholder)?;
-
-    let mut unsigned = placeholder;
-    unsigned.set_sign(Sign::None);
-    let number_formatter = DecimalFormatter::try_new_with_buffer_provider(
+    digits: &[PartSegment],
+) -> Result<(String, String)> {
+    let formatter = PercentFormatter::try_new_with_buffer_provider(
         provider,
-        locale.into(),
-        DecimalFormatterOptions::from(GroupingStrategy::Never),
+        PercentFormatterPreferences::from(locale),
+        PercentFormatterOptions::default(),
     )
     .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
-    let digits = number_formatter
-        .format(&unsigned)
-        .write_to_string()
-        .into_owned();
-    let replacement = if value.is_nan() { "NaN" } else { "∞" };
-    if !formatted.contains(&digits) {
-        return Err(Exception::throw_internal(
-            ctx,
-            "ICU4X non-finite placeholder did not contain its decimal digits",
-        ));
-    }
-    Ok(formatted.replacen(&digits, replacement, 1))
+    let text = formatter.format(decimal).write_to_string().into_owned();
+    text.split_once(joined(digits).as_str())
+        .map(|(before, after)| (before.to_owned(), after.to_owned()))
+        .ok_or_else(|| missing_digits(ctx))
 }
 
 fn currency_digits(ctx: &Ctx<'_>, provider: &IntlProvider, currency: &str) -> Result<u8> {
@@ -581,13 +631,8 @@ fn currency_digits(ctx: &Ctx<'_>, provider: &IntlProvider, currency: &str) -> Re
 }
 
 macro_rules! format_currency_value {
-    ($formatter:expr, $decimal:expr) => {
-        $formatter.map(|formatter| {
-            formatter
-                .format_fixed_decimal($decimal)
-                .write_to_string()
-                .into_owned()
-        })
+    ($ctx:expr, $formatter:expr, $decimal:expr) => {
+        $formatter.map(|formatter| record_parts($ctx, formatter.format_fixed_decimal($decimal)))
     };
 }
 
@@ -603,27 +648,27 @@ macro_rules! format_fixed_calendar {
     };
 }
 
-fn format_currency(
+fn currency_affixes(
     ctx: &Ctx<'_>,
     provider: &IntlProvider,
     locale: Locale,
     decimal: &Decimal,
-    currency: &str,
-    display: &str,
-    sign: &str,
-) -> Result<String> {
-    let currency = currency
+    input: &NumberFormatInput,
+) -> Result<(String, String)> {
+    let currency = input
+        .currency
         .parse::<CurrencyType>()
         .map_err(|err| Exception::throw_range(ctx, &err.to_string()))?;
     let mut options = CurrencyFormatterOptions::default();
-    options.usage = if sign == "accounting" {
+    options.usage = if input.currency_sign == "accounting" {
         CurrencyUsage::Accounting
     } else {
         CurrencyUsage::Standard
     };
     let preferences = CurrencyFormatterPreferences::from(locale);
-    match display {
+    let segments = match input.currency_display.as_str() {
         "code" => format_currency_value!(
+            ctx,
             CurrencyFormatter::try_new_code_with_buffer_provider(
                 provider,
                 preferences,
@@ -633,10 +678,12 @@ fn format_currency(
             decimal
         ),
         "name" => format_currency_value!(
+            ctx,
             CurrencyFormatter::try_new_name_with_buffer_provider(provider, preferences, currency),
             decimal
         ),
         "narrowSymbol" => format_currency_value!(
+            ctx,
             CurrencyFormatter::try_new_symbol_narrow_with_buffer_provider(
                 provider,
                 preferences,
@@ -646,6 +693,7 @@ fn format_currency(
             decimal
         ),
         _ => format_currency_value!(
+            ctx,
             CurrencyFormatter::try_new_symbol_with_buffer_provider(
                 provider,
                 preferences,
@@ -655,7 +703,8 @@ fn format_currency(
             decimal
         ),
     }
-    .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))
+    .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))??;
+    split_affixes(ctx, segments)
 }
 
 fn format_date_time(
@@ -1277,9 +1326,19 @@ fn plural_category_name(category: PluralCategory) -> &'static str {
     }
 }
 
+#[derive(Clone)]
 struct PartSegment {
     part: Option<Part>,
     value: String,
+}
+
+impl PartSegment {
+    fn new(part: Part, value: &str) -> Self {
+        Self {
+            part: Some(part),
+            value: value.to_owned(),
+        }
+    }
 }
 
 struct PartRecorder {
@@ -1384,16 +1443,24 @@ fn relative_time_formatter(
     )
 }
 
-fn parts_array<'js>(ctx: &Ctx<'js>, rendered: impl Writeable) -> Result<Value<'js>> {
+fn record_parts(ctx: &Ctx<'_>, rendered: impl Writeable) -> Result<Vec<PartSegment>> {
     let mut recorder = PartRecorder::new();
     rendered
         .write_to_parts(&mut recorder)
         .map_err(|err| Exception::throw_internal(ctx, &err.to_string()))?;
+    Ok(recorder.parts)
+}
+
+fn parts_array<'js>(ctx: &Ctx<'js>, rendered: impl Writeable) -> Result<Value<'js>> {
+    segments_array(ctx, record_parts(ctx, rendered)?)
+}
+
+fn segments_array<'js>(ctx: &Ctx<'js>, segments: Vec<PartSegment>) -> Result<Value<'js>> {
     let array = Array::new(ctx.clone())?;
-    for part in recorder.parts {
+    for segment in segments {
         let entry = Array::new(ctx.clone())?;
-        entry.set(0, part.part.map_or("literal", |part| part.value))?;
-        entry.set(1, part.value)?;
+        entry.set(0, segment.part.map_or("literal", |part| part.value))?;
+        entry.set(1, segment.value)?;
         let index = array.len();
         array.set(index, entry)?;
     }

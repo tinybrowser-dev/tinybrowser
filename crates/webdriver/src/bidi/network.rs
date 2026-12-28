@@ -947,7 +947,7 @@ fn collected_body(
     state: &Arc<BidiState>,
     data_type: &str,
     request_id: NetworkRequestId,
-) -> Option<(Option<TabId>, Vec<u8>)> {
+) -> Option<(Option<TabId>, bytes::Bytes)> {
     let broker = state.browser.network_broker();
     if data_type == "request" {
         broker.request_body_with_tab(request_id)

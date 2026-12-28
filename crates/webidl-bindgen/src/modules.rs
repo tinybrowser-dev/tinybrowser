@@ -164,7 +164,7 @@ impl Inspection<'_> {
                 (true, false, false)
             }
             "__tbDefineSecureGlobalAttribute" => (true, true, false),
-            "__tbDefineMember" => {
+            "__tbDefineMember" | "__tbDefineMethod" => {
                 let interface = match arguments.first() {
                     Some(Argument::Identifier(interface)) => Some(interface.name.to_string()),
                     _ => None,
@@ -175,7 +175,7 @@ impl Inspection<'_> {
                     }
                     None => self.error(
                         call.span,
-                        "__tbDefineMember takes an interface and a string literal",
+                        &format!("{helper} takes an interface and a string literal"),
                     ),
                 }
                 return;

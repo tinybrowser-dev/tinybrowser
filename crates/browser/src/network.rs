@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use bytes::Bytes;
 use dial::body::{BodyEvent, BodyMode, BodyReader};
 use dial::{BodyStream, DialDelivery, DialHead, Dialer, StreamInput};
 use net::{Agent, AgentOptions, Method, Request, Transport};
@@ -412,6 +413,7 @@ pub(crate) struct NavOutcome {
     pub status: u16,
     pub status_text: String,
     pub final_url: Url,
+    pub final_method: net::Method,
     pub headers: Vec<(String, String)>,
     pub request_meta: Option<RequestMeta>,
     pub dnr: Option<Box<DnrDocument>>,
@@ -1057,9 +1059,6 @@ impl TabNetworkHandle {
         cache: net::RequestCache,
         deadline: Instant,
     ) -> Option<RequestMeta> {
-        let body_size = (!navigation.body.is_empty())
-            .then(|| u64::try_from(navigation.body.len()).ok())
-            .flatten();
         let mut meta = self.broker.is_active().then(|| RequestMeta {
             request_id: self.broker.next_request_id(),
             tab: self.tab_id(),
@@ -1072,7 +1071,7 @@ impl TabNetworkHandle {
             cookies: Vec::new(),
             resource_type: ResourceType::Document,
             initiator_type: None,
-            body_size,
+            body: (!navigation.body.is_empty()).then(|| Bytes::copy_from_slice(&navigation.body)),
         })?;
         let probe = self.build_nav_request(
             PreparedNavRequest {
@@ -1479,6 +1478,7 @@ impl TabNetworkHandle {
         let document = self.dnr_document(dnr, &nav, &final_method);
         let body = response.into_body().await;
         Ok(NavStep::Done(Box::new(NavOutcome {
+            final_method,
             head: nav.head,
             body: NavBody::Stream(body),
             status: nav.status,
@@ -1567,6 +1567,7 @@ impl TabNetworkHandle {
             headers: served.headers.clone(),
         };
         Ok(NavOutcome {
+            final_method: net::Method::GET,
             head,
             body: NavBody::Bytes(served.body),
             status: 200,
@@ -1688,6 +1689,7 @@ impl TabNetworkHandle {
             headers: resp.headers.clone(),
         };
         NavOutcome {
+            final_method: method,
             head,
             body: NavBody::Bytes(resp.body),
             status: resp.status,
@@ -1733,14 +1735,13 @@ impl TabNetworkHandle {
             cookies: Vec::new(),
             resource_type: resource_type_for(request.policy.kind()),
             initiator_type: request.initiator_type,
-            body_size: request
+            body: request
                 .has_body()
-                .then(|| u64::try_from(request.body.len()).unwrap_or(u64::MAX)),
+                .then(|| Bytes::copy_from_slice(&request.body)),
         });
         if let Some(ref meta) = request_meta {
             // https://w3c.github.io/webdriver-bidi/#clone-network-request-body
-            self.broker
-                .record_request_body(meta.request_id, meta.tab, request);
+            self.broker.record_request_body(meta);
         }
         if self.broker.is_blocked_url(tab, request.url.as_str()) {
             if let Some(ref meta) = request_meta {
@@ -1868,6 +1869,7 @@ impl TabNetworkHandle {
             headers: outcome.headers.clone(),
         };
         NavOutcome {
+            final_method: outcome.final_method,
             head,
             body,
             status: outcome.status,
@@ -1946,11 +1948,10 @@ impl TabNetworkHandle {
                 effective.cache = net::RequestCache::Reload;
             }
             if let Some(meta) = request_meta.as_mut() {
-                meta.body_size = effective
+                meta.body = effective
                     .has_body()
-                    .then(|| u64::try_from(effective.body.len()).unwrap_or(u64::MAX));
-                self.broker
-                    .record_request_body(meta.request_id, meta.tab, &effective);
+                    .then(|| Bytes::copy_from_slice(&effective.body));
+                self.broker.record_request_body(meta);
             }
             self.exchange(DialExchange {
                 request: &effective,

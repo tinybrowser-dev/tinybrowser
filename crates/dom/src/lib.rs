@@ -28,8 +28,8 @@ pub use markup5ever::{
 pub use node::{
     AnonymousBlockData, Attribute, Attributes, CanvasData, CustomElementRegistry,
     CustomElementState, Dirtiness, DisplayOuter, DocumentData, ElementData, ElementRareData,
-    FileData, FormControlState, Node, NodeData, NodeFlags, NodeKind, ShadowRootInit,
-    SpecialElementData, SpecialElementType, TextNodeData, VerticalLines,
+    FormControlState, Node, NodeData, NodeFlags, NodeKind, ShadowRootInit, SpecialElementData,
+    SpecialElementType, TextNodeData, UserAgentPart, VerticalLines,
 };
 pub use node_id::NodeId;
 pub use node_map::NodeMap;
@@ -38,7 +38,7 @@ pub use shadow_host::{is_valid_custom_element_name, is_valid_shadow_host};
 pub use stylo_atoms::Atom;
 pub use stylo_dom::ElementState;
 pub use tree::{ChildIter, FlatChildren, NodeStore, NodeTree, OpaqueNodeId};
-pub use url::DocumentUrl;
+pub use url::{DocumentUrl, encoding_parse_url};
 
 pub const INVALID_BASE_URL: &str = "http://invalid/";
 

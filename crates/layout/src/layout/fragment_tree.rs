@@ -139,7 +139,10 @@ impl FragmentTree {
             id,
             node_id,
             parent,
-            final_layout: layout_data.final_layout,
+            final_layout: Layout {
+                location: layout.painted_location(node_id),
+                ..layout_data.final_layout
+            },
             scrollable_overflow: layout_data.scrollable_overflow,
             scroll_offset: layout.scroll_offset(node_id),
             transform: layout.transform(node_id).copied(),
@@ -560,8 +563,12 @@ impl FragmentTree {
             let iy = y - content_box_offset.y;
             if let Some(ild) = layout.inline_layout_data(frag.node_id)
                 && !clips_point
-                && let Some((node_id, _)) =
-                    node.inline_box_at(tree, ild, node.content_box_point_to_line(layout, ix, iy))
+                && let Some((node_id, _)) = node.inline_box_at(
+                    tree,
+                    layout,
+                    ild,
+                    node.content_box_point_to_line(layout, ix, iy),
+                )
                 && tree.contains_key(node_id)
                 && !styles
                     .primary_styles(node_id)

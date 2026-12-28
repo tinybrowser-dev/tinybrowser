@@ -1,4 +1,5 @@
 use dom::NodeId;
+use encoding_rs::Encoding;
 use selectors::context::QuirksMode;
 use servo_style::{
     font_face::{FontFaceRule, FontFaceSourceFormat, FontFaceSourceFormatKeyword, Source},
@@ -6,7 +7,7 @@ use servo_style::{
     servo_arc::Arc as ServoArc,
     shared_lock::{Locked, SharedRwLock, SharedRwLockReadGuard},
     stylesheets::{
-        DocumentStyleSheet, ImportRule, Origin, Stylesheet,
+        AllowImportRules, DocumentStyleSheet, ImportRule, Origin, Stylesheet,
         StylesheetLoader as ServoStylesheetLoader,
         import_rule::{ImportLayer, ImportSheet, ImportSupportsCondition},
     },
@@ -22,6 +23,7 @@ use std::{
 use dom::request::{AbortSignal, Bytes, Request};
 
 use parley::FontContext;
+use parley::fontique::Blob;
 use url::Url;
 
 use crate::text::FaceDescriptors;
@@ -40,12 +42,14 @@ pub(crate) enum PendingResourceKind {
     Stylesheet {
         node_id: NodeId,
         request_url: Url,
+        environment_encoding: &'static Encoding,
     },
     NestedStylesheet {
         request_url: Url,
         media: ServoArc<Locked<MediaList>>,
         import_rule: ServoArc<Locked<ImportRule>>,
         import_depth: usize,
+        environment_encoding: &'static Encoding,
     },
     FontFace {
         node_id: Option<NodeId>,
@@ -72,6 +76,7 @@ pub(crate) struct PendingImport {
     pub(crate) media: ServoArc<Locked<MediaList>>,
     pub(crate) import_rule: ServoArc<Locked<ImportRule>>,
     pub(crate) import_depth: usize,
+    pub(crate) environment_encoding: &'static Encoding,
 }
 
 pub(crate) fn stamped_request(url: Url, signal: Option<&AbortSignal>) -> Request {
@@ -95,6 +100,15 @@ pub(crate) struct FontFaceRecord {
     pub(crate) started: bool,
     // https://drafts.csswg.org/css-fonts-4/#font-face-rule-processing
     pub(crate) failed: bool,
+    // https://drafts.csswg.org/css-conditional-3/#processing — a rule in a group that does not apply is ignored
+    pub(crate) effective: bool,
+    pub(crate) loaded: Option<LoadedFontFace>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LoadedFontFace {
+    pub(crate) blob: Blob<u8>,
+    pub(crate) overrides: FontFaceOverrides,
 }
 
 impl FontFaceRecord {
@@ -142,19 +156,46 @@ pub struct ResourceLoadResponse {
     pub result: Result<Resource, String>,
 }
 
+impl ResourceLoadResponse {
+    pub(crate) fn new(
+        request_id: usize,
+        request_url: &Url,
+        resolved_url: String,
+        result: Result<Resource, String>,
+    ) -> Self {
+        Self {
+            request_id,
+            node_id: None,
+            request_url: request_url.to_string(),
+            resolved_url: Some(resolved_url),
+            image_key: None,
+            object_generation: None,
+            origin_clean: false,
+            font_face: None,
+            result,
+        }
+    }
+}
+
 const MAX_IMPORT_DEPTH: usize = 16;
 
 pub(crate) struct StylesheetLoader {
     import_depth: usize,
     sheet_url: Option<Url>,
+    encoding: &'static Encoding,
     imports: RefCell<Vec<PendingImport>>,
 }
 
 impl StylesheetLoader {
-    pub(crate) fn new(import_depth: usize, sheet_url: Option<Url>) -> Self {
+    pub(crate) const fn new(
+        import_depth: usize,
+        sheet_url: Option<Url>,
+        encoding: &'static Encoding,
+    ) -> Self {
         Self {
             import_depth,
             sheet_url,
+            encoding,
             imports: RefCell::new(Vec::new()),
         }
     }
@@ -201,31 +242,59 @@ impl ServoStylesheetLoader for StylesheetLoader {
             media,
             import_rule: import.clone(),
             import_depth: self.import_depth + 1,
+            environment_encoding: self.encoding,
         });
 
         import
     }
 }
 
+struct CssEncodings;
+
+impl cssparser::EncodingSupport for CssEncodings {
+    type Encoding = &'static Encoding;
+
+    fn from_label(label: &[u8]) -> Option<Self::Encoding> {
+        Encoding::for_label(label)
+    }
+
+    fn utf8() -> Self::Encoding {
+        encoding_rs::UTF_8
+    }
+
+    fn is_utf16_be_or_le(encoding: &Self::Encoding) -> bool {
+        *encoding == encoding_rs::UTF_16BE || *encoding == encoding_rs::UTF_16LE
+    }
+}
+
+// https://drafts.csswg.org/css-syntax-3/#input-byte-stream
 pub(crate) fn parse_stylesheet_bytes(
     bytes: &Bytes,
+    protocol_encoding: Option<&'static Encoding>,
+    environment_encoding: &'static Encoding,
     request_url: &Url,
     media: ServoArc<Locked<MediaList>>,
     guard: &SharedRwLock,
     import_depth: usize,
 ) -> (Stylesheet, Vec<PendingImport>) {
-    let loader = StylesheetLoader::new(import_depth, Some(request_url.clone()));
-    let sheet = Stylesheet::from_bytes(
+    let fallback = cssparser::stylesheet_encoding::<CssEncodings>(
         bytes,
+        protocol_encoding.map(|encoding| encoding.name().as_bytes()),
+        Some(environment_encoding),
+    );
+    let (css, encoding, _) = fallback.decode(bytes);
+    // https://drafts.csswg.org/css-cascade-5/#at-import — the importing sheet's encoding is the environment encoding of the sheets it imports
+    let loader = StylesheetLoader::new(import_depth, Some(request_url.clone()), encoding);
+    let sheet = Stylesheet::from_str(
+        &css,
         request_url.clone().into(),
-        None,
-        None,
         Origin::Author,
         media,
         guard.clone(),
         Some(&loader),
         None,
         QuirksMode::NoQuirks,
+        AllowImportRules::Yes,
     );
     (sheet, loader.into_imports())
 }
@@ -287,6 +356,7 @@ pub(crate) fn parse_font_bytes(
 
 // https://drafts.csswg.org/css-fonts-4/#src-desc
 pub(crate) enum FontFaceSourceEntry {
+    Local(String),
     Url(Url, FontFaceSourceFormatKeyword),
 }
 
@@ -303,7 +373,7 @@ pub(crate) fn font_face_source(
     let descriptor = &rule.read_with(guard).descriptors;
     let source = descriptor.src.as_ref()?.0.get(index)?;
     let url_source = match source {
-        Source::Local(_) => return None,
+        Source::Local(name) => return Some(FontFaceSourceEntry::Local(name.name.to_string())),
         Source::Url(url_source) => url_source,
     };
     let url = url_source.url.url()?;

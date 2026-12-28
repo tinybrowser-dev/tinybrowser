@@ -7,7 +7,7 @@ import {
   const nativeResolveLocale = host.__tbIntlResolveLocale;
   const nativeDefaultLocale = host.__tbIntlDefaultLocale;
   const nativeCurrencyDigits = host.__tbIntlCurrencyDigits;
-  const nativeFormatNumber = host.__tbIntlFormatNumber;
+  const nativeNumberParts = host.__tbIntlNumberParts;
   const nativeFormatDateTime = host.__tbIntlFormatDateTime;
   const nativeCompare = host.__tbIntlCompare;
   const nativePluralSelect = host.__tbIntlPluralSelect;
@@ -23,7 +23,7 @@ import {
   delete host.__tbIntlResolveLocale;
   delete host.__tbIntlDefaultLocale;
   delete host.__tbIntlCurrencyDigits;
-  delete host.__tbIntlFormatNumber;
+  delete host.__tbIntlNumberParts;
   delete host.__tbIntlFormatDateTime;
   delete host.__tbIntlCompare;
   delete host.__tbIntlPluralSelect;
@@ -495,6 +495,27 @@ import {
   }
   Object.defineProperty(NumberFormat, 'length', { value: 0 });
 
+  // https://tc39.es/ecma402/#sec-partitionnumberpattern
+  function numberParts(slots, value) {
+    const mathematical = intlMathematicalValue(value);
+    return nativeNumberParts([
+      slots.locale,
+      mathematical.number,
+      mathematical.exact,
+      slots.style,
+      slots.currency || '',
+      slots.currencyDisplay,
+      slots.currencySign,
+      slots.minimumIntegerDigits,
+      slots.minimumFractionDigits,
+      slots.maximumFractionDigits,
+      slots.minimumSignificantDigits,
+      slots.maximumSignificantDigits,
+      slots.useGrouping,
+      slots.signDisplay
+    ]);
+  }
+
   Object.defineProperty(NumberFormat.prototype, 'format', {
     configurable: true,
     get: function() {
@@ -502,23 +523,10 @@ import {
       if (!slots) throw new TypeError('incompatible NumberFormat receiver');
       if (!slots.boundFormat) {
         slots.boundFormat = value => {
-          const mathematical = intlMathematicalValue(value);
-          return nativeFormatNumber([
-            slots.locale,
-            mathematical.number,
-            mathematical.exact,
-            slots.style,
-            slots.currency || '',
-            slots.currencyDisplay,
-            slots.currencySign,
-            slots.minimumIntegerDigits,
-            slots.minimumFractionDigits,
-            slots.maximumFractionDigits,
-            slots.minimumSignificantDigits,
-            slots.maximumSignificantDigits,
-            slots.useGrouping,
-            slots.signDisplay
-          ]);
+          const parts = numberParts(slots, value);
+          let result = '';
+          for (let index = 0; index < parts.length; index += 1) result += parts[index][1];
+          return result;
         };
       }
       return slots.boundFormat;
@@ -529,6 +537,22 @@ import {
     'name',
     { value: 'get format' }
   );
+
+  // https://tc39.es/ecma402/#sec-intl.numberformat.prototype.formattoparts
+  Object.defineProperty(NumberFormat.prototype, 'formatToParts', {
+    value: function formatToParts(value) {
+      const slots = numberSlotsGet(this);
+      if (!slots) throw new TypeError('incompatible NumberFormat receiver');
+      const parts = numberParts(slots, value);
+      const result = [];
+      for (let index = 0; index < parts.length; index += 1) {
+        arrayPush(result, { type: parts[index][0], value: parts[index][1] });
+      }
+      return result;
+    },
+    writable: true,
+    configurable: true,
+  });
 
   Object.defineProperty(NumberFormat.prototype, 'resolvedOptions', {
     value: function resolvedOptions() {

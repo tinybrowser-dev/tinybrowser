@@ -262,7 +262,12 @@ pub(crate) fn build_inline_layout_into(
                             });
                             return;
                         }
-                        if style.is_some_and(|s| s.clone_position() == PositionProperty::Relative) {
+                        if style.is_some_and(|s| {
+                            matches!(
+                                s.clone_position(),
+                                PositionProperty::Relative | PositionProperty::Sticky
+                            )
+                        }) {
                             text_layout.relative_inlines.push(RelativeInline {
                                 node_id,
                                 offset: taffy::Point::ZERO,
@@ -333,10 +338,10 @@ pub(crate) fn build_inline_layout_into(
                 }
             }
             NodeData::Text(data) => {
-                builder.push_text(node_id.as_u64(), data.content.as_lossy_str());
+                push_text_node(builder, styles, node, data.content.as_lossy_str());
             }
             NodeData::CDataSection { contents } => {
-                builder.push_text(node_id.as_u64(), contents.as_lossy_str());
+                push_text_node(builder, styles, node, contents.as_lossy_str());
             }
             NodeData::Comment { .. }
             | NodeData::Doctype { .. }
@@ -344,6 +349,50 @@ pub(crate) fn build_inline_layout_into(
             | NodeData::Fragment { .. }
             | NodeData::ShadowRoot { .. } => {}
             NodeData::Document(_) => unreachable!(),
+        }
+    }
+}
+
+// https://www.unicode.org/versions/Unicode17.0.0/core-spec/chapter-23/#G19184
+const fn is_private_use(c: char) -> bool {
+    matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
+}
+
+fn push_text_node(
+    builder: &mut Builder,
+    styles: &crate::StyleTable,
+    node: &crate::Node,
+    text: &str,
+) {
+    let id = node.id.as_u64();
+    let style = node.parent.and_then(|parent| styles.primary_styles(parent));
+    let named = style
+        .as_deref()
+        .filter(|_| text.contains(is_private_use))
+        .and_then(|style| stylo_to_parley::named_font_families(style));
+    let (Some(style), Some(named)) = (style.as_deref(), named) else {
+        builder.push_text(id, text);
+        return;
+    };
+    // https://drafts.csswg.org/css-fonts-4/#char-handling-issues — a private-use character only matches the families the list names
+    let transform = stylo_to_parley::case_transform(style);
+    for run in text.split_inclusive(is_private_use) {
+        let split = run
+            .char_indices()
+            .next_back()
+            .filter(|(_, c)| is_private_use(*c))
+            .map_or(run.len(), |(at, _)| at);
+        let (before, private_use) = run.split_at(split);
+        if !before.is_empty() {
+            builder.push_text(id, before);
+        }
+        if !private_use.is_empty() {
+            builder.push_modified_span(
+                [parley::StyleProperty::FontFamily(named.clone())],
+                transform.clone(),
+            );
+            builder.push_text(id, private_use);
+            builder.pop_span();
         }
     }
 }

@@ -5,9 +5,9 @@ pub mod types;
 pub use attributes::{Attribute, Attributes};
 pub use element::{
     CanvasData, CustomElementRegistry, CustomElementState, Dirtiness, DocumentData, ElementData,
-    ElementRareData, FileData, FormControlState, SpecialElementData, SpecialElementType,
+    ElementRareData, FormControlState, SpecialElementData, SpecialElementType, UserAgentPart,
 };
 pub use types::{
-    AnonymousBlockData, DisplayOuter, Node, NodeData, NodeFlags, NodeKind, ShadowRootInit,
-    TextNodeData, VerticalLines,
+    AnonymousBlockData, DisplayOuter, MAIN_SUMMARY_SLOT, Node, NodeData, NodeFlags, NodeKind,
+    ShadowRootInit, TextNodeData, VerticalLines,
 };

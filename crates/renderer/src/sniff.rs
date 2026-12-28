@@ -120,9 +120,12 @@ fn bom_prefix(bytes: &[u8]) -> bool {
     .iter()
     .any(|bom| bytes.len() < bom.len() && bom.starts_with(bytes))
 }
+
 // https://mimesniff.spec.whatwg.org/#parse-a-mime-type
 // https://encoding.spec.whatwg.org/#concept-encoding-get
-fn charset_from_content_type(content_type: &str) -> Option<&'static encoding_rs::Encoding> {
+pub(crate) fn charset_from_content_type(
+    content_type: &str,
+) -> Option<&'static encoding_rs::Encoding> {
     let parsed = net::mime::parse_mime_type(content_type)?;
     let value = parsed.parameter("charset")?;
     // https://encoding.spec.whatwg.org/#concept-encoding-get

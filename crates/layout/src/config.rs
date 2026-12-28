@@ -17,6 +17,8 @@ pub enum StyleThreading {
 pub struct DocumentConfig {
     pub viewport: Option<Viewport>,
     pub base_url: Option<String>,
+    // https://dom.spec.whatwg.org/#concept-document-encoding
+    pub character_set: &'static encoding_rs::Encoding,
     pub ua_stylesheets: Vec<UserAgentStylesheet>,
     pub html_parser_provider: Option<Arc<dyn HtmlParserProvider>>,
     pub font_ctx: Option<FontContext>,
@@ -36,6 +38,7 @@ impl Default for DocumentConfig {
         Self {
             viewport: None,
             base_url: None,
+            character_set: encoding_rs::UTF_8,
             ua_stylesheets: vec![UserAgentStylesheet::default_sheet()],
             html_parser_provider: None,
             font_ctx: None,

@@ -1,4 +1,4 @@
-use browser::{FrameId, InputEvent, PointerActionProps, TabHandle};
+use browser::{FrameId, InputEvent, Modifiers, PointerActionProps, TabHandle};
 use cdp_protocol::input as cdp;
 
 use crate::core::dispatch::{DispatchError, Outcome, reply};
@@ -45,7 +45,7 @@ async fn mouse_event(
         cdp::MouseButton::Forward => 4,
     };
     let props = PointerActionProps {
-        modifiers: Some(unsigned(params.modifiers.unwrap_or(0), "modifiers")?),
+        modifiers: modifiers(params.modifiers)?,
         ..PointerActionProps::default()
     };
     let click_count = Some(unsigned(params.click_count.unwrap_or(1), "clickCount")?);
@@ -81,6 +81,11 @@ async fn mouse_event(
         },
     };
     dispatch(tab, vec![event]).await
+}
+
+fn modifiers(value: Option<i64>) -> Result<Modifiers, DispatchError> {
+    let [bits, ..] = unsigned(value.unwrap_or(0), "modifiers")?.to_le_bytes();
+    Ok(Modifiers::from_bits_truncate(bits))
 }
 
 fn unsigned(value: i64, name: &str) -> Result<u32, DispatchError> {
@@ -140,7 +145,7 @@ async fn key_event(
     if value.is_empty() {
         return Ok(());
     }
-    let modifiers = Some(unsigned(params.modifiers.unwrap_or(0), "modifiers")?);
+    let modifiers = modifiers(params.modifiers)?;
     let event = match params.r#type {
         cdp::DispatchKeyEventType::KeyUp => InputEvent::KeyUp {
             id: KEYBOARD.to_owned(),

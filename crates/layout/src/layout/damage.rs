@@ -377,6 +377,11 @@ impl DocMut<'_> {
                         continue;
                     }
 
+                    let key = ImageKey {
+                        url: (**new_url).clone(),
+                        crossorigin: None,
+                        referrer_policy: None,
+                    };
                     if let Some(cached_image) = doc
                         .image_cache
                         .get(&**new_url)
@@ -387,21 +392,13 @@ impl DocMut<'_> {
                             status: Status::Ok,
                             image: cached_image.image.clone(),
                         })
-                    } else if let Some(pending) = doc
-                        .pending_images
-                        .get_mut(&**new_url)
-                        .and_then(|by_crossorigin| by_crossorigin.get_mut(&None))
-                    {
+                    } else if let Some(pending) = doc.pending_images.get_mut(&key) {
                         let waiting = (node_id, kind.image_type(idx));
                         if !pending.waiters.contains(&waiting) {
                             pending.waiters.push(waiting);
                         }
                         Some(ImageResourceData::new(new_url.clone()))
                     } else {
-                        let key = ImageKey {
-                            url: (**new_url).clone(),
-                            crossorigin: None,
-                        };
                         let style_sheet = doc.image_referrers.get(new_url.as_str()).cloned();
                         let request = crate::net::stamped_request(
                             (**new_url).clone(),
@@ -417,7 +414,7 @@ impl DocMut<'_> {
                             crate::net::PendingResourceKind::Image {
                                 request_url: (**new_url).clone(),
                                 kind: kind.image_type(idx),
-                                key,
+                                key: key.clone(),
                             },
                         );
                         doc.pending_resource_requests
@@ -425,16 +422,13 @@ impl DocMut<'_> {
                                 id: request_id,
                                 request,
                             });
-                        doc.pending_images
-                            .entry((**new_url).clone())
-                            .or_default()
-                            .insert(
-                                None,
-                                PendingImage {
-                                    request_id,
-                                    waiters: vec![(node_id, kind.image_type(idx))],
-                                },
-                            );
+                        doc.pending_images.insert(
+                            key,
+                            PendingImage {
+                                request_id,
+                                waiters: vec![(node_id, kind.image_type(idx))],
+                            },
+                        );
 
                         Some(ImageResourceData::new(new_url.clone()))
                     }

@@ -665,3 +665,100 @@ fn a_host_gets_six_http1_connections_and_a_busy_one_blocks_no_other_host() {
         "a freed connection serves the next request"
     );
 }
+
+fn next_request(client: &mut cdp::Client, method: &str) -> Value {
+    poll_until(method, || {
+        match client.read_event(Duration::from_millis(100)) {
+            Ok(cdp::ClientEvent::Event(event)) if event["method"] == method => {
+                Some(event["params"].clone())
+            }
+            _ => None,
+        }
+    })
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Request
+#[test]
+fn a_request_reports_the_body_it_sends() {
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", b"<!doctype html>")),
+            ("/echo", ok("text/plain", b"")),
+        ],
+        None,
+    );
+    let (_fixture, mut client) = start_daemon("tinybrowser-post-data", &[]);
+    let target = create_target(&mut client, "about:blank");
+    let session = attach(&mut client, &target);
+    navigate(
+        &mut client,
+        &session,
+        &format!("http://{}/", server.address()),
+        LOAD,
+    );
+
+    client
+        .call("Fetch.enable", &json!({}), Some(&session))
+        .expect("Fetch.enable");
+    evaluate(
+        &mut client,
+        &session,
+        "void fetch('/echo', {method: 'POST', body: new Blob(['a=', new Blob(['b'])])})",
+    );
+    let paused = next_request(&mut client, "Fetch.requestPaused");
+    assert_eq!(paused["request"]["hasPostData"], json!(true));
+    assert_eq!(paused["request"]["postData"], json!("a=b"));
+    assert_eq!(
+        paused["request"]["postDataEntries"],
+        json!([{"bytes": "YT1i"}])
+    );
+    client
+        .call("Fetch.disable", &json!({}), Some(&session))
+        .expect("Fetch.disable");
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-enable
+    client
+        .call(
+            "Network.enable",
+            &json!({"maxPostDataSize": 3}),
+            Some(&session),
+        )
+        .expect("Network.enable");
+    for (body, inline, stored) in [
+        ("'abc'", json!("abc"), Some(("abc", false))),
+        ("'abcd'", Value::Null, Some(("abcd", false))),
+        (
+            "new Uint8Array([255, 254, 253, 252])",
+            Value::Null,
+            Some(("//79/A==", true)),
+        ),
+        ("''", Value::Null, None),
+    ] {
+        evaluate(
+            &mut client,
+            &session,
+            &format!("void fetch('/echo', {{method: 'POST', body: {body}}})"),
+        );
+        let sent = next_request(&mut client, "Network.requestWillBeSent");
+        assert_eq!(sent["request"]["postData"], inline, "{body}");
+        assert_eq!(
+            sent["request"]["hasPostData"],
+            stored.map_or(Value::Null, |_| json!(true)),
+            "{body}"
+        );
+        // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getRequestPostData
+        let fetched = client.call(
+            "Network.getRequestPostData",
+            &json!({"requestId": sent["requestId"]}),
+            Some(&session),
+        );
+        match stored {
+            Some((data, base64)) => assert_eq!(
+                fetched.expect("Network.getRequestPostData"),
+                json!({"postData": data, "base64Encoded": base64}),
+                "{body}"
+            ),
+            None => assert!(fetched.is_err(), "{body}"),
+        }
+    }
+}

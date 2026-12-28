@@ -648,13 +648,16 @@ import { __tbMultipartFormData } from './multipart.js';
     value: FormDataEvent, writable: true, configurable: true,
   });
 
-  // https://url.spec.whatwg.org/#concept-urlencoded-serializer
-  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fs-accept-charset
+  // https://encoding.spec.whatwg.org/#get-an-output-encoding
+  const outputEncoding = name =>
+    name === 'UTF-16LE' || name === 'UTF-16BE' ? 'UTF-8' : name;
+  // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#picking-an-encoding-for-the-form
   const charsetLabel = form => {
-    for (const label of (form.acceptCharset || '').split(/[\t\n\f\r ]+/)) {
+    if (!form.hasAttribute('accept-charset')) return outputEncoding(form.ownerDocument.characterSet);
+    for (const label of form.getAttribute('accept-charset').split(/[\t\n\f\r ]+/)) {
       if (label === '') continue;
       const name = host.__tbEncodingName(label);
-      if (name !== null && name !== undefined) return name;
+      if (name !== null && name !== undefined) return outputEncoding(name);
     }
     return 'UTF-8';
   };
@@ -817,17 +820,6 @@ import { __tbMultipartFormData } from './multipart.js';
     const formData = new globalThis.FormData(form, submitter ?? null);
     submitForm(form, formData, submitter);
   };
-
-  // https://html.spec.whatwg.org/multipage/forms.html#dom-fs-action
-  Object.defineProperty(globalThis.HTMLFormElement.prototype, 'action', {
-    get() {
-      const attribute = this.getAttribute('action');
-      if (attribute === null || attribute === '') return this.ownerDocument.URL;
-      return new globalThis.URL(attribute, this.ownerDocument.baseURI).href;
-    },
-    set(value) { this.setAttribute('action', __tbToDOMString(value)); },
-    enumerable: true, configurable: true,
-  });
 
   // https://html.spec.whatwg.org/multipage/forms.html#dom-form-submit
   Object.defineProperty(globalThis.HTMLFormElement.prototype, 'submit', {

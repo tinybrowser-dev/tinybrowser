@@ -7,6 +7,7 @@ use servo_style::values::computed::Display as StyloDisplay;
 use taffy::{Cache, DetailedLayoutInfo, Layout};
 use thin_vec::ThinVec;
 
+use super::sticky::StickyTable;
 use crate::layout::paint_tree::{HoistedPaintChild, StackingContext};
 use crate::layout::table::TableContext;
 use crate::node::{
@@ -130,6 +131,7 @@ impl StyleImageTable {
 pub struct LayoutTable {
     slots: NodeMap<BoxSlot>,
     scroll_offsets: NodeMap<Point<f64>>,
+    sticky: StickyTable,
     images: NodeMap<Box<ImageData>>,
     text_inputs: NodeMap<Box<TextInputData>>,
     style_images: StyleImageTable,
@@ -174,6 +176,7 @@ impl LayoutTable {
 
     pub fn remove(&mut self, id: NodeId) -> Option<BoxSlot> {
         self.scroll_offsets.remove(id);
+        self.sticky.remove(id);
         self.images.remove(id);
         self.text_inputs.remove(id);
         self.style_images.remove(id);
@@ -183,9 +186,21 @@ impl LayoutTable {
     pub fn clear(&mut self) {
         self.slots.clear();
         self.scroll_offsets.clear();
+        self.sticky.clear();
         self.images.clear();
         self.text_inputs.clear();
         self.style_images.clear();
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn sticky(&self) -> &StickyTable {
+        &self.sticky
+    }
+
+    #[inline]
+    pub(crate) fn sticky_mut(&mut self) -> &mut StickyTable {
+        &mut self.sticky
     }
 
     #[inline]
@@ -516,6 +531,11 @@ impl LayoutTable {
     #[must_use]
     pub fn final_layout(&self, id: NodeId) -> &Layout {
         &self.layout_data(id).final_layout
+    }
+
+    #[must_use]
+    pub fn painted_location(&self, id: NodeId) -> taffy::Point<f32> {
+        self.final_layout(id).location + self.sticky.painted_offset(id)
     }
 
     #[inline]

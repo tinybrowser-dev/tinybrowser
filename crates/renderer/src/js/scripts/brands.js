@@ -1,31 +1,27 @@
 import {
-  Number, Object, Set, Symbol, TypeError, __tbApply, __tbAsciiLower, __tbSetPrototypeOf,
+  Number, Object, Set, Symbol, TypeError, __tbApply, __tbAsciiLower,
   __tbToDOMString,
 } from './primordials.js';
 
 (function() {
   function illegal() { throw new TypeError('Illegal constructor'); }
+  // https://html.spec.whatwg.org/multipage/dom.html#htmlconstructor
+  const isHTMLConstructor = name => name.startsWith('HTML') && name.endsWith('Element')
+    && name !== 'HTMLUnknownElement' && name !== 'HTMLMediaElement';
   function define(name, parent, constructible) {
-    const ctor = constructible
-      ? function() {
-          if (name === 'HTMLElement') {
-            if (!new.target || new.target === ctor) {
-              return illegal();
-            }
-            if (typeof host.__tbConstructCustomElement === 'function') {
-              return host.__tbConstructCustomElement(new.target);
-            }
-          }
-          const value = __tbApply(host.__tb_construct,
-            globalThis,
-            [name, ...arguments]
-          );
-          if (name === 'HTMLElement' && new.target && new.target.prototype) {
-            __tbSetPrototypeOf(value, new.target.prototype);
-          }
-          return value;
-        }
-      : function() { return illegal(); };
+    let ctor;
+    if (isHTMLConstructor(name)) {
+      ctor = function() {
+        if (!new.target || new.target === ctor) return illegal();
+        return host.__tbConstructCustomElement(new.target, name);
+      };
+    } else if (constructible) {
+      ctor = function() {
+        return __tbApply(host.__tb_construct, globalThis, [name, ...arguments]);
+      };
+    } else {
+      ctor = function() { return illegal(); };
+    }
     const proto = Object.create(parent ? parent.prototype : Object.prototype);
     Object.defineProperty(ctor, 'name', { value: name, configurable: true });
     Object.defineProperty(proto, 'constructor', { value: ctor, writable: true, configurable: true });

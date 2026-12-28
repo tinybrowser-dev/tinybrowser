@@ -141,7 +141,7 @@ pub(crate) fn parse_svg(
             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
             resolve_string: Box::new(move |href, _, _| {
                 let (base_url, image_cache) = images?;
-                let url = base_url.resolve_relative(href)?;
+                let url = base_url.resolve_relative(href, encoding_rs::UTF_8)?;
                 let cached = image_cache.get(&url)?.get(&None)?;
                 svg_image_kind(&cached.image)
             }),

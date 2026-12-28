@@ -379,6 +379,8 @@ fn scroll_viewport<'js>(ctx: Ctx<'js>, x: f64, y: f64, behavior: Value<'js>) -> 
         return Ok(());
     };
     parsed.base_mut().scroll_to(root, x, y, behavior);
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data — a script that scrolls while the document loads ends the restoration, even if it scrolls to where the document is.
+    world.doc_mut().scroll_restore = None;
     Ok(())
 }
 

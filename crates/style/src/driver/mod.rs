@@ -2,6 +2,7 @@ pub mod animations;
 pub mod dom;
 pub mod prefs;
 pub mod presentational_hints;
+pub mod script_animations;
 pub mod svg_attrs;
 pub mod user_agent;
 

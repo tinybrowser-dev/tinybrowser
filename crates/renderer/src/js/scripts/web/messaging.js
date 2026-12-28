@@ -1,7 +1,8 @@
 import { __tbBrand, __tbWindowData } from '../bindings.js';
 import {
-  Array, ArrayBuffer, Boolean, Date, Error, Map, Number, Object, Promise, RegExp, Set, String,
+  Array, ArrayBuffer, Date, Error, Map, Number, Object, Promise, RegExp, Set, String,
   Symbol, TypeError, Uint8Array, WeakMap, WeakSet, __tbApply, __tbArray, __tbArrayFrom,
+  __tbClassTest,
   __tbConstruct, __tbDefineProperty, __tbEventEntry, __tbFreeze, __tbHasOwnProperty, __tbIsArray,
   __tbIsArrayBufferView, __tbJsonParse, __tbJsonStringify, __tbPrivateArray, __tbPrivateMap,
   __tbPrivateSet, __tbSetPrototypeOf, __tbUint8Array,
@@ -70,18 +71,17 @@ const __tbCloneFailure = () => new globalThis.DOMException('The object could not
 const __tbProbe = (read, value) => {
   try { read(value); return true; } catch (error) { return false; }
 };
-export const __tbIsDate = value => __tbProbe(candidate => Date.prototype.getTime.call(candidate), value);
-const __tbIsRegExp = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get.call(candidate), value);
-const __tbIsMap = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(Map.prototype, 'size').get.call(candidate), value);
-const __tbIsSet = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(Set.prototype, 'size').get.call(candidate), value);
+export const __tbIsDate = __tbClassTest(new Date(0));
+const __tbIsRegExp = __tbClassTest(/x/);
+const __tbIsMap = __tbClassTest(new Map());
+const __tbIsSet = __tbClassTest(new Set());
 export const __tbIsDataView = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get.call(candidate), value);
 const __tbTypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
 export const __tbIsTypedArray = value => __tbProbe(candidate => Object.getOwnPropertyDescriptor(__tbTypedArrayPrototype, 'length').get.call(candidate), value);
-const __tbIsBoxedBoolean = value => __tbProbe(candidate => Boolean.prototype.valueOf.call(candidate), value);
-const __tbIsBoxedNumber = value => __tbProbe(candidate => Number.prototype.valueOf.call(candidate), value);
-const __tbIsBoxedString = value => __tbProbe(candidate => String.prototype.valueOf.call(candidate), value);
-const __tbIsBoxedBigInt = value => typeof BigInt === 'function'
-  && __tbProbe(candidate => BigInt.prototype.valueOf.call(candidate), value);
+const __tbIsBoxedBoolean = __tbClassTest(Object(false));
+const __tbIsBoxedNumber = __tbClassTest(Object(0));
+const __tbIsBoxedString = __tbClassTest(Object(''));
+const __tbIsBoxedBigInt = __tbClassTest(Object(0n));
 // https://html.spec.whatwg.org/multipage/structured-data.html#serializable-objects
 const __tbImageDataPrototype = typeof globalThis.ImageData === 'function'
   ? globalThis.ImageData.prototype
@@ -137,14 +137,13 @@ const __tbIsArrayIndex = key => {
     && String(number) === key;
 };
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
-const __tbIsError = value => Object.prototype.toString.call(value) === '[object Error]'
-  && value[Symbol.toStringTag] === undefined;
-const __tbIsWeakMap = value => __tbProbe(candidate => WeakMap.prototype.has.call(candidate, candidate), value);
-const __tbIsWeakSet = value => __tbProbe(candidate => WeakSet.prototype.has.call(candidate, candidate), value);
-const __tbIsPromise = value => typeof Promise === 'function' && Object.prototype.toString.call(value) === '[object Promise]';
-const __tbIsWeakRef = value => typeof WeakRef === 'function' && Object.prototype.toString.call(value) === '[object WeakRef]';
+const __tbIsError = __tbClassTest(new Error());
+const __tbIsWeakMap = __tbClassTest(new WeakMap());
+const __tbIsWeakSet = __tbClassTest(new WeakSet());
+const __tbIsPromise = __tbClassTest(Promise.resolve());
+const __tbIsWeakRef = __tbClassTest(new WeakRef({}));
 const __tbHasInternalSlots = value => __tbIsPromise(value) || __tbIsWeakMap(value)
-  || __tbIsWeakSet(value) || __tbIsWeakRef(value);
+  || __tbIsWeakSet(value) || __tbIsWeakRef(value) || host.__tbIsProxy(value);
 
 const __tbNumberWire = value => {
   if (value !== value) return 'NaN';

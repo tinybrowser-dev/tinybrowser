@@ -1,4 +1,4 @@
-import { __tbBrand, __tbDefineInterface, __tbHasBrand, __tbIDLString } from '../bindings.js';
+import { __tbBrand, __tbDefineInterface, __tbHasBrand, __tbIDLString, __tbIDLUSVString } from '../bindings.js';
 import {
   ArrayBuffer, Boolean, Date, JSON, Number, String, Symbol, __tbApply, __tbArray, __tbBytesCopy,
   __tbDefineProperty, __tbStringEndsWith, __tbStringSplit, __tbStringToLowerCase, __tbStringTrim,
@@ -259,7 +259,7 @@ const XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const verb = String(method);
     if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(verb)) throw new DOMException('Invalid HTTP method', 'SyntaxError');
     if (/^(CONNECT|TRACE|TRACK)$/i.test(verb)) throw new DOMException('Forbidden HTTP method', 'SecurityError');
-    const parsed = host.__tbResolveUrl(String(url), undefined);
+    const parsed = host.__tbEncodingParseUrl(__tbIDLUSVString(url));
     if (parsed == null) throw new DOMException('Invalid URL', 'SyntaxError');
     // https://xhr.spec.whatwg.org/#the-open(
     const asynchronous = arguments.length < 3 ? true : Boolean(async);

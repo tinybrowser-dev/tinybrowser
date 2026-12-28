@@ -186,8 +186,13 @@ impl AnimationDriver {
             if sets.keys().any(|key| key.node == node) {
                 continue;
             }
-            if let Some(slot) = node_for_opaque(nodes, node).and_then(|node_id| styles.get(node_id))
-            {
+            let Some(node_id) = node_for_opaque(nodes, node) else {
+                continue;
+            };
+            if styles.script_rules(node_id).is_some() {
+                continue;
+            }
+            if let Some(slot) = styles.get(node_id) {
                 slot.may_have_animations.store(false, Ordering::Relaxed);
             }
         }

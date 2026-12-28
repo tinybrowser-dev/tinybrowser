@@ -3,9 +3,11 @@ use dom::NodeId;
 use dom::time::Timestamp;
 use style::StyledNodeExt;
 
-use kurbo::{Affine, Rect};
+use kurbo::{Affine, Rect, Vec2};
 
 use taffy::AvailableSpace;
+
+use crate::layout::sticky::sweep;
 
 use crate::{
     DocMut,
@@ -52,12 +54,6 @@ impl DocMut<'_> {
             self.invalidate_inline_contexts();
         }
 
-        if self.has_pending_critical_resources() {
-            // https://html.spec.whatwg.org/multipage/dom.html#render-blocked — the embedder stops treating a document as render-blocked after its UA-defined timeout, so consume the invalidation here; a resource arrival sets it again.
-            self.has_changes = false;
-            return;
-        }
-
         // https://drafts.csswg.org/cssom-view/#scroll-an-element
         self.animation_time_ms = current_time_for_animations * 1000.0;
         self.resolve_scroll_animation();
@@ -69,23 +65,15 @@ impl DocMut<'_> {
         let had_changes = self.has_changes;
         self.has_changes = false;
 
-        self.resolve_stylist(current_time_for_animations);
-
-        self.determine_objects();
-
-        if !self.incremental_layout {
-            self.mark_all_damaged();
-        }
-
-        self.propagate_damage_flags(root_node_id);
-
-        self.resolve_layout_children();
-        #[cfg(debug_assertions)]
-        self.assert_layout_parents_consistent();
-
-        self.resolve_deferred_tasks();
+        self.resolve_boxes(root_node_id, current_time_for_animations);
         if had_changes {
             self.load_used_font_faces();
+            // https://drafts.csswg.org/css-fonts-4/#local-font-fallback — an installed face is ready in the pass that asks for it
+            if std::mem::take(&mut self.font_invalidation_pending) {
+                self.invalidate_inline_contexts();
+                self.has_changes = false;
+                self.resolve_boxes(root_node_id, current_time_for_animations);
+            }
         }
         self.flush_pending_style_images();
 
@@ -93,6 +81,7 @@ impl DocMut<'_> {
         self.clamp_viewport_scroll();
         self.clamp_scroll_animation();
         self.queue_scrollend_events();
+        self.update_sticky_offsets();
         self.doc.bump_geometry_generation();
 
         let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
@@ -108,6 +97,24 @@ impl DocMut<'_> {
         self.clear_damage_and_dirty_flags(doc_node_id);
 
         self.hover_refresh_pending = true;
+    }
+
+    fn resolve_boxes(&mut self, root_node_id: NodeId, now: f64) {
+        self.resolve_stylist(now);
+
+        self.determine_objects();
+
+        if !self.incremental_layout {
+            self.mark_all_damaged();
+        }
+
+        self.propagate_damage_flags(root_node_id);
+
+        self.resolve_layout_children();
+        #[cfg(debug_assertions)]
+        self.assert_layout_parents_consistent();
+
+        self.resolve_deferred_tasks();
     }
 
     pub fn resolve_if_needed(&mut self, _current_time_for_animations: f64) {
@@ -146,7 +153,7 @@ impl DocMut<'_> {
             }
 
             let overflow = *self.layout.scrollable_overflow(node_id);
-            return transform.transform_rect_bbox(overflow);
+            return self.sticky_reach(node_id, transform.transform_rect_bbox(overflow));
         }
 
         let transform =
@@ -187,6 +194,20 @@ impl DocMut<'_> {
             overflow = overflow.union(child_rect_in_self);
         }
 
+        if self.nodes[node_id].flags.is_inline_root()
+            && let Some(inline_layout) = self.layout.inline_layout_data(node_id)
+        {
+            let own_box = overflow;
+            let vertical = self.nodes[node_id].vertical_lines(&self.layout);
+            for inline in &inline_layout.relative_inlines {
+                let offset = inline
+                    .physical_offset(vertical)
+                    .map(|v| f64::from(v) * scale);
+                let moved = own_box + Vec2::new(offset.x, offset.y);
+                overflow = overflow.union(self.sticky_reach(inline.node_id, moved));
+            }
+        }
+
         *self.layout.scrollable_overflow_mut(node_id) = overflow;
         self.layout.set_layout_children(node_id, layout_children);
 
@@ -200,7 +221,14 @@ impl DocMut<'_> {
             Affine::translate((scaled_x, scaled_y))
         };
 
-        full.transform_rect_bbox(overflow)
+        self.sticky_reach(node_id, full.transform_rect_bbox(overflow))
+    }
+
+    fn sticky_reach(&self, node_id: NodeId, rect: Rect) -> Rect {
+        let Some(range) = self.layout.sticky().range(node_id) else {
+            return rect;
+        };
+        sweep(rect, range.scale_from_origin(self.viewport.scale_f64()))
     }
 
     pub fn resolve_layout_children(&mut self) {

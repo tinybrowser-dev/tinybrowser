@@ -71,6 +71,38 @@ fn an_element_without_a_registry_waits_until_one_adopts_it() {
     );
 }
 
+// https://html.spec.whatwg.org/multipage/custom-elements.html#customized-built-in-element
+#[test]
+fn a_built_in_element_with_an_is_value_becomes_the_custom_class() {
+    assert_eq!(
+        evaluate_page(
+            "tinybrowser-customized-built-in",
+            b"<!doctype html><button is=x-btn id=parsed>go</button>\
+              <script>class XBtn extends HTMLButtonElement {\
+              static observedAttributes = ['title'];\
+              attributeChangedCallback(name, before, value) { this.seen = value; }\
+              }\
+              customElements.define('x-btn', XBtn, { extends: 'button' })</script>\
+              <button is=x-btn id=late></button>",
+            "(() => {
+                const created = document.createElement('button', { is: 'x-btn' });
+                const made = new XBtn();
+                made.title = 'hi';
+                const { parsed, late } = window;
+                return [
+                    [parsed, late, created, made, parsed.cloneNode()]
+                        .every(e => e instanceof XBtn && e.localName === 'button'),
+                    made.seen,
+                    created.outerHTML,
+                    document.createElement('x-btn') instanceof XBtn,
+                    parsed.matches(':defined'),
+                ];
+            })()",
+        ),
+        json!([true, "hi", "<button is=\"x-btn\"></button>", false, true])
+    );
+}
+
 // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
 #[test]
 fn the_parser_runs_microtasks_before_it_constructs_an_element() {

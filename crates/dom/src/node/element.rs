@@ -20,11 +20,23 @@ pub fn parse_classes(value: &str) -> ThinVec<Atom> {
     value.split_ascii_whitespace().map(Atom::from).collect()
 }
 
+// https://drafts.csswg.org/css-pseudo-4/#element-backed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserAgentPart {
+    // https://drafts.csswg.org/css-pseudo-4/#file-selector-button-pseudo
+    FileSelectorButton,
+    // https://drafts.csswg.org/css-pseudo-4/#details-content-pseudo
+    DetailsContent,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ElementRareData {
+    pub user_agent_part: Option<UserAgentPart>,
     pub form_state: FormControlState,
     pub shadow_root: Option<NodeId>,
     pub template_contents: Option<NodeId>,
+    // https://dom.spec.whatwg.org/#concept-element-is-value
+    pub is_value: Option<Atom>,
     pub custom_element: Option<CustomElementState>,
     pub custom_element_registry: CustomElementRegistry,
 }
@@ -32,8 +44,10 @@ pub struct ElementRareData {
 impl ElementRareData {
     fn is_default(&self) -> bool {
         self.form_state.is_default()
+            && self.user_agent_part.is_none()
             && self.shadow_root.is_none()
             && self.template_contents.is_none()
+            && self.is_value.is_none()
             && self.custom_element.is_none()
             && self.custom_element_registry == CustomElementRegistry::Global
     }
@@ -250,9 +264,11 @@ impl Clone for ElementData {
             let cloned = ElementRareData {
                 // https://html.spec.whatwg.org/multipage/input.html#input-element-cloning-steps
                 form_state: rare.form_state.clone(),
+                user_agent_part: rare.user_agent_part,
                 // https://dom.spec.whatwg.org/#concept-node-clone
                 shadow_root: None,
                 template_contents: rare.template_contents,
+                is_value: rare.is_value.clone(),
                 // https://dom.spec.whatwg.org/#concept-node-clone
                 custom_element: None,
                 // https://dom.spec.whatwg.org/#clone-a-single-node
@@ -270,10 +286,7 @@ impl Clone for ElementData {
             special_data: self.special_data.clone(),
             rare,
             element_state: (self.element_state - ElementState::DEFINED)
-                | initially_defined(
-                    &self.name,
-                    !self.element_state.contains(ElementState::DEFINED),
-                ),
+                | initially_defined(&self.name, self.is_value().is_some()),
         }
     }
 }
@@ -286,7 +299,6 @@ pub enum SpecialElementType {
     Canvas,
     TextInput,
     CheckboxInput,
-    FileInput,
     #[default]
     None,
 }
@@ -298,7 +310,6 @@ pub enum SpecialElementData {
     CheckboxInput,
     // https://html.spec.whatwg.org/multipage/scripting.html#manually-assigned-nodes
     Slot(Vec<NodeId>),
-    FileInput(FileData),
     #[default]
     None,
 }
@@ -308,7 +319,6 @@ impl Clone for SpecialElementData {
         match self {
             Self::Canvas(data) => Self::Canvas(data.clone()),
             Self::CheckboxInput => Self::CheckboxInput,
-            Self::FileInput(data) => Self::FileInput(data.clone()),
             Self::ObjectImage | Self::Slot(_) | Self::None => Self::None,
         }
     }
@@ -334,10 +344,12 @@ impl ElementData {
             .find(|attr| attr.name.expanded() == nsname!("class"))
             .map_or_default(|attr| parse_classes(attr.value.as_lossy_str()));
 
-        let is = attrs
+        // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
+        let is_value = attrs
             .iter()
-            .any(|attr| attr.name.ns == ns!() && attr.name.local.as_str() == "is");
-        let defined = initially_defined(&name, is);
+            .find(|attr| attr.name.ns == ns!() && attr.name.local.as_str() == "is")
+            .map(|attr| Atom::from(attr.value.as_lossy_str()));
+        let defined = initially_defined(&name, is_value.is_some());
         let mut data = ElementData {
             name,
             id: id_attr_atom,
@@ -349,6 +361,9 @@ impl ElementData {
             rare: None,
             element_state: defined,
         };
+        if is_value.is_some() {
+            data.set_is_value(is_value);
+        }
         // https://html.spec.whatwg.org/multipage/input.html#concept-fe-value
         // <https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-selectedness>).
         data.seed_from_attributes();
@@ -386,6 +401,16 @@ impl ElementData {
         self.rare.as_deref().and_then(|rare| rare.shadow_root)
     }
 
+    #[inline]
+    #[must_use]
+    pub fn user_agent_part(&self) -> Option<UserAgentPart> {
+        self.rare.as_deref().and_then(|rare| rare.user_agent_part)
+    }
+
+    pub fn set_user_agent_part(&mut self, part: UserAgentPart) {
+        self.ensure_rare().user_agent_part = Some(part);
+    }
+
     pub fn set_shadow_root(&mut self, shadow_root: Option<NodeId>) {
         if shadow_root.is_some() || self.rare.is_some() {
             self.ensure_rare().shadow_root = shadow_root;
@@ -396,6 +421,30 @@ impl ElementData {
     #[must_use]
     pub fn template_contents(&self) -> Option<NodeId> {
         self.rare.as_deref().and_then(|rare| rare.template_contents)
+    }
+
+    // https://dom.spec.whatwg.org/#concept-element-is-value
+    #[inline]
+    #[must_use]
+    pub fn is_value(&self) -> Option<&Atom> {
+        self.rare.as_deref().and_then(|rare| rare.is_value.as_ref())
+    }
+
+    // https://dom.spec.whatwg.org/#create-an-element-internal
+    pub fn set_is_value(&mut self, is_value: Option<Atom>) {
+        self.element_state.remove(ElementState::DEFINED);
+        self.element_state
+            .insert(initially_defined(&self.name, is_value.is_some()));
+        if is_value.is_some() || self.rare.is_some() {
+            self.ensure_rare().is_value = is_value;
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-definition
+    #[must_use]
+    pub fn may_have_custom_element_definition(&self) -> bool {
+        self.name.ns == ns!(html)
+            && (is_valid_custom_element_name(&self.name.local) || self.is_value().is_some())
     }
 
     pub fn set_template_contents(&mut self, contents: Option<NodeId>) {
@@ -878,21 +927,6 @@ impl ElementData {
         Some(((value - minimum) / (maximum - minimum)).clamp(0.0, 1.0))
     }
 
-    #[must_use]
-    pub fn file_data(&self) -> Option<&FileData> {
-        match &self.special_data {
-            SpecialElementData::FileInput(data) => Some(data),
-            _ => None,
-        }
-    }
-
-    pub fn file_data_mut(&mut self) -> Option<&mut FileData> {
-        match &mut self.special_data {
-            SpecialElementData::FileInput(data) => Some(data),
-            _ => None,
-        }
-    }
-
     pub fn flush_is_focussable(&mut self) {
         // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
         let disabled = self.element_state.contains(ElementState::DISABLED);
@@ -972,34 +1006,7 @@ impl std::fmt::Debug for SpecialElementData {
             SpecialElementData::Canvas(_) => f.write_str("NodeSpecificData::Canvas"),
             SpecialElementData::CheckboxInput => f.write_str("NodeSpecificData::CheckboxInput"),
             SpecialElementData::Slot(_) => f.write_str("NodeSpecificData::Slot"),
-            SpecialElementData::FileInput(_) => f.write_str("NodeSpecificData::FileInput"),
             SpecialElementData::None => f.write_str("NodeSpecificData::None"),
         }
     }
 }
-
-mod file_data {
-    use std::ops::{Deref, DerefMut};
-    use std::path::PathBuf;
-
-    #[derive(Clone, Debug)]
-    pub struct FileData(pub Vec<PathBuf>);
-    impl Deref for FileData {
-        type Target = Vec<PathBuf>;
-
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
-    impl DerefMut for FileData {
-        fn deref_mut(&mut self) -> &mut Self::Target {
-            &mut self.0
-        }
-    }
-    impl From<Vec<PathBuf>> for FileData {
-        fn from(files: Vec<PathBuf>) -> Self {
-            Self(files)
-        }
-    }
-}
-pub use file_data::FileData;

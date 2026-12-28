@@ -1,7 +1,9 @@
 use layout::LayoutNodeExt;
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#persisted-user-state-restoration
 
-use crate::protocol::{ElementScroll, MAX_SCROLL_REGIONS, ScrollOffset, ScrollPositionData};
+use crate::protocol::{
+    ElementScroll, MAX_SCROLL_REGIONS, ScrollOffset, ScrollPositionData, TreeStep,
+};
 
 const TOLERANCE: f64 = 0.5;
 
@@ -49,8 +51,13 @@ pub(crate) fn capture(parsed: crate::documents::ParsedRef<'_>) -> ScrollPosition
         let first = pending.len();
         for (index, child) in node.children_iter(base.tree()).enumerate() {
             let mut child_path = path.clone();
-            child_path.push(index);
+            child_path.push(TreeStep::Child(index));
             pending.push((child, child_path));
+        }
+        if let Some(root) = node.author_shadow_root(base.tree()) {
+            let mut root_path = path;
+            root_path.push(TreeStep::ShadowRoot);
+            pending.push((root, root_path));
         }
         pending[first..].reverse();
     }
@@ -68,8 +75,9 @@ fn find(
     let id = element
         .path
         .iter()
-        .try_fold(base.root_node().id, |id, index| {
-            base.get_node(id)?.child_at(base.tree(), *index)
+        .try_fold(base.root_node().id, |id, step| match step {
+            TreeStep::Child(index) => base.get_node(id)?.child_at(base.tree(), *index),
+            TreeStep::ShadowRoot => base.get_node(id)?.author_shadow_root(base.tree()),
         })?;
     let name = &base.get_node(id)?.element_data()?.name.local;
     (**name == *element.local_name).then_some(id)

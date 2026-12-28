@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::fixture::{TestServer, evaluate, ok, open_page, poll_until, server};
+use crate::fixture::{Page, TestServer, evaluate, ok, open_page, poll_until, server};
 
 // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
 // https://url.spec.whatwg.org/#concept-url-blob-entry
@@ -175,4 +175,66 @@ worker.onmessage = event => { window.outcome = event.data; };
     poll_until("the worker's imports", || {
         (evaluate(&mut client, &session, "window.outcome") == expected).then_some(())
     });
+}
+
+// https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
+#[test]
+fn a_structured_clone_keeps_the_type_of_every_value_whatever_the_page_replaced() {
+    let mut page = Page::open("tinybrowser-structured-clone", b"<!doctype html>");
+    let copied = page.evaluate(
+        "(() => {\
+           const source = {\
+             date: new Date(5), pattern: /a/gi, map: new Map([['k', new Set([1])]]),\
+             bytes: new Uint8Array([1, 2]), error: new RangeError('no'), boxed: Object(3),\
+             big: 10n, tagged: { [Symbol.toStringTag]: 'Promise', kept: true } };\
+           source.self = source;\
+           const copy = structuredClone(source);\
+           return [copy.date.getTime(), String(copy.pattern), copy.map.get('k').has(1),\
+             copy.bytes[1], copy.error instanceof RangeError, copy.boxed instanceof Number,\
+             copy.big === 10n, copy.tagged.kept, copy.self === copy && copy !== source];\
+         })()",
+    );
+    assert_eq!(
+        copied,
+        json!([5, "/a/gi", true, 2, true, true, true, true, true])
+    );
+    let refused = page.evaluate(
+        "[() => 1, Symbol(), document.body, new Proxy({}, {}), new WeakMap(), Promise.resolve()]\
+           .map(value => { try { structuredClone(value); } catch (error) { return error.name; } })",
+    );
+    assert_eq!(refused, json!(vec!["DataCloneError"; 6]));
+}
+
+// https://tc39.es/ecma402/#sec-intl.numberformat.prototype.formattoparts
+#[test]
+fn a_formatted_number_splits_into_its_parts() {
+    let mut page = Page::open("tinybrowser-number-parts", b"<!doctype html>");
+    let parts = page.evaluate(
+        "const parts = (locale, options, value) => new Intl.NumberFormat(locale, options)\
+           .formatToParts(value).map(({ type, value }) => [type, value]);\
+         [parts('en-US', { style: 'currency', currency: 'USD' }, -1234.5),\
+          parts('en-US', { style: 'currency', currency: 'JPY' }, 5000.4),\
+          parts('en-US', { style: 'percent' }, 0.25)]",
+    );
+    assert_eq!(
+        parts,
+        json!([
+            [
+                ["minusSign", "-"],
+                ["currency", "$"],
+                ["integer", "1"],
+                ["group", ","],
+                ["integer", "234"],
+                ["decimal", "."],
+                ["fraction", "50"]
+            ],
+            [
+                ["currency", "¥"],
+                ["integer", "5"],
+                ["group", ","],
+                ["integer", "000"]
+            ],
+            [["integer", "25"], ["percentSign", "%"]]
+        ])
+    );
 }

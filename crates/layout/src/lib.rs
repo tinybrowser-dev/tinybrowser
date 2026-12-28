@@ -23,8 +23,10 @@ pub mod parley_web;
 pub mod parsed;
 pub mod placeholder;
 pub mod query_selector;
+mod relative_selectors;
 pub mod resolve;
 pub mod resolved_style;
+pub mod script_animations;
 pub mod scrolling;
 pub mod serialize;
 pub mod stylo_driver;
@@ -34,6 +36,7 @@ pub mod svg;
 pub mod text;
 pub mod text_input;
 pub mod traversal;
+mod user_agent_shadow;
 pub mod util;
 pub mod web_dom;
 pub mod xml;
@@ -51,13 +54,12 @@ pub use dom::dom_string;
 pub use dom::{
     AnonymousBlockData, Atom, Attribute, Attributes, CanvasData, ChildIter, CustomElementRegistry,
     CustomElementState, Dirtiness, DisplayOuter, DocumentData, DocumentUrl, DomString, ElementData,
-    ElementRareData, ElementState, ExpandedName, FileData, FlatChildren, FormControlState,
-    HitCollector, HitResult, INVALID_BASE_URL, LocalName, Namespace, NamespaceStaticSet, Node,
-    NodeData, NodeFlags, NodeId, NodeKind, NodeStore, NodeTree, Point, Prefix, PrefixStaticSet,
-    QualName, QuirksMode, ReadyState, ShadowRootInit, SpecialElementData, SpecialElementType,
-    TextNodeData, ToggleState, TreeError, VerticalLines, is_valid_custom_element_name,
-    is_valid_shadow_host, local_name, matches_tag, namespace_prefix, namespace_url, ns, nsname,
-    qual_name,
+    ElementRareData, ElementState, ExpandedName, FlatChildren, FormControlState, HitCollector,
+    HitResult, INVALID_BASE_URL, LocalName, Namespace, NamespaceStaticSet, Node, NodeData,
+    NodeFlags, NodeId, NodeKind, NodeStore, NodeTree, Point, Prefix, PrefixStaticSet, QualName,
+    QuirksMode, ReadyState, ShadowRootInit, SpecialElementData, SpecialElementType, TextNodeData,
+    ToggleState, TreeError, VerticalLines, is_valid_custom_element_name, is_valid_shadow_host,
+    local_name, matches_tag, namespace_prefix, namespace_url, ns, nsname, qual_name,
 };
 pub use geometry::{BoxArea, ClientQuad};
 pub use highlight::{HighlightColors, Highlights};
@@ -166,8 +168,8 @@ pub mod node {
     pub use dom::node::{
         AnonymousBlockData, Attribute, Attributes, CanvasData, CustomElementRegistry,
         CustomElementState, Dirtiness, DisplayOuter, DocumentData, ElementData, ElementRareData,
-        FileData, FormControlState, Node, NodeData, NodeFlags, NodeKind, ShadowRootInit,
-        SpecialElementData, SpecialElementType, TextNodeData, VerticalLines,
+        FormControlState, Node, NodeData, NodeFlags, NodeKind, ShadowRootInit, SpecialElementData,
+        SpecialElementType, TextNodeData, VerticalLines,
     };
     pub use style::{
         AtomicSelectorFlags, ComputedStyleRef, ShadowStyles, StyleDataRef, StyloData,

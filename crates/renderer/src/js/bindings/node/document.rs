@@ -344,7 +344,7 @@ impl<'js> document_generated::Document<'js> for JsNode {
         let document = self.handle.0;
         let name = html_element_name(&ctx, document, &arg_0.to_string()?)?;
         let (is, registry) = flatten_creation_options(&ctx, document, options)?;
-        custom_elements::create_element(&ctx, document, name, is, registry)
+        custom_elements::create_element(&ctx, document, name, is.as_deref(), registry)
     }
 
     // https://dom.spec.whatwg.org/#dom-document-createelementns
@@ -364,7 +364,7 @@ impl<'js> document_generated::Document<'js> for JsNode {
             NodeContext::Element,
         )?;
         let (is, registry) = flatten_creation_options(&ctx, document, options)?;
-        custom_elements::create_element(&ctx, document, name, is, registry)
+        custom_elements::create_element(&ctx, document, name, is.as_deref(), registry)
     }
 
     // https://dom.spec.whatwg.org/#dom-document-createtextnode
@@ -1497,7 +1497,7 @@ impl JsNode {
 
     // https://encoding.spec.whatwg.org/#dom-document-characterset
     pub(super) fn character_set(&self, ctx: &Ctx<'_>) -> &'static str {
-        document_character_set(ctx, self.handle.0)
+        document_encoding(ctx, self.handle.0).name()
     }
 
     // https://dom.spec.whatwg.org/#dom-document-contenttype
@@ -1565,6 +1565,7 @@ impl JsNode {
                 super::element::element_generated::SlotAssignmentMode::Manual
             ),
             declarative: false,
+            user_agent: false,
             custom_element_registry: registry,
         };
         let owner = world(&ctx)?;
@@ -1830,11 +1831,11 @@ fn flatten_creation_options(
     ctx: &Ctx<'_>,
     document: NodeId,
     options: document_generated::DOMStringOrElementCreationOptions,
-) -> Result<(bool, Option<CustomElementRegistry>)> {
+) -> Result<(Option<String>, Option<CustomElementRegistry>)> {
     let document_generated::DOMStringOrElementCreationOptions::ElementCreationOptions(options) =
         options
     else {
-        return Ok((false, None));
+        return Ok((None, None));
     };
     let registry =
         custom_elements::requested_or_null(ctx, document, &options.custom_element_registry)?;
@@ -1845,7 +1846,7 @@ fn flatten_creation_options(
             "is and customElementRegistry cannot be combined",
         ));
     }
-    Ok((options.is.is_some(), registry))
+    Ok((options.is, registry))
 }
 
 fn html_element_name(ctx: &Ctx<'_>, document: NodeId, tag: &str) -> Result<QualName> {
@@ -2129,16 +2130,16 @@ pub(super) fn document_first_child(
     })
 }
 
-pub(super) fn document_character_set(ctx: &Ctx<'_>, id: NodeId) -> &'static str {
+pub(super) fn document_encoding(ctx: &Ctx<'_>, id: NodeId) -> &'static encoding_rs::Encoding {
     world(ctx)
         .ok()
         .and_then(|world| {
             world
                 .borrow()
                 .document(id)
-                .map(|parsed| parsed.character_set.name())
+                .map(|parsed| parsed.base().character_set())
         })
-        .unwrap_or(encoding_rs::UTF_8.name())
+        .unwrap_or(encoding_rs::UTF_8)
 }
 
 pub(super) fn element_by_id<'js>(ctx: &Ctx<'js>, root: NodeId, id: &str) -> Result<Value<'js>> {

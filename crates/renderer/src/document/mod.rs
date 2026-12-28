@@ -335,7 +335,7 @@ pub(crate) enum DialContext {
         sandbox: crate::protocol::SandboxFlags,
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
         from_container: bool,
-        persisted: crate::protocol::PersistedState,
+        restore: crate::protocol::DocumentRestore,
     },
     DocumentResource {
         id: u64,
@@ -492,6 +492,19 @@ fn object_resource_type(
     tentative.filter(|mime| !octet_stream(mime))
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state
+struct FrameCommit {
+    restore: crate::protocol::DocumentRestore,
+    request: crate::protocol::DocumentRequest,
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue
+pub(crate) struct QueuedTraversals {
+    pub(crate) deltas: Vec<i32>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-current-session-history-step — when the first of them was queued.
+    pub(crate) step: u64,
+}
+
 fn frame_host(new_frames: &Rc<RefCell<Vec<CreatedFrame>>>) -> crate::js::world::ChildFrameHost {
     let new_frames = Rc::clone(new_frames);
     Rc::new(move |world_rc: &Rc<RefCell<World>>, frame, container| {
@@ -630,41 +643,49 @@ const NOSCRIPT_HIDDEN_CSS: &str = "@namespace html url(http://www.w3.org/1999/xh
 
 enum HeldSubresource {
     Blob(crate::protocol::BlobRecord),
-    Delivered(::dom::request::Bytes),
+    Delivered(DeliveredSubresource),
+}
+
+#[derive(Clone)]
+struct DeliveredSubresource {
+    bytes: ::dom::request::Bytes,
+    charset: Option<&'static encoding_rs::Encoding>,
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
 #[derive(Default)]
 struct SubresourceBytes {
-    entries: HashMap<SubresourceKey, (::dom::request::Bytes, u64)>,
+    entries: HashMap<SubresourceKey, (DeliveredSubresource, u64)>,
     order: VecDeque<(SubresourceKey, u64)>,
     total: usize,
     next_sequence: u64,
 }
 
 impl SubresourceBytes {
-    fn get(&self, key: &SubresourceKey) -> Option<::dom::request::Bytes> {
-        self.entries.get(key).map(|(bytes, _)| bytes.clone())
+    fn get(&self, key: &SubresourceKey) -> Option<DeliveredSubresource> {
+        self.entries
+            .get(key)
+            .map(|(delivered, _)| delivered.clone())
     }
 
-    fn insert(&mut self, key: SubresourceKey, value: ::dom::request::Bytes) {
-        if value.len() > SUBRESOURCE_ENTRY_MAX {
+    fn insert(&mut self, key: SubresourceKey, value: DeliveredSubresource) {
+        if value.bytes.len() > SUBRESOURCE_ENTRY_MAX {
             return;
         }
         if let Some((previous, _)) = self.entries.remove(&key) {
-            self.total = self.total.saturating_sub(previous.len());
+            self.total = self.total.saturating_sub(previous.bytes.len());
         }
-        while self.total + value.len() > SUBRESOURCE_CACHE_CAPACITY {
+        while self.total + value.bytes.len() > SUBRESOURCE_CACHE_CAPACITY {
             let Some((oldest_key, oldest_sequence)) = self.order.pop_front() else {
                 break;
             };
             if matches!(self.entries.get(&oldest_key), Some((_, sequence)) if *sequence == oldest_sequence)
                 && let Some((evicted, _)) = self.entries.remove(&oldest_key)
             {
-                self.total = self.total.saturating_sub(evicted.len());
+                self.total = self.total.saturating_sub(evicted.bytes.len());
             }
         }
-        self.total += value.len();
+        self.total += value.bytes.len();
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1);
         self.order.push_back((key.clone(), sequence));
@@ -684,7 +705,6 @@ struct DocumentResourceRequest {
     document: u32,
     resource_id: usize,
     key: layout::ImageKey,
-    referrer_policy: Option<::dom::request::ReferrerPolicy>,
     node: Option<crate::dom::tree::NodeId>,
     destination: Option<net::csp::Destination>,
 }
@@ -761,7 +781,7 @@ pub(crate) struct Document {
     initial_blank: InitialBlank,
     // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
     frame_loads: FrameLoads,
-    frame_traversals: Vec<i32>,
+    frame_traversals: Option<QueuedTraversals>,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigable
     new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
     load_fired: bool,
@@ -1189,7 +1209,7 @@ impl Document {
             modulepreload_mutation_generation: 0,
             initial_blank: InitialBlank::new(),
             frame_loads: FrameLoads::default(),
-            frame_traversals: Vec::new(),
+            frame_traversals: None,
             new_frames,
             load_fired: false,
             dom_content_loaded_fired: false,
@@ -1301,9 +1321,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#parse-a-url
     #[must_use]
     pub(crate) fn resolve_frame_url(&self, spec: &str) -> Option<Url> {
-        Url::parse(spec)
-            .or_else(|_| self.base_url().join(spec))
-            .ok()
+        self.world.borrow().encoding_parse_url(spec)
     }
 
     // https://w3c.github.io/FileAPI/#blob-url-obtain-object
@@ -1406,6 +1424,22 @@ impl Document {
 
     pub(crate) fn take_new_frames(&mut self) -> Vec<CreatedFrame> {
         std::mem::take(&mut *self.new_frames.borrow_mut())
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
+    pub(crate) fn parsed_frame_position(&self, container: crate::dom::tree::NodeId) -> Option<u32> {
+        self.world.borrow().doc().parsed_frames.position(container)
+    }
+
+    pub(crate) fn take_nested_navigable(
+        &mut self,
+        position: u32,
+    ) -> Option<crate::protocol::NestedNavigable> {
+        self.world
+            .borrow()
+            .doc_mut()
+            .parsed_frames
+            .take_nested(position)
     }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
@@ -1558,8 +1592,19 @@ impl Document {
         self.world.borrow_mut().take_frame_navigations(oldest_task)
     }
 
-    pub(crate) fn take_frame_traversals(&mut self) -> Vec<i32> {
-        std::mem::take(&mut self.frame_traversals)
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
+    pub(in crate::document) fn queue_traversal(&mut self, delta: i32, step: u64) {
+        self.frame_traversals
+            .get_or_insert_with(|| QueuedTraversals {
+                deltas: Vec::new(),
+                step,
+            })
+            .deltas
+            .push(delta);
+    }
+
+    pub(crate) fn take_frame_traversals(&mut self) -> Option<QueuedTraversals> {
+        self.frame_traversals.take()
     }
 
     pub(crate) fn take_stream_publish(&mut self) -> Option<bool> {
@@ -1658,7 +1703,7 @@ impl Document {
             context: DialContext::FrameLoad {
                 embedder,
                 sandbox: navigation.sandbox,
-                persisted: navigation.persisted.clone(),
+                restore: navigation.restore.clone(),
                 from_container: matches!(
                     navigation.target,
                     crate::js::world::NavigationTarget::Container(_)
@@ -1739,7 +1784,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document — a failed or blocked navigation shows an inline document of an opaque origin, so the embedder's contentDocument is null.
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — only a null document leaves the session history alone, so the error document adds its entry.
     pub(crate) fn load_error_document(&mut self, url: &Url) {
-        self.record_navigated(url);
+        self.record_navigated(url, crate::protocol::DocumentRequest::default());
         self.load_about_blank(
             Some(&about_blank()),
             &about_blank(),
@@ -1800,8 +1845,13 @@ impl Document {
         self.load_html("", ContentScriptSource::Keep);
         self.defer_js = false;
         self.initial_blank.active = true;
+        self.world.borrow().doc_mut().lifecycle = DocumentLifecycle::InitialAboutBlank;
+        self.keep_window_for_next_document();
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object — the first navigation of a browsing context keeps its window if the origin stays the same.
+    fn keep_window_for_next_document(&mut self) {
         let world = self.world.borrow();
-        world.doc_mut().lifecycle = DocumentLifecycle::InitialAboutBlank;
         let doc = world.doc();
         self.initial_blank.origin = Some(InheritedOrigin {
             origin: doc.origin.clone(),
@@ -2001,7 +2051,7 @@ impl Document {
         url: &str,
         history: &crate::protocol::HistorySnapshot,
     ) -> Result<(), TabError> {
-        let state = history.state.as_deref();
+        let state = history.restore.state.as_deref();
         let url = Url::parse(url).map_err(|_| TabError::InvalidUrl {
             spec: url.to_owned(),
         })?;
@@ -2029,7 +2079,7 @@ impl Document {
         {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
-            doc.history.restoration = history.persisted.restoration;
+            doc.history.restoration = history.restore.persisted.restoration;
             doc.scroll_restore = None;
         }
         self.queue_hash_change(&previous_url, &url);
@@ -2037,7 +2087,7 @@ impl Document {
         if let Some(state) = restored_state {
             self.fire_js(|js| js.fire_popstate(&state));
         }
-        self.restore_traversed_scroll(&history.persisted, before);
+        self.restore_traversed_scroll(&history.restore.persisted, before);
         Ok(())
     }
 
@@ -2727,7 +2777,7 @@ impl Document {
     pub(crate) fn mount(&mut self, mount: &Mount) {
         // https://w3c.github.io/hr-time/#dfn-time-origin
         self.begin_navigation();
-        self.set_history_state(mount.head.history.state.clone());
+        self.set_history_state(mount.head.history.restore.state.clone());
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
         self.set_document_referrer(mount.head.referrer.clone());
         self.install_tab_state(&mount.tab);
@@ -2823,6 +2873,7 @@ impl Document {
         if opener == crate::protocol::OpenerPolicy::NoReferrer {
             self.set_document_referrer(None);
         }
+        self.keep_window_for_next_document();
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
@@ -2846,7 +2897,6 @@ impl Document {
         let config = self.layout_config();
         let documents = Rc::clone(&self.world.borrow().runtime.documents);
         let mut parsed = documents.borrow_mut().create_empty_html(config);
-        parsed.character_set = encoding_rs::UTF_8;
         if let Some(header) = self.response.content_type.as_deref() {
             parsed.content_type = crate::xml::document_content_type(header);
         }
@@ -2885,7 +2935,7 @@ impl Document {
                 let same_origin = container.doc().origin == world.doc().origin;
                 container
                     .main_document()
-                    .map(|parsed| parsed.character_set)
+                    .map(|parsed| parsed.base().character_set())
                     .filter(|encoding| {
                         same_origin
                             && *encoding != encoding_rs::UTF_16BE
@@ -2945,7 +2995,7 @@ impl Document {
             shared.tree.top_level(self.frame) == self.frame
         };
         self.response.stage_head(head, top_level);
-        self.restore_persisted(&head.history.persisted);
+        self.restore(&head.history.restore);
         // https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
         self.decoder = Some(dial::ResponseDecoder::new(
             head.content_type
@@ -2982,7 +3032,11 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
-    pub(crate) fn record_navigated(&mut self, url: &Url) {
+    pub(crate) fn record_navigated(
+        &mut self,
+        url: &Url,
+        request: crate::protocol::DocumentRequest,
+    ) {
         let outgoing_name = {
             let shared = self.shared.lock();
             crate::protocol::ContextName::parse(shared.tree.name(self.frame))
@@ -2990,6 +3044,7 @@ impl Document {
         self.record_event(RendererEvent::Browser(BrowserEvent::Navigated {
             url: url.to_string(),
             outgoing_name,
+            request,
         }));
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
         self.shared.lock().history.commit(self.frame);
@@ -3021,7 +3076,7 @@ impl Document {
         self.response.character_set = encoding;
         let world = self.world.borrow();
         if let Some(mut parsed) = world.main_document_mut() {
-            parsed.character_set = encoding;
+            parsed.base_mut().set_character_set(encoding);
         }
     }
 
@@ -3455,7 +3510,7 @@ impl Document {
             .borrow_mut()
             .retain(|_, slot| matches!(slot, crate::js::world::EvaluationSlot::Complete(_)));
         self.end_network_activity();
-        self.restore_persisted(&crate::protocol::PersistedState::default());
+        self.forget_restored();
         self.load_delay = LoadDelay::default();
         self.events.retain(|(_, event)| {
             !matches!(
@@ -3872,7 +3927,7 @@ impl Document {
             let Some(mut parsed) = world.main_document_mut() else {
                 return;
             };
-            parsed.character_set = charset;
+            parsed.base_mut().set_character_set(charset);
             if let Some(header) = content_type.as_deref() {
                 parsed.content_type = crate::xml::document_content_type(header);
             }
@@ -3918,7 +3973,10 @@ impl Document {
         self.response.sniff_content_type();
         // https://html.spec.whatwg.org/multipage/parsing.html#xml-parser
         // https://mimesniff.spec.whatwg.org/#xml-mime-type
-        let config = self.layout_config();
+        let config = layout::DocumentConfig {
+            character_set: self.response.character_set,
+            ..self.layout_config()
+        };
         let documents = Rc::clone(&self.world.borrow().runtime.documents);
         let parsed = if let Some(content_type) = self
             .response
@@ -3930,7 +3988,6 @@ impl Document {
                 documents
                     .borrow_mut()
                     .parse_xml_navigated(&buffer, content_type, config);
-            parsed.character_set = self.response.character_set;
             if let Some(header) = self.response.content_type.as_deref() {
                 parsed.content_type = crate::xml::document_content_type(header);
             }
@@ -3954,7 +4011,6 @@ impl Document {
                 buffer
             };
             let mut parsed = documents.borrow_mut().parse_html(&markup, config);
-            parsed.character_set = self.response.character_set;
             // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-document-content-type
             if let Some(header) = self.response.content_type.as_deref() {
                 parsed.content_type = crate::xml::document_content_type(header);
@@ -4386,7 +4442,7 @@ impl Document {
             return false;
         }
         let run = crate::js::parser_run_mode(mode);
-        let Ok(url) = Self::resolve_script_url(base, src) else {
+        let Ok(url) = self.resolve_script_url(base, src) else {
             self.reject_script(id, run);
             return false;
         };
@@ -4597,7 +4653,7 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
     pub(crate) fn base_url(&self) -> Url {
-        // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fallback-base-url
+        // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
         self.world.borrow().main_base_url()
     }
 
@@ -4609,10 +4665,10 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
-    fn resolve_script_url(base: &Url, spec: &str) -> Result<Url, TabError> {
-        let url = Url::parse(spec)
-            .or_else(|_| base.join(spec))
-            .map_err(|_| TabError::InvalidUrl { spec: spec.into() })?;
+    fn resolve_script_url(&self, base: &Url, spec: &str) -> Result<Url, TabError> {
+        let encoding = self.world.borrow().main_character_set();
+        let url = ::dom::encoding_parse_url(spec, base, encoding)
+            .ok_or_else(|| TabError::InvalidUrl { spec: spec.into() })?;
         if !matches!(
             url.scheme(),
             "http" | "https" | "data" | "blob" | web_origin::EXTENSION_SCHEME
@@ -4682,7 +4738,7 @@ impl Document {
             DialContext::FrameLoad {
                 embedder,
                 sandbox,
-                persisted,
+                restore,
                 from_container,
             } => {
                 let mut outcome = outcome;
@@ -4706,7 +4762,18 @@ impl Document {
                         &ancestors,
                         req.required_csp.as_deref(),
                         &request_origin,
-                        persisted,
+                        FrameCommit {
+                            restore,
+                            request: crate::protocol::DocumentRequest::sent(
+                                crate::protocol::NavigationPayload {
+                                    method: req.method.clone(),
+                                    body: req.body.clone(),
+                                    content_type: req.content_type.clone(),
+                                },
+                                &outcome.final_method,
+                                outcome.referrer.clone(),
+                            ),
+                        },
                     )
                 };
                 let referrer = outcome.referrer.clone();
@@ -4870,7 +4937,7 @@ impl Document {
         ancestors: &[Url],
         required_csp: Option<&str>,
         request_origin: &url::Origin,
-        persisted: crate::protocol::PersistedState,
+        commit: FrameCommit,
     ) -> Option<ResponseHead> {
         let url = &outcome.final_url;
         let mut head = ResponseHead::http(
@@ -4880,7 +4947,7 @@ impl Document {
             &outcome.headers,
             outcome.address_space,
         );
-        head.history.persisted = persisted;
+        head.history.restore = commit.restore;
         // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
         if self.csp_bypassed() {
             head.bypass_csp();
@@ -4924,7 +4991,7 @@ impl Document {
                 http_head.policy.required_csp = Some(required.to_owned());
             }
         }
-        self.record_navigated(url);
+        self.record_navigated(url, commit.request);
         Some(head)
     }
 
@@ -5178,10 +5245,19 @@ impl Document {
         }
         self.resource_response_pending = true;
         let shared = ::dom::request::Bytes::from(body.unwrap_or_default().to_vec());
+        // https://drafts.csswg.org/css-syntax-3/#protocol-encoding
+        let charset = outcome
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .and_then(|(_, value)| crate::sniff::charset_from_content_type(value));
         if !destination.is_some_and(net::csp::Destination::settles_as_image) {
             self.subresource_bytes.insert(
                 (request.key.url.clone(), request.key.crossorigin),
-                shared.clone(),
+                DeliveredSubresource {
+                    bytes: shared.clone(),
+                    charset,
+                },
             );
         }
         self.ingest_document_resource(
@@ -5189,7 +5265,10 @@ impl Document {
             request.resource_id,
             outcome.final_url.to_string(),
             shared,
-            ::dom::request::ResponseInfo { origin_clean },
+            ::dom::request::ResponseInfo {
+                origin_clean,
+                charset,
+            },
         );
         if destination == Some(net::csp::Destination::StyleSheet) {
             self.stylesheet_delivered(request.key.url.as_str(), request.node);
@@ -5314,13 +5393,17 @@ impl Document {
     }
 
     fn settle_layout_and_drain(&mut self) {
-        let Some(passes) = self.settle_layout() else {
-            return;
-        };
-        let _ = passes;
-        #[cfg(test)]
-        {
-            self.layout_resolve_passes += u64::from(passes);
+        let now = self.world.borrow().runtime.now();
+        // https://html.spec.whatwg.org/multipage/dom.html#render-blocked — a style computed without the blocking style sheet would become the before-change style of a transition.
+        if !self.is_render_blocked(now) {
+            let Some(passes) = self.settle_layout() else {
+                return;
+            };
+            let _ = passes;
+            #[cfg(test)]
+            {
+                self.layout_resolve_passes += u64::from(passes);
+            }
         }
         // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — this resolve only queues the events it creates; `update_animations_and_send_events` is the one dispatcher.
         self.note_linked_stylesheets();
@@ -6031,7 +6114,7 @@ impl Document {
                 );
             }
             crate::js::ScriptElementSource::Src(src, blob) => {
-                match Self::resolve_script_url(&self.base_url(), src) {
+                match self.resolve_script_url(&self.base_url(), src) {
                     Ok(url) => {
                         let violations = self.script_url_violations(&url, element);
                         if !violations.is_empty() {
@@ -6330,19 +6413,22 @@ impl Document {
         held: HeldSubresource,
         request: DocumentResourceRequest,
     ) {
-        let bytes = match held {
+        let DeliveredSubresource { bytes, charset } = match held {
             HeldSubresource::Blob(record) => {
                 // https://w3c.github.io/FileAPI/#blob-url-entry — the entry's type is the response's Content-Type.
                 if request.destination == Some(net::csp::Destination::Object) {
-                    let headers = [("content-type".to_owned(), record.content_type)];
+                    let headers = [("content-type".to_owned(), record.content_type.clone())];
                     if !self.object_resource_is_image(request.node, &headers, &record.contents) {
                         self.fail_document_resource(request);
                         return;
                     }
                 }
-                ::dom::request::Bytes::from(record.contents)
+                DeliveredSubresource {
+                    charset: crate::sniff::charset_from_content_type(&record.content_type),
+                    bytes: ::dom::request::Bytes::from(record.contents),
+                }
             }
-            HeldSubresource::Delivered(bytes) => bytes,
+            HeldSubresource::Delivered(delivered) => delivered,
         };
         self.resource_response_pending = true;
         self.ingest_document_resource(
@@ -6352,6 +6438,7 @@ impl Document {
             bytes,
             ::dom::request::ResponseInfo {
                 origin_clean: false,
+                charset,
             },
         );
         if request.destination == Some(net::csp::Destination::StyleSheet) {
@@ -6360,21 +6447,9 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data — the fetch starts in a microtask, so a request that the same script replaced is never sent.
-    fn image_request_replaced(
-        &self,
-        request: &::dom::request::Request,
-        newer: &VecDeque<(u32, layout::ResourceRequest)>,
-    ) -> bool {
-        if request.kind != ::dom::request::RequestKind::Image {
-            return false;
-        }
-        let restarted = newer.iter().any(|(_, fetch)| {
-            fetch.request.kind == request.kind
-                && fetch.request.url == request.url
-                && fetch.request.crossorigin == request.crossorigin
-        });
-        restarted
-            || self
+    fn image_request_unawaited(&self, request: &::dom::request::Request) -> bool {
+        request.kind == ::dom::request::RequestKind::Image
+            && self
                 .world
                 .borrow()
                 .main_document_mut()
@@ -6385,6 +6460,7 @@ impl Document {
                         .forget_unawaited_image_request(&layout::ImageKey {
                             url: request.url.clone(),
                             crossorigin: request.crossorigin,
+                            referrer_policy: request.referrer_policy,
                         })
                 })
     }
@@ -6409,7 +6485,7 @@ impl Document {
             let Some((document, fetch)) = queued.pop_front() else {
                 break;
             };
-            if self.image_request_replaced(&fetch.request, &queued) {
+            if self.image_request_unawaited(&fetch.request) {
                 continue;
             }
             let fetch_id = self.next_document_resource_id;
@@ -6430,6 +6506,7 @@ impl Document {
             let key = layout::ImageKey {
                 url: incoming.url.clone(),
                 crossorigin: incoming.crossorigin,
+                referrer_policy: incoming.referrer_policy,
             };
             let image_initiator = self.image_initiator(element);
             let request = DocumentResourceRequest {
@@ -6437,7 +6514,6 @@ impl Document {
                 document,
                 resource_id: fetch.id,
                 key,
-                referrer_policy: incoming.referrer_policy,
                 node: element,
                 destination,
             };
@@ -6473,8 +6549,10 @@ impl Document {
                 self.deliver_held_subresource(held, request);
                 continue;
             }
-            let (referrer, referrer_policy) = self
-                .document_resource_referrer(incoming.style_sheet.clone(), request.referrer_policy);
+            let (referrer, referrer_policy) = self.document_resource_referrer(
+                incoming.style_sheet.clone(),
+                request.key.referrer_policy,
+            );
             let mut dial = QueuedDial::new(
                 DialContext::DocumentResource {
                     id: fetch_id,
@@ -6575,6 +6653,7 @@ impl Document {
                 ::dom::request::Bytes::new(),
                 ::dom::request::ResponseInfo {
                     origin_clean: false,
+                    charset: None,
                 },
             );
         }

@@ -48,7 +48,14 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     let table = Object::new(ctx.clone())?;
     table.set_prototype(None)?;
     bridge.set("__tb_handles", table)?;
-    crate::js::host_fn::register_host_fns!(bridge, ctx, [("evaluatePage", 1, wrap_evaluate_page)]);
+    crate::js::host_fn::register_host_fns!(
+        bridge,
+        ctx,
+        [
+            ("evaluatePage", 1, wrap_evaluate_page),
+            ("__tbClassId", 1, wrap_class_id),
+        ]
+    );
     let isolated_world = Rc::downgrade(world);
     bridge.set(
         "__tb_mint",
@@ -122,6 +129,13 @@ fn wall_now(ctx: Ctx<'_>) -> f64 {
 }
 
 crate::js::host_fn::host_fn!(wrap_wall_now = wall_now(ctx) -> f64);
+
+// https://tc39.es/ecma262/#sec-object-internal-methods-and-internal-slots
+fn class_id(value: Value<'_>) -> Option<u32> {
+    value.class_id()
+}
+
+crate::js::host_fn::host_fn!(wrap_class_id = class_id(value: Value<'_>) -> Option<u32>);
 
 pub(crate) fn mint_handle() -> String {
     let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);

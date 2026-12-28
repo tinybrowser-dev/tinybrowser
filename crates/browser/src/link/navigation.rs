@@ -158,6 +158,11 @@ impl NavigationTask {
         let navigation = PageNavigation {
             document_id: self.document_id.clone(),
             url: self.dial.request.url.clone(),
+            payload: renderer::NavigationPayload {
+                method: self.dial.request.method.clone(),
+                body: self.dial.request.body.clone(),
+                content_type: self.dial.request.content_type.clone(),
+            },
             initiator: self.dial.initiator.clone(),
             result,
         };

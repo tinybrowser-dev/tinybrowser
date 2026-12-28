@@ -39,6 +39,7 @@ mod range;
 mod scheduler;
 mod selection;
 mod service_worker;
+pub(crate) mod web_animations;
 mod webidl;
 mod window;
 mod xpath;
@@ -754,10 +755,7 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
 // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
 fn worker_script_url(world: &World, href: &str, base: &str) -> Option<String> {
     let base = url::Url::parse(base).ok()?;
-    let encoding = world
-        .main_document()
-        .map_or(encoding_rs::UTF_8, |parsed| parsed.character_set);
-    crate::js::url_parts::encoding_parse_url(href, &base, encoding)
+    ::dom::encoding_parse_url(href, &base, world.main_character_set())
         .map(|url| url.as_str().to_owned())
 }
 
@@ -1023,6 +1021,7 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
     parsing::install_xhr_parse(ctx)?;
     parsing::install_document_parse(ctx)?;
     cssom_host::install(ctx)?;
+    web_animations::install(ctx)?;
     origin::install(ctx)?;
     selection::install(ctx)?;
     pointer::install(ctx)?;
@@ -1068,6 +1067,8 @@ fn computed_pseudo_element(code: i32) -> Option<servo_style::selector_parser::Ps
         4 => Some(PseudoElement::FirstLine),
         5 => Some(PseudoElement::FirstLetter),
         7 => Some(PseudoElement::Placeholder),
+        8 => Some(PseudoElement::FileSelectorButton),
+        9 => Some(PseudoElement::DetailsContent),
         _ => None,
     }
 }
@@ -1083,6 +1084,8 @@ fn parse_pseudo_element(text: String) -> i32 {
         ComputedPseudoElement::Cascaded(PseudoElement::FirstLine) => 4,
         ComputedPseudoElement::Cascaded(PseudoElement::FirstLetter) => 5,
         ComputedPseudoElement::Cascaded(PseudoElement::Placeholder) => 7,
+        ComputedPseudoElement::Cascaded(PseudoElement::FileSelectorButton) => 8,
+        ComputedPseudoElement::Cascaded(PseudoElement::DetailsContent) => 9,
         ComputedPseudoElement::Unsupported => 6,
         ComputedPseudoElement::Cascaded(_) | ComputedPseudoElement::Invalid => -1,
     }
@@ -1733,7 +1736,6 @@ const ELEMENT_INTERFACES: &[(&str, &str)] = &[
     ("base", "HTMLBaseElement"),
     ("bdi", "HTMLElement"),
     ("bdo", "HTMLElement"),
-    ("bgsound", "HTMLElement"),
     ("big", "HTMLElement"),
     ("blockquote", "HTMLQuoteElement"),
     ("body", "HTMLBodyElement"),
@@ -1782,7 +1784,6 @@ const ELEMENT_INTERFACES: &[(&str, &str)] = &[
     ("img", "HTMLImageElement"),
     ("input", "HTMLInputElement"),
     ("ins", "HTMLModElement"),
-    ("isindex", "HTMLElement"),
     ("kbd", "HTMLElement"),
     ("label", "HTMLLabelElement"),
     ("legend", "HTMLLegendElement"),
@@ -1823,7 +1824,6 @@ const ELEMENT_INTERFACES: &[(&str, &str)] = &[
     ("small", "HTMLElement"),
     ("source", "HTMLSourceElement"),
     ("slot", "HTMLSlotElement"),
-    ("spacer", "HTMLElement"),
     ("span", "HTMLSpanElement"),
     ("strike", "HTMLElement"),
     ("style", "HTMLStyleElement"),

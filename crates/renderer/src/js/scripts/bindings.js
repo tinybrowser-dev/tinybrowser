@@ -249,6 +249,12 @@ export const __tbDefineMember = (value, name, get) => {
     __proto__: null, get, set: undefined, enumerable: true, configurable: true,
   });
 };
+// https://webidl.spec.whatwg.org/#define-the-operations
+export const __tbDefineMethod = (value, name, method) => {
+  __tbDefineProperty(value.prototype, name, {
+    __proto__: null, value: method, writable: true, enumerable: true, configurable: true,
+  });
+};
 // https://webidl.spec.whatwg.org/#interface-prototype-object
 export const __tbDefineEnumerableMembers = prototype => {
   const names = __tbGetOwnPropertyNames(prototype);

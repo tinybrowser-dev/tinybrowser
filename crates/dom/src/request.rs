@@ -15,6 +15,8 @@ pub use url::Url;
 pub struct ResponseInfo {
     // https://html.spec.whatwg.org/multipage/canvas.html#the-image-argument
     pub origin_clean: bool,
+    // https://drafts.csswg.org/css-syntax-3/#protocol-encoding
+    pub charset: Option<&'static encoding_rs::Encoding>,
 }
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cors-settings-attributes

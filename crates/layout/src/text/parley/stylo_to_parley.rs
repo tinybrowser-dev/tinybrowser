@@ -79,6 +79,24 @@ pub(crate) fn fallback_font_family(
     (!names_generic).then_some(parley::GenericFamily::Serif)
 }
 
+// https://drafts.csswg.org/css-fonts-4/#char-handling-issues
+pub(crate) fn named_font_families(
+    style: &stylo::ComputedValues,
+) -> Option<parley::FontFamily<'static>> {
+    let families = &style.get_font().font_family.families;
+    let named: Vec<_> = families
+        .iter()
+        .filter_map(|family| match query_font_family(family) {
+            parley::QueryFamily::Named(name) => {
+                Some(parley::FontFamilyName::Named(Cow::Owned(name.to_owned())))
+            }
+            parley::QueryFamily::Generic(_) | parley::QueryFamily::Id(_) => None,
+        })
+        .collect();
+    (!named.is_empty() && named.len() < families.iter().count())
+        .then_some(parley::FontFamily::List(Cow::Owned(named)))
+}
+
 pub(crate) fn query_font_family(input: &stylo::SingleFontFamily) -> parley::QueryFamily<'_> {
     match input {
         stylo::SingleFontFamily::FamilyName(name) => 'ret: {

@@ -16,14 +16,16 @@ use crate::stylo_taffy::CopyStyleGetters;
 use crate::util::ImageType;
 use crate::{
     Attribute, BaseDocument, DocMut, DocRef, ElementData, FormControlState, Node, NodeData,
-    QualName, local_name, nsname, qual_name,
+    QualName, local_name, nsname,
 };
 use dom::shadow_host::is_valid_shadow_host;
 use dom::shell::Viewport;
 use selectors::matching::ElementSelectorFlags;
 use servo_style::Atom;
+use servo_style::invalidation::element::invalidation_map::TSStateForInvalidation;
 use servo_style::invalidation::element::restyle_hints::RestyleHint;
 use servo_style::stylesheets::OriginSet;
+use servo_style::values::AtomIdent;
 use style_dom::ElementState;
 use thin_vec::ThinVec;
 
@@ -61,7 +63,7 @@ enum SpecialOp {
     UnloadStylesheet(NodeId),
     UnloadStylesheetPi(NodeId),
     LoadCustomPaintSource(NodeId),
-    ProcessButtonInput(NodeId),
+    ProcessControl(NodeId),
 }
 
 pub struct DocumentMutator<'doc> {
@@ -489,13 +491,22 @@ impl<'doc> DocumentMutator<'doc> {
         self.set_attribute_dom(node_id, name, crate::DomString::from(value));
     }
 
+    pub fn set_attribute_dom(&mut self, node_id: NodeId, name: QualName, value: crate::DomString) {
+        let changed = Self::is_control_attribute(&name).then(|| name.clone());
+        self.write_attribute(node_id, name, value);
+        self.doc.invalidate_relative_selectors_for_change(node_id);
+        if let Some(changed) = changed {
+            self.update_user_agent_shadow(node_id, &changed);
+        }
+    }
+
     #[expect(
         clippy::needless_pass_by_value,
         clippy::nonminimal_bool,
         clippy::too_many_lines,
         reason = "CSS layout/paint geometry and multi-branch spec rules"
     )]
-    pub fn set_attribute_dom(&mut self, node_id: NodeId, name: QualName, value: crate::DomString) {
+    fn write_attribute(&mut self, node_id: NodeId, name: QualName, value: crate::DomString) {
         let quirks = self.doc.quirks_mode();
         let no_namespace = name.ns == markup5ever::ns!();
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
@@ -742,12 +753,21 @@ impl<'doc> DocumentMutator<'doc> {
         }
     }
 
+    pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
+        let changed = Self::is_control_attribute(&name).then(|| name.clone());
+        self.erase_attribute(node_id, name);
+        self.doc.invalidate_relative_selectors_for_change(node_id);
+        if let Some(changed) = changed {
+            self.update_user_agent_shadow(node_id, &changed);
+        }
+    }
+
     #[expect(
         clippy::needless_pass_by_value,
         clippy::too_many_lines,
         reason = "CSS layout/paint geometry and multi-branch spec rules"
     )]
-    pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
+    fn erase_attribute(&mut self, node_id: NodeId, name: QualName) {
         let quirks = self.doc.quirks_mode();
         let no_namespace = name.ns == markup5ever::ns!();
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
@@ -959,6 +979,16 @@ impl<'doc> DocumentMutator<'doc> {
         self.doc.mark_ancestors_dirty(node_id);
     }
 
+    // https://dom.spec.whatwg.org/#concept-element-is-value
+    pub fn set_is_value(&mut self, node_id: NodeId, is_value: Atom) {
+        self.doc
+            .snapshot_node_and(node_id, ElementState::DEFINED, |node| {
+                if let Some(element) = node.element_data_mut() {
+                    element.set_is_value(Some(is_value));
+                }
+            });
+    }
+
     // https://dom.spec.whatwg.org/#concept-element-defined
     pub fn set_defined(&mut self, node_id: NodeId, defined: bool) {
         self.doc
@@ -991,7 +1021,7 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         }
         if present {
-            states.push(state);
+            states.push(state.clone());
         } else {
             states.retain(|existing| *existing != state);
         }
@@ -1006,7 +1036,8 @@ impl<'doc> DocumentMutator<'doc> {
         let target = parent.unwrap_or(node_id);
         self.doc
             .set_restyle_hint(target, RestyleHint::restyle_subtree());
-        self.doc.restyle_relative_selector_anchors(node_id);
+        self.doc
+            .invalidate_relative_selectors_for_custom_state(node_id, AtomIdent::cast(&state));
         self.doc.has_changes = true;
     }
 
@@ -1083,6 +1114,9 @@ impl<'doc> DocumentMutator<'doc> {
 
     pub fn remove_node(&mut self, node_id: NodeId) {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+        if node_is_in_document {
+            self.doc.invalidate_relative_selectors_for_removal(node_id);
+        }
         self.process_removed_subtree(node_id);
 
         if let Some((parent_id, prev, next)) = self.doc.nodes.unlink_child(node_id) {
@@ -1113,6 +1147,9 @@ impl<'doc> DocumentMutator<'doc> {
         on_drop: &mut dyn FnMut(NodeId),
     ) -> Option<Node> {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+        if node_is_in_document {
+            self.doc.invalidate_relative_selectors_for_removal(node_id);
+        }
         self.process_removed_subtree(node_id);
 
         let unlinked = self.doc.nodes.unlink_child(node_id);
@@ -1141,7 +1178,13 @@ impl<'doc> DocumentMutator<'doc> {
 
     pub fn remove_and_drop_all_children(&mut self, node_id: NodeId) {
         let parent_is_in_doc = self.doc.nodes[node_id].flags.is_in_document();
-        let children = self.doc.nodes.detach_all_children(node_id);
+        let children: Vec<NodeId> = self.doc.nodes.children(node_id).collect();
+        for &child_id in &children {
+            if parent_is_in_doc {
+                self.doc.invalidate_relative_selectors_for_removal(child_id);
+            }
+            self.doc.nodes.unlink_child(child_id);
+        }
         if !children.is_empty() {
             self.doc.insert_damage(node_id, ALL_DAMAGE);
         }
@@ -1219,7 +1262,6 @@ impl<'doc> DocumentMutator<'doc> {
             self.doc.mark_damaged(node_id);
         }
         self.doc.mark_ancestors_dirty(node_id);
-        self.doc.restyle_relative_selector_anchors(node_id);
         if labels_a_select {
             self.rebuild_select_of(node_id);
         }
@@ -1265,14 +1307,17 @@ impl<'doc> DocumentMutator<'doc> {
             .selector_flags(parent_id)
             .map_or_else(ElementSelectorFlags::empty, style::AtomicSelectorFlags::get);
         let mut hint = RestyleHint::empty();
-        if flags.intersects(
-            ElementSelectorFlags::HAS_EMPTY_SELECTOR
-                | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
-                | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
-        ) {
+        if flags.contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR) {
             hint |= RestyleHint::RESTYLE_SELF;
+            self.doc.invalidate_relative_selectors_for_position(
+                parent_id,
+                TSStateForInvalidation::EMPTY,
+            );
         }
-        self.doc.restyle_relative_selector_anchors(parent_id);
+        let counts_positions = flags.intersects(
+            ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH
+                | ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF,
+        );
         let earlier_element = if flags.intersects(
             ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS
                 | ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR,
@@ -1291,30 +1336,32 @@ impl<'doc> DocumentMutator<'doc> {
             )
         {
             hint |= RestyleHint::RESTYLE_DESCENDANTS;
-        } else {
-            if flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) {
-                let mut cur = after;
-                while let Some(id) = cur {
-                    let next = self.doc.nodes[id].next_sibling;
-                    self.doc
-                        .set_restyle_hint(id, RestyleHint::restyle_subtree());
-                    cur = next;
-                }
+            if counts_positions {
+                self.invalidate_positions_from(self.doc.nodes[parent_id].first_child);
             }
-            if flags.contains(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) {
-                let later_element = first_element_at_or_after(self.doc.nodes, after);
-                if earlier_element.is_none()
-                    && let Some(id) = later_element
-                {
-                    self.doc
-                        .set_restyle_hint(id, RestyleHint::restyle_subtree());
-                }
-                if later_element.is_none()
-                    && let Some(id) = earlier_element
-                {
-                    self.doc
-                        .set_restyle_hint(id, RestyleHint::restyle_subtree());
-                }
+        } else if flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) {
+            let mut sibling = after;
+            while let Some(id) = sibling {
+                self.doc
+                    .set_restyle_hint(id, RestyleHint::restyle_subtree());
+                sibling = self.doc.nodes[id].next_sibling;
+            }
+            if counts_positions {
+                self.invalidate_positions_from(after);
+            }
+        }
+        if flags.contains(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) {
+            let later_element = first_element_at_or_after(self.doc.nodes, after);
+            let moved_edge = match (earlier_element, later_element) {
+                (None, Some(id)) => Some((id, TSStateForInvalidation::NTH_EDGE_FIRST)),
+                (Some(id), None) => Some((id, TSStateForInvalidation::NTH_EDGE_LAST)),
+                _ => None,
+            };
+            if let Some((id, edge)) = moved_edge {
+                self.doc
+                    .set_restyle_hint(id, RestyleHint::restyle_subtree());
+                self.doc
+                    .invalidate_relative_selectors_for_position(id, edge);
             }
         }
 
@@ -1329,6 +1376,14 @@ impl<'doc> DocumentMutator<'doc> {
         }
         self.doc.styles.set_dirty_descendants(parent_id);
         self.doc.mark_ancestors_dirty(parent_id);
+    }
+
+    // https://drafts.csswg.org/selectors/#relational
+    fn invalidate_positions_from(&self, first: Option<NodeId>) {
+        for id in std::iter::successors(first, |&id| self.doc.nodes[id].next_sibling) {
+            self.doc
+                .invalidate_relative_selectors_for_position(id, TSStateForInvalidation::NTH);
+        }
     }
 
     pub fn remove_node_if_unparented(&mut self, node_id: NodeId) {
@@ -1395,6 +1450,9 @@ impl<'doc> DocumentMutator<'doc> {
 
             let child_was_in_doc = child.flags.is_in_document();
             self.mutations_occurred |= child_was_in_doc;
+            if child_was_in_doc {
+                self.doc.invalidate_relative_selectors_for_removal(child_id);
+            }
             let Some((old_parent_id, old_prev, old_next)) = self.doc.nodes.unlink_child(child_id)
             else {
                 continue;
@@ -1430,6 +1488,10 @@ impl<'doc> DocumentMutator<'doc> {
                     .nodes
                     .insert_child_before(parent_id, anchor_id, child_id),
                 None => self.doc.nodes.append_child(parent_id, child_id),
+            }
+            if new_parent_is_in_document {
+                self.doc
+                    .invalidate_relative_selectors_for_insertion(child_id);
             }
         }
 
@@ -1809,7 +1871,7 @@ impl DocumentMutator<'_> {
                 SpecialOp::UnloadStylesheet(node_id) => self.unload_stylesheet(node_id),
                 SpecialOp::UnloadStylesheetPi(node_id) => self.unload_pi_stylesheet(node_id),
                 SpecialOp::LoadCustomPaintSource(node_id) => self.load_custom_paint_src(node_id),
-                SpecialOp::ProcessButtonInput(node_id) => self.process_button_input(node_id),
+                SpecialOp::ProcessControl(node_id) => self.process_control(node_id),
             }
         }
 
@@ -1862,10 +1924,10 @@ impl DocumentMutator<'_> {
                     if element.name.expanded() == nsname!(html:"object") {
                         self.eager_op_queue.push(SpecialOp::LoadObject(node_id));
                     }
-                    self.eager_op_queue
-                        .push(SpecialOp::ProcessButtonInput(node_id));
+                    self.eager_op_queue.push(SpecialOp::ProcessControl(node_id));
                     self.form_nodes.insert(node_id);
                 }
+                "details" => self.eager_op_queue.push(SpecialOp::ProcessControl(node_id)),
                 _ => {}
             }
         });
@@ -1929,7 +1991,6 @@ impl DocumentMutator<'_> {
                 }
                 SpecialElementData::CheckboxInput => {}
                 SpecialElementData::Slot(_) => {}
-                SpecialElementData::FileInput(_) => {}
                 SpecialElementData::None => {}
             }
         });
@@ -1971,7 +2032,9 @@ impl DocumentMutator<'_> {
     // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
     pub fn attach_shadow_root(&mut self, host: NodeId, init: ShadowRootInit) -> NodeId {
         let id = self.doc.create_node(NodeData::ShadowRoot { host, init });
-        self.doc.styles.ensure_shadow_styles(id);
+        if !init.user_agent {
+            self.doc.styles.ensure_shadow_styles(id);
+        }
         self.doc.shadow_roots.push(id);
         if let Some(element) = self.doc.nodes[host].element_data_mut() {
             element.set_shadow_root(Some(id));
@@ -2047,6 +2110,9 @@ impl DocumentMutator<'_> {
     )]
     pub fn move_node(&mut self, node_id: NodeId, parent_id: NodeId, before: Option<NodeId>) {
         let new_parent_in_document = self.doc.nodes[parent_id].flags.is_in_document();
+        if self.doc.nodes[node_id].flags.is_in_document() {
+            self.doc.invalidate_relative_selectors_for_removal(node_id);
+        }
         let unlinked = self.doc.nodes.unlink_child(node_id);
         let old_parent = unlinked.map(|(old_parent, _, _)| old_parent);
         let old_parent_in_document =
@@ -2083,6 +2149,8 @@ impl DocumentMutator<'_> {
         self.mutations_occurred = true;
 
         if new_parent_in_document {
+            self.doc
+                .invalidate_relative_selectors_for_insertion(node_id);
             self.restyle_for_child_list_change(parent_id, new_prev, new_next);
             if self.doc.styles.has_primary_styles(node_id) {
                 self.doc
@@ -2139,6 +2207,7 @@ impl DocumentMutator<'_> {
         let rel_attr = node.attr(local_name!("rel"));
         let href_attr = node.attr(local_name!("href"));
         let media_attr = node.attr(local_name!("media")).map(str::to_owned);
+        let charset_attr = node.attr(local_name!("charset")).map(str::to_owned);
 
         let (Some(rels), Some(href)) = (rel_attr, href_attr) else {
             return;
@@ -2158,10 +2227,8 @@ impl DocumentMutator<'_> {
             && media_attr
                 .as_deref()
                 .is_none_or(|media| self.doc.media_matches(media));
-        self.fetch_stylesheet(target_id, url, critical);
-    }
-    fn fetch_stylesheet(&mut self, owner: NodeId, url: url::Url, critical: bool) -> usize {
-        self.doc.fetch_stylesheet(owner, url, critical)
+        self.doc
+            .fetch_stylesheet(target_id, url, charset_attr.as_deref(), critical);
     }
 
     // https://www.w3.org/TR/xml-stylesheet/
@@ -2202,7 +2269,9 @@ impl DocumentMutator<'_> {
         let Some(url) = self.doc.resolve_url(href) else {
             return;
         };
-        let request_id = self.fetch_stylesheet(node_id, url, false);
+        let request_id = self
+            .doc
+            .fetch_stylesheet(node_id, url, value("charset"), false);
         self.doc.pi_stylesheet_requests.insert(node_id, request_id);
     }
 
@@ -2321,12 +2390,9 @@ impl DocumentMutator<'_> {
             let previous = self.doc.image_requests.remove(&target_id);
             if let Some(previous) = previous {
                 if let Some(previous_key) = previous.key
-                    && let Some(waiters) =
-                        self.doc.pending_images.get_mut(&previous_key.url).and_then(
-                            |by_crossorigin| by_crossorigin.get_mut(&previous_key.crossorigin),
-                        )
+                    && let Some(pending) = self.doc.pending_images.get_mut(&previous_key)
                 {
-                    waiters.waiters.retain(|(node, _)| *node != target_id);
+                    pending.waiters.retain(|(node, _)| *node != target_id);
                 }
                 self.doc.layout.clear_image_data(target_id);
                 let node = &mut self.doc.nodes[target_id];
@@ -2373,12 +2439,12 @@ impl DocumentMutator<'_> {
         let key = src.as_ref().map(|url| ImageKey {
             url: url.clone(),
             crossorigin,
+            referrer_policy,
         });
         // https://html.spec.whatwg.org/multipage/images.html#reacting-to-dom-mutations
         self.doc.image_request_generation = self.doc.image_request_generation.wrapping_add(1);
         let state = ImageRequestState {
             key: key.clone(),
-            referrer_policy,
             status: ImageRequestStatus::Pending,
             final_url: None,
             origin_clean: false,
@@ -2391,9 +2457,7 @@ impl DocumentMutator<'_> {
                 .doc
                 .image_requests
                 .get(&target_id)
-                .is_some_and(|previous| {
-                    previous.key == state.key && previous.referrer_policy == state.referrer_policy
-                })
+                .is_some_and(|previous| previous.key == state.key)
         {
             return;
         }
@@ -2402,13 +2466,9 @@ impl DocumentMutator<'_> {
         if let Some(previous) = previous.as_ref()
             && previous.key != key
             && let Some(previous_key) = &previous.key
-            && let Some(waiters) = self
-                .doc
-                .pending_images
-                .get_mut(&previous_key.url)
-                .and_then(|by_crossorigin| by_crossorigin.get_mut(&previous_key.crossorigin))
+            && let Some(pending) = self.doc.pending_images.get_mut(previous_key)
         {
-            waiters.waiters.retain(|(node, _)| *node != target_id);
+            pending.waiters.retain(|(node, _)| *node != target_id);
         }
         self.doc.layout.clear_image_data(target_id);
         let node = &mut self.doc.nodes[target_id];
@@ -2421,7 +2481,7 @@ impl DocumentMutator<'_> {
         self.doc.insert_damage(target_id, ALL_DAMAGE);
 
         // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
-        let Some(src) = src else {
+        let Some(key) = key else {
             let generation = self.doc.image_request_generation;
             self.doc
                 .pending_image_failures
@@ -2431,7 +2491,7 @@ impl DocumentMutator<'_> {
         if let Some(cached) = self
             .doc
             .image_cache
-            .get(&src)
+            .get(&key.url)
             .and_then(|by_crossorigin| by_crossorigin.get(&crossorigin))
             .cloned()
         {
@@ -2448,25 +2508,15 @@ impl DocumentMutator<'_> {
             return;
         }
 
-        if let Some(waiting_list) = self
-            .doc
-            .pending_images
-            .get_mut(&src)
-            .and_then(|by_crossorigin| by_crossorigin.get_mut(&crossorigin))
-        {
-            // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
-            let waiter = (target_id, ImageType::Image);
-            let same_request = previous.as_ref().is_none_or(|previous| {
-                previous.key != key || previous.referrer_policy == referrer_policy
-            });
-            if same_request {
-                if !waiting_list.waiters.contains(&waiter) {
-                    waiting_list.waiters.push(waiter);
-                }
-                self.doc
-                    .notify_image_settled(target_id, ImageOutcome::Started { delays_load_event });
-                return;
+        // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
+        let waiter = (target_id, ImageType::Image);
+        if let Some(pending) = self.doc.pending_images.get_mut(&key) {
+            if !pending.waiters.contains(&waiter) {
+                pending.waiters.push(waiter);
             }
+            self.doc
+                .notify_image_settled(target_id, ImageOutcome::Started { delays_load_event });
+            return;
         }
 
         // https://html.spec.whatwg.org/multipage/images.html#lazy-loading
@@ -2489,10 +2539,9 @@ impl DocumentMutator<'_> {
             return;
         }
 
-        let key = key.expect("a resolved source has a key");
         let mut request = self
             .doc
-            .build_request(src.clone())
+            .build_request(key.url.clone())
             .kind(dom::request::RequestKind::Image)
             .node(target_id);
         request.headers.insert(
@@ -2508,14 +2557,13 @@ impl DocumentMutator<'_> {
         let request_id = self.doc.enqueue_resource_request(
             request,
             PendingResourceKind::Image {
-                request_url: src.clone(),
+                request_url: key.url.clone(),
                 kind: ImageType::Image,
-                key,
+                key: key.clone(),
             },
         );
-        let waiter = (target_id, ImageType::Image);
-        self.doc.pending_images.entry(src).or_default().insert(
-            crossorigin,
+        self.doc.pending_images.insert(
+            key,
             crate::document::PendingImage {
                 request_id,
                 waiters: vec![waiter],
@@ -2584,7 +2632,6 @@ impl DocumentMutator<'_> {
             target_id,
             ImageRequestState {
                 key: None,
-                referrer_policy: None,
                 status: ImageRequestStatus::Pending,
                 final_url: None,
                 origin_clean: false,
@@ -2716,7 +2763,7 @@ impl DocumentMutator<'_> {
         }
     }
 
-    fn process_button_input(&mut self, target_id: NodeId) {
+    fn process_control(&mut self, target_id: NodeId) {
         let node = &self.doc.nodes[target_id];
         let Some(data) = node.element_data() else {
             return;
@@ -2728,7 +2775,6 @@ impl DocumentMutator<'_> {
 
         let tagname = data.name.local.as_ref();
         let type_attr = data.attr(local_name!("type"));
-        let value = data.attr(local_name!("value"));
 
         if let ("input", Some("checkbox" | "radio")) = (tagname, type_attr) {
             let element = self.doc.nodes[target_id].element_data_mut().unwrap();
@@ -2739,33 +2785,7 @@ impl DocumentMutator<'_> {
             return;
         }
 
-        if let Some(value) = value.filter(|_| data.is_button_input()) {
-            let value = value.to_string();
-            let id = self.create_text_node(&value);
-            self.append_children(target_id, &[id]);
-            return;
-        }
-        if let ("input", Some("file")) = (tagname, type_attr) {
-            let button_id = self.create_element(
-                qual_name!("button", html),
-                vec![
-                    Attribute {
-                        name: qual_name!("type", html),
-                        value: crate::DomString::from("button"),
-                    },
-                    Attribute {
-                        name: qual_name!("tabindex", html),
-                        value: crate::DomString::from("-1"),
-                    },
-                ],
-            );
-            let label_id = self.create_element(qual_name!("label", html), vec![]);
-            let text_id = self.create_text_node(crate::form::EMPTY_FILE_INPUT_LABEL);
-            let button_text_id = self.create_text_node("Browse");
-            self.append_children(target_id, &[button_id, label_id]);
-            self.append_children(label_id, &[text_id]);
-            self.append_children(button_id, &[button_text_id]);
-        }
+        self.build_user_agent_shadow(target_id);
     }
 }
 

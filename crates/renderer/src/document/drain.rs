@@ -105,7 +105,7 @@ impl Document {
         if !self.tasks.is_empty() || self.frame_loads.has_event() || self.dials.has_queued() {
             return true;
         }
-        if !self.frame_traversals.is_empty() || self.world.borrow().has_frame_navigations() {
+        if self.frame_traversals.is_some() || self.world.borrow().has_frame_navigations() {
             return true;
         }
         if self.world.borrow().has_outbox_work() {
@@ -694,10 +694,7 @@ impl Document {
                 handling,
             } => self.apply_fragment_navigation(&old_url, &url, handling),
             RealmRequest::Record(event) => self.record_event(RendererEvent::Browser(*event)),
-            RealmRequest::HistoryTraverse { delta } => {
-                // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
-                self.frame_traversals.push(delta);
-            }
+            RealmRequest::HistoryTraverse { delta, step } => self.queue_traversal(delta, step),
             RealmRequest::StopLoading => self.stop_loading(),
             RealmRequest::CspViolation(Some(target), violations) => {
                 self.fire_csp_violations(target, &violations);
@@ -936,7 +933,7 @@ impl Document {
                 .classic_script_results
                 .insert(element, crate::js::world::ClassicScriptResult::Pending);
         }
-        let Ok(url) = Self::resolve_script_url(&self.base_url(), &src) else {
+        let Ok(url) = self.resolve_script_url(&self.base_url(), &src) else {
             self.reject_script(element, run);
             return;
         };
@@ -1058,7 +1055,7 @@ impl Document {
                 );
             }
             crate::js::ScriptElementSource::Src(src, blob) => {
-                match Self::resolve_script_url(&self.base_url(), &src) {
+                match self.resolve_script_url(&self.base_url(), &src) {
                     Ok(url) => {
                         let violations = self.script_url_violations(&url, element);
                         if !violations.is_empty() {

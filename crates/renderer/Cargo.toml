@@ -28,6 +28,7 @@ secure-context = { workspace = true }
 service-workers = { workspace = true }
 # Parser QualNames flow into `dom` as one type, no conversion layer.
 markup5ever = { workspace = true }
+bitflags = { version = "2.8", features = ["serde"] }
 # The XML `Name` production for `createProcessingInstruction`; the parser fork
 # owns the only copy of the table.
 xml5ever = { workspace = true }

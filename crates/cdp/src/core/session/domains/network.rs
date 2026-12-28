@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::time::{Duration, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -17,11 +18,20 @@ impl PageSession {
     pub(super) async fn network(&self, command: cdp::Command) -> Outcome {
         match command {
             // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-enable
-            cdp::Command::Enable(_) => {
+            cdp::Command::Enable(params) => {
+                let max_post_data_size = params
+                    .max_post_data_size
+                    .map(|size| {
+                        usize::try_from(size)
+                            .map_err(|_| DispatchError::InvalidParams("maxPostDataSize".to_owned()))
+                    })
+                    .transpose()?
+                    .and_then(NonZeroUsize::new);
                 {
                     let mut state = self.state();
                     state.subscribe()?;
                     state.network_enabled = true;
+                    state.max_post_data_size = max_post_data_size;
                 }
                 self.update_network_subscription();
                 reply::<cdp::EnableParams>(cdp::EnableResult {})
@@ -37,6 +47,9 @@ impl PageSession {
                 }
                 self.update_network_subscription();
                 reply::<cdp::DisableParams>(cdp::DisableResult {})
+            }
+            cdp::Command::GetRequestPostData(params) => {
+                reply::<cdp::GetRequestPostDataParams>(self.request_post_data(&params)?)
             }
             cdp::Command::GetResponseBody(params) => {
                 reply::<cdp::GetResponseBodyParams>(self.response_body(&params)?)
@@ -62,6 +75,41 @@ impl PageSession {
         self.automation
             .set_blocked_urls(self.tab.id(), params.urls.unwrap_or_default());
         Ok(())
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getRequestPostData
+    fn request_post_data(
+        &self,
+        params: &cdp::GetRequestPostDataParams,
+    ) -> Result<cdp::GetRequestPostDataResult, DispatchError> {
+        let request = params
+            .request_id
+            .0
+            .strip_prefix("net-")
+            .and_then(|number| number.parse::<u64>().ok())
+            .ok_or_else(|| {
+                DispatchError::Failed("No resource with given id was found".to_owned())
+            })?;
+        let body = self
+            .connection
+            .browser
+            .network_broker()
+            .request_body_with_tab(NetworkRequestId::new(request))
+            .filter(|(owner, body)| *owner == Some(self.tab.id()) && !body.is_empty())
+            .map(|(_, body)| body)
+            .ok_or_else(|| {
+                DispatchError::Failed("No post data available for the request".to_owned())
+            })?;
+        Ok(match std::str::from_utf8(&body) {
+            Ok(text) => cdp::GetRequestPostDataResult {
+                post_data: text.to_owned(),
+                base_64_encoded: false,
+            },
+            Err(_) => cdp::GetRequestPostDataResult {
+                post_data: BASE64_STANDARD.encode(&body),
+                base_64_encoded: true,
+            },
+        })
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getResponseBody
@@ -123,9 +171,9 @@ pub(in crate::core::session) async fn execute(
         // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-enable — the browser target loads nothing of its own
         cdp::Command::Enable(_) => reply::<cdp::EnableParams>(cdp::EnableResult {}),
         cdp::Command::Disable(_) => reply::<cdp::DisableParams>(cdp::DisableResult {}),
-        cdp::Command::GetResponseBody(_) | cdp::Command::SetBlockedUrLs(_) => {
-            Err(DispatchError::MethodNotFound)
-        }
+        cdp::Command::GetRequestPostData(_)
+        | cdp::Command::GetResponseBody(_)
+        | cdp::Command::SetBlockedUrLs(_) => Err(DispatchError::MethodNotFound),
         cdp::Command::SetExtraHttpHeaders(params) => {
             let tab = target.page()?;
             set_extra_http_headers(tab, params).await?;
