@@ -1000,7 +1000,9 @@ impl Engine {
                     Some(nested) => self.load_restored_child(&place, nested),
                     None => self.load_new_child(&place),
                 }
-                if let Some(document) = self.frames.get_mut(&parent) {
+                if !self.was_lazy_loaded(&place)
+                    && let Some(document) = self.frames.get_mut(&parent)
+                {
                     document.mark_frame_load_pending(container);
                 }
                 self.publish_frame_document(container, frame);
@@ -1022,7 +1024,26 @@ impl Engine {
         Some(navigation.with_sandbox(place.sandbox))
     }
 
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#current-navigation-was-lazy-loaded
+    fn was_lazy_loaded(&self, place: &ChildPlace) -> bool {
+        self.frames.get(&place.parent).is_some_and(|document| {
+            document
+                .world()
+                .borrow()
+                .frame_was_lazy_loaded(place.container)
+        })
+    }
+
+    fn cancel_lazy_navigation(&self, frame: FrameId) {
+        if let Some(document) = self.frames.get(&frame) {
+            document.world().borrow().cancel_lazy_navigation(frame);
+        }
+    }
+
     fn load_new_child(&mut self, place: &ChildPlace) {
+        if self.was_lazy_loaded(place) {
+            return;
+        }
         let Some(navigation) = self.attribute_navigation(place) else {
             return;
         };
@@ -1043,6 +1064,7 @@ impl Engine {
             self.load_new_child(place);
             return;
         }
+        self.cancel_lazy_navigation(place.frame);
         let navigation =
             match attributes {
                 Some(navigation) if shows_attributes => Some(navigation),
@@ -2520,6 +2542,7 @@ impl Engine {
             .and_then(|document| document.blob_url_entry(spec));
         let navigation =
             FrameNavigation::get(NavigationTarget::Frame(frame), spec.to_owned()).with_blob(blob);
+        self.cancel_lazy_navigation(frame);
         if let Some(chosen) = self.choose_navigable(frame, navigation) {
             self.commit_navigation(&chosen);
         }

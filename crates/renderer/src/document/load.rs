@@ -15,7 +15,7 @@ impl LoadDelay {
     pub(crate) fn guard(&self) -> LoadDelayGuard {
         self.pending.set(self.pending.get() + 1);
         LoadDelayGuard {
-            pending: Rc::clone(&self.pending),
+            pending: Some(Rc::clone(&self.pending)),
         }
     }
 
@@ -25,12 +25,21 @@ impl LoadDelay {
 }
 
 pub(crate) struct LoadDelayGuard {
-    pending: Rc<Cell<usize>>,
+    pending: Option<Rc<Cell<usize>>>,
+}
+
+impl LoadDelayGuard {
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:potentially-delays-the-load-event — an iframe whose current navigation was lazy loaded delays nothing
+    pub(crate) fn without_delay() -> Self {
+        Self { pending: None }
+    }
 }
 
 impl Drop for LoadDelayGuard {
     fn drop(&mut self) {
-        self.pending.set(self.pending.get() - 1);
+        if let Some(pending) = &self.pending {
+            pending.set(pending.get() - 1);
+        }
     }
 }
 

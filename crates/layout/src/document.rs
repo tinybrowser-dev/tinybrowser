@@ -19,6 +19,7 @@ use crate::parley_web::{InlineBuilderScratch, TextEditorDriver};
 use crate::scrolling::{ScrollAnimations, ScrollTarget};
 use crate::stylo_driver::{DeviceChanges, make_device, make_media_data};
 use crate::stylo_driver::{StyleView, UserAgentStylesheet, init_stylo_prefs};
+use crate::stylo_taffy::CopyStyleGetters;
 use crate::traversal::TreeTraverser;
 use crate::util::ImageType;
 use crate::{
@@ -493,8 +494,8 @@ impl<'a> DocMut<'a> {
     }
 
     #[inline]
-    pub(crate) fn lazy_image_in_viewport(&self, node_id: NodeId) -> bool {
-        self.as_ref().lazy_image_in_viewport(node_id)
+    pub(crate) fn lazy_element_in_viewport(&self, node_id: NodeId) -> bool {
+        self.as_ref().lazy_element_in_viewport(node_id)
     }
 
     #[inline]
@@ -955,12 +956,44 @@ impl DocMut<'_> {
 }
 
 impl DocRef<'_> {
-    // https://html.spec.whatwg.org/multipage/images.html#lazy-loading
-    pub(crate) fn lazy_image_in_viewport(self, node_id: NodeId) -> bool {
+    // https://html.spec.whatwg.org/multipage/rendering.html#being-rendered
+    pub(crate) fn is_being_rendered(self, node_id: NodeId) -> bool {
+        let Some(node) = self.nodes.get(node_id) else {
+            return false;
+        };
+        if !node.flags.is_in_document()
+            || self
+                .doc
+                .styles
+                .primary_styles(node_id)
+                .is_none_or(|styles| styles.clone_display().is_contents())
+        {
+            return false;
+        }
+        let mut current = Some(node);
+        while let Some(node) = current {
+            if node.is_element()
+                && self
+                    .doc
+                    .styles
+                    .primary_styles(node.id)
+                    .is_none_or(|styles| styles.clone_display().is_none())
+            {
+                return false;
+            }
+            current = node
+                .flat_parent(self.nodes)
+                .map(|parent| &self.nodes[parent]);
+        }
+        true
+    }
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-intersection-observer
+    #[must_use]
+    pub fn lazy_element_in_viewport(self, node_id: NodeId) -> bool {
         let Some(node) = self.get_node(node_id) else {
             return false;
         };
-        if matches!(node.taffy_display(&self.doc.styles), taffy::Display::None) {
+        if !self.is_being_rendered(node_id) {
             return false;
         }
         let position = node.absolute_position(self.nodes, &self.doc.layout, 0.0, 0.0);

@@ -124,8 +124,9 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — a frame with a `src` or a `srcdoc` delays the load event from its insertion, before the engine starts its navigation.
     pub(in crate::document) fn frame_load_unstarted(&self) -> bool {
         self.new_frames.borrow().iter().any(|created| {
-            self.frame_srcdoc(created.container).is_some()
-                || self.frame_src(created.container).is_some()
+            !self.world.borrow().frame_was_lazy_loaded(created.container)
+                && (self.frame_srcdoc(created.container).is_some()
+                    || self.frame_src(created.container).is_some())
         }) || self.world.borrow().has_container_navigations()
     }
 

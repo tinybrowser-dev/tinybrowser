@@ -19,6 +19,7 @@ pub(crate) use events::handler_attribute_violations;
 pub(crate) mod fonts;
 mod host_fn;
 mod intl;
+pub(crate) mod lazy_load;
 pub(crate) mod modules;
 mod runtime;
 mod shims;

@@ -881,3 +881,47 @@ fn an_event_at_an_adopted_element_is_created_in_the_realm_the_element_came_from(
         json!([true, false])
     );
 }
+
+// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-loading-attributes
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
+#[test]
+fn a_lazy_iframe_loads_when_it_comes_near_the_viewport_or_becomes_eager() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-lazy-iframe");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const resumptions = {
+                 scrolled: iframe => iframe.scrollIntoView(),
+                 eager: iframe => { iframe.loading = 'eager'; },
+                 unset: iframe => iframe.removeAttribute('loading'),
+                 navigated: iframe => { iframe.contentWindow.location = '/form'; },
+             };
+             const wait = time => new Promise(resolve => setTimeout(resolve, time));
+             const seen = {};
+             for (const [name, resume] of Object.entries(resumptions)) {
+                 const events = [];
+                 frame.srcdoc = `<div style='height: 1000vh'></div>
+                     <iframe loading=lazy src=/child></iframe>`;
+                 await loaded();
+                 const page = frame.contentDocument;
+                 const iframe = page.querySelector('iframe');
+                 iframe.onload = () => events.push(iframe.contentWindow.location.pathname);
+                 await wait(150);
+                 events.push('resume');
+                 resume(iframe);
+                 while (events.length < 2) await wait(10);
+                 iframe.scrollIntoView();
+                 await wait(150);
+                 seen[name] = events;
+             }
+             return seen;"
+        ),
+        json!({
+            "scrolled": ["resume", "/child"],
+            "eager": ["resume", "/child"],
+            "unset": ["resume", "/child"],
+            "navigated": ["resume", "/form"],
+        })
+    );
+}

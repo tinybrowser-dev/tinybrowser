@@ -1359,7 +1359,9 @@ impl Document {
         self.materialize_pending_frames();
         for container in created {
             // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
-            self.mark_frame_load_pending(container);
+            if !self.world.borrow().frame_was_lazy_loaded(container) {
+                self.mark_frame_load_pending(container);
+            }
         }
     }
 
@@ -6881,8 +6883,14 @@ impl Document {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:potentially-delays-the-load-event
     pub(crate) fn mark_frame_load_pending(&mut self, container: crate::dom::tree::NodeId) {
-        self.frame_loads.start(container, self.load_delay.guard());
+        let delay = if self.world.borrow().frame_was_lazy_loaded(container) {
+            LoadDelayGuard::without_delay()
+        } else {
+            self.load_delay.guard()
+        };
+        self.frame_loads.start(container, delay);
     }
 
     pub(crate) fn pending_frame_loads(&self) -> Vec<crate::dom::tree::NodeId> {
@@ -6943,6 +6951,12 @@ impl Document {
             .doc_mut()
             .insertion_load_fired
             .remove(&container);
+        self.world
+            .borrow()
+            .doc_mut()
+            .state
+            .lazy_frames
+            .forget(container);
         let _ = self.frame_loads.take_pending(container);
     }
 

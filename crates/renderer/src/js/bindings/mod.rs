@@ -1578,6 +1578,10 @@ pub(crate) fn destroy_child_navigables(ctx: &Ctx<'_>, containers: &[NodeId]) -> 
         if let Some(child) = &child {
             fire_frame_unload(child);
         }
+        if let Some(owner) = owning_world(ctx, *container) {
+            let owner = owner.borrow();
+            owner.doc_mut().state.lazy_frames.forget(*container);
+        }
         let shared = world.borrow().shared();
         let mut shared = shared.lock();
         if shared.tree.frame_for_container(*container) == Some(frame) {

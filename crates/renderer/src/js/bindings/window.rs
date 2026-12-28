@@ -364,6 +364,9 @@ fn navigate_to_fragment(
     if owner.borrow().is_unloading() {
         return;
     }
+    if let Some(frame) = owner.borrow().frame() {
+        owner.borrow().cancel_lazy_navigation(frame);
+    }
     let user_activated = caller.borrow().user_activation_active();
     let replace = force_replace || location_must_replace(owner, user_activated);
     owner.borrow().queue_scroll_report();

@@ -1705,6 +1705,7 @@ pub(crate) struct DocumentState {
     pub(crate) base_href_seen: HashMap<NodeId, Option<String>>,
     base_results: HashMap<NodeId, Option<Url>>,
     frame_navigations: Vec<FrameNavigation>,
+    pub(crate) lazy_frames: super::lazy_load::LazyFrames,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     pub(crate) unload_counter: u32,
     // https://html.spec.whatwg.org/multipage/scripting.html#parser-inserted
@@ -1858,6 +1859,7 @@ impl DocumentState {
         self.base_href_seen.clear();
         self.base_results.clear();
         self.frame_navigations.clear();
+        self.lazy_frames.clear();
         self.unload_counter = 0;
         self.parser_inserted.clear();
         self.pending_stylesheets.clear();
@@ -1971,6 +1973,7 @@ impl DocumentState {
 
     // https://dom.spec.whatwg.org/#garbage-collection
     fn prune_dead_nodes(&mut self, keep: impl Fn(NodeId) -> bool) {
+        self.lazy_frames.retain(&keep);
         self.applied_csp_metas.retain(|node| keep(*node));
         self.blocked_bases.retain(|node| keep(*node));
         self.base_href_seen.retain(|node, _| keep(*node));
@@ -3285,6 +3288,7 @@ impl World {
             .borrow_mut()
             .pending_frames
             .push((frame, container));
+        self.process_inserted_frame(container);
         true
     }
 
@@ -3988,6 +3992,7 @@ impl World {
     pub(crate) fn queue_frame_navigation(&mut self, mut navigation: FrameNavigation) {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
         if let Some(frame) = self.navigation_destination(&navigation) {
+            self.cancel_lazy_navigation(frame);
             let other = (Some(frame) != self.frame())
                 .then(|| self.frame_world(frame))
                 .flatten();
@@ -4006,7 +4011,9 @@ impl World {
             .and_then(|source| self.frame_world(source))
         {
             Some(source) => source.borrow().blob_url_entry(&navigation.spec),
-            None => self.blob_url_entry(&navigation.spec),
+            None => navigation
+                .blob
+                .or_else(|| self.blob_url_entry(&navigation.spec)),
         };
         self.runtime
             .registry
@@ -4103,7 +4110,8 @@ impl World {
             .frame_navigations
             .iter()
             .any(|navigation| {
-                matches!(navigation.target, NavigationTarget::Container(_))
+                matches!(navigation.target, NavigationTarget::Container(container)
+                    if !self.frame_was_lazy_loaded(container))
                     && navigation.srcdoc.is_none()
                     && !navigation.spec.is_empty()
             })
