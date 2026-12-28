@@ -69,23 +69,15 @@ impl DocMut<'_> {
         let had_changes = self.has_changes;
         self.has_changes = false;
 
-        self.resolve_stylist(current_time_for_animations);
-
-        self.determine_objects();
-
-        if !self.incremental_layout {
-            self.mark_all_damaged();
-        }
-
-        self.propagate_damage_flags(root_node_id);
-
-        self.resolve_layout_children();
-        #[cfg(debug_assertions)]
-        self.assert_layout_parents_consistent();
-
-        self.resolve_deferred_tasks();
+        self.resolve_boxes(root_node_id, current_time_for_animations);
         if had_changes {
             self.load_used_font_faces();
+            // https://drafts.csswg.org/css-fonts-4/#local-font-fallback — an installed face is ready in the pass that asks for it
+            if std::mem::take(&mut self.font_invalidation_pending) {
+                self.invalidate_inline_contexts();
+                self.has_changes = false;
+                self.resolve_boxes(root_node_id, current_time_for_animations);
+            }
         }
         self.flush_pending_style_images();
 
@@ -108,6 +100,24 @@ impl DocMut<'_> {
         self.clear_damage_and_dirty_flags(doc_node_id);
 
         self.hover_refresh_pending = true;
+    }
+
+    fn resolve_boxes(&mut self, root_node_id: NodeId, now: f64) {
+        self.resolve_stylist(now);
+
+        self.determine_objects();
+
+        if !self.incremental_layout {
+            self.mark_all_damaged();
+        }
+
+        self.propagate_damage_flags(root_node_id);
+
+        self.resolve_layout_children();
+        #[cfg(debug_assertions)]
+        self.assert_layout_parents_consistent();
+
+        self.resolve_deferred_tasks();
     }
 
     pub fn resolve_if_needed(&mut self, _current_time_for_animations: f64) {

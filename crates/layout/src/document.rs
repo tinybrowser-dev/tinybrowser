@@ -53,8 +53,8 @@ use servo_style::{
     selector_parser::SnapshotMap,
     shared_lock::{Locked, SharedRwLock, StylesheetGuards},
     stylesheets::{
-        AllowImportRules, CssRule, CssRuleType, DocumentStyleSheet, FontFaceRule, Origin,
-        Stylesheet, StylesheetInDocument, UrlExtraData,
+        AllowImportRules, CssRuleType, DocumentStyleSheet, FontFaceRule, Origin, Stylesheet,
+        StylesheetInDocument, UrlExtraData,
     },
     stylist::Stylist,
 };
@@ -2819,53 +2819,20 @@ impl BaseDocument {
         node_id: Option<NodeId>,
         cssom_sheet: u64,
     ) {
-        type SheetFontFace = (
-            ServoArc<Locked<FontFaceRule>>,
-            Option<String>,
-            Option<Vec<cssparser::UnicodeRange>>,
-            style::font_face_match::FaceDescriptors,
-            Option<url::Url>,
-        );
-        let faces: Vec<SheetFontFace> = {
+        let (rules, sheet_url) = {
             let guard = self.guard.read();
             let contents = sheet.contents(&guard);
-            let sheet_url = Some(contents.url_data.0.as_ref().clone());
-            contents
-                .rules(&guard)
-                .iter()
-                .filter_map(|rule| {
-                    let CssRule::FontFace(rule) = rule else {
-                        return None;
-                    };
-                    let descriptors = &rule.read_with(&guard).descriptors;
-                    Some((
-                        rule.clone(),
-                        descriptors
-                            .font_family
-                            .as_ref()
-                            .map(|family| family.name.to_ascii_lowercase().to_string()),
-                        descriptors.unicode_range.clone(),
-                        style::font_face_match::FaceDescriptors::from_descriptors(descriptors),
-                        sheet_url.clone(),
-                    ))
-                })
-                .collect()
+            (
+                crate::font_face_events::font_face_rules(
+                    contents.rules(&guard),
+                    self.stylist.device(),
+                    &guard,
+                ),
+                contents.url_data.0.as_ref().clone(),
+            )
         };
-        for (rule, family, unicode_range, descriptors, sheet_url) in faces {
-            let id = self.font_face_id(&rule, cssom_sheet);
-            self.queue_font_face(
-                crate::net::FontFaceLoadKey {
-                    id,
-                    rule,
-                    sheet_url,
-                    source_index: 0,
-                    cssom_sheet,
-                },
-                node_id,
-                family,
-                unicode_range,
-                descriptors,
-            );
+        for rule in rules {
+            self.load_font_face_rule(&rule, Some(sheet_url.clone()), node_id, cssom_sheet);
         }
     }
 
@@ -2895,6 +2862,8 @@ impl BaseDocument {
             descriptors,
             started: false,
             failed: false,
+            effective: true,
+            loaded: None,
         });
     }
 
@@ -2944,6 +2913,8 @@ impl DocMut<'_> {
     pub(crate) fn load_used_font_faces(&mut self) {
         use servo_style::values::computed::font::SingleFontFamily;
         use style::font_face_match::UsedFace;
+
+        self.order_font_faces();
 
         let mut unstarted_families: HashSet<&str> = HashSet::new();
         for face in &self.font_faces {
@@ -3042,7 +3013,7 @@ impl DocMut<'_> {
 
         let mut family_faces: HashMap<&str, Vec<usize>> = HashMap::new();
         for (index, face) in self.font_faces.iter().enumerate() {
-            if !face.failed {
+            if face.effective && !face.failed {
                 family_faces
                     .entry(face.family.as_str())
                     .or_default()
@@ -3114,7 +3085,6 @@ impl DocMut<'_> {
                 crate::net::font_face_source(&key.rule, &guard, index)
             };
             let Some(source) = source else { continue };
-            let crate::net::FontFaceSourceEntry::Url(url, format) = source;
             let overrides = {
                 let guard = self.guard.read();
                 crate::net::font_face_overrides(&key.rule, &guard)
@@ -3128,11 +3098,28 @@ impl DocMut<'_> {
                 );
                 return;
             };
-            self.set_font_face_loading(key.id);
+            let (url, format) = match source {
+                // https://drafts.csswg.org/css-fonts-4/#local-font-fallback
+                crate::net::FontFaceSourceEntry::Local(name) => {
+                    let Some(blob) =
+                        crate::text::local_fonts::find(&mut self.font_ctx.lock().unwrap(), &name)
+                    else {
+                        continue;
+                    };
+                    let font_key = crate::net::FontFaceLoadKey {
+                        source_index: index,
+                        ..key
+                    };
+                    self.install_font_face(font_key, node_id, blob, overrides, None);
+                    return;
+                }
+                crate::net::FontFaceSourceEntry::Url(url, format) => (url, format),
+            };
             let font_key = crate::net::FontFaceLoadKey {
                 source_index: index,
                 ..key
             };
+            self.set_font_face_loading(font_key.id);
             let request = crate::net::stamped_request(url.clone(), self.abort_signal.as_ref())
                 .kind(dom::request::RequestKind::Font)
                 .style_sheet(font_key.sheet_url.clone());
@@ -3153,6 +3140,59 @@ impl DocMut<'_> {
             crate::font_face_events::FontFaceLoadStatus::Error,
             None,
         );
+    }
+
+    // https://drafts.csswg.org/css-fonts-4/#src-desc
+    fn install_font_face(
+        &mut self,
+        key: crate::net::FontFaceLoadKey,
+        node_id: Option<NodeId>,
+        blob: Blob<u8>,
+        overrides: crate::net::FontFaceOverrides,
+        resolved_url: Option<String>,
+    ) {
+        let loaded = crate::net::LoadedFontFace { blob, overrides };
+        if !crate::font_face_events::register_font_face(
+            &mut self.font_ctx.lock().unwrap().collection,
+            &loaded,
+        ) {
+            self.load_font_face_sources(
+                crate::net::FontFaceLoadKey {
+                    source_index: key.source_index + 1,
+                    ..key
+                },
+                node_id,
+            );
+            return;
+        }
+        if let Some(position) = self
+            .font_faces
+            .iter()
+            .position(|face| face.key.id == key.id)
+        {
+            self.font_faces[position].loaded = Some(loaded);
+            self.register_font_faces_after(position);
+        }
+        self.record_font_face_settled(
+            key.id,
+            crate::font_face_events::FontFaceLoadStatus::Loaded,
+            resolved_url,
+        );
+        self.invalidate_fonts();
+    }
+
+    fn invalidate_fonts(&mut self) {
+        if let Some(root_id) = self.try_root_element().map(|root| root.id) {
+            self.set_restyle_hint(root_id, RestyleHint::recascade_subtree());
+        }
+        self.font_invalidation_pending = true;
+    }
+
+    // https://drafts.csswg.org/css-cascade-5/#layer-ordering
+    fn order_font_faces(&mut self) {
+        if self.doc.order_font_face_records() {
+            self.invalidate_fonts();
+        }
     }
 
     #[expect(
@@ -3278,53 +3318,15 @@ impl DocMut<'_> {
                 }
             }
             Resource::Font(bytes, overrides) => {
-                let font = Blob::new(Arc::new(bytes));
-
-                let unicode_range = overrides
-                    .descriptors
-                    .unicode_range
-                    .map(parley::fontique::UnicodeRangeSet::new);
-                let info_override = parley::fontique::FontInfoOverride {
-                    family_name: overrides.family_name.as_deref(),
-                    weight: overrides.descriptors.weight.map(|(min, _)| min),
-                    style: overrides.descriptors.style.map(|(min, _)| min),
-                    width: overrides.descriptors.width.map(|(min, _)| min),
-                    unicode_range: unicode_range.as_ref(),
-                    ..Default::default()
-                };
-
-                let mut global_font_ctx = self.font_ctx.lock().unwrap();
-                let families = global_font_ctx
-                    .collection
-                    .register_fonts(font, Some(info_override))
-                    .len();
-                drop(global_font_ctx);
-
-                if families == 0 {
-                    // https://drafts.csswg.org/css-fonts-4/#src-desc
-                    if let Some(key) = res.font_face {
-                        self.load_font_face_sources(
-                            crate::net::FontFaceLoadKey {
-                                source_index: key.source_index + 1,
-                                ..key
-                            },
-                            res.node_id,
-                        );
-                    }
-                    return;
-                }
                 if let Some(key) = res.font_face {
-                    self.record_font_face_settled(
-                        key.id,
-                        crate::font_face_events::FontFaceLoadStatus::Loaded,
+                    self.install_font_face(
+                        key,
+                        res.node_id,
+                        Blob::new(Arc::new(bytes)),
+                        overrides,
                         res.resolved_url,
                     );
                 }
-
-                if let Some(root_id) = self.try_root_element().map(|root| root.id) {
-                    self.set_restyle_hint(root_id, RestyleHint::recascade_subtree());
-                }
-                self.font_invalidation_pending = true;
             }
             Resource::None => {}
         }

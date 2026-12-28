@@ -1,6 +1,7 @@
 pub use parlance;
 pub use style::{FaceDescriptors, FontFaceOverrides};
 
+pub(crate) mod local_fonts;
 pub(crate) mod parley;
 pub(crate) mod svg_fonts;
 

@@ -1079,13 +1079,14 @@ impl DocMut<'_> {
 
         let doc = &mut *self.doc;
         let guard = doc.guard.read();
-        let inserted_font_face = if live {
-            match &new_rule {
-                CssRule::FontFace(rule) => Some(rule.clone()),
-                _ => None,
-            }
+        let inserted_font_faces = if live {
+            crate::font_face_events::font_face_rules(
+                std::slice::from_ref(&new_rule),
+                doc.stylist.device(),
+                &guard,
+            )
         } else {
-            None
+            Vec::new()
         };
         let (change_kind, ancestors) = match &list {
             RuleList::Css(_) => (RuleChangeKind::Insertion, ancestors.as_slice()),
@@ -1103,7 +1104,7 @@ impl DocMut<'_> {
         drop(guard);
         self.enqueue_import_requests(loader.into_imports());
         self.dirty_sheet_shadows(sheet_id);
-        if let Some(rule) = inserted_font_face {
+        for rule in inserted_font_faces {
             self.load_font_face_rule(&rule, None, owner, sheet_id);
         }
         Ok(index)

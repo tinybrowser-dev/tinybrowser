@@ -22,6 +22,7 @@ use std::{
 use dom::request::{AbortSignal, Bytes, Request};
 
 use parley::FontContext;
+use parley::fontique::Blob;
 use url::Url;
 
 use crate::text::FaceDescriptors;
@@ -95,6 +96,15 @@ pub(crate) struct FontFaceRecord {
     pub(crate) started: bool,
     // https://drafts.csswg.org/css-fonts-4/#font-face-rule-processing
     pub(crate) failed: bool,
+    // https://drafts.csswg.org/css-conditional-3/#processing — a rule in a group that does not apply is ignored
+    pub(crate) effective: bool,
+    pub(crate) loaded: Option<LoadedFontFace>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LoadedFontFace {
+    pub(crate) blob: Blob<u8>,
+    pub(crate) overrides: FontFaceOverrides,
 }
 
 impl FontFaceRecord {
@@ -287,6 +297,7 @@ pub(crate) fn parse_font_bytes(
 
 // https://drafts.csswg.org/css-fonts-4/#src-desc
 pub(crate) enum FontFaceSourceEntry {
+    Local(String),
     Url(Url, FontFaceSourceFormatKeyword),
 }
 
@@ -303,7 +314,7 @@ pub(crate) fn font_face_source(
     let descriptor = &rule.read_with(guard).descriptors;
     let source = descriptor.src.as_ref()?.0.get(index)?;
     let url_source = match source {
-        Source::Local(_) => return None,
+        Source::Local(name) => return Some(FontFaceSourceEntry::Local(name.name.to_string())),
         Source::Url(url_source) => url_source,
     };
     let url = url_source.url.url()?;
