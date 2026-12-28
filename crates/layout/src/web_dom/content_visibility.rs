@@ -18,12 +18,6 @@ pub struct ContentVisibilityChange {
     pub skips_contents: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelevanceUpdate {
-    Any,
-    OnlyGained,
-}
-
 #[derive(Clone, Copy)]
 struct Edges {
     left: f64,
@@ -223,20 +217,18 @@ impl WebDocMut<'_> {
             .collect()
     }
 
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — runs before the layout of the update
+    pub fn start_content_relevance_update(&mut self) {
+        for node_id in self.auto_candidates() {
+            self.base_mut()
+                .change_relevance(node_id, AutoBox::start_rendering_update);
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
     // https://drafts.csswg.org/css-contain-2/#proximity-to-the-viewport
-    pub fn update_content_relevance(
-        &mut self,
-        update: RelevanceUpdate,
-    ) -> Vec<ContentVisibilityChange> {
+    pub fn determine_content_relevance(&mut self) -> Vec<ContentVisibilityChange> {
         self.update_relevance_to_user_actions();
-        if update == RelevanceUpdate::Any {
-            self.doc
-                .base
-                .layout_mut()
-                .content_visibility_mut()
-                .set_awaits_rendering_update(false);
-        }
         let mut changes = Vec::new();
         for node_id in self.auto_candidates() {
             let base = DocRef::new(self.nodes, &self.doc.base);
@@ -253,17 +245,7 @@ impl WebDocMut<'_> {
             }
             let is_close = base.is_close_to_viewport(node_id);
             self.base_mut().change_relevance(node_id, |auto_box| {
-                if is_close || update == RelevanceUpdate::Any {
-                    auto_box.is_close_to_viewport = is_close;
-                }
-                if update == RelevanceUpdate::Any {
-                    auto_box.scroll_target = match auto_box.scroll_target {
-                        ScrollTargetState::Requested => ScrollTargetState::Painted,
-                        ScrollTargetState::Painted | ScrollTargetState::Inactive => {
-                            ScrollTargetState::Inactive
-                        }
-                    };
-                }
+                auto_box.proximity.determine(is_close);
             });
             let auto_box = self
                 .doc
@@ -273,14 +255,6 @@ impl WebDocMut<'_> {
                 .auto_box_mut(node_id);
             let is_relevant = auto_box.is_relevant();
             let was_reported = auto_box.reported.replace(is_relevant);
-            let is_held_for_scroll = auto_box.scroll_target == ScrollTargetState::Painted;
-            if is_held_for_scroll {
-                self.doc
-                    .base
-                    .layout_mut()
-                    .content_visibility_mut()
-                    .set_awaits_rendering_update(true);
-            }
             if was_reported != Some(is_relevant) {
                 changes.push(ContentVisibilityChange {
                     node_id,
@@ -288,6 +262,11 @@ impl WebDocMut<'_> {
                 });
             }
         }
+        self.doc
+            .base
+            .layout_mut()
+            .content_visibility_mut()
+            .finish_determination();
         changes
     }
 }
@@ -300,7 +279,7 @@ impl DocMut<'_> {
         if auto_box.is_relevant() != was_relevant {
             self.layout
                 .content_visibility_mut()
-                .set_awaits_rendering_update(true);
+                .request_rendering_update();
             self.insert_damage(node_id, ALL_DAMAGE);
             self.has_changes = true;
         }

@@ -27,11 +27,64 @@ pub struct ContentVisibilityTable {
 // https://drafts.csswg.org/css-contain-2/#relevant-to-the-user
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct AutoBox {
-    pub(crate) is_close_to_viewport: bool,
+    pub(crate) proximity: Proximity,
     pub(crate) is_focused: bool,
     pub(crate) is_selected: bool,
     pub(crate) scroll_target: ScrollTargetState,
     pub(crate) reported: Option<bool>,
+}
+
+// https://drafts.csswg.org/css-contain-2/#proximity-to-the-viewport
+// https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — only the first determination takes effect in the update that makes it; a later one waits for the next update, as in Chromium and Firefox
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Proximity {
+    #[default]
+    NotDetermined,
+    Determined {
+        is_close: bool,
+        next: Option<bool>,
+    },
+}
+
+impl Proximity {
+    pub(crate) fn determine(&mut self, is_close: bool) {
+        *self = match *self {
+            Self::NotDetermined => Self::Determined {
+                is_close,
+                next: None,
+            },
+            Self::Determined {
+                is_close: current, ..
+            } => Self::Determined {
+                is_close: current,
+                next: (is_close != current).then_some(is_close),
+            },
+        };
+    }
+
+    fn start_rendering_update(&mut self) {
+        if let Self::Determined {
+            next: Some(is_close),
+            ..
+        } = *self
+        {
+            *self = Self::Determined {
+                is_close,
+                next: None,
+            };
+        }
+    }
+
+    const fn is_close(self) -> bool {
+        matches!(self, Self::Determined { is_close: true, .. })
+    }
+
+    const fn next(self) -> Option<bool> {
+        match self {
+            Self::NotDetermined => None,
+            Self::Determined { next, .. } => next,
+        }
+    }
 }
 
 // https://drafts.csswg.org/cssom-view/#scroll-a-target-into-view — as in Chromium, a skipped scroll target stays relevant until the rendering update after the scroll has been painted
@@ -45,10 +98,22 @@ pub(crate) enum ScrollTargetState {
 
 impl AutoBox {
     pub(crate) fn is_relevant(self) -> bool {
-        self.is_close_to_viewport
+        self.proximity.is_close()
             || self.is_focused
             || self.is_selected
             || self.scroll_target != ScrollTargetState::Inactive
+    }
+
+    pub(crate) fn start_rendering_update(&mut self) {
+        self.proximity.start_rendering_update();
+        self.scroll_target = match self.scroll_target {
+            ScrollTargetState::Requested => ScrollTargetState::Painted,
+            ScrollTargetState::Painted | ScrollTargetState::Inactive => ScrollTargetState::Inactive,
+        };
+    }
+
+    fn awaits_rendering_update(self) -> bool {
+        self.proximity.next().is_some() || self.scroll_target != ScrollTargetState::Inactive
     }
 }
 
@@ -73,8 +138,23 @@ impl ContentVisibilityTable {
         self.awaits_rendering_update
     }
 
-    pub(crate) const fn set_awaits_rendering_update(&mut self, awaits: bool) {
-        self.awaits_rendering_update = awaits;
+    pub(crate) const fn request_rendering_update(&mut self) {
+        self.awaits_rendering_update = true;
+    }
+
+    pub(crate) fn finish_determination(&mut self) {
+        self.awaits_rendering_update = self
+            .auto_boxes
+            .values()
+            .any(|auto_box| auto_box.awaits_rendering_update());
+    }
+
+    // https://drafts.csswg.org/css-contain-2/#proximity-to-the-viewport
+    #[must_use]
+    pub fn shows_more_contents_next_update(&self) -> bool {
+        self.auto_boxes
+            .values()
+            .any(|auto_box| auto_box.proximity.next() == Some(true))
     }
 
     pub(crate) fn auto_boxes(&self) -> impl Iterator<Item = DomNodeId> + '_ {

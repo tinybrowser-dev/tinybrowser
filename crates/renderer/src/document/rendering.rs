@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use layout::web_dom::content_visibility::{ContentVisibilityChange, RelevanceUpdate};
+use layout::web_dom::content_visibility::ContentVisibilityChange;
 
 use super::Document;
 use crate::js::world::has_render_blocking_token;
@@ -296,15 +296,14 @@ impl Document {
         self.for_each_isolated_realm(crate::js::JsRealm::start_pending_animations);
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — contents that become relevant are laid out before the update paints; after the first round relevance is only gained, so the rounds end.
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — contents that become relevant are laid out before the update paints; each box has one first determination, so the rounds end.
     fn determine_content_visibility(&mut self) {
         let mut changes: Vec<ContentVisibilityChange> = Vec::new();
-        let mut update = RelevanceUpdate::Any;
         loop {
             let round = {
                 let world = self.world.borrow();
                 match world.main_document_mut() {
-                    Some(mut parsed) => parsed.doc_mut().update_content_relevance(update),
+                    Some(mut parsed) => parsed.doc_mut().determine_content_relevance(),
                     None => Vec::new(),
                 }
             };
@@ -313,7 +312,6 @@ impl Document {
             }
             changes.retain(|change| !round.iter().any(|new| new.node_id == change.node_id));
             changes.extend(round);
-            update = RelevanceUpdate::OnlyGained;
             let _passes = self.settle_layout();
         }
         for change in changes {
@@ -322,6 +320,26 @@ impl Document {
                 super::Task::ContentVisibilityChange(change),
             );
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
+    fn start_content_relevance_update(&mut self) {
+        let world = self.world.borrow();
+        if let Some(mut parsed) = world.main_document_mut() {
+            parsed.doc_mut().start_content_relevance_update();
+        }
+    }
+
+    // https://drafts.csswg.org/css-contain-2/#proximity-to-the-viewport
+    pub(crate) fn shows_more_contents_next_update(&self) -> bool {
+        self.world.borrow().main_document().is_some_and(|parsed| {
+            parsed
+                .document
+                .base
+                .layout()
+                .content_visibility()
+                .shows_more_contents_next_update()
+        })
     }
 
     // https://drafts.csswg.org/css-sizing-4/#last-remembered
@@ -335,6 +353,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — "Recalculate styles and update layout for doc" runs before each gather, so a callback's style change is laid out and gathered again before the update paints.
     pub(crate) fn gather_and_broadcast_active_resize_observations(&mut self) {
         self.observations_pending.set(false);
+        self.start_content_relevance_update();
         for _ in 0..RESIZE_OBSERVER_DEPTH_LIMIT {
             let _passes = self.settle_layout();
             self.determine_content_visibility();

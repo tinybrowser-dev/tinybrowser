@@ -2076,6 +2076,14 @@ impl Engine {
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
         // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — a requested paint is a rendering opportunity, so it consumes one rendering update and then paints what that update produced.
         self.update_rendering();
+        // https://drafts.csswg.org/css-contain-2/#proximity-to-the-viewport — contents that came close to the viewport show one update later, so the paint waits for that update
+        if self
+            .frames
+            .values()
+            .any(crate::document::Document::shows_more_contents_next_update)
+        {
+            self.update_rendering();
+        }
         self.paint_frame(frame, request)
     }
 
