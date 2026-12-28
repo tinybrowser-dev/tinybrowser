@@ -1797,8 +1797,16 @@ async fn route_window_call(
             }
         }
         BrowsingContextCall::Opener(_) => {
-            let opener = context.tabs.opener(tab).map(TabId::window);
+            let opener = context.tabs.window_opener(tab).map(TabId::window);
             send_typed_reply::<browsing::Opener>(&context.responder, id, &opener).await?;
+        }
+        BrowsingContextCall::DisownOpener(_) => {
+            context.tabs.disown_opener(tab);
+            send_typed_reply::<browsing::DisownOpener>(&context.responder, id, &()).await?;
+        }
+        BrowsingContextCall::Creator(_) => {
+            let creator = context.tabs.opener(tab).map(TabId::window);
+            send_typed_reply::<browsing::Creator>(&context.responder, id, &creator).await?;
         }
         BrowsingContextCall::WindowMessage(browsing::WindowMessage { window, message }) => {
             route_window_message(context, assignment, tab, id, window, message).await?;
@@ -3336,6 +3344,13 @@ impl ServiceContext {
                 Some(ServicePayload::reply::<browsing::WindowClose>(&()))
             }
             BrowsingContextCall::Opener(_) => Some(ServicePayload::reply::<browsing::Opener>(
+                &self.tabs.window_opener(caller).map(TabId::window),
+            )),
+            BrowsingContextCall::DisownOpener(_) => {
+                self.tabs.disown_opener(caller);
+                Some(ServicePayload::reply::<browsing::DisownOpener>(&()))
+            }
+            BrowsingContextCall::Creator(_) => Some(ServicePayload::reply::<browsing::Creator>(
                 &self.tabs.opener(caller).map(TabId::window),
             )),
             BrowsingContextCall::WindowMessage(browsing::WindowMessage { window, message }) => {

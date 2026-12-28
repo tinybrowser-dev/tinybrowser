@@ -396,6 +396,11 @@ Object.defineProperty(globalThis, 'name', {
           case 'closed': return closedTabs.has(tab);
           case 'postMessage': return postMessage;
           case 'opener': {
+            const sameOrigin = host.__tbWindowGlobal(tab);
+            const own = sameOrigin == null
+              ? undefined
+              : __tbReflectGetOwnPropertyDescriptor(sameOrigin, 'opener');
+            if (own !== undefined && own.set === undefined) return own.value;
             const opener = host.__tbWindowOpenerId(tab);
             if (opener === null || opener === undefined) return null;
             return opener === host.__tbOwnWindow() ? globalThis : remoteWindow(opener);
@@ -542,6 +547,16 @@ Object.defineProperty(globalThis, 'name', {
       const tab = host.__tbWindowOpener();
       return tab === null || tab === undefined ? null : remoteWindow(tab);
     },
+    set(value) {
+      if (value === null) {
+        host.__tbDisownOpener();
+        return;
+      }
+      __tbDefineProperty(this === undefined ? globalThis : this, 'opener', {
+        value, writable: true, enumerable: true, configurable: true,
+      });
+    },
+    enumerable: true,
     configurable: true,
   });
 })();

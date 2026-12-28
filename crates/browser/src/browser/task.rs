@@ -49,6 +49,8 @@ struct TabRecord {
     group: BrowsingContextGroupId,
     opener: Option<TabId>,
     opener_frame: Option<renderer::FrameId>,
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener — "opener = null" clears what the page reads; the opener can still navigate, message and close the window
+    opener_disowned: bool,
     // https://w3c.github.io/webdriver-bidi/#original-opener
     original_opener: Option<(TabId, renderer::FrameId)>,
     names: TabNames,
@@ -73,6 +75,7 @@ impl TabRecord {
             group,
             opener: None,
             opener_frame: None,
+            opener_disowned: false,
             original_opener: None,
             names: TabNames::default(),
             frames: crate::frames::FrameTree::default(),
@@ -723,6 +726,20 @@ impl TabRegistry {
     pub(crate) fn emit(&self, id: TabId, event: crate::actor::TabEvent) {
         if let Some(task) = self.lock().get(&id).and_then(|record| record.task.as_ref()) {
             task.emit(event);
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
+    pub(crate) fn window_opener(&self, id: TabId) -> Option<TabId> {
+        self.lock()
+            .get(&id)
+            .filter(|record| !record.opener_disowned)
+            .and_then(|record| record.opener)
+    }
+
+    pub(crate) fn disown_opener(&self, id: TabId) {
+        if let Some(record) = self.lock().get_mut(&id) {
+            record.opener_disowned = true;
         }
     }
 

@@ -563,6 +563,14 @@ impl BrowsingContextHost for HostServices {
         or_unavailable(self.request(browsing::Opener), || None)
     }
 
+    fn disown_opener(&self) {
+        self.send(browsing::DisownOpener);
+    }
+
+    fn window_creator(&self) -> Option<WindowId> {
+        or_unavailable(self.request(browsing::Creator), || None)
+    }
+
     fn window_post_message(&self, window: WindowId, message: renderer::PostedMessage) {
         self.send(browsing::WindowMessage { window, message });
     }

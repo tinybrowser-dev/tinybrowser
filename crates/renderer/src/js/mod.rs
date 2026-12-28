@@ -3769,6 +3769,18 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
         }),
     )?;
 
+    let disowner = Rc::downgrade(world);
+    bridge::object(ctx)?.set(
+        "__tbDisownOpener",
+        Func::from(move || {
+            if let Some(world) = disowner.upgrade()
+                && world.borrow().frame() == Some(FrameId::MAIN)
+            {
+                world.borrow().runtime.services.disown_opener();
+            }
+        }),
+    )?;
+
     // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-stop
     let stop = Rc::downgrade(world);
     bridge::object(ctx)?.set(

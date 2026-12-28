@@ -176,7 +176,7 @@ fn sandbox_allows_navigation(caller: &Rc<RefCell<World>>, owner: &Rc<RefCell<Wor
         && caller
             .win()
             .own_window
-            .is_some_and(|window| owner.runtime.services.window_opener() == Some(window));
+            .is_some_and(|window| owner.runtime.services.window_creator() == Some(window));
     if flags.is_empty() || owner_is_popup_of_caller {
         return true;
     }

@@ -540,6 +540,12 @@ impl BrowsingContextHost for NullServices {
         None
     }
 
+    fn disown_opener(&self) {}
+
+    fn window_creator(&self) -> Option<crate::protocol::WindowId> {
+        None
+    }
+
     fn window_post_message(
         &self,
         _window: crate::protocol::WindowId,
