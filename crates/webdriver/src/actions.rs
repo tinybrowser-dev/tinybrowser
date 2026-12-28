@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use bidi_protocol::JsUint;
 use bidi_protocol::input::PointerType;
 use browser::{
-    ActionElementRef, ActionOrigin, ActionOriginError, FrameId, InputEvent, PointerActionProps,
-    TabError, TabHandle, TabId,
+    ActionElementRef, ActionOrigin, ActionOriginError, FrameId, InputEvent, Modifiers,
+    PointerActionProps, TabError, TabHandle, TabId,
 };
 use tokio::sync::Mutex;
 
@@ -519,12 +519,12 @@ fn key_event(id: &str, action: &KeyAction) -> InputEvent {
         KeyAction::Down(value) => InputEvent::KeyDown {
             id: id.to_owned(),
             value: value.clone(),
-            modifiers: None,
+            modifiers: Modifiers::empty(),
         },
         KeyAction::Up(value) => InputEvent::KeyUp {
             id: id.to_owned(),
             value: value.clone(),
-            modifiers: None,
+            modifiers: Modifiers::empty(),
         },
     }
 }

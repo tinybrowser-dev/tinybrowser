@@ -5298,9 +5298,7 @@ fn apply_pointer_props(
     if let Some(v) = props.azimuth_angle {
         item.set("azimuthAngle", v)?;
     }
-    if let Some(v) = props.modifiers {
-        item.set("modifiers", v)?;
-    }
+    item.set("modifiers", props.modifiers.bits())?;
     Ok(())
 }
 
@@ -5467,7 +5465,14 @@ fn build_input_entry<'js>(
             modifiers,
         } => set_key_entry(ctx, &entry, id, "keyUp", value, *modifiers)?,
         crate::InputEvent::InsertText { id, value } => {
-            set_key_entry(ctx, &entry, id, "insertText", value, None)?;
+            set_key_entry(
+                ctx,
+                &entry,
+                id,
+                "insertText",
+                value,
+                crate::protocol::Modifiers::empty(),
+            )?;
         }
         crate::InputEvent::WheelScroll {
             x,
@@ -5521,7 +5526,7 @@ fn set_key_entry<'js>(
     id: &str,
     kind: &str,
     value: &str,
-    modifiers: Option<u32>,
+    modifiers: crate::protocol::Modifiers,
 ) -> rquickjs::Result<()> {
     let source = rquickjs::Object::new(ctx.clone())?;
     source.set("type", "key")?;
@@ -5530,9 +5535,7 @@ fn set_key_entry<'js>(
     let item = rquickjs::Object::new(ctx.clone())?;
     item.set("type", kind)?;
     item.set("value", value)?;
-    if let Some(m) = modifiers {
-        item.set("modifiers", m)?;
-    }
+    item.set("modifiers", modifiers.bits())?;
     entry.set("item", item)?;
     Ok(())
 }

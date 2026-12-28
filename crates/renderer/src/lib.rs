@@ -102,7 +102,7 @@ pub use protocol::{
     InitScriptId, InputEvent, InvalidJsHeapLimit, JointHistory, JointHistorySnapshot, JsHeapLimit,
     LocalWindowInit, LocalWindowScripts, MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES,
     MAX_RESPONSE_BODY_BYTES, MAX_SCROLL_REGIONS, MainNavigationHistory, MediaFeature,
-    MediaFeatureValue, MediaKeyword, MediaMatch, MessagingHost, Mount, NameChange,
+    MediaFeatureValue, MediaKeyword, MediaMatch, MessagingHost, Modifiers, Mount, NameChange,
     NavigationPayload, NavigationSource, NestedHistory, NetworkHost, NoExtensionHost, NodeFlag,
     NodeFlags, OpenedWindow, OpenerPolicy, OrientationType, PageState, PersistedState,
     PointerActionProps, PolicyContainer, PostedMessage, PromptKind, PromptOutcome, ReferrerRequest,

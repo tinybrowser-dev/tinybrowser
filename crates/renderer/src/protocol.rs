@@ -2641,6 +2641,17 @@ pub struct ResolvedActionOrigin {
     pub from: [f64; 2],
 }
 
+bitflags::bitflags! {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchKeyEvent — the `modifiers` bit field
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Modifiers: u8 {
+        const ALT = 1;
+        const CONTROL = 2;
+        const META = 4;
+        const SHIFT = 8;
+    }
+}
+
 // https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerdown-action
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PointerActionProps {
@@ -2651,7 +2662,7 @@ pub struct PointerActionProps {
     pub twist: Option<f64>,
     pub altitude_angle: Option<f64>,
     pub azimuth_angle: Option<f64>,
-    pub modifiers: Option<u32>,
+    pub modifiers: Modifiers,
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
@@ -2689,12 +2700,12 @@ pub enum InputEvent {
     KeyDown {
         id: String,
         value: String,
-        modifiers: Option<u32>,
+        modifiers: Modifiers,
     },
     KeyUp {
         id: String,
         value: String,
-        modifiers: Option<u32>,
+        modifiers: Modifiers,
     },
     // https://w3c.github.io/uievents/#event-type-beforeinput
     InsertText {

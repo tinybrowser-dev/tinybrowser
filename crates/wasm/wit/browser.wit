@@ -371,6 +371,7 @@ interface engine {
         invalid: bool,
     }
 
+    // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchKeyEvent — `modifiers` uses this bit field
     record pointer-event {
         x: f64,
         y: f64,

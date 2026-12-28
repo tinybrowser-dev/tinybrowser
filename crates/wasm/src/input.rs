@@ -2,6 +2,7 @@
 // https://w3c.github.io/webdriver/#element-send-keys
 
 use base64::Engine as _;
+use renderer::Modifiers;
 use serde_json::{Value, json};
 
 use crate::bindings::exports::tinybrowser::browser::engine::{
@@ -55,12 +56,12 @@ pub(crate) fn input_events(event: &InputEvent) -> Result<Vec<renderer::InputEven
         InputEvent::KeyDown(key) => vec![renderer::InputEvent::KeyDown {
             id: KEYBOARD.to_owned(),
             value: key.key.clone(),
-            modifiers: Some(u32::from(key.modifiers)),
+            modifiers: Modifiers::from_bits_truncate(key.modifiers),
         }],
         InputEvent::KeyUp(key) => vec![renderer::InputEvent::KeyUp {
             id: KEYBOARD.to_owned(),
             value: key.key.clone(),
-            modifiers: Some(u32::from(key.modifiers)),
+            modifiers: Modifiers::from_bits_truncate(key.modifiers),
         }],
         InputEvent::InsertText(text) => vec![renderer::InputEvent::InsertText {
             id: KEYBOARD.to_owned(),
@@ -75,7 +76,7 @@ const KEYBOARD: &str = "keyboard";
 
 fn props(pointer: &PointerEvent) -> renderer::PointerActionProps {
     renderer::PointerActionProps {
-        modifiers: Some(u32::from(pointer.modifiers)),
+        modifiers: Modifiers::from_bits_truncate(pointer.modifiers),
         ..renderer::PointerActionProps::default()
     }
 }

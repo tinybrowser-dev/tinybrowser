@@ -14,7 +14,7 @@ use bidi_protocol::input::{
     WheelSourceAction,
 };
 use bidi_protocol::{EmptyResult, ErrorCode};
-use browser::{ActionElementRef, ActionOriginError, PointerActionProps, RemoteValue};
+use browser::{ActionElementRef, ActionOriginError, Modifiers, PointerActionProps, RemoteValue};
 use serde_json::{Map, Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -125,7 +125,7 @@ fn pointer_tick(
                 twist: down.twist.map(|twist| actions::number(twist.get())),
                 altitude_angle: down.altitude_angle.map(PointerDownActionAltitudeAngle::get),
                 azimuth_angle: down.azimuth_angle.map(PointerDownActionAzimuthAngle::get),
-                modifiers: None,
+                modifiers: Modifiers::empty(),
             },
         },
         PointerSourceAction::PointerUpAction(up) => PointerAction::Up {
@@ -154,7 +154,7 @@ fn pointer_tick(
                     .altitude_angle
                     .map(PointerMoveActionAltitudeAngle::get),
                 azimuth_angle: moved.azimuth_angle.map(PointerMoveActionAzimuthAngle::get),
-                modifiers: None,
+                modifiers: Modifiers::empty(),
             },
         },
     })

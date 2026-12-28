@@ -49,15 +49,7 @@ import {
     }
     return found || document.documentElement || document.body;
   };
-  const modifierInit = mask => {
-    const m = (mask || 0) | host.__tbHeldModifiers();
-    return {
-      altKey: !!(m & 1),
-      ctrlKey: !!(m & 2),
-      metaKey: !!(m & 4),
-      shiftKey: !!(m & 8),
-    };
-  };
+  const modifierInit = mask => host.__tbModifierInit(mask || 0);
   const mouseInit = (x, y, buttons, extra) => Object.assign({
     bubbles: true, cancelable: true, composed: true, view: globalThis,
     clientX: x, clientY: y, screenX: x, screenY: y, buttons: buttons || 0,
@@ -441,7 +433,7 @@ import {
       state.x = x; state.y = y;
       // https://w3c.github.io/pointerevents/#mapping-for-devices-that-do-not-support-hover
       if (!hovers(state) && !state.buttons) return;
-      const moveExtra = Object.assign(pointerProps(state, item), { modifiers: item.modifiers || 0 });
+      const moveExtra = Object.assign(pointerProps(state, item), { modifiers: item.modifiers });
       activate(state);
       processPendingCapture(state, moveExtra);
       const hit = targetAt(state, x, y);
@@ -465,7 +457,7 @@ import {
       state.buttons |= buttonBit(button);
       state.pressed.push(button);
       const extra = Object.assign(pointerProps(state, item), {
-        button: button, detail: detail, modifiers: item.modifiers || 0,
+        button: button, detail: detail, modifiers: item.modifiers,
       });
       activate(state);
       processPendingCapture(state, extra);
@@ -489,9 +481,9 @@ import {
         if (accepted) {
           host.__tbMouseFocus(state.path.find(isConnected) ?? document.documentElement);
           if (button === 0 && listBoxOptionAt(node)) {
-            pressListBox(state, node, modifierInit(item.modifiers || 0));
+            pressListBox(state, node, modifierInit(item.modifiers));
           } else if (button === 0 && node && isConnected(node) && !isRange(node)) {
-            startSelection(state, node, detail, modifierInit(item.modifiers || 0).shiftKey);
+            startSelection(state, node, detail, modifierInit(item.modifiers).shiftKey);
           }
         }
         if (accepted && button === 0 && isRange(node)) {
@@ -510,7 +502,7 @@ import {
       if (!(state.buttons & buttonBit(button))) return;
       const detail = item.clickCount || state.clicks || 1;
       const extra = Object.assign(pointerProps(state, item), {
-        button: button, detail: detail, modifiers: item.modifiers || 0,
+        button: button, detail: detail, modifiers: item.modifiers,
       });
       state.buttons &= ~buttonBit(button);
       if (button === 0) state.selecting = null;
@@ -1288,7 +1280,7 @@ import {
     const keyTarget = () => target && target.node ? target.node
       : focusedElement(activeDocument(doc));
     const node = keyTarget();
-    const mods = modifierInit(item.modifiers || 0);
+    const mods = modifierInit(item.modifiers);
     const resolveKey = () => (modifierInit().shiftKey && info.key.length === 1 && info.key >= 'a' && info.key <= 'z')
       ? info.key.toUpperCase()
       : info.key;
@@ -1308,7 +1300,7 @@ import {
         keyCode: keyCode,
         charCode: charCode,
         which: keyCode,
-      }, modifierInit(item.modifiers || 0)));
+      }, modifierInit(item.modifiers)));
     };
     if (down) {
       host.__tbKeyDown(value, source);

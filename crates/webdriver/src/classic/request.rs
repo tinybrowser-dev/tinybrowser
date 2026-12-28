@@ -475,6 +475,6 @@ fn pointer_props(item: Properties<'_>) -> Result<PointerActionProps, InvalidArgu
         twist: item.integer_in("twist", 0..=359)?.map(f64::from),
         altitude_angle: item.number_in("altitudeAngle", 0.0..=std::f64::consts::FRAC_PI_2)?,
         azimuth_angle: item.number_in("azimuthAngle", 0.0..=std::f64::consts::TAU)?,
-        modifiers: None,
+        modifiers: browser::Modifiers::empty(),
     })
 }
