@@ -1686,9 +1686,10 @@ fn operation_result(
                     quote! { Option<rquickjs::String<'js>> },
                 )),
                 ReturnType::Boolean => Ok((OperationResult::Boolean, quote! { bool })),
-                ReturnType::PromiseUndefined => {
-                    Ok((OperationResult::PromiseUndefined, quote! { () }))
-                }
+                ReturnType::PromiseDictionary => Ok((
+                    OperationResult::PromiseDictionary,
+                    quote! { rquickjs::Promise<'js> },
+                )),
                 ReturnType::UnsignedShort => Ok((OperationResult::UnsignedShort, quote! { u16 })),
                 ReturnType::Short => Ok((OperationResult::Short, quote! { i16 })),
                 ReturnType::Long => Ok((OperationResult::Long, quote! { i32 })),
@@ -1972,7 +1973,7 @@ fn lower_method_attribute(
         {
             ReturnType::PlatformObject
         }
-        ReturnType::PromiseUndefined => {
+        ReturnType::PromiseDictionary => {
             return Err(Error("promise attributes are not supported yet".into()));
         }
         type_ => type_,
@@ -2640,10 +2641,14 @@ pub(crate) fn native_type(
         Type::Single(SingleType::NonAny(NonAnyType::Promise(promise)))
             if matches!(
                 &*promise.generics.body,
-                weedle::types::ReturnType::Undefined(_)
+                weedle::types::ReturnType::Type(result)
+                    if matches!(
+                        native_type(database, result, visited)?,
+                        ReturnType::Dictionary(_)
+                    )
             ) =>
         {
-            Ok(ReturnType::PromiseUndefined)
+            Ok(ReturnType::PromiseDictionary)
         }
         // https://webidl.spec.whatwg.org/#es-frozen-array
         Type::Single(SingleType::NonAny(NonAnyType::FrozenArrayType(_))) => {
@@ -2746,6 +2751,9 @@ fn lower_union(
     union_: &weedle::types::MayBeNull<weedle::types::UnionType<'_>>,
 ) -> Result<ReturnType, Error> {
     let nullable = union_.q_mark.is_some();
+    if !nullable && is_trusted_or_usv_string(&union_.type_.body.list) {
+        return Ok(ReturnType::UsvString);
+    }
     let mut members = Vec::new();
     let mut visited = BTreeSet::new();
     collect_union_members(
@@ -2755,6 +2763,23 @@ fn lower_union(
         &mut visited,
     )?;
     finish_union(members, nullable)
+}
+
+fn is_trusted_type(name: &str) -> bool {
+    matches!(name, "TrustedHTML" | "TrustedScript" | "TrustedScriptURL")
+}
+
+// https://w3c.github.io/trusted-types/dist/spec/ — a trusted type converts to its string, so only the string member is left
+fn is_trusted_or_usv_string(list: &[UnionMemberType<'_>]) -> bool {
+    let [
+        UnionMemberType::Single(trusted),
+        UnionMemberType::Single(string),
+    ] = list
+    else {
+        return false;
+    };
+    matches!(&trusted.type_, NonAnyType::Identifier(item) if is_trusted_type(item.type_.0))
+        && matches!(&string.type_, NonAnyType::USVString(item) if item.q_mark.is_none())
 }
 
 fn collect_union_members<'idl>(
@@ -2843,9 +2868,7 @@ fn collect_union_member<'idl>(
             let name = item.type_.0;
             match database.definition(name) {
                 // https://w3c.github.io/trusted-types/dist/spec/
-                Some(weedle::Definition::Interface(_))
-                    if matches!(name, "TrustedHTML" | "TrustedScript" | "TrustedScriptURL") =>
-                {
+                Some(weedle::Definition::Interface(_)) if is_trusted_type(name) => {
                     push_union_member(
                         members,
                         format_ident!("DOMString"),

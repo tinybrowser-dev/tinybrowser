@@ -21,8 +21,7 @@ pub const HTTPS_BASE: &str = "https://web-platform.test:8443/";
 
 pub const H2_BASE: &str = "https://web-platform.test:9000/";
 
-#[must_use]
-pub fn base_for(relative: &str) -> &'static str {
+fn flags(relative: &str) -> Vec<String> {
     let (path, query) = relative.split_once('?').unwrap_or((relative, ""));
     let name = path.rsplit('/').next().unwrap_or(path);
     let mut flags: Vec<String> = Vec::new();
@@ -36,6 +35,18 @@ pub fn base_for(relative: &str) -> &'static str {
             flags.extend(value.split('|').map(str::to_owned));
         }
     }
+    flags
+}
+
+// https://web-platform-tests.org/running-tests/from-local-system.html — wptrunner leaves these variants out unless --enable-websocket-h3 is given
+#[must_use]
+pub fn needs_websocket_h3(relative: &str) -> bool {
+    flags(relative).iter().any(|flag| flag == "websocket-h3")
+}
+
+#[must_use]
+pub fn base_for(relative: &str) -> &'static str {
+    let flags = flags(relative);
     if flags.iter().any(|flag| flag == "h2") {
         H2_BASE
     } else if flags.iter().any(|flag| {

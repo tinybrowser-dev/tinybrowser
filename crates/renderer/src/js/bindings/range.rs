@@ -73,7 +73,7 @@ impl<'js> Trace<'js> for JsStaticRange {
 impl super::host::SharedClass for JsStaticRange {
     // https://dom.spec.whatwg.org/#interface-staticrange
     fn require_interface(&self, ctx: &Ctx<'_>, interface: &str) -> Result<()> {
-        if matches!(interface, "StaticRange" | "AbstractRange") {
+        if matches!(interface, "StaticRange" | "NodeRange" | "AbstractRange") {
             Ok(())
         } else {
             Err(Exception::throw_type(ctx, "incompatible receiver"))
@@ -82,28 +82,12 @@ impl super::host::SharedClass for JsStaticRange {
 }
 
 impl<'js> abstract_range_generated::AbstractRange<'js> for JsStaticRange {
-    // https://dom.spec.whatwg.org/#dom-abstractrange-startcontainer
-    fn get_start_container(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        match self.start {
-            PointArg::Tree(point) => wrap_node(ctx, point.node),
-            PointArg::Attribute(attr) => attr_wrapper(ctx, attr.id),
-        }
-    }
-
     // https://dom.spec.whatwg.org/#dom-abstractrange-startoffset
     fn get_start_offset(&self, _ctx: &Ctx<'js>) -> Result<usize> {
         Ok(match self.start {
             PointArg::Tree(point) => usize::try_from(point.offset).unwrap_or(usize::MAX),
             PointArg::Attribute(_) => 0,
         })
-    }
-
-    // https://dom.spec.whatwg.org/#dom-abstractrange-endcontainer
-    fn get_end_container(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        match self.end {
-            PointArg::Tree(point) => wrap_node(ctx, point.node),
-            PointArg::Attribute(attr) => attr_wrapper(ctx, attr.id),
-        }
     }
 
     // https://dom.spec.whatwg.org/#dom-abstractrange-endoffset
@@ -125,19 +109,39 @@ impl<'js> abstract_range_generated::AbstractRange<'js> for JsStaticRange {
     }
 }
 
+impl<'js> node_range_generated::NodeRange<'js> for JsStaticRange {
+    // https://dom.spec.whatwg.org/#dom-range-startcontainer
+    fn get_start_container(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        match self.start {
+            PointArg::Tree(point) => wrap_node(ctx, point.node),
+            PointArg::Attribute(attr) => attr_wrapper(ctx, attr.id),
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#dom-range-endcontainer
+    fn get_end_container(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        match self.end {
+            PointArg::Tree(point) => wrap_node(ctx, point.node),
+            PointArg::Attribute(attr) => attr_wrapper(ctx, attr.id),
+        }
+    }
+}
+
 include!(concat!(env!("OUT_DIR"), "/Range.rs"));
 include!(concat!(env!("OUT_DIR"), "/AbstractRange.rs"));
+include!(concat!(env!("OUT_DIR"), "/NodeRange.rs"));
 
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     range_generated::install(ctx)?;
     abstract_range_generated::install(ctx)?;
+    node_range_generated::install(ctx)?;
     Ok(())
 }
 
 impl super::host::SharedClass for JsRange {
     // https://dom.spec.whatwg.org/#interface-range
     fn require_interface(&self, ctx: &Ctx<'_>, interface: &str) -> Result<()> {
-        if matches!(interface, "Range" | "AbstractRange") {
+        if matches!(interface, "Range" | "NodeRange" | "AbstractRange") {
             Ok(())
         } else {
             Err(Exception::throw_type(ctx, "incompatible receiver"))
@@ -1775,15 +1779,6 @@ impl<'js> range_generated::Range<'js> for JsRange {
 }
 
 impl<'js> abstract_range_generated::AbstractRange<'js> for JsRange {
-    // https://dom.spec.whatwg.org/#dom-abstractrange-startcontainer
-    fn get_start_container(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        let state = self.load(ctx)?;
-        match state.attr {
-            Some(attr) => attr_wrapper(ctx, attr.id),
-            None => wrap_node(ctx, state.start.node),
-        }
-    }
-
     // https://dom.spec.whatwg.org/#dom-abstractrange-startoffset
     fn get_start_offset(&self, ctx: &Ctx<'js>) -> Result<usize> {
         let state = self.load(ctx)?;
@@ -1791,15 +1786,6 @@ impl<'js> abstract_range_generated::AbstractRange<'js> for JsRange {
             return Ok(0);
         }
         Ok(usize::try_from(state.start.offset).unwrap_or(usize::MAX))
-    }
-
-    // https://dom.spec.whatwg.org/#dom-abstractrange-endcontainer
-    fn get_end_container(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        let state = self.load(ctx)?;
-        match state.attr {
-            Some(attr) => attr_wrapper(ctx, attr.id),
-            None => wrap_node(ctx, state.end.node),
-        }
     }
 
     // https://dom.spec.whatwg.org/#dom-abstractrange-endoffset
@@ -1815,6 +1801,26 @@ impl<'js> abstract_range_generated::AbstractRange<'js> for JsRange {
     fn get_collapsed(&self, ctx: &Ctx<'js>) -> Result<bool> {
         let state = self.load(ctx)?;
         Ok(state.attr.is_some() || state.start == state.end)
+    }
+}
+
+impl<'js> node_range_generated::NodeRange<'js> for JsRange {
+    // https://dom.spec.whatwg.org/#dom-range-startcontainer
+    fn get_start_container(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        let state = self.load(ctx)?;
+        match state.attr {
+            Some(attr) => attr_wrapper(ctx, attr.id),
+            None => wrap_node(ctx, state.start.node),
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#dom-range-endcontainer
+    fn get_end_container(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        let state = self.load(ctx)?;
+        match state.attr {
+            Some(attr) => attr_wrapper(ctx, attr.id),
+            None => wrap_node(ctx, state.end.node),
+        }
     }
 }
 

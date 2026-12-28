@@ -355,6 +355,16 @@ impl<'js> html_dialog_element_generated::HTMLDialogElement<'js> for JsNode {
 }
 
 impl<'js> html_script_element_generated::HTMLScriptElement<'js> for JsNode {
+    // https://html.spec.whatwg.org/multipage/scripting.html#dom-script-src
+    fn get_src(&self, ctx: &Ctx<'js>) -> Result<crate::dom_string::DomString> {
+        host::reflect_url_string(ctx, self.handle.0, "src")
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#dom-script-src
+    fn set_src(&self, ctx: &Ctx<'js>, value: rquickjs::String<'js>) -> Result<()> {
+        host::reflect_set_string(ctx, self.handle.0, "src", &value)
+    }
+
     // https://html.spec.whatwg.org/multipage/scripting.html#dom-script-async
     fn get_async(&self, ctx: &Ctx<'js>) -> Result<bool> {
         let id = self.handle.0;

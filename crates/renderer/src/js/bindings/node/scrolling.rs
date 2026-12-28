@@ -1,16 +1,84 @@
 use layout::LayoutNodeExt;
 // https://drafts.csswg.org/cssom-view/#scrolling
 
-use layout::NodeData;
 use layout::stylo_taffy::CopyStyleGetters;
+use layout::{NodeData, SmoothScroll, SmoothScrollState};
 use markup5ever::interface::QuirksMode;
-use rquickjs::{Ctx, Result, Value};
+use rquickjs::object::Property;
+use rquickjs::{Ctx, Function, Object, Persistent, Promise, Result, Value};
 use servo_style::values::computed::Overflow;
 
 use crate::dom::tree::{NodeId, html_namespace};
 
 use super::super::{active_world, host_node_id, world};
 use super::document::document_first_child;
+
+// https://drafts.csswg.org/cssom-view/#scrolling
+pub(crate) struct ScrollPromise {
+    scrolls: Vec<SmoothScroll>,
+    resolve: Persistent<Function<'static>>,
+}
+
+impl ScrollPromise {
+    fn has_state(&self, state: SmoothScrollState) -> bool {
+        self.scrolls.iter().any(|scroll| scroll.state() == state)
+    }
+
+    pub(crate) fn can_settle(&self) -> bool {
+        !self.has_state(SmoothScrollState::Ongoing)
+    }
+}
+
+// https://drafts.csswg.org/cssom-view/#dictdef-scrollresult
+fn scroll_result<'js>(ctx: &Ctx<'js>, interrupted: bool) -> Result<Object<'js>> {
+    let result = Object::new(ctx.clone())?;
+    result.prop(
+        "interrupted",
+        Property::from(interrupted)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    Ok(result)
+}
+
+// https://drafts.csswg.org/cssom-view/#scrolling
+pub(crate) fn scroll_promise<'js>(
+    ctx: &Ctx<'js>,
+    scrolls: Vec<SmoothScroll>,
+) -> Result<Promise<'js>> {
+    settle_scroll_promises(ctx)?;
+    let (promise, resolve, _) = ctx.promise()?;
+    if scrolls.is_empty() {
+        resolve.call::<_, ()>((scroll_result(ctx, false)?,))?;
+    } else {
+        world(ctx)?
+            .borrow_mut()
+            .handles
+            .scroll_promises
+            .push(ScrollPromise {
+                scrolls,
+                resolve: Persistent::save(ctx, resolve),
+            });
+    }
+    Ok(promise)
+}
+
+// https://drafts.csswg.org/cssom-view/#scrolling
+pub(crate) fn settle_scroll_promises(ctx: &Ctx<'_>) -> Result<()> {
+    let settled: Vec<ScrollPromise> = world(ctx)?
+        .borrow_mut()
+        .handles
+        .scroll_promises
+        .extract_if(.., |promise| promise.can_settle())
+        .collect();
+    for promise in settled {
+        let interrupted = promise.has_state(SmoothScrollState::Interrupted);
+        let resolve = promise.resolve.restore(ctx)?;
+        resolve.call::<_, ()>((scroll_result(ctx, interrupted)?,))?;
+    }
+    Ok(())
+}
 
 // https://drafts.csswg.org/cssom-view/#scrolling-box
 fn scrollable_overflow(overflow: Overflow) -> bool {
@@ -224,7 +292,7 @@ fn scroll_to(
     y: f64,
     behavior: layout::ScrollBehavior,
     animation_seconds: f64,
-) {
+) -> Option<SmoothScroll> {
     // https://drafts.csswg.org/cssom-view/#normalize-non-finite-values
     let x = if x.is_finite() { x } else { 0.0 };
     let y = if y.is_finite() { y } else { 0.0 };
@@ -233,7 +301,7 @@ fn scroll_to(
     let root = root_element(parsed.as_ref());
     let target = if root == Some(element) {
         if quirks {
-            return;
+            return None;
         }
         root
     } else if quirks
@@ -244,14 +312,12 @@ fn scroll_to(
     } else {
         Some(element)
     };
-    let Some(target) = target else {
-        return;
-    };
+    let target = target?;
     if Some(target) != root
         && !used_overflow(parsed.as_ref(), target, false).is_some_and(scrollable_overflow)
         && !used_overflow(parsed.as_ref(), target, true).is_some_and(scrollable_overflow)
     {
-        return;
+        return None;
     }
     // https://drafts.csswg.org/css-viewport/#zoom-dom-cssom — root Element.scroll() applies both x and y coordinates, matching Chrome and WPT over CSSOM View's scrollX discard
     let (x, y) = match parsed.base().get_node(target) {
@@ -265,7 +331,7 @@ fn scroll_to(
         }
         None => (x, y),
     };
-    parsed.base_mut().scroll_to(target, x, y, behavior);
+    parsed.base_mut().scroll_to(target, x, y, behavior)
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
@@ -290,14 +356,10 @@ pub(crate) fn element_scroll(
     x: f64,
     y: f64,
     behavior: layout::ScrollBehavior,
-) {
-    let Some(world) = active_world(ctx, id) else {
-        return;
-    };
+) -> Option<SmoothScroll> {
+    let world = active_world(ctx, id)?;
     let world = world.borrow();
-    let Some(mut parsed) = world.document_mut(id) else {
-        return;
-    };
+    let mut parsed = world.document_mut(id)?;
     scroll_to(
         &mut parsed.view_mut(),
         id,
@@ -305,7 +367,7 @@ pub(crate) fn element_scroll(
         y,
         behavior,
         world.runtime.animation_seconds(),
-    );
+    )
 }
 
 // https://webidl.spec.whatwg.org/#es-enumeration
@@ -360,28 +422,35 @@ fn viewport_scroll_offset(ctx: Ctx<'_>) -> Vec<f64> {
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-window-scroll
-fn scroll_viewport<'js>(ctx: Ctx<'js>, x: f64, y: f64, behavior: Value<'js>) -> Result<()> {
+fn scroll_viewport<'js>(
+    ctx: Ctx<'js>,
+    x: f64,
+    y: f64,
+    behavior: Value<'js>,
+) -> Result<Promise<'js>> {
     let behavior = scroll_behavior(&ctx, behavior)?;
-    let Ok(world) = world(&ctx) else {
-        return Ok(());
-    };
+    let started = start_viewport_scroll(&ctx, x, y, behavior);
+    scroll_promise(&ctx, started.into_iter().collect())
+}
+
+// https://drafts.csswg.org/cssom-view/#dom-window-scroll
+fn start_viewport_scroll(
+    ctx: &Ctx<'_>,
+    x: f64,
+    y: f64,
+    behavior: layout::ScrollBehavior,
+) -> Option<SmoothScroll> {
+    let world = world(ctx).ok()?;
     let world = world.borrow();
-    let Some(document) = world.main_document_id() else {
-        return Ok(());
-    };
-    let Some(mut parsed) = world.document_mut_by_id(document) else {
-        return Ok(());
-    };
+    let mut parsed = world.document_mut_by_id(world.main_document_id()?)?;
     parsed
         .base_mut()
         .resolve_if_needed(world.runtime.animation_seconds());
-    let Some(root) = root_element(parsed.view()) else {
-        return Ok(());
-    };
-    parsed.base_mut().scroll_to(root, x, y, behavior);
+    let root = root_element(parsed.view())?;
+    let started = parsed.base_mut().scroll_to(root, x, y, behavior);
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data — a script that scrolls while the document loads ends the restoration, even if it scrolls to where the document is.
     world.doc_mut().scroll_restore = None;
-    Ok(())
+    started
 }
 
 fn host_element_scroll_position<'js>(ctx: Ctx<'js>, element: Value<'js>, vertical: bool) -> f64 {
@@ -397,16 +466,14 @@ fn host_scroll_element<'js>(
     x: f64,
     y: f64,
     behavior: Value<'js>,
-) -> Result<()> {
+) -> Result<Promise<'js>> {
     let behavior = scroll_behavior(&ctx, behavior)?;
-    let Some(id) = host_node_id(&ctx, &element) else {
-        return Ok(());
-    };
-    element_scroll(&ctx, id, x, y, behavior);
-    Ok(())
+    let started =
+        host_node_id(&ctx, &element).and_then(|id| element_scroll(&ctx, id, x, y, behavior));
+    scroll_promise(&ctx, started.into_iter().collect())
 }
 
 crate::js::host_fn::host_fn!(wrap_viewport_scroll_offset = viewport_scroll_offset(ctx, ) -> Vec<f64>);
-crate::js::host_fn::host_fn!(wrap_scroll_viewport = scroll_viewport(ctx, x: f64, y: f64, behavior: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_scroll_viewport = scroll_viewport(ctx, x: f64, y: f64, behavior: Value<'js>) -> try Promise<'js>);
 crate::js::host_fn::host_fn!(wrap_host_element_scroll_position = host_element_scroll_position(ctx, element: Value<'js>, vertical: bool) -> f64);
-crate::js::host_fn::host_fn!(wrap_host_scroll_element = host_scroll_element(ctx, element: Value<'js>, x: f64, y: f64, behavior: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_host_scroll_element = host_scroll_element(ctx, element: Value<'js>, x: f64, y: f64, behavior: Value<'js>) -> try Promise<'js>);

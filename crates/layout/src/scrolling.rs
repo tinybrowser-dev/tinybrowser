@@ -1,6 +1,8 @@
 use crate::LayoutNodeExt;
 use crate::{NodeTree, StyleTable};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 use style::StyledNodeExt;
 
@@ -73,6 +75,33 @@ pub enum ScrollLogicalPosition {
 pub enum ScrollIntoViewContainer {
     All,
     Nearest,
+}
+
+// https://drafts.csswg.org/cssom-view/#scrolling
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmoothScrollState {
+    Ongoing,
+    Finished,
+    Interrupted,
+}
+
+// https://drafts.csswg.org/cssom-view/#scrolling
+#[derive(Clone, Debug)]
+pub struct SmoothScroll(Rc<Cell<SmoothScrollState>>);
+
+impl SmoothScroll {
+    fn start() -> Self {
+        Self(Rc::new(Cell::new(SmoothScrollState::Ongoing)))
+    }
+
+    #[must_use]
+    pub fn state(&self) -> SmoothScrollState {
+        self.0.get()
+    }
+
+    fn end(&self, state: SmoothScrollState) {
+        self.0.set(state);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -230,12 +259,13 @@ pub(crate) struct FlingState {
     pub(crate) y_velocity: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct ScrollToState {
     pub(crate) start: Point<f64>,
     pub(crate) end: Point<f64>,
     pub(crate) start_time: Option<Timestamp>,
     pub(crate) duration: Duration,
+    pub(crate) scroll: SmoothScroll,
 }
 
 impl ScrollToState {
@@ -263,12 +293,30 @@ impl ScrollAnimations {
         self.fling.is_some() || !self.smooth.is_empty()
     }
 
+    fn start_smooth(&mut self, target: ScrollTarget, state: ScrollToState) {
+        self.abort_smooth(target);
+        self.smooth.insert(target, state);
+    }
+
+    // https://drafts.csswg.org/cssom-view/#concept-smooth-scroll-aborted
     pub(crate) fn abort_smooth(&mut self, target: ScrollTarget) {
-        self.smooth.remove(&target);
+        self.end_smooth(target, SmoothScrollState::Interrupted);
+    }
+
+    fn finish_smooth(&mut self, target: ScrollTarget) {
+        self.end_smooth(target, SmoothScrollState::Finished);
+    }
+
+    fn end_smooth(&mut self, target: ScrollTarget, state: SmoothScrollState) {
+        if let Some(ended) = self.smooth.remove(&target) {
+            ended.scroll.end(state);
+        }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.smooth.clear();
+        for (_, aborted) in self.smooth.drain() {
+            aborted.scroll.end(SmoothScrollState::Interrupted);
+        }
         self.fling = None;
     }
 }
@@ -443,11 +491,11 @@ impl DocMut<'_> {
                 y: state.end.y.clamp(min.y, max.y),
             };
             if current == end || state.start == end {
-                self.scroll_animations.smooth.remove(&target);
+                self.scroll_animations.finish_smooth(target);
             } else if end != state.end {
                 let eased = ease_in_out_cubic(state.progress(self.frame_time()));
                 if eased >= 1.0 {
-                    self.scroll_animations.smooth.remove(&target);
+                    self.scroll_animations.finish_smooth(target);
                 } else if let Some(state) = self.scroll_animations.smooth.get_mut(&target) {
                     state.start = Point {
                         x: (current.x - end.x * eased) / (1.0 - eased),
@@ -839,13 +887,14 @@ impl DocMut<'_> {
         let start = self.scroll_state(target, true).0;
 
         self.scroll_animations.fling = None;
-        self.scroll_animations.smooth.insert(
+        self.scroll_animations.start_smooth(
             target,
             ScrollToState {
                 start,
                 end,
                 start_time: None,
                 duration: Self::SMOOTH_SCROLL_DURATION,
+                scroll: SmoothScroll::start(),
             },
         );
 
@@ -871,12 +920,24 @@ impl DocMut<'_> {
         }
     }
 
-    pub fn scroll_to(&mut self, node_id: NodeId, x: f64, y: f64, behavior: ScrollBehavior) {
-        self.scroll_programmatically(node_id, ScrollAmount::To(Point { x, y }), behavior);
+    pub fn scroll_to(
+        &mut self,
+        node_id: NodeId,
+        x: f64,
+        y: f64,
+        behavior: ScrollBehavior,
+    ) -> Option<SmoothScroll> {
+        self.scroll_programmatically(node_id, ScrollAmount::To(Point { x, y }), behavior)
     }
 
-    pub fn scroll_by(&mut self, node_id: NodeId, x: f64, y: f64, behavior: ScrollBehavior) {
-        self.scroll_programmatically(node_id, ScrollAmount::By(Point { x, y }), behavior);
+    pub fn scroll_by(
+        &mut self,
+        node_id: NodeId,
+        x: f64,
+        y: f64,
+        behavior: ScrollBehavior,
+    ) -> Option<SmoothScroll> {
+        self.scroll_programmatically(node_id, ScrollAmount::By(Point { x, y }), behavior)
     }
 
     fn scroll_programmatically(
@@ -884,13 +945,11 @@ impl DocMut<'_> {
         node_id: NodeId,
         amount: ScrollAmount,
         behavior: ScrollBehavior,
-    ) {
-        if self.nodes.get(node_id).is_none() {
-            return;
-        }
-
+    ) -> Option<SmoothScroll> {
+        self.nodes.get(node_id)?;
+        let target = ScrollTarget::Node(node_id);
         self.scroll(ScrollRequest {
-            target: ScrollTarget::Node(node_id),
+            target,
             amount,
             overflow: ScrollOverflow::Clamp,
             source: ScrollSource::Programmatic,
@@ -898,6 +957,10 @@ impl DocMut<'_> {
             interrupt_animation: true,
             timestamp: self.frame_time(),
         });
+        self.scroll_animations
+            .smooth
+            .get(&self.canonical_scroll_target(target))
+            .map(|started| started.scroll.clone())
     }
 
     fn aligned_scroll_offset(
@@ -941,17 +1004,17 @@ impl DocMut<'_> {
         block: ScrollLogicalPosition,
         inline: ScrollLogicalPosition,
         container: ScrollIntoViewContainer,
-    ) {
+    ) -> Vec<SmoothScroll> {
         // https://drafts.csswg.org/css-contain-2/#available-to-user-agent-features
         if self.as_ref().is_in_hidden_contents(node_id) {
-            return;
+            return Vec::new();
         }
         self.lay_out_skipped_scroll_target(node_id);
         let Some(target) = self.nodes.get(node_id) else {
-            return;
+            return Vec::new();
         };
         if !target.has_boxes(self.nodes, &self.styles) {
-            return;
+            return Vec::new();
         }
         let root = self.try_root_element().map(|root| root.id);
         let mut containers = Vec::new();
@@ -982,23 +1045,25 @@ impl DocMut<'_> {
         }
         // https://drafts.csswg.org/cssom-view/#scroll-a-target-into-view
         let mut pending = Point::ZERO;
+        let mut started = Vec::new();
         for container in containers {
             let target = ScrollTarget::Node(container);
             let before = self.scroll_state(target, true).0;
-            self.scroll_target_in_container(node_id, container, behavior, block, inline, pending);
-            if self
-                .scroll_animations
-                .smooth
-                .contains_key(&self.canonical_scroll_target(target))
+            if let Some(scroll) = self
+                .scroll_target_in_container(node_id, container, behavior, block, inline, pending)
             {
+                started.push(scroll);
                 let after = self.eventual_scroll(target);
                 pending.x += after.x - before.x;
                 pending.y += after.y - before.y;
             }
         }
         if (!nearest || !scrolled_containers) && !chain_fixed_to_viewport {
-            self.scroll_target_in_viewport(node_id, behavior, block, inline, root, pending);
+            started.extend(
+                self.scroll_target_in_viewport(node_id, behavior, block, inline, root, pending),
+            );
         }
+        started
     }
 
     fn eventual_scroll(&self, target: ScrollTarget) -> Point<f64> {
@@ -1020,14 +1085,10 @@ impl DocMut<'_> {
         block: ScrollLogicalPosition,
         inline: ScrollLogicalPosition,
         pending: Point<f64>,
-    ) {
-        let Some(target) = self.nodes.get(target_id) else {
-            return;
-        };
+    ) -> Option<SmoothScroll> {
+        let target = self.nodes.get(target_id)?;
         let target_rect = self.as_ref().scroll_target_rect(target, Some(container_id));
-        let Some(container) = self.nodes.get(container_id) else {
-            return;
-        };
+        let container = self.nodes.get(container_id)?;
         let container_position = container.unshifted_position(self.nodes, &self.layout, 0.0, 0.0);
         let border = self.layout.final_layout(container_id).border;
         let scroll = self.layout.scroll_offset(container_id);
@@ -1048,7 +1109,7 @@ impl DocMut<'_> {
             block,
             inline,
         );
-        self.scroll_to(container_id, x, y, behavior);
+        self.scroll_to(container_id, x, y, behavior)
     }
 
     fn scroll_target_in_viewport(
@@ -1059,13 +1120,9 @@ impl DocMut<'_> {
         inline: ScrollLogicalPosition,
         root: Option<NodeId>,
         pending: Point<f64>,
-    ) {
-        let Some(root) = root else {
-            return;
-        };
-        let Some(target) = self.nodes.get(target_id) else {
-            return;
-        };
+    ) -> Option<SmoothScroll> {
+        let root = root?;
+        let target = self.nodes.get(target_id)?;
         let target_rect = self.as_ref().scroll_target_rect(target, None);
         let writing_mode = self
             .nodes
@@ -1086,7 +1143,7 @@ impl DocMut<'_> {
             block,
             inline,
         );
-        self.scroll_to(root, x, y, behavior);
+        self.scroll_to(root, x, y, behavior)
     }
 
     fn aligned_offsets(
@@ -1216,7 +1273,7 @@ impl DocMut<'_> {
             }
 
             if progress >= 1.0 {
-                self.scroll_animations.smooth.remove(&target);
+                self.scroll_animations.finish_smooth(target);
             }
         }
     }

@@ -1364,14 +1364,6 @@ pub(crate) fn dict_flag<'js>(
     Coerced::<bool>::from_js(ctx, value).map(|flag| Some(flag.0))
 }
 
-// https://webidl.spec.whatwg.org/#es-promise
-#[inline(never)]
-pub(crate) fn resolved_promise<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
-    let (promise, resolve, _) = ctx.promise()?;
-    resolve.call::<_, ()>((Value::new_undefined(ctx.clone()),))?;
-    Ok(promise.into_value())
-}
-
 // https://webidl.spec.whatwg.org/#js-nullable-type
 pub(crate) enum NullableObject {
     Missing,

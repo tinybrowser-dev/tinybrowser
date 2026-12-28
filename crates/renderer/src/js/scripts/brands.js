@@ -71,8 +71,9 @@ import {
   const DocumentFragmentInterface = define('DocumentFragment', NodeInterface, true);
   const ShadowRootInterface = define('ShadowRoot', DocumentFragmentInterface);
   const AbstractRangeInterface = define('AbstractRange');
-  const RangeInterface = define('Range', AbstractRangeInterface, true);
-  const StaticRangeInterface = define('StaticRange', AbstractRangeInterface, true);
+  const NodeRangeInterface = define('NodeRange', AbstractRangeInterface);
+  const RangeInterface = define('Range', NodeRangeInterface, true);
+  const StaticRangeInterface = define('StaticRange', NodeRangeInterface, true);
   const HTMLElementInterface = define('HTMLElement', ElementInterface, true);
   const HTMLUnknownElementInterface = define('HTMLUnknownElement', HTMLElementInterface);
   const HTMLMediaElementInterface = define('HTMLMediaElement', HTMLElementInterface);
@@ -92,6 +93,7 @@ import {
     DocumentFragment: DocumentFragmentInterface.prototype,
     ShadowRoot: ShadowRootInterface.prototype,
     AbstractRange: AbstractRangeInterface.prototype,
+    NodeRange: NodeRangeInterface.prototype,
     Range: RangeInterface.prototype,
     StaticRange: StaticRangeInterface.prototype,
     HTMLElement: HTMLElementInterface.prototype,

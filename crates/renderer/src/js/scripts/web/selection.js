@@ -123,7 +123,7 @@ import { TypeError, __tbApply, __tbDefineProperty } from '../primordials.js';
   };
 
   // https://webidl.spec.whatwg.org/#es-interface
-  const rangeStartContainer = __tbIDLDescriptor(AbstractRange.prototype, 'startContainer').get;
+  const rangeStartContainer = __tbIDLDescriptor(NodeRange.prototype, 'startContainer').get;
   const requireRangeArgument = (value) => {
     if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
       throw new TypeError('value is not a Range');
