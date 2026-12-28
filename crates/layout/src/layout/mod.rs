@@ -1,19 +1,21 @@
 use crate::LayoutNodeExt;
-use crate::node::{ComputedStyleRef, ImageData, NodeData};
+use crate::node::{ComputedStyleRef, ImageData, NodeData, style_is_out_of_flow};
 use crate::stylo_taffy::CopyStyleGetters;
 use crate::stylo_taffy::TaffyStyloStyle;
+use crate::stylo_taffy::convert::establishes_fixed_containing_block;
 use crate::text::parley::document::character_widths;
 use crate::{document::DocMut, dom_node_id, node::Node, taffy_node_id};
 use dom::NodeId as DomNodeId;
 use markup5ever::{LocalName, local_name};
 use servo_style::Atom;
+use servo_style::properties::ComputedValues;
 use servo_style::values::computed::length_percentage::CalcLengthPercentage;
-use servo_style::values::computed::{CSSPixelLength, ColumnSpan};
+use servo_style::values::computed::{CSSPixelLength, ColumnSpan, Overflow};
 use servo_style::values::generics::column::ColumnCount;
 use servo_style::values::generics::length::{
     LengthPercentageOrAuto as StyloLengthPercentageOrAuto, LengthPercentageOrNormal,
 };
-use servo_style::values::specified::box_::Appearance;
+use servo_style::values::specified::box_::{Appearance, DisplayInside, DisplayOutside};
 use std::ops::{Deref, DerefMut};
 use style::StyledNodeExt;
 use taffy::{
@@ -990,6 +992,19 @@ impl LayoutMulticolContainer for LayoutPassState<'_> {
     }
 }
 
+// https://drafts.csswg.org/css-display-4/#establish-an-independent-formatting-context
+fn continues_block_formatting_context(styles: &ComputedValues) -> bool {
+    let box_style = styles.get_box();
+    let display = box_style.display;
+    display.outside() == DisplayOutside::Block
+        && display.inside() == DisplayInside::Flow
+        && !box_style.float.is_floating()
+        && !style_is_out_of_flow(styles)
+        && box_style.overflow_x == Overflow::Visible
+        && !styles.get_column().is_multicol()
+        && !establishes_fixed_containing_block(styles)
+}
+
 impl LayoutPassState<'_> {
     fn is_multicol_container(&self, node_id: NodeId) -> bool {
         let dom_id = dom_node_id(node_id);
@@ -997,17 +1012,23 @@ impl LayoutPassState<'_> {
             .styles
             .primary_styles(dom_id)
             .is_some_and(|styles| styles.get_column().is_multicol());
-        is_multicol
-            && !self
-                .layout
-                .layout_children(dom_id)
-                .unwrap_or(&[])
-                .iter()
-                .any(|id| {
-                    self.styles
-                        .primary_styles(*id)
-                        .is_some_and(|styles| styles.get_column().column_span == ColumnSpan::All)
-                })
+        is_multicol && !self.has_column_spanner(dom_id)
+    }
+
+    // https://drafts.csswg.org/css-multicol-1/#column-span — a spanner is an in-flow block in the same block formatting context, at any depth, but not inside a containing block for fixed boxes.
+    fn has_column_spanner(&self, parent: DomNodeId) -> bool {
+        self.layout
+            .layout_children(parent)
+            .unwrap_or(&[])
+            .iter()
+            .any(|child| {
+                let Some(styles) = self.styles.primary_styles(*child) else {
+                    return false;
+                };
+                styles.get_column().column_span == ColumnSpan::All
+                    || (continues_block_formatting_context(&styles)
+                        && self.has_column_spanner(*child))
+            })
     }
 }
 
