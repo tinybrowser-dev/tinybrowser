@@ -343,8 +343,61 @@ impl Origin {
     }
 }
 
+// https://web-platform-tests.org/writing-tests/server-pipes.html#header
+struct HeaderPipe {
+    name: String,
+    value: String,
+    append: bool,
+}
+
+impl HeaderPipe {
+    fn parse(arguments: &str) -> Option<Self> {
+        let mut arguments = pipe_arguments(arguments).into_iter();
+        Some(Self {
+            name: arguments.next()?.trim().to_owned(),
+            value: arguments.next()?.trim().to_owned(),
+            append: arguments
+                .next()
+                .is_some_and(|append| append.eq_ignore_ascii_case("true") || append == "1"),
+        })
+    }
+
+    fn apply(&self, list: &mut Vec<(String, String)>) {
+        if !self.append {
+            list.retain(|(name, _)| !name.eq_ignore_ascii_case(&self.name));
+        }
+        list.push((self.name.clone(), self.value.clone()));
+    }
+}
+
+// https://github.com/web-platform-tests/wpt/blob/master/tools/wptserve/wptserve/pipes.py — PipeTokenizer
+fn pipe_arguments(text: &str) -> Vec<String> {
+    let mut arguments = vec![String::new()];
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        let argument = match character {
+            ',' => {
+                arguments.push(String::new());
+                continue;
+            }
+            '\\' => match characters.next() {
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some(escaped) => escaped,
+                None => break,
+            },
+            character => character,
+        };
+        if let Some(last) = arguments.last_mut() {
+            last.push(argument);
+        }
+    }
+    arguments
+}
+
 struct Pipes {
-    headers: Vec<(String, String)>,
+    headers: Vec<HeaderPipe>,
     substitute: bool,
     trickle: Option<Trickle>,
 }
@@ -371,11 +424,9 @@ impl Pipes {
                 } else if let Some(arguments) = pipe
                     .strip_prefix("header(")
                     .and_then(|rest| rest.strip_suffix(')'))
-                    && let Some((name, value)) = arguments.split_once(',')
+                    && let Some(header) = HeaderPipe::parse(arguments)
                 {
-                    pipes
-                        .headers
-                        .push((name.trim().to_owned(), value.trim().to_owned()));
+                    pipes.headers.push(header);
                 }
             }
         }
@@ -383,7 +434,9 @@ impl Pipes {
     }
 
     fn apply(&self, list: &mut Vec<(String, String)>) -> bool {
-        list.extend(self.headers.iter().cloned());
+        for header in &self.headers {
+            header.apply(list);
+        }
         // https://web-platform-tests.org/writing-tests/server-pipes.html#trickle — a trickled response is not cached unless its own headers say otherwise.
         let cached = ["cache-control", "pragma", "expires"].iter().any(|cache| {
             list.iter()
@@ -406,7 +459,12 @@ fn with_content_type(
     mut list: Vec<(String, String)>,
     content_type: String,
 ) -> Vec<(String, String)> {
-    list.push(("content-type".to_owned(), content_type));
+    if !list
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        list.push(("content-type".to_owned(), content_type));
+    }
     list
 }
 
