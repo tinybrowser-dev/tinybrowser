@@ -934,10 +934,10 @@ fn destination_matches_policy(request: &renderer::DialRequest) -> bool {
 }
 
 // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
-fn partition_key_for(request: &renderer::DialRequest, site: &crate::site::Site) -> Option<String> {
+fn partition_key_for(request: &renderer::DialRequest, top_level: Option<String>) -> Option<String> {
     match request.destination {
         net::Destination::Document { .. } => net::site(&request.url).map(|site| site.to_string()),
-        net::Destination::Iframe | net::Destination::Subresource => site.as_partition_key(),
+        net::Destination::Iframe | net::Destination::Subresource => top_level,
     }
 }
 
@@ -1176,7 +1176,7 @@ fn open_websocket(
         protocols: open.protocols,
         initiator_space: space,
         destination: net::Destination::Subresource,
-        partition_key: assignment.site.as_partition_key(),
+        partition_key: assignment.partition_key(&context.tabs),
         owner: Some(assignment_id.get()),
         header_modifications: Vec::new(),
         cookie_header: None,
@@ -1316,7 +1316,7 @@ fn route_dial_call(
     }
     // https://wicg.github.io/private-network-access/#integration-with-fetch
     let initiator_space = assignment.address_space(&context.tabs, &initiator);
-    request.partition_key = partition_key_for(&request, &assignment.site);
+    request.partition_key = partition_key_for(&request, assignment.partition_key(&context.tabs));
     let worker_network = assignment.network.clone();
     let responder = context.responder.clone();
     let worker_kill = context.kill.clone();
@@ -2144,7 +2144,7 @@ impl StorageRouter<'_> {
     // https://privacycg.github.io/CHIPS/
     fn cookie_get(&self, url: &str) -> Result<ServicePayload, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
-        let partition_key = self.authority.site.as_partition_key();
+        let partition_key = self.authority.partition_key(&self.context.tabs);
         let cookies = self
             .authority
             .partition
@@ -2155,7 +2155,7 @@ impl StorageRouter<'_> {
 
     fn cookie_set(&self, value: &str, url: &str) -> Result<ServicePayload, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
-        let partition_key = self.authority.site.as_partition_key();
+        let partition_key = self.authority.partition_key(&self.context.tabs);
         self.authority
             .partition
             .cookies
@@ -2165,7 +2165,7 @@ impl StorageRouter<'_> {
 
     fn cookie_store_get(&self, url: &str) -> Result<ServicePayload, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
-        let partition_key = self.authority.site.as_partition_key();
+        let partition_key = self.authority.partition_key(&self.context.tabs);
         let records = self
             .authority
             .partition
@@ -2180,7 +2180,7 @@ impl StorageRouter<'_> {
         url: &str,
     ) -> Result<ServicePayload, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
-        let partition_key = self.authority.site.as_partition_key();
+        let partition_key = self.authority.partition_key(&self.context.tabs);
         self.authority
             .partition
             .cookies
@@ -4404,7 +4404,7 @@ mod tests {
         };
         assert!(super::destination_matches_policy(&request));
         assert_eq!(
-            super::partition_key_for(&request, &site).as_deref(),
+            super::partition_key_for(&request, site.as_partition_key()).as_deref(),
             Some("https://idp.example"),
             "a top-level navigation is partitioned under its target site"
         );
@@ -4413,7 +4413,7 @@ mod tests {
         request.destination = net::Destination::Iframe;
         assert!(super::destination_matches_policy(&request));
         assert_eq!(
-            super::partition_key_for(&request, &site).as_deref(),
+            super::partition_key_for(&request, site.as_partition_key()).as_deref(),
             Some("https://old.example"),
             "a subframe stays in the tab's partition"
         );

@@ -678,8 +678,15 @@ fn start_persistent_server() -> (SocketAddr, mpsc::Receiver<(String, u16)>) {
                 while let Some(head) = read_request_head(&mut stream) {
                     let target = request_target(&head).expect("a request target").to_owned();
                     let _ = sender.send((target, port));
-                    let answer = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: 4\r\n\r\nbody";
-                    if stream.write_all(answer).is_err() {
+                    let policy = if head.contains("GET /sandboxed ") {
+                        "Content-Security-Policy: sandbox allow-scripts\r\n"
+                    } else {
+                        ""
+                    };
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{policy}Content-Length: 4\r\n\r\nbody"
+                    );
+                    if stream.write_all(answer.as_bytes()).is_err() {
                         return;
                     }
                 }
@@ -712,9 +719,10 @@ fn a_connection_serves_one_top_level_site_and_one_credentials_value() {
             }
         }
     };
-    let page = |client: &mut cdp::Client, host: &str| {
-        load_page(client, &format!("http://{host}:{port}/page"), LOAD)
+    let open = |client: &mut cdp::Client, host: &str, path: &str| {
+        load_page(client, &format!("http://{host}:{port}/{path}"), LOAD)
     };
+    let page = |client: &mut cdp::Client, host: &str| open(client, host, "page");
 
     let first = page(&mut client, "one.test");
     let omitted = connection(&mut client, &first, "omitted", "omit");
@@ -741,6 +749,16 @@ fn a_connection_serves_one_top_level_site_and_one_credentials_value() {
     assert!(
         ![omitted, included].contains(&other),
         "another top-level site gets its own connection"
+    );
+
+    let sandboxed = open(&mut client, "one.test", "sandboxed");
+    let opaque = connection(&mut client, &sandboxed, "opaque", "omit");
+    let sandboxed_again = open(&mut client, "one.test", "sandboxed");
+    let opaque_again = connection(&mut client, &sandboxed_again, "opaque-again", "omit");
+    assert!(
+        ![omitted, included, other].contains(&opaque)
+            && ![omitted, included, other, opaque].contains(&opaque_again),
+        "each sandboxed top-level page is a site of its own"
     );
 }
 

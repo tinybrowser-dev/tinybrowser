@@ -813,6 +813,12 @@ impl TabRegistry {
             .map(|origin| renderer::SerializedOrigin::from(&origin))
     }
 
+    // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
+    pub(crate) fn main_origin_is_sandboxed(&self, tab: TabId) -> bool {
+        self.frame_sandbox(tab, renderer::FrameId::MAIN)
+            .is_some_and(renderer::SandboxFlags::origin_is_opaque)
+    }
+
     pub(crate) fn frame_sandbox(
         &self,
         tab: TabId,
