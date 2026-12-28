@@ -1,6 +1,5 @@
 use anyrender::{AntiAliasing, GlyphPixelSnap, PaintScene};
 use kurbo::{Affine, Rect, Vec2};
-use layout::CopyStyleGetters;
 use layout::LayoutNodeExt;
 use layout::{
     DocRef, NodeId,
@@ -10,10 +9,12 @@ use parley::{
     Affinity, Cursor, GlyphRun, Layout, Line, LineMetrics, PositionedLayoutItem, Selection,
 };
 use peniko::Fill;
+use servo_style::properties::generated::longhands::visibility::computed_value::T as StyloVisibility;
 use std::sync::Arc;
 
 use crate::FONT_EMBOLDEN_ENABLED;
-use crate::color::{Color, ToColorColor as _};
+use crate::color::Color;
+use crate::render::UNCLIPPED_REACH;
 use crate::text_decorations::{
     DecorationRunGeometry, DecorationStackEntry, LineDecoration, LineDecorations,
     ResolvedDecoration, ResolvedTextShadow, WinAscentCache, draw_line_text_shadows,
@@ -94,59 +95,6 @@ impl<'a> LineTransforms<'a> {
     }
 }
 
-pub(crate) fn draw_inline_backgrounds<'a>(
-    scene: &mut impl PaintScene,
-    lines: impl Iterator<Item = Line<'a, TextBrush>>,
-    doc: DocRef<'_>,
-    transforms: LineTransforms<'_>,
-    inline_root_id: NodeId,
-) {
-    for line in lines {
-        let transform = transforms.of(line.metrics());
-        for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                continue;
-            };
-
-            let node_id = glyph_run.style().brush.id;
-            if node_id == inline_root_id {
-                continue;
-            }
-
-            let Some(styles) = doc.primary_styles(node_id) else {
-                continue;
-            };
-
-            let current_color = styles.clone_color();
-            let bg_color = styles
-                .get_background()
-                .background_color
-                .resolve_to_absolute(&current_color)
-                .as_srgb_color();
-            if bg_color == Color::TRANSPARENT {
-                continue;
-            }
-
-            let metrics = glyph_run.run().font_metrics();
-            let x = f64::from(glyph_run.offset());
-            let w = f64::from(glyph_run.advance());
-            let baseline = f64::from(glyph_run.baseline());
-            let y0 = baseline - f64::from(metrics.ascent);
-            let y1 = baseline + f64::from(metrics.descent);
-            let rect = Rect::new(x, y0, x + w, y1) + transforms.relative_offset(doc, node_id);
-
-            scene.fill(
-                Fill::NonZero,
-                transform,
-                bg_color,
-                None,
-                &rect,
-                AntiAliasing::Enabled,
-            );
-        }
-    }
-}
-
 pub(crate) struct RunRecord {
     pub(crate) fill_color: Color,
     pub(crate) shadows: Option<Arc<[ResolvedTextShadow]>>,
@@ -167,6 +115,72 @@ pub(crate) struct TextPaintOptions {
     pub scale: f64,
     pub brush_override: Option<Color>,
     pub hint: bool,
+    pub within: Option<NodeId>,
+}
+
+pub(crate) fn stroke_inline_layout(
+    scene: &mut impl PaintScene,
+    text: &TextLayout,
+    doc: DocRef<'_>,
+    transforms: LineTransforms<'_>,
+    options: TextPaintOptions,
+    inline_root_id: NodeId,
+    context: &mut DrawTextContext,
+) {
+    let cut_line = text.clamped_lines.as_ref().and_then(|clamped| {
+        let last = clamped.visible_lines.checked_sub(1)?;
+        Some((last, text.layout.get(last)?, clamped.cut?))
+    });
+    stroke_text(
+        scene,
+        text.visible_lines()
+            .take(cut_line.as_ref().map_or(usize::MAX, |&(last, ..)| last)),
+        doc,
+        transforms,
+        options,
+        inline_root_id,
+        context,
+    );
+    if let Some((_, line, cut)) = cut_line {
+        let cut = f64::from(cut);
+        let (left, right) = if text.layout.is_rtl() {
+            (cut, UNCLIPPED_REACH)
+        } else {
+            (-UNCLIPPED_REACH, cut)
+        };
+        scene.push_clip_layer(
+            Fill::NonZero,
+            transforms.of(line.metrics()),
+            &Rect::new(left, -UNCLIPPED_REACH, right, UNCLIPPED_REACH),
+        );
+        stroke_text(
+            scene,
+            std::iter::once(line),
+            doc,
+            transforms,
+            options,
+            inline_root_id,
+            context,
+        );
+        scene.pop_layer();
+    }
+    let ellipsis = text
+        .clamped_lines
+        .as_ref()
+        .and_then(|clamped| clamped.ellipsis.as_ref());
+    if let Some(ellipsis) = ellipsis
+        && options.within.is_none()
+    {
+        stroke_text(
+            scene,
+            ellipsis.lines(),
+            doc,
+            transforms,
+            options,
+            inline_root_id,
+            context,
+        );
+    }
 }
 
 #[expect(
@@ -187,6 +201,7 @@ pub(crate) fn stroke_text<'a>(
         scale,
         brush_override,
         hint,
+        within,
     } = options;
     let hint = hint && transforms.vertical.is_none();
     let DrawTextContext {
@@ -230,6 +245,17 @@ pub(crate) fn stroke_text<'a>(
                 walk_id = doc.get_node(node_id).and_then(|node| node.parent);
             }
             path_scratch.reverse();
+            let is_hidden = doc.primary_styles(style.brush.id).is_some_and(|styles| {
+                styles.get_inherited_box().visibility != StyloVisibility::Visible
+            });
+            if is_hidden || within.is_some_and(|node_id| !path_scratch.contains(&node_id)) {
+                run_records.push(RunRecord {
+                    fill_color: Color::TRANSPARENT,
+                    shadows: None,
+                    offset: Vec2::ZERO,
+                });
+                continue;
+            }
 
             let shared = stack
                 .iter()

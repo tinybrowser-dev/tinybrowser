@@ -381,7 +381,9 @@ impl DocRef<'_> {
     fn sticky_border_box(self, node: &Node) -> Option<taffy::Rect<f32>> {
         if self.sticky_inline_root(node).is_some() {
             return node
-                .inline_fragment_boxes(self.nodes, &self.styles, &self.layout)?
+                .inline_fragments(self.nodes, &self.styles, &self.layout)?
+                .iter()
+                .map(|fragment| fragment.border_box)
                 .reduce(|bounds, rect| taffy::Rect {
                     left: bounds.left.min(rect.left),
                     top: bounds.top.min(rect.top),

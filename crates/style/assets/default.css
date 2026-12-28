@@ -249,6 +249,7 @@ input[type="file"] {
     border: none;
     padding: 0;
     background-color: transparent;
+    white-space: pre;
 }
 
 /* https://html.spec.whatwg.org/#the-fieldset-and-legend-elements */
@@ -980,6 +981,12 @@ img::before {
     unicode-bidi: isolate;
 }
 
+/* https://html.spec.whatwg.org/multipage/rendering.html#img-contain-size */
+img:is([sizes="auto" i], [sizes^="auto," i]) {
+    contain: size !important;
+    contain-intrinsic-size: 300px 150px;
+}
+
 img[usemap],
 object[usemap] {
     color: blue;
@@ -1020,14 +1027,12 @@ html:focus-visible {
 
 /* hidden elements: https://html.spec.whatwg.org/#hidden-elements
  *
- * Exceptions:
- *
- *  * area declaration needs to be !important, see below / bug 135040.  That's
- *    hacky and broken.
+ * Exception:
  *
  *  * [hidden] is implemented as a presentation attribute to avoid a global
  *    selector in a UA sheet.
  */
+area,
 base,
 basefont,
 datalist,
@@ -1043,11 +1048,6 @@ style,
 template,
 title {
     display: none;
-}
-
-area {
-    /* Don't give it frames other than its imageframe */
-    display: none ! important;
 }
 
 iframe:fullscreen {

@@ -34,7 +34,6 @@ use super::{
     damage::ALL_DAMAGE,
     inline::{drop_down_select_shown_text, option_shown_text},
     list::collect_list_item_children,
-    replaced::is_replaced_box,
     table::build_table_context,
 };
 
@@ -539,7 +538,10 @@ fn collect_layout_children_with_wrap(
             clear_stale_layout_box(doc, container_node_id);
             push_hoisted_children_and_pseudos(doc, container_node_id, out, wrap);
         }
-        DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes => {
+        DisplayInside::Flex
+        | DisplayInside::WebkitBox
+        | DisplayInside::Grid
+        | DisplayInside::GridLanes => {
             let container = &doc.nodes[container_node_id];
             let has_text_node_or_contents = container
                 .flat_children(doc.nodes)
@@ -571,7 +573,12 @@ fn collect_layout_children_with_wrap(
                 );
             }
 
-            sort_layout_children_by_order(doc.nodes, &doc.styles, &mut out.children);
+            sort_layout_children_by_order(
+                doc.nodes,
+                &doc.styles,
+                container_display,
+                &mut out.children,
+            );
         }
 
         DisplayInside::Table => {
@@ -1075,7 +1082,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                         }
                         (DisplayOutside::Inline, DisplayInside::Flow) => {
                             let tag_name = &element_data.name.local;
-                            if is_replaced_box(element_data) {
+                            if element_data.is_atomic() {
                                 Action::Push
                             } else if *tag_name == local_name!("br") {
                                 doc.styles.remove_damage(

@@ -4,8 +4,10 @@ pub(crate) mod stylo_to_parley;
 
 use dom::NodeId;
 
-pub(crate) use inline::{EmptyInline, InlineLayoutBox, InlineLayoutBoxKind, RelativeInline};
-pub use inline::{INLINE_BOX_CHAR, TextLayout, TextOffsetMap};
+pub use inline::{BoxEdges, ClampedLines, INLINE_BOX_CHAR, TextLayout, TextOffsetMap};
+pub(crate) use inline::{
+    ContentArea, EmptyInline, InlineElement, InlineLayoutBox, InlineLayoutBoxKind, RelativeInline,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TextBrush {

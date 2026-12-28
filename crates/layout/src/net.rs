@@ -11,6 +11,7 @@ use servo_style::{
         StylesheetLoader as ServoStylesheetLoader,
         import_rule::{ImportLayer, ImportSheet, ImportSupportsCondition},
     },
+    url::UrlModifiers,
     values::{CssUrl, SourceLocation},
 };
 use std::{
@@ -72,6 +73,7 @@ pub(crate) enum PendingResourceKind {
 
 pub(crate) struct PendingImport {
     pub(crate) url: Url,
+    pub(crate) modifiers: Option<ServoArc<UrlModifiers>>,
     pub(crate) sheet_url: Option<Url>,
     pub(crate) media: ServoArc<Locked<MediaList>>,
     pub(crate) import_rule: ServoArc<Locked<ImportRule>>,
@@ -228,6 +230,7 @@ impl ServoStylesheetLoader for StylesheetLoader {
             }));
         };
 
+        let modifiers = url.modifiers().cloned();
         let import = ServoArc::new(lock.wrap(ImportRule {
             url,
             stylesheet: ImportSheet::new_pending(),
@@ -238,6 +241,7 @@ impl ServoStylesheetLoader for StylesheetLoader {
 
         self.imports.borrow_mut().push(PendingImport {
             url: import_url.as_ref().clone(),
+            modifiers,
             sheet_url: self.sheet_url.clone(),
             media,
             import_rule: import.clone(),
@@ -357,7 +361,11 @@ pub(crate) fn parse_font_bytes(
 // https://drafts.csswg.org/css-fonts-4/#src-desc
 pub(crate) enum FontFaceSourceEntry {
     Local(String),
-    Url(Url, FontFaceSourceFormatKeyword),
+    Url {
+        url: Url,
+        modifiers: Option<ServoArc<UrlModifiers>>,
+        format: FontFaceSourceFormatKeyword,
+    },
 }
 
 // https://drafts.csswg.org/css-fonts-4/#src-desc
@@ -398,7 +406,11 @@ pub(crate) fn font_face_source(
         return None;
     }
 
-    Some(FontFaceSourceEntry::Url(url.as_ref().clone(), format))
+    Some(FontFaceSourceEntry::Url {
+        url: url.as_ref().clone(),
+        modifiers: url_source.url.modifiers().cloned(),
+        format,
+    })
 }
 
 pub(crate) fn font_face_overrides(

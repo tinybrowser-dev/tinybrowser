@@ -771,6 +771,8 @@ pub(crate) const HANDLER_ATTRIBUTES: &[&str] = &[
     "onclick",
     "onclose",
     "oncommand",
+    // https://drafts.csswg.org/css-contain-2/#content-visibility-auto-state-changed
+    "oncontentvisibilityautostatechange",
     "oncontextlost",
     "oncontextmenu",
     "oncontextrestored",

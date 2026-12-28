@@ -924,7 +924,7 @@ fn destination_matches_policy(request: &renderer::DialRequest) -> bool {
         | renderer::RequestPolicy::ModuleScript { .. }
         | renderer::RequestPolicy::Stylesheet { .. }
         | renderer::RequestPolicy::Image { .. }
-        | renderer::RequestPolicy::Font
+        | renderer::RequestPolicy::Font { .. }
         | renderer::RequestPolicy::Object
         | renderer::RequestPolicy::CspReportTo
         | renderer::RequestPolicy::CspReportUri => {

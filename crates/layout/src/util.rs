@@ -126,15 +126,15 @@ pub fn walk_tree(tree: &crate::NodeTree, indent: usize, node: &Node) {
     }
 }
 
-pub(crate) type SvgImageCache = std::collections::HashMap<
+pub(crate) type ImageCache = std::collections::HashMap<
     url::Url,
-    std::collections::HashMap<Option<dom::request::CorsSetting>, crate::document::CachedImage>,
+    std::collections::HashMap<crate::document::ImageFetchMode, crate::document::CachedImage>,
 >;
 
 pub(crate) fn parse_svg(
     source: &[u8],
     font_ctx: &Mutex<parley::FontContext>,
-    images: Option<(&dom::DocumentUrl, &SvgImageCache)>,
+    images: Option<(&dom::DocumentUrl, &ImageCache)>,
 ) -> Result<crate::node::SvgImageData, crate::node::SvgError> {
     let resolvers = usvg::Resolvers {
         image_href: usvg::ImageHrefResolver {
@@ -142,7 +142,9 @@ pub(crate) fn parse_svg(
             resolve_string: Box::new(move |href, _, _| {
                 let (base_url, image_cache) = images?;
                 let url = base_url.resolve_relative(href, encoding_rs::UTF_8)?;
-                let cached = image_cache.get(&url)?.get(&None)?;
+                let cached = image_cache
+                    .get(&url)?
+                    .get(&crate::document::ImageFetchMode::default())?;
                 svg_image_kind(&cached.image)
             }),
         },

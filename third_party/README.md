@@ -12,7 +12,7 @@ run:
 
     tools/worktree-init
 
-It initializes html5ever, rquickjs, and rquickjs's nested
+It initializes html5ever, stylo, rquickjs, and rquickjs's nested
 sys/quickjs with the canonical checkout's clones as git alternates: the
 worktree keeps its own checkouts and refs, while immutable objects are
 read from the canonical store. It also sets
@@ -34,6 +34,8 @@ which clones each submodule's object store again.
 - html5ever at third_party/html5ever, branch master.
   [patch.crates-io] html5ever, xml5ever, markup5ever, tendril and web_atoms.
   They share types, so all of them come from the fork.
+- stylo at third_party/stylo, branch main.
+  [patch.crates-io] every crate of its workspace, since they share types.
 - Update: pull upstream in the submodule, push the fork branch, bump
   the pointer here. Check pins with git submodule status. Fresh clones
   (canonical checkout): git submodule update --init --recursive.

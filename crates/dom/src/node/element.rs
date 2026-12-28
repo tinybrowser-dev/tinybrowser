@@ -656,6 +656,13 @@ impl ElementData {
             .to_ascii_lowercase()
     }
 
+    // https://html.spec.whatwg.org/multipage/input.html#attr-input-type
+    #[must_use]
+    pub fn is_input_of_type(&self, keywords: &[&str]) -> bool {
+        self.name.local == local_name!("input")
+            && keywords.contains(&self.input_type_keyword().as_str())
+    }
+
     // https://html.spec.whatwg.org/multipage/interaction.html#editing-host
     fn is_editing_host(&self) -> bool {
         self.attr(local_name!("contenteditable"))
@@ -868,6 +875,35 @@ impl ElementData {
     pub fn represents_object_image(&self) -> bool {
         self.name.expanded() == nsname!(html:"object")
             && matches!(self.special_data, SpecialElementData::ObjectImage)
+    }
+
+    // https://html.spec.whatwg.org/multipage/rendering.html#replaced-elements
+    #[must_use]
+    pub fn is_replaced(&self) -> bool {
+        self.represents_object_image()
+            || matches!(
+                self.name.local,
+                local_name!("img")
+                    | local_name!("svg")
+                    | local_name!("canvas")
+                    | local_name!("video")
+                    | local_name!("embed")
+                    | local_name!("iframe")
+            )
+    }
+
+    // https://drafts.csswg.org/css-display-4/#atomic-inline
+    // https://html.spec.whatwg.org/multipage/rendering.html#form-controls
+    #[must_use]
+    pub fn is_atomic(&self) -> bool {
+        self.is_replaced()
+            || matches!(
+                self.name.local,
+                local_name!("input")
+                    | local_name!("textarea")
+                    | local_name!("button")
+                    | local_name!("select")
+            )
     }
 
     #[must_use]

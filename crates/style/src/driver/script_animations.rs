@@ -306,12 +306,12 @@ impl ScriptAnimations {
         };
         let mut cascade = TargetCascade {
             element,
-            pseudo: target.pseudo,
+            pseudo: target.pseudo.clone(),
             primary,
         };
         let cached = self.targets.get(target).map(|state| &state.base);
         let base = cascade.base_style(&current, cached, context);
-        let (transitions, mut values) = declarative_values(element, target.pseudo, context);
+        let (transitions, mut values) = declarative_values(element, target.pseudo.clone(), context);
         let mut properties = PropertyDeclarationIdSet::default();
         for (_, effect) in self
             .effects
@@ -684,7 +684,7 @@ pub fn apply_to_pseudo_elements<'a>(
         }
         let cascade = TargetCascade {
             element,
-            pseudo: Some(*pseudo),
+            pseudo: Some(pseudo.clone()),
             primary,
         };
         let animated = cascade.cascade(node, &style, context);

@@ -913,6 +913,7 @@ impl TableCollector<'_, '_> {
             DisplayInside::Flow
             | DisplayInside::FlowRoot
             | DisplayInside::Flex
+            | DisplayInside::WebkitBox
             | DisplayInside::Grid
             | DisplayInside::GridLanes
             | DisplayInside::Table => {
@@ -933,8 +934,7 @@ impl TableCollector<'_, '_> {
             | DisplayInside::RubyBase
             | DisplayInside::RubyBaseContainer
             | DisplayInside::RubyText
-            | DisplayInside::RubyTextContainer
-            | DisplayInside::WebkitBox => {
+            | DisplayInside::RubyTextContainer => {
                 self.doc
                     .styles
                     .remove_damage(node_id, CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);

@@ -5,9 +5,12 @@ use convert::stylo;
 use servo_style::logical_geometry::WritingMode;
 use servo_style::properties::ComputedValues;
 use servo_style::values::CustomIdent;
+use servo_style::values::computed::ContainIntrinsicSize;
 use servo_style::{Atom, OwnedSlice};
 use std::ops::Deref;
-use style::CopyStyleGetters;
+use style::containment::{BoxKind, used_contain_intrinsic_sizes, used_containment};
+use style::line_clamp::line_clamp;
+use style::{CopyStyleGetters, item_layout};
 use taffy::ResolveOrZero;
 
 use servo_style::values::{
@@ -18,20 +21,33 @@ use servo_style::values::{
 
 bitflags! {
     #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
-    pub struct StyleFlags: u8 {
+    pub struct StyleFlags: u16 {
         const IS_REPLACED = 1 << 0;
         const SPAN_ABSOLUTE_CB = 1 << 1;
         const SPAN_FIXED_CB = 1 << 2;
         const IS_BUTTON = 1 << 3;
         const IS_BUTTON_INPUT = 1 << 4;
+        // https://drafts.csswg.org/css-overflow-4/#invisible-element
+        const IS_CLAMPED_AWAY = 1 << 5;
+        const HAS_NATURAL_HEIGHT = 1 << 6;
+        const IS_FIELDSET = 1 << 7;
+        // https://drafts.csswg.org/css-contain-2/#skips-its-contents
+        const SKIPS_CONTENTS = 1 << 8;
     }
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ItemContext {
+    pub align_axis_is_inline: bool,
+    pub in_webkit_box: bool,
 }
 
 pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     pub style: T,
+    pub kind: BoxKind,
     pub flags: StyleFlags,
     pub layout_wm: WritingMode,
-    pub align_axis_is_inline: bool,
+    pub item: ItemContext,
     pub percent_basis: Option<f32>,
 }
 
@@ -41,28 +57,20 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
         let display = self.style.clone_display();
         if self.flags.contains(StyleFlags::IS_BUTTON_INPUT) {
             convert::button_input_display(display)
+        } else if self.flags.contains(StyleFlags::IS_FIELDSET) {
+            convert::fieldset_display(display)
         } else {
             display
         }
     }
 
-    pub fn new(style: T, flags: StyleFlags) -> Self {
-        let layout_wm = style.writing_mode;
+    pub fn new_in(style: T, kind: BoxKind, flags: StyleFlags, layout_wm: WritingMode) -> Self {
         Self {
             style,
+            kind,
             flags,
             layout_wm,
-            align_axis_is_inline: false,
-            percent_basis: None,
-        }
-    }
-
-    pub fn new_in(style: T, flags: StyleFlags, layout_wm: WritingMode) -> Self {
-        Self {
-            style,
-            flags,
-            layout_wm,
-            align_axis_is_inline: false,
+            item: ItemContext::default(),
             percent_basis: None,
         }
     }
@@ -73,8 +81,50 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
     }
 
     #[inline]
-    fn align_axis_is_inline(&self) -> bool {
-        self.align_axis_is_inline
+    fn is_webkit_box(&self) -> bool {
+        item_layout::is_webkit_box(&self.style)
+    }
+
+    // https://drafts.csswg.org/css-contain-2/#containment-size
+    #[must_use]
+    pub fn contained_axes(&self) -> taffy::Size<bool> {
+        if self.flags.contains(StyleFlags::SKIPS_CONTENTS) {
+            return taffy::Size {
+                width: true,
+                height: true,
+            };
+        }
+        let containment = used_containment(&self.style, self.kind);
+        let (inline, block) = (
+            containment.contains(stylo::Contain::INLINE_SIZE),
+            containment.contains(stylo::Contain::BLOCK_SIZE),
+        );
+        let is_vertical = self.style.writing_mode.is_vertical();
+        self.size(taffy::Size {
+            width: if is_vertical { block } else { inline },
+            height: if is_vertical { inline } else { block },
+        })
+    }
+
+    // https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override
+    #[must_use]
+    pub fn explicit_intrinsic_size(
+        &self,
+        remembered: taffy::Size<Option<f32>>,
+    ) -> taffy::Size<Option<f32>> {
+        let [width, height] = used_contain_intrinsic_sizes(&self.style, self.kind);
+        let sizes = self.size(taffy::Size { width, height });
+        let remembered = if self.flags.contains(StyleFlags::SKIPS_CONTENTS) {
+            remembered
+        } else {
+            taffy::Size::NONE
+        };
+        sizes.zip_map(remembered, |size, remembered| match size {
+            ContainIntrinsicSize::None => None,
+            ContainIntrinsicSize::Length(length) => Some(length.px()),
+            ContainIntrinsicSize::AutoNone => remembered,
+            ContainIntrinsicSize::AutoLength(length) => Some(remembered.unwrap_or(length.px())),
+        })
     }
 
     #[inline]
@@ -90,12 +140,6 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
     #[inline]
     fn size<U>(&self, physical: taffy::Size<U>) -> taffy::Size<U> {
         self.layout_wm().logical_size(physical)
-    }
-}
-
-impl<T: Deref<Target = ComputedValues>> From<T> for TaffyStyloStyle<T> {
-    fn from(value: T) -> Self {
-        Self::new(value, StyleFlags::empty())
     }
 }
 
@@ -118,18 +162,23 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn is_block(&self) -> bool {
-        !self.flags.contains(StyleFlags::IS_BUTTON_INPUT)
+        if self.flags.contains(StyleFlags::IS_CLAMPED_AWAY) {
+            return true;
+        }
+        line_clamp(&self.style).is_none()
+            && !self.flags.contains(StyleFlags::IS_BUTTON_INPUT)
             && convert::is_block(self.effective_display())
     }
 
     #[inline]
     fn is_compressible_replaced(&self) -> bool {
-        self.flags.contains(StyleFlags::IS_REPLACED)
+        self.is_replaced()
     }
 
     #[inline]
     fn is_replaced(&self) -> bool {
         self.flags.contains(StyleFlags::IS_REPLACED)
+            && !self.flags.contains(StyleFlags::IS_CLAMPED_AWAY)
     }
 
     #[inline]
@@ -159,8 +208,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn contain(&self) -> taffy::Contain {
-        let box_styles = self.style.get_box();
-        convert::contain(box_styles.contain, self.effective_display())
+        convert::contain(used_containment(&self.style, self.kind))
     }
 
     #[inline]
@@ -170,7 +218,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn is_containing_block(&self) -> taffy::ContainingBlockClaims {
-        let mut claims = convert::containing_block_claims(&self.style);
+        let mut claims = convert::containing_block_claims(&self.style, self.kind);
         claims.absolute |= self.flags.contains(StyleFlags::SPAN_ABSOLUTE_CB);
         claims.fixed |= self.flags.contains(StyleFlags::SPAN_FIXED_CB);
         claims
@@ -184,28 +232,63 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn size(&self) -> taffy::Size<taffy::Dimension> {
         let position_styles = self.style.get_position();
-        self.size(taffy::Size {
+        let size = self.size(taffy::Size {
             width: convert::dimension(&position_styles.width),
             height: convert::dimension(&position_styles.height),
-        })
+        });
+        if self.flags.contains(StyleFlags::HAS_NATURAL_HEIGHT) {
+            return taffy::Size {
+                height: taffy::Dimension::auto(),
+                ..size
+            };
+        }
+        size
     }
 
     #[inline]
     fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
-        self.size(taffy::Size {
+        let min_size = self.size(taffy::Size {
             width: convert::min_size(&position_styles.min_width),
             height: convert::min_size(&position_styles.min_height),
-        })
+        });
+        // https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/ — has no automatic minimum size
+        if self.item.in_webkit_box {
+            let specified = self.size(taffy::Size {
+                width: &position_styles.min_width,
+                height: &position_styles.min_height,
+            });
+            min_size.zip_map(specified, |size, specified| {
+                if matches!(specified, stylo::Size::Auto) {
+                    taffy::LengthPercentageAuto::length(0.0)
+                } else {
+                    size
+                }
+            })
+        } else if self.flags.contains(StyleFlags::HAS_NATURAL_HEIGHT) {
+            taffy::Size {
+                height: taffy::LengthPercentageAuto::auto(),
+                ..min_size
+            }
+        } else {
+            min_size
+        }
     }
 
     #[inline]
     fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
-        self.size(taffy::Size {
+        let max_size = self.size(taffy::Size {
             width: convert::max_size(&position_styles.max_width),
             height: convert::max_size(&position_styles.max_height),
-        })
+        });
+        if self.flags.contains(StyleFlags::HAS_NATURAL_HEIGHT) {
+            return taffy::Size {
+                height: taffy::LengthPercentageAuto::auto(),
+                ..max_size
+            };
+        }
+        max_size
     }
 
     #[inline]
@@ -216,6 +299,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
+        if self.flags.contains(StyleFlags::IS_CLAMPED_AWAY) {
+            return taffy::Rect::zero();
+        }
         let margin_styles = self.style.get_margin();
         self.rect(taffy::Rect {
             left: convert::margin(&margin_styles.margin_left),
@@ -395,14 +481,15 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
 impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyle<T> {
     #[inline]
     fn is_table(&self) -> bool {
-        convert::is_table(self.effective_display())
+        !self.flags.contains(StyleFlags::IS_CLAMPED_AWAY)
+            && convert::is_table(self.effective_display())
     }
 
     #[inline]
     fn align_self(&self) -> Option<taffy::AlignSelf> {
         self.oof_self_alignment(
             self.style.get_position().align_self.0,
-            !self.align_axis_is_inline(),
+            !self.item.align_axis_is_inline,
         )
     }
 
@@ -410,7 +497,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
     fn justify_self(&self) -> Option<taffy::AlignSelf> {
         self.oof_self_alignment(
             self.style.get_position().justify_self.0,
-            self.align_axis_is_inline(),
+            self.item.align_axis_is_inline,
         )
     }
 
@@ -422,6 +509,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
     #[inline]
     fn float(&self) -> taffy::Float {
         let wm = self.layout_wm();
+        if self.flags.contains(StyleFlags::IS_CLAMPED_AWAY) {
+            return taffy::Float::None;
+        }
         let float = convert::float(self.style.clone_float(), wm.is_bidi_ltr());
         wm.logical_float(float)
     }
@@ -429,6 +519,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
     #[inline]
     fn clear(&self) -> taffy::Clear {
         let wm = self.layout_wm();
+        if self.flags.contains(StyleFlags::IS_CLAMPED_AWAY) {
+            return taffy::Clear::None;
+        }
         let clear = convert::clear(self.style.clone_clear(), wm.is_bidi_ltr());
         wm.logical_clear(clear)
     }
@@ -437,12 +530,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
 impl<T: Deref<Target = ComputedValues>> taffy::FlexboxContainerStyle for TaffyStyloStyle<T> {
     #[inline]
     fn flex_direction(&self) -> taffy::FlexDirection {
-        convert::flex_direction(self.style.get_position().flex_direction)
+        convert::flex_direction(item_layout::main_axis(&self.style))
     }
 
     #[inline]
     fn flex_wrap(&self) -> taffy::FlexWrap {
-        convert::flex_wrap(self.style.get_position().flex_wrap)
+        convert::flex_wrap(item_layout::line_wrapping(&self.style))
     }
 
     #[inline]
@@ -469,11 +562,18 @@ impl<T: Deref<Target = ComputedValues>> taffy::FlexboxContainerStyle for TaffySt
 
     #[inline]
     fn align_items(&self) -> taffy::AlignItems {
-        convert::default_item_alignment(self.style.get_position().align_items.0, false)
+        if self.is_webkit_box() {
+            convert::box_align(self.style.get_xul()._moz_box_align)
+        } else {
+            convert::default_item_alignment(self.style.get_position().align_items.0, false)
+        }
     }
 
     #[inline]
     fn justify_content(&self) -> taffy::JustifyContent {
+        if self.is_webkit_box() {
+            return convert::box_pack(self.style.get_xul()._moz_box_pack);
+        }
         let position_styles = self.style.get_position();
         {
             let main_is_inline = matches!(
@@ -492,24 +592,39 @@ impl<T: Deref<Target = ComputedValues>> taffy::FlexboxContainerStyle for TaffySt
 impl<T: Deref<Target = ComputedValues>> taffy::FlexboxItemStyle for TaffyStyloStyle<T> {
     #[inline]
     fn flex_basis(&self) -> taffy::Dimension {
-        convert::flex_basis(&self.style.get_position().flex_basis)
+        if self.item.in_webkit_box {
+            taffy::Dimension::auto()
+        } else {
+            convert::flex_basis(&self.style.get_position().flex_basis)
+        }
     }
 
     #[inline]
     fn flex_grow(&self) -> f32 {
-        self.style.get_position().flex_grow.0
+        if self.item.in_webkit_box {
+            self.style.get_xul()._moz_box_flex.0
+        } else {
+            self.style.get_position().flex_grow.0
+        }
     }
 
     #[inline]
     fn flex_shrink(&self) -> f32 {
-        self.style.get_position().flex_shrink.0
+        if self.item.in_webkit_box {
+            self.style.get_xul()._moz_box_flex.0
+        } else {
+            self.style.get_position().flex_shrink.0
+        }
     }
 
     #[inline]
     fn align_self(&self) -> Option<taffy::AlignSelf> {
+        if self.item.in_webkit_box {
+            return None;
+        }
         self.self_alignment(
             self.style.get_position().align_self.0,
-            !self.align_axis_is_inline(),
+            !self.item.align_axis_is_inline,
         )
     }
 }
@@ -848,7 +963,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
     fn align_self(&self) -> Option<taffy::AlignSelf> {
         self.self_alignment(
             self.style.get_position().align_self.0,
-            !self.align_axis_is_inline(),
+            !self.item.align_axis_is_inline,
         )
     }
 
@@ -856,7 +971,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
     fn justify_self(&self) -> Option<taffy::AlignSelf> {
         self.self_alignment(
             self.style.get_position().justify_self.0,
-            self.align_axis_is_inline(),
+            self.item.align_axis_is_inline,
         )
     }
 }
@@ -866,7 +981,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::OofItemStyle for TaffyStyloStyle<
     fn align_self(&self) -> Option<taffy::AlignSelf> {
         self.oof_self_alignment(
             self.style.get_position().align_self.0,
-            !self.align_axis_is_inline(),
+            !self.item.align_axis_is_inline,
         )
     }
 
@@ -874,13 +989,14 @@ impl<T: Deref<Target = ComputedValues>> taffy::OofItemStyle for TaffyStyloStyle<
     fn justify_self(&self) -> Option<taffy::AlignSelf> {
         self.oof_self_alignment(
             self.style.get_position().justify_self.0,
-            self.align_axis_is_inline(),
+            self.item.align_axis_is_inline,
         )
     }
 
     #[inline]
     fn is_table(&self) -> bool {
-        convert::is_table(self.effective_display())
+        !self.flags.contains(StyleFlags::IS_CLAMPED_AWAY)
+            && convert::is_table(self.effective_display())
     }
 
     #[inline]

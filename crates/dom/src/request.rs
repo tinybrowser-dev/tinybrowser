@@ -117,6 +117,8 @@ pub struct Request {
     pub node: Option<crate::node_id::NodeId>,
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cors-settings-attributes
     pub crossorigin: Option<CorsSetting>,
+    // https://fetch.spec.whatwg.org/#concept-request-integrity-metadata
+    pub integrity: Option<String>,
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
     pub referrer_policy: Option<ReferrerPolicy>,
     pub style_sheet: Option<Url>,
@@ -146,6 +148,7 @@ impl Request {
             kind: RequestKind::Other,
             node: None,
             crossorigin: None,
+            integrity: None,
             referrer_policy: None,
             style_sheet: None,
         }

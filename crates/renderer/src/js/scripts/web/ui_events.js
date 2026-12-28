@@ -418,6 +418,12 @@ __tbExposeEvent('HashChangeEvent', __tbEventConstructor, __tbHashChangeEventData
   () => ({ oldURL: '', newURL: '' }),
   init => ({ oldURL: __tbEventString(init.oldURL), newURL: __tbEventString(init.newURL) }),
   ['oldURL', 'newURL']);
+// https://drafts.csswg.org/css-contain-2/#content-visibility-auto-state-changed
+__tbExposeEvent('ContentVisibilityAutoStateChangeEvent', __tbEventConstructor,
+  host.slots.event('tinybrowser.contentvisibilityautostatechangeevent.data'),
+  () => ({ skipped: false }),
+  init => ({ skipped: Boolean(init.skipped) }),
+  ['skipped']);
 // https://html.spec.whatwg.org/multipage/popover.html#the-toggleevent-interface
 const __tbToggleEventData = host.slots.event('tinybrowser.toggleevent.data');
 __tbExposeEvent('ToggleEvent', __tbEventConstructor, __tbToggleEventData,

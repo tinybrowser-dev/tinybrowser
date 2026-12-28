@@ -37,7 +37,10 @@ pub(crate) mod stylo {
     pub(crate) use servo_style::values::computed::{Clear, Float};
 
     pub(crate) use servo_style::{
-        computed_values::{flex_direction::T as FlexDirection, flex_wrap::T as FlexWrap},
+        computed_values::{
+            _moz_box_align::T as BoxAlign, _moz_box_pack::T as BoxPack,
+            flex_direction::T as FlexDirection, flex_wrap::T as FlexWrap,
+        },
         values::generics::flex::GenericFlexBasis,
     };
     pub(crate) type FlexBasis = GenericFlexBasis<Size>;
@@ -57,6 +60,7 @@ pub(crate) mod stylo {
 }
 
 use style::CopyStyleGetters;
+use style::containment::{BoxKind, used_containment};
 use stylo::Atom;
 use taffy::style_helpers::{
     FromFr, TaffyAuto, TaffyFitContent, TaffyMaxContent, TaffyMinContent, TaffyZero, length,
@@ -250,6 +254,22 @@ pub fn button_input_display(input: stylo::Display) -> stylo::Display {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/rendering.html#the-fieldset-and-legend-elements — a fieldset establishes a block formatting context, and only grid and flex reach the anonymous content box
+#[must_use]
+pub fn fieldset_display(input: stylo::Display) -> stylo::Display {
+    match (input.inside(), input.outside()) {
+        (
+            stylo::DisplayInside::None
+            | stylo::DisplayInside::Contents
+            | stylo::DisplayInside::Grid
+            | stylo::DisplayInside::Flex,
+            _,
+        ) => input,
+        (_, stylo::DisplayOutside::Inline) => stylo::Display::InlineBlock,
+        _ => stylo::Display::FlowRoot,
+    }
+}
+
 #[inline]
 #[must_use]
 pub fn is_block(input: stylo::Display) -> bool {
@@ -271,7 +291,7 @@ pub fn is_table(input: stylo::Display) -> bool {
 pub fn display(input: stylo::Display) -> taffy::Display {
     let mut display = match input.inside() {
         stylo::DisplayInside::None => taffy::Display::None,
-        stylo::DisplayInside::Flex => taffy::Display::Flex,
+        stylo::DisplayInside::Flex | stylo::DisplayInside::WebkitBox => taffy::Display::Flex,
         stylo::DisplayInside::Grid => taffy::Display::Grid,
         stylo::DisplayInside::GridLanes => taffy::Display::GridLanes,
         stylo::DisplayInside::Flow => taffy::Display::Block,
@@ -351,9 +371,9 @@ pub fn position(input: stylo::Position) -> taffy::Position {
 
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_positioned_layout/Containing_block#identifying_the_containing_block>
 #[must_use]
-pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues) -> bool {
+pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues, kind: BoxKind) -> bool {
     use servo_style::values::computed::{Perspective, Rotate, Scale, TransformStyle, Translate};
-    use servo_style::values::specified::box_::{Contain, ContainerType, WillChangeBits};
+    use servo_style::values::specified::box_::{Contain, WillChangeBits};
 
     let box_style = style.get_box();
     if !box_style.transform.0.is_empty()
@@ -373,16 +393,9 @@ pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues) -> bool
     ) {
         return true;
     }
-    if box_style
-        .contain
-        .intersects(Contain::LAYOUT | Contain::PAINT)
-    {
-        return true;
-    }
-    if box_style
-        .container_type
-        .intersects(ContainerType::SIZE | ContainerType::INLINE_SIZE)
-    {
+    // https://drafts.csswg.org/css-contain-2/#containment-layout
+    // https://drafts.csswg.org/css-contain-2/#containment-paint
+    if used_containment(style, kind).intersects(Contain::LAYOUT | Contain::PAINT) {
         return true;
     }
 
@@ -403,9 +416,12 @@ pub fn establishes_absolute_containing_block(style: &stylo::ComputedValues) -> b
 }
 
 #[must_use]
-pub fn containing_block_claims(style: &stylo::ComputedValues) -> taffy::ContainingBlockClaims {
+pub fn containing_block_claims(
+    style: &stylo::ComputedValues,
+    kind: BoxKind,
+) -> taffy::ContainingBlockClaims {
     let is_positioned = style.get_box().position != stylo::Position::Static;
-    let fixed = establishes_fixed_containing_block(style);
+    let fixed = establishes_fixed_containing_block(style, kind);
     taffy::ContainingBlockClaims {
         absolute: is_positioned || fixed || establishes_absolute_containing_block(style),
         fixed,
@@ -452,13 +468,7 @@ pub fn overflow(input: stylo::Overflow) -> taffy::Overflow {
 
 #[inline]
 #[must_use]
-pub fn contain(input: stylo::Contain, display: stylo::Display) -> taffy::Contain {
-    // https://drafts.csswg.org/css-contain-1/#containment-layout
-    if display.outside() == stylo::DisplayOutside::Inline
-        && display.inside() == stylo::DisplayInside::Flow
-    {
-        return taffy::Contain::NONE;
-    }
+pub fn contain(input: stylo::Contain) -> taffy::Contain {
     let mut result = taffy::Contain::NONE;
     if input.contains(stylo::Contain::LAYOUT) {
         result |= taffy::Contain::LAYOUT;
@@ -552,6 +562,29 @@ pub fn table_cell_vertical_align(style: &stylo::ComputedValues) -> Option<taffy:
     };
     align.safety = taffy::AlignmentSafety::Safe;
     Some(align)
+}
+
+// https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#packing
+#[must_use]
+pub fn box_pack(input: stylo::BoxPack) -> taffy::JustifyContent {
+    match input {
+        stylo::BoxPack::Start => taffy::JustifyContent::FLEX_START,
+        stylo::BoxPack::Center => taffy::JustifyContent::CENTER,
+        stylo::BoxPack::End => taffy::JustifyContent::FLEX_END,
+        stylo::BoxPack::Justify => taffy::JustifyContent::SPACE_BETWEEN,
+    }
+}
+
+// https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#alignment
+#[must_use]
+pub fn box_align(input: stylo::BoxAlign) -> taffy::AlignItems {
+    match input {
+        stylo::BoxAlign::Stretch => taffy::AlignItems::STRETCH,
+        stylo::BoxAlign::Start => taffy::AlignItems::FLEX_START,
+        stylo::BoxAlign::Center => taffy::AlignItems::CENTER,
+        stylo::BoxAlign::Baseline => taffy::AlignItems::BASELINE,
+        stylo::BoxAlign::End => taffy::AlignItems::FLEX_END,
+    }
 }
 
 // https://www.w3.org/TR/css-align-3/#positional-values
@@ -1044,7 +1077,7 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
         },
         direction: self::direction(style.clone_direction()),
         scrollbar_width: 0.0,
-        contain: self::contain(style.clone_contain(), style.clone_display()),
+        contain: self::contain(used_containment(style, BoxKind::NonAtomic)),
 
         float: self::float(style.clone_float(), style.writing_mode.is_bidi_ltr()),
         clear: self::clear(style.clone_clear(), style.writing_mode.is_bidi_ltr()),

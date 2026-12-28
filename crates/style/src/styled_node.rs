@@ -8,11 +8,13 @@ use servo_style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use servo_style::dom::OpaqueNode;
 use servo_style::properties::ComputedValues;
 use servo_style::properties::generated::longhands::position::computed_value::T as Position;
-use servo_style::values::computed::Rotate;
+use servo_style::values::computed::{Contain, Rotate};
 use servo_style::values::generics::transform::{Scale, Translate};
-use servo_style::values::specified::box_::DisplayInside;
+use servo_style::values::specified::box_::Display;
 
+use crate::containment::{BoxKind, used_containment};
 use crate::copy_getters::CopyStyleGetters;
+use crate::item_layout::{is_flex_container, is_webkit_box, item_order, main_axis};
 
 #[derive(Default)]
 pub struct AtomicSelectorFlags(AtomicUsize);
@@ -59,11 +61,13 @@ pub fn style_is_out_of_flow(style: &ComputedValues) -> bool {
 pub trait StyledNodeExt {
     fn is_collapsible_whitespace_node(&self, _tree: &NodeTree, styles: &crate::StyleTable) -> bool;
     fn opaque(&self) -> OpaqueNode;
-    fn has_containment(&self, styles: &crate::StyleTable) -> bool;
+    fn box_kind(&self) -> BoxKind;
+    fn containment(&self, styles: &crate::StyleTable) -> Contain;
     fn is_column_flex_container(&self, styles: &crate::StyleTable) -> bool;
+    fn is_webkit_box(&self, styles: &crate::StyleTable) -> bool;
     fn position(&self, styles: &crate::StyleTable) -> Position;
     fn is_out_of_flow(&self, styles: &crate::StyleTable) -> bool;
-    fn order(&self, styles: &crate::StyleTable) -> i32;
+    fn order_in(&self, container: Display, styles: &crate::StyleTable) -> i32;
     fn z_index(&self, styles: &crate::StyleTable) -> i32;
     fn is_stacking_context_root(
         &self,
@@ -107,23 +111,39 @@ impl StyledNodeExt for Node {
         OpaqueNode(self.opaque_id().0)
     }
 
-    fn has_containment(&self, styles: &crate::StyleTable) -> bool {
+    fn box_kind(&self) -> BoxKind {
+        if self.element_data().is_some_and(dom::ElementData::is_atomic) {
+            BoxKind::Atomic
+        } else {
+            BoxKind::NonAtomic
+        }
+    }
+
+    fn containment(&self, styles: &crate::StyleTable) -> Contain {
         styles
             .primary_styles(self.id)
-            .is_some_and(|style| !style.clone_contain().is_empty())
+            .map_or(Contain::NONE, |style| {
+                used_containment(&style, self.box_kind())
+            })
     }
 
     fn is_column_flex_container(&self, styles: &crate::StyleTable) -> bool {
         styles.primary_styles(self.id).is_some_and(|s| {
-            s.clone_display().inside() == DisplayInside::Flex
+            is_flex_container(s.clone_display())
                 && !self
                     .element_data()
                     .is_some_and(dom::ElementData::is_button_input)
                 && matches!(
-                    s.get_position().flex_direction,
+                    main_axis(&s),
                     FlexDirection::Column | FlexDirection::ColumnReverse
                 )
         })
+    }
+
+    fn is_webkit_box(&self, styles: &crate::StyleTable) -> bool {
+        styles
+            .primary_styles(self.id)
+            .is_some_and(|s| is_webkit_box(&s))
     }
 
     fn position(&self, styles: &crate::StyleTable) -> Position {
@@ -138,11 +158,11 @@ impl StyledNodeExt for Node {
             .is_some_and(|s| style_is_out_of_flow(&s))
     }
 
-    fn order(&self, styles: &crate::StyleTable) -> i32 {
+    fn order_in(&self, container: Display, styles: &crate::StyleTable) -> i32 {
         styles
             .primary_styles(self.id)
             .filter(|s| !matches!(s.get_box().position, Position::Absolute | Position::Fixed))
-            .map_or(0, |s| s.clone_order())
+            .map_or(0, |s| item_order(&s, container))
     }
 
     fn z_index(&self, styles: &crate::StyleTable) -> i32 {
@@ -187,6 +207,15 @@ impl StyledNodeExt for Node {
         }
 
         if self.applies_atomic_paint_effect(styles) {
+            return true;
+        }
+
+        // https://drafts.csswg.org/css-contain-2/#containment-layout
+        // https://drafts.csswg.org/css-contain-2/#containment-paint
+        if self
+            .containment(styles)
+            .intersects(Contain::LAYOUT | Contain::PAINT)
+        {
             return true;
         }
 

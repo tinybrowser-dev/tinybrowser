@@ -225,7 +225,7 @@ class FontFace {
           this._complete();
           return state.status !== 'error';
         }
-        return fetch(source.value)
+        return fetch(source.value, source.request)
           .then(response => {
             if (!response.ok) return false;
             return response.arrayBuffer();

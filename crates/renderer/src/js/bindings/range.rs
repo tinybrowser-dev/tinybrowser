@@ -573,7 +573,7 @@ impl JsRange {
             .document_selection()
             .is_some_and(|selection| selection.range_slot == self.registration.slot)
         {
-            parsed.document.clear_document_selection();
+            parsed.doc_mut().clear_document_selection();
         }
         Ok(())
     }

@@ -244,7 +244,7 @@ impl crate::document::DocMut<'_> {
         for (target, rule) in &updates {
             if let Some(rule) = rule {
                 let node = self.nodes[target.node].opaque();
-                let key = AnimationSetKey::new(node, target.pseudo);
+                let key = AnimationSetKey::new(node, target.pseudo.clone());
                 if let Some(set) = sets.get_mut(&key) {
                     set.transitions.retain(|transition| {
                         let property = transition.property_animation.property_id();
@@ -285,7 +285,7 @@ impl crate::document::DocRef<'_> {
     pub fn resolve_undisplayed_pseudo_style(
         &self,
         node_id: NodeId,
-        pseudo: PseudoElement,
+        pseudo: &PseudoElement,
     ) -> Option<Arc<ComputedValues>> {
         let node = self.nodes.get(node_id)?;
         if !node.is_element() || !node.flags.is_in_document() {
@@ -293,9 +293,8 @@ impl crate::document::DocRef<'_> {
         }
         self.with_style_context(node_id, |context, view| {
             let style_node = view.node(node_id);
-            let styles =
-                resolve_style(context, style_node, RuleInclusion::All, Some(&pseudo), None);
-            if let Some(style) = styles.pseudos.get(&pseudo).cloned() {
+            let styles = resolve_style(context, style_node, RuleInclusion::All, Some(pseudo), None);
+            if let Some(style) = styles.pseudos.get(pseudo).cloned() {
                 return Some(style);
             }
             let primary = PrimaryStyle {
@@ -316,7 +315,7 @@ impl crate::document::DocRef<'_> {
                         flags: ComputedValueFlags::empty(),
                         included_cascade_flags: RuleCascadeFlags::empty(),
                     },
-                    &pseudo,
+                    pseudo,
                     &primary,
                 )
                 .0,
@@ -328,7 +327,7 @@ impl crate::document::DocRef<'_> {
     pub fn lazy_pseudo_style(
         &self,
         node_id: NodeId,
-        pseudo: PseudoElement,
+        pseudo: &PseudoElement,
     ) -> Option<Arc<ComputedValues>> {
         let node = self.nodes.get(node_id)?;
         if !node.is_element() || !node.flags.is_in_document() {
@@ -342,7 +341,7 @@ impl crate::document::DocRef<'_> {
             context.shared.stylist.lazily_compute_pseudo_element_style(
                 &context.shared.guards,
                 view.node(node_id),
-                &pseudo,
+                pseudo,
                 RuleInclusion::All,
                 &primary,
                 false,
@@ -636,14 +635,9 @@ fn needs_style_image_flush(
     node_id: NodeId,
     style: &ComputedValues,
 ) -> bool {
-    use crate::node::ImageResourceData;
-    use servo_style::url::ComputedUrl;
+    use crate::node::{ImageResourceData, StyleImageUrl};
     use servo_style::values::computed::image::Image;
 
-    #[expect(
-        clippy::match_same_arms,
-        reason = "explicit CSS variant arms kept parallel for readability"
-    )]
     fn out_of_sync(style_images: &[Image], stored: &[Option<ImageResourceData>]) -> bool {
         if style_images.len() != stored.len() {
             return style_images
@@ -653,8 +647,10 @@ fn needs_style_image_flush(
         }
         std::iter::zip(style_images, stored).any(|(style_image, stored)| {
             match (style_image, stored) {
-                (Image::Url(ComputedUrl::Valid(url)), Some(data)) => **url != *data.url,
-                (Image::Url(ComputedUrl::Valid(_)), None) => true,
+                (Image::Url(url), Some(data)) => {
+                    StyleImageUrl::of(url).is_none_or(|url| url != data.url)
+                }
+                (Image::Url(url), None) => StyleImageUrl::of(url).is_some(),
                 (_, Some(_)) => true,
                 (_, None) => false,
             }
@@ -679,7 +675,7 @@ fn content_out_of_sync(
         return urls.iter().any(Option::is_some) || stored.iter().any(Option::is_some);
     }
     std::iter::zip(urls, stored).any(|(url, stored)| match (url, stored) {
-        (Some(url), Some(data)) => *url != *data.url,
+        (Some(url), Some(data)) => url != data.url,
         (Some(_), None) => true,
         (None, stored) => stored.is_some(),
     })

@@ -698,6 +698,58 @@ impl WebDocMut<'_> {
             }
             None => self.base_mut().clear_focus(),
         }
+        self.update_relevance_to_user_actions();
+    }
+
+    // https://w3c.github.io/selection-api/#selection-interface
+    pub fn set_document_selection_slot(
+        &mut self,
+        range_slot: usize,
+        direction: SelectionDirection,
+    ) -> bool {
+        if let Some(current) = self.side.selection
+            && current.range_slot == range_slot
+        {
+            self.side.selection = Some(DocumentSelection {
+                range_slot,
+                direction,
+                caret: None,
+            });
+            self.update_relevance_to_user_actions();
+            return true;
+        }
+        if !self.ranges.borrow_mut().retain(range_slot) {
+            return false;
+        }
+        self.replace_selection(Some(DocumentSelection {
+            range_slot,
+            direction,
+            caret: None,
+        }));
+        self.update_relevance_to_user_actions();
+        true
+    }
+
+    // https://w3c.github.io/selection-api/#selection-interface
+    pub fn set_document_selection_range(
+        &mut self,
+        state: crate::web_dom::range::RangeState,
+        direction: SelectionDirection,
+    ) -> usize {
+        let range_slot = self.ranges.borrow_mut().alloc(state);
+        self.replace_selection(Some(DocumentSelection {
+            range_slot,
+            direction,
+            caret: None,
+        }));
+        self.update_relevance_to_user_actions();
+        range_slot
+    }
+
+    // https://w3c.github.io/selection-api/#selection-interface
+    pub fn clear_document_selection(&mut self) {
+        self.replace_selection(None);
+        self.update_relevance_to_user_actions();
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-parsehtmlunsafe
@@ -994,58 +1046,11 @@ impl WebDocument {
         self.side.selection
     }
 
-    // https://w3c.github.io/selection-api/#selection-interface
-    pub fn set_document_selection_slot(
-        &mut self,
-        range_slot: usize,
-        direction: SelectionDirection,
-    ) -> bool {
-        if let Some(current) = self.side.selection
-            && current.range_slot == range_slot
-        {
-            self.side.selection = Some(DocumentSelection {
-                range_slot,
-                direction,
-                caret: None,
-            });
-            return true;
-        }
-        if !self.ranges.borrow_mut().retain(range_slot) {
-            return false;
-        }
-        self.replace_selection(Some(DocumentSelection {
-            range_slot,
-            direction,
-            caret: None,
-        }));
-        true
-    }
-
-    // https://w3c.github.io/selection-api/#selection-interface
-    pub fn set_document_selection_range(
-        &mut self,
-        state: crate::web_dom::range::RangeState,
-        direction: SelectionDirection,
-    ) -> usize {
-        let range_slot = self.ranges.borrow_mut().alloc(state);
-        self.replace_selection(Some(DocumentSelection {
-            range_slot,
-            direction,
-            caret: None,
-        }));
-        range_slot
-    }
-
     // https://w3c.github.io/selection-api/#dom-selection-modify
     pub const fn remember_caret(&mut self, caret: crate::web_dom::caret::CaretMemory) {
         if let Some(selection) = &mut self.side.selection {
             selection.caret = Some(caret);
         }
-    }
-
-    // https://w3c.github.io/selection-api/#selection-interface
-    pub fn clear_document_selection(&mut self) {
-        self.replace_selection(None);
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#already-started
@@ -1346,7 +1351,7 @@ impl DocumentStore {
 
     pub fn remove(&mut self, id: u32) -> Option<Parsed> {
         let mut removed = self.documents.remove(id)?;
-        removed.document.clear_document_selection();
+        removed.document.replace_selection(None);
         self.nodes.remove_document_nodes(id);
         Some(removed)
     }

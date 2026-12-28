@@ -1786,6 +1786,12 @@ impl JsNode {
             return false;
         }
 
+        if base.as_ref().is_in_hidden_contents(id)
+            || (options.content_visibility_auto && base.as_ref().is_in_skipped_auto_contents(id))
+        {
+            return false;
+        }
+
         // https://drafts.csswg.org/cssom-view/#dictdef-checkvisibilityoptions
         let opacity_requested = options.opacity_property || options.check_opacity;
         let visibility_requested = options.visibility_property || options.check_visibility_css;

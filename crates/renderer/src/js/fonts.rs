@@ -2,10 +2,13 @@
 
 use std::sync::Arc;
 
+use dom::request::CorsSetting;
 use layout::text::FontFaceOverrides;
 use parley::fontique::{Blob, Collection, CollectionOptions};
 use rquickjs::{Array, Ctx, Object, Result, TypedArray, Value};
 use style::css::font;
+use style::request_modifiers;
+use style::stylo::url::UrlModifiers;
 
 use crate::js::bindings::world;
 use crate::js::world::{FontFamilyEntry, FontRegistration};
@@ -122,6 +125,24 @@ fn font_rule_family(value: String) -> Option<Vec<String>> {
     font::rule_family(&value).map(|family| vec![family.name, family.css])
 }
 
+// https://drafts.csswg.org/css-fonts-4/#font-fetching-requirements
+// https://drafts.csswg.org/css-values-5/#apply-request-modifiers-from-url-value
+fn font_request<'js>(ctx: &Ctx<'js>, modifiers: Option<&UrlModifiers>) -> Result<Object<'js>> {
+    let request = Object::new(ctx.clone())?;
+    if let Some(modifiers) = modifiers {
+        if request_modifiers::cors_setting(modifiers) == Some(CorsSetting::UseCredentials) {
+            request.set("credentials", "include")?;
+        }
+        if let Some(integrity) = &modifiers.integrity {
+            request.set("integrity", integrity.as_str())?;
+        }
+        if let Some(policy) = request_modifiers::referrer_policy(modifiers) {
+            request.set("referrerPolicy", policy.keyword())?;
+        }
+    }
+    Ok(request)
+}
+
 // https://drafts.csswg.org/css-fonts-4/#src-desc
 fn font_sources(ctx: Ctx<'_>, value: String, base: Option<String>) -> Result<Value<'_>> {
     let base = match base {
@@ -134,12 +155,17 @@ fn font_sources(ctx: Ctx<'_>, value: String, base: Option<String>) -> Result<Val
     let list = Array::new(ctx.clone())?;
     for (index, source) in sources.into_iter().enumerate() {
         let entry = Object::new(ctx.clone())?;
-        let (local, value) = match source {
-            font::FaceSource::Local(family) => (true, family),
-            font::FaceSource::Url(url) => (false, url),
-        };
-        entry.set("local", local)?;
-        entry.set("value", value)?;
+        match source {
+            font::FaceSource::Local(family) => {
+                entry.set("local", true)?;
+                entry.set("value", family)?;
+            }
+            font::FaceSource::Url { url, modifiers } => {
+                entry.set("local", false)?;
+                entry.set("value", url)?;
+                entry.set("request", font_request(&ctx, modifiers.as_deref())?)?;
+            }
+        }
         list.set(index, entry)?;
     }
     Ok(list.into_value())

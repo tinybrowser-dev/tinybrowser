@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use super::inline::ContentArea;
 use super::stylo_to_parley;
 use app_units::Au;
 use parley::fontique::{Query, QueryFont, QueryStatus};
@@ -36,6 +37,32 @@ fn query_for_font_styles<'a>(
         style: stylo_to_parley::font_style(font_styles.font_style),
     });
     query
+}
+
+/// <https://drafts.csswg.org/css-inline-3/#content-area>
+pub(crate) fn content_area(
+    font_ctx: &mut FontContext,
+    font_styles: &FontStyles,
+    scale: f32,
+) -> ContentArea {
+    let font_size = font_styles.font_size.used_size.0.px();
+    let variations = stylo_to_parley::font_variations(font_styles, font_size);
+    query_for_font_styles(font_ctx, font_styles)
+        .first_available_font()
+        .and_then(|font| {
+            let font_ref = skrifa::FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
+            let location = location_of(&font_ref, &variations);
+            let size = Size::new(font_size * scale);
+            let metrics = Metrics::new(&font_ref, size, LocationRef::from(&location));
+            Some(ContentArea {
+                ascent: metrics.ascent.round(),
+                descent: (-metrics.descent).round(),
+            })
+        })
+        .unwrap_or(ContentArea {
+            ascent: 0.0,
+            descent: 0.0,
+        })
 }
 
 /// <https://html.spec.whatwg.org/multipage/rendering.html#converting-a-character-width-to-pixels>
@@ -177,6 +204,27 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
             script_percent_scale_down: None,
             script_script_percent_scale_down: None,
         }
+    }
+
+    // https://drafts.csswg.org/css-inline-3/#valdef-line-height-normal
+    fn normal_line_height(&self, font_styles: &FontStyles) -> CSSPixelLength {
+        let mut font_ctx = self.font_ctx.lock().unwrap();
+        let font_size = font_styles.font_size.used_size.0.px();
+        let variations = stylo_to_parley::font_variations(font_styles, font_size);
+        let height = query_for_font_styles(&mut font_ctx, font_styles)
+            .first_available_font()
+            .and_then(|font| {
+                let font_ref = skrifa::FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
+                let location = location_of(&font_ref, &variations);
+                let metrics = Metrics::new(
+                    &font_ref,
+                    Size::new(font_size),
+                    LocationRef::from(&location),
+                );
+                Some(metrics.ascent.round() + (-metrics.descent).round() + metrics.leading.round())
+            })
+            .unwrap_or(0.0);
+        CSSPixelLength::new(height)
     }
 
     fn base_size_for_generic(

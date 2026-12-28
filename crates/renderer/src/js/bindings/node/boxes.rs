@@ -85,10 +85,23 @@ fn layout_rect<'js>(ctx: Ctx<'js>, element: Value<'js>) -> Result<Value<'js>> {
     Ok(object.into_value())
 }
 
+// https://drafts.csswg.org/css-contain-2/#skipped-contents
+fn is_in_skipped_contents<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
+    host_node_id(&ctx, &element).is_some_and(|id| {
+        active_world(&ctx, id).is_some_and(|world| {
+            with_boxes(&world.borrow(), id, |base| {
+                base.skipping_ancestor(id).is_some()
+            })
+            .unwrap_or(false)
+        })
+    })
+}
+
 crate::js::host_fn::host_fn!(wrap_box_quads = box_quads(ctx, element: Value<'js>, name: String) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_client_matrix = client_matrix(ctx, element: Value<'js>) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_local_point = local_point(ctx, element: Value<'js>, x: f64, y: f64) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_layout_rect = layout_rect(ctx, element: Value<'js>) -> try Value<'js>);
+crate::js::host_fn::host_fn!(wrap_is_in_skipped_contents = is_in_skipped_contents(ctx, element: Value<'js>) -> bool);
 
 pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let globals = crate::js::bridge::object(ctx)?;
@@ -100,6 +113,7 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbClientMatrix", 1, wrap_client_matrix),
             ("__tbLocalPoint", 3, wrap_local_point),
             ("__tbLayoutRect", 1, wrap_layout_rect),
+            ("__tbIsInSkippedContents", 1, wrap_is_in_skipped_contents),
         ],
     );
     Ok(())

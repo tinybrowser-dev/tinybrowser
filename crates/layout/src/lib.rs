@@ -69,12 +69,16 @@ pub use layout::box_tree::{BoxSlot, LayoutTable};
 pub use layout::fragment_tree::{
     Fragment, FragmentHoistedChild, FragmentId, FragmentPaintChild, FragmentTree,
 };
-pub use layout::paint_tree::{HoistedPaintChild, StackingContext, hoisted_child_position};
+pub use layout::inline::InlineFragment;
+pub use layout::overflow_clip::OverflowClip;
+pub use layout::paint_tree::{
+    HoistedClip, HoistedPaintChild, StackingContext, hoisted_child_position,
+};
 pub use layout::replaced::IntrinsicSizes;
 pub use layout_node::LayoutNodeExt;
 pub use layout_types::{
     ImageData, ImageResourceData, LayoutData, ListItemLayout, ListItemLayoutPosition, Marker,
-    RasterImageData, Status,
+    RasterImageData, Status, StyleImageUrl,
 };
 pub use media::MediaQueryEvalExt;
 pub use mutator::DocumentMutator;
@@ -155,13 +159,16 @@ pub fn build_single_font_ctx(font_data: &[u8]) -> FontContext {
 pub mod node {
     pub use crate::layout_types::{
         DEFAULT_LAYOUT_DATA, ImageData, ImageResourceData, LayoutData, ListItemLayout,
-        ListItemLayoutPosition, Marker, RasterImageData, Status,
+        ListItemLayoutPosition, Marker, RasterImageData, Status, StyleImageUrl,
     };
     pub use crate::svg::{SvgError, SvgImageData, SvgIntrinsicDimensions};
-    pub(crate) use crate::text::parley::{
-        EmptyInline, InlineLayoutBox, InlineLayoutBoxKind, RelativeInline,
+    pub use crate::text::parley::{
+        BoxEdges, ClampedLines, INLINE_BOX_CHAR, TextBrush, TextLayout, TextOffsetMap,
     };
-    pub use crate::text::parley::{INLINE_BOX_CHAR, TextBrush, TextLayout, TextOffsetMap};
+    pub(crate) use crate::text::parley::{
+        ContentArea, EmptyInline, InlineElement, InlineLayoutBox, InlineLayoutBoxKind,
+        RelativeInline,
+    };
     pub use crate::text_input::{TextControlSelection, TextInputData};
     pub use dom::HitCollector;
     pub use dom::node::element::parse_classes;

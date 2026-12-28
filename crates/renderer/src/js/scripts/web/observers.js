@@ -308,9 +308,11 @@ import {
       if ((time - registration.lastUpdateTime) < data.delay) continue;
       registration.lastUpdateTime = time;
       if (data.root !== null && !inContainingBlockChain(target, data.root)) continue;
-      const hasBox = typeof target.getClientRects === 'function'
-        ? target.getClientRects().length > 0
-        : true;
+      // https://drafts.csswg.org/css-contain-2/#cv-notes
+      const hasBox = !host.__tbIsInSkippedContents(target)
+        && (typeof target.getClientRects === 'function'
+          ? target.getClientRects().length > 0
+          : true);
       const targetRect = borderBox(target);
       // https://w3c.github.io/IntersectionObserver/#update-intersection-observations-algo
       const isIntersecting = !clippedOut
@@ -631,6 +633,8 @@ import {
       if (!data || data.registrations.size === 0) continue;
       const entries = [];
       for (const registration of data.registrations.values()) {
+        // https://drafts.csswg.org/css-contain-2/#cv-notes
+        if (host.__tbIsInSkippedContents(registration.target)) continue;
         const measured = measure(registration.target);
         const size = boxSize(measured, registration.box);
         if (!isChanged(registration, size)) {
@@ -658,6 +662,7 @@ import {
       const data = observers.get(observer);
       if (!data) continue;
       for (const registration of data.registrations.values()) {
+        if (host.__tbIsInSkippedContents(registration.target)) continue;
         const size = boxSize(measure(registration.target), registration.box);
         if (isChanged(registration, size)) return true;
       }

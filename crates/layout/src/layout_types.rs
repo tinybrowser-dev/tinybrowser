@@ -3,9 +3,12 @@ use std::sync::Arc;
 use kurbo::Rect as KurboRect;
 use linebender_resource_handle::Blob;
 use servo_style::servo_arc::Arc as ServoArc;
+use servo_style::url::{ComputedUrl, UrlModifiers};
+use style::request_modifiers;
 use taffy::{Cache, prelude::Layout};
 use url::Url;
 
+use crate::document::ImageKey;
 use crate::svg::SvgImageData;
 use crate::text::parley::TextBrush;
 
@@ -70,16 +73,45 @@ pub enum Status {
     Loading,
 }
 
+// https://drafts.csswg.org/css-values-5/#request-url-modifiers
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyleImageUrl {
+    url: ServoArc<Url>,
+    modifiers: Option<ServoArc<UrlModifiers>>,
+}
+
+impl StyleImageUrl {
+    pub(crate) fn of(url: &ComputedUrl) -> Option<Self> {
+        match url {
+            ComputedUrl::Valid(url, modifiers) => Some(Self {
+                url: url.clone(),
+                modifiers: modifiers.clone(),
+            }),
+            ComputedUrl::Invalid(..) => None,
+        }
+    }
+
+    pub(crate) fn key(&self) -> ImageKey {
+        let modifiers = self.modifiers.as_deref();
+        ImageKey {
+            url: (*self.url).clone(),
+            crossorigin: modifiers.and_then(request_modifiers::cors_setting),
+            integrity: modifiers.and_then(|modifiers| modifiers.integrity.clone()),
+            referrer_policy: modifiers.and_then(request_modifiers::referrer_policy),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageResourceData {
-    pub url: ServoArc<Url>,
+    pub url: StyleImageUrl,
     pub status: Status,
     pub image: ImageData,
 }
 
 impl ImageResourceData {
     #[must_use]
-    pub fn new(url: ServoArc<Url>) -> Self {
+    pub fn new(url: StyleImageUrl) -> Self {
         Self {
             url,
             status: Status::Loading,

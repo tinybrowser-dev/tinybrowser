@@ -249,28 +249,6 @@ impl CssBox {
         .into()
     }
 
-    pub fn is_elliptical_border(&self) -> bool {
-        let (rx, ry) = (
-            self.border_box.width() / 2.0,
-            self.border_box.height() / 2.0,
-        );
-        let is_half = |c: Vec2| (c.x - rx).abs() < 0.01 && (c.y - ry).abs() < 0.01;
-        let radii = &self.border_radii;
-        is_half(radii.top_left)
-            && is_half(radii.top_right)
-            && is_half(radii.bottom_right)
-            && is_half(radii.bottom_left)
-    }
-
-    pub fn is_uniform_corner_border(&self) -> bool {
-        let is_circular = |c: Vec2| (c.x - c.y).abs() < 0.01;
-        let radii = &self.border_radii;
-        is_circular(radii.top_left)
-            && is_circular(radii.top_right)
-            && is_circular(radii.bottom_right)
-            && is_circular(radii.bottom_left)
-    }
-
     fn shape(&self, path: &mut BezPath, line: CssBoxKind, direction: Direction) {
         use Corner::{BottomLeft, BottomRight, TopLeft, TopRight};
 

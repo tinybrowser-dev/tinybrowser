@@ -1,4 +1,6 @@
+use servo_style::computed_values::content_visibility::T as ContentVisibility;
 use std::ops::Range;
+use style::containment::used_content_visibility;
 
 use dom::{Node, NodeId, NodeTree, VerticalLines, local_name};
 use kurbo::Affine;
@@ -7,13 +9,16 @@ use servo_style::computed_values::flex_direction::T as FlexDirection;
 use servo_style::properties::generated::longhands::position::computed_value::T as Position;
 use servo_style::values::computed::Display as StyloDisplay;
 use servo_style::values::specified::box_::{DisplayInside, DisplayOutside};
+use style::item_layout::{is_flex_container, line_wrapping, main_axis};
 use style::{ComputedStyleRef, StyleTable, StyledNodeExt};
 
+use crate::layout::inline::{InlineFragment, InlineFragments};
 use crate::stylo_taffy::{CopyStyleGetters, WritingModeExt};
-use crate::text::parley::{TextBrush, TextLayout};
+use crate::text::parley::TextLayout;
 
 pub trait LayoutNodeExt {
     fn is_non_atomic_inline(&self, styles: &StyleTable) -> bool;
+    fn skips_contents(&self, styles: &StyleTable, layout: &crate::LayoutTable) -> bool;
     fn compute_transform(
         &self,
         styles: &StyleTable,
@@ -50,6 +55,14 @@ pub trait LayoutNodeExt {
         text_layout: &TextLayout,
         point: taffy::Point<f32>,
     ) -> Option<(NodeId, taffy::Point<f32>)>;
+    fn inline_box_edge_at(
+        &self,
+        tree: &NodeTree,
+        styles: &StyleTable,
+        layout: &crate::LayoutTable,
+        text: &TextLayout,
+        point: taffy::Point<f32>,
+    ) -> Option<NodeId>;
     fn inline_root_ancestor<'a>(
         &'a self,
         tree: &'a NodeTree,
@@ -84,13 +97,18 @@ pub trait LayoutNodeExt {
     ) -> bool;
     fn containing_block_claims(&self, styles: &StyleTable) -> taffy::ContainingBlockClaims;
     fn offset_parent<'a>(&self, tree: &'a NodeTree, styles: &StyleTable) -> Option<&'a Node>;
-    fn inline_fragment_boxes<'a>(
-        &'a self,
-        tree: &'a NodeTree,
+    fn inline_fragments(
+        &self,
+        tree: &NodeTree,
         styles: &StyleTable,
-        layout_table: &'a crate::LayoutTable,
-    ) -> Option<impl Iterator<Item = taffy::Rect<f32>> + 'a>;
-    fn line_rect_to_border_box<'a>(
+        layout_table: &crate::LayoutTable,
+    ) -> Option<Vec<InlineFragment>>;
+    fn content_box_inset_of(
+        &self,
+        layout_table: &crate::LayoutTable,
+        inline_root: &Node,
+    ) -> taffy::Point<f32>;
+    fn line_rect_to_inline_root<'a>(
         &'a self,
         tree: &'a NodeTree,
         layout_table: &'a crate::LayoutTable,
@@ -115,6 +133,11 @@ pub trait LayoutNodeExt {
         rect: taffy::Rect<f32>,
         content_box_width: f32,
     ) -> taffy::Rect<f32>;
+    fn line_sides_to_physical<T>(
+        &self,
+        layout: &crate::LayoutTable,
+        sides: taffy::Rect<T>,
+    ) -> taffy::Rect<T>;
     fn content_box_point_to_line(
         &self,
         layout: &crate::LayoutTable,
@@ -144,12 +167,32 @@ pub trait LayoutNodeExt {
     fn has_boxes(&self, tree: &NodeTree, styles: &StyleTable) -> bool;
 }
 
+fn offset_rect(rect: taffy::Rect<f32>, by: taffy::Point<f32>) -> taffy::Rect<f32> {
+    taffy::Rect {
+        left: rect.left + by.x,
+        top: rect.top + by.y,
+        right: rect.right + by.x,
+        bottom: rect.bottom + by.y,
+    }
+}
+
 impl LayoutNodeExt for Node {
+    // https://drafts.csswg.org/css-contain-2/#skips-its-contents
+    fn skips_contents(&self, styles: &StyleTable, layout: &crate::LayoutTable) -> bool {
+        styles.primary_styles(self.id).is_some_and(|style| {
+            match used_content_visibility(&style, self.box_kind()) {
+                ContentVisibility::Visible => false,
+                ContentVisibility::Hidden => true,
+                ContentVisibility::Auto => !layout.content_visibility().is_relevant(self.id),
+            }
+        })
+    }
+
     fn is_non_atomic_inline(&self, styles: &StyleTable) -> bool {
         let Some(element) = self.element_data() else {
             return false;
         };
-        if self.flags.is_inline_root() || crate::layout::replaced::is_replaced_box(element) {
+        if self.flags.is_inline_root() || element.is_atomic() {
             return false;
         }
         styles.primary_styles(self.id).is_some_and(|styles| {
@@ -187,8 +230,10 @@ impl LayoutNodeExt for Node {
         };
         Some(if element.is_button_input() {
             crate::stylo_taffy::convert::button_input_display(display)
-        } else if !element.is_button() && crate::layout::replaced::is_replaced_box(element) {
+        } else if !element.is_button() && element.is_atomic() {
             crate::layout::replaced::replaced_used_display(display)
+        } else if element.name.local == local_name!("fieldset") {
+            crate::stylo_taffy::convert::fieldset_display(display)
         } else {
             display
         })
@@ -257,13 +302,13 @@ impl LayoutNodeExt for Node {
         styles: &'a StyleTable,
         layout: &crate::LayoutTable,
     ) -> crate::stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'a>> {
-        let styles = styles
+        let computed = styles
             .computed_styles(self.id)
             .expect("layout_style() called on a node without computed styles");
 
         let mut flags = crate::stylo_taffy::StyleFlags::empty();
         if let Some(el) = self.data.downcast_element() {
-            if crate::layout::replaced::is_replaced_element(el) {
+            if el.is_replaced() {
                 flags |= crate::stylo_taffy::StyleFlags::IS_REPLACED;
             }
             if el.name.local == local_name!("button") {
@@ -272,13 +317,20 @@ impl LayoutNodeExt for Node {
             if el.is_button_input() {
                 flags |= crate::stylo_taffy::StyleFlags::IS_BUTTON_INPUT;
             }
+            if el.name.local == local_name!("fieldset") {
+                flags |= crate::stylo_taffy::StyleFlags::IS_FIELDSET;
+            }
             if let Some(inline_layout) = layout.inline_layout_data(self.id) {
                 flags |= inline_layout.span_cb_flags;
             }
         }
 
-        let layout_wm = styles.writing_mode;
-        crate::stylo_taffy::TaffyStyloStyle::new_in(styles, flags, layout_wm)
+        if self.skips_contents(styles, layout) {
+            flags |= crate::stylo_taffy::StyleFlags::SKIPS_CONTENTS;
+        }
+
+        let layout_wm = computed.writing_mode;
+        crate::stylo_taffy::TaffyStyloStyle::new_in(computed, self.box_kind(), flags, layout_wm)
     }
 
     fn layout_style_in<'a>(
@@ -313,7 +365,9 @@ impl LayoutNodeExt for Node {
                 {
                     taffy::Display::FlowRoot
                 } else {
-                    crate::stylo_taffy::convert::display(display)
+                    crate::stylo_taffy::convert::display(
+                        self.display_style(styles).unwrap_or(display),
+                    )
                 }
             })
     }
@@ -345,6 +399,31 @@ impl LayoutNodeExt for Node {
                 (text_layout.relative_offset(tree, layout_table, node) == offset)
                     .then_some((node_id, offset))
             })
+    }
+
+    // https://drafts.csswg.org/css-inline-3/#inline-boxes
+    fn inline_box_edge_at(
+        &self,
+        tree: &NodeTree,
+        styles: &StyleTable,
+        layout: &crate::LayoutTable,
+        text: &TextLayout,
+        point: taffy::Point<f32>,
+    ) -> Option<NodeId> {
+        InlineFragments {
+            tree,
+            styles,
+            layout,
+            root: self,
+            text,
+        }
+        .line_boxes(|node| text.relative_offset(tree, layout, node))
+        .into_iter()
+        .rev()
+        .find(|(_, rect)| {
+            (rect.left..rect.right).contains(&point.x) && (rect.top..rect.bottom).contains(&point.y)
+        })
+        .map(|(node_id, _)| node_id)
     }
 
     fn inline_root_ancestor<'a>(
@@ -479,7 +558,7 @@ impl LayoutNodeExt for Node {
         if self.is_non_atomic_inline(styles) {
             crate::stylo_taffy::convert::inline_containing_block_claims(&computed)
         } else {
-            crate::stylo_taffy::convert::containing_block_claims(&computed)
+            crate::stylo_taffy::convert::containing_block_claims(&computed, self.box_kind())
         }
     }
 
@@ -502,128 +581,59 @@ impl LayoutNodeExt for Node {
         })
     }
 
-    fn inline_fragment_boxes<'a>(
-        &'a self,
-        tree: &'a NodeTree,
+    fn inline_fragments(
+        &self,
+        tree: &NodeTree,
         styles: &StyleTable,
-        layout_table: &'a crate::LayoutTable,
-    ) -> Option<impl Iterator<Item = taffy::Rect<f32>> + 'a> {
-        use parley::PositionedLayoutItem;
-
+        layout_table: &crate::LayoutTable,
+    ) -> Option<Vec<InlineFragment>> {
         if !self.is_non_atomic_inline(styles) {
             return None;
         }
-
-        let inline_root = self.inline_root_ancestor(tree, layout_table)?;
-        let inline_layout = layout_table.inline_layout_data(inline_root.id)?;
-        let layout = &inline_layout.layout;
-
-        // https://drafts.csswg.org/css-scoping-1/#flat-tree
-        let inline_root_id = inline_root.id;
-        let target_id = self.id;
-        let is_in_target = move |mut id: NodeId| -> bool {
-            loop {
-                if id == target_id {
-                    return true;
-                }
-                if id == inline_root_id {
-                    return false;
-                }
-                match tree[id].flat_parent(tree) {
-                    Some(parent) => id = parent,
-                    None => return false,
-                }
-            }
-        };
-
-        let to_border_box =
-            self.line_rect_to_border_box(tree, layout_table, inline_root, inline_layout);
-
-        #[expect(
-            clippy::items_after_statements,
-            reason = "local helper item scoped near its CSS calculation"
-        )]
-        fn union(acc: &mut Option<taffy::Rect<f32>>, left: f32, top: f32, right: f32, bottom: f32) {
-            *acc = Some(match *acc {
-                Some(rect) => taffy::Rect {
-                    left: rect.left.min(left),
-                    top: rect.top.min(top),
-                    right: rect.right.max(right),
-                    bottom: rect.bottom.max(bottom),
-                },
-                None => taffy::Rect {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                },
-            });
+        let root = self.inline_root_ancestor(tree, layout_table)?;
+        let text = layout_table.inline_layout_data(root.id)?;
+        let mut fragments = InlineFragments {
+            tree,
+            styles,
+            layout: layout_table,
+            root,
+            text,
         }
-
-        let line_fragment = move |line: parley::Line<'_, TextBrush>| {
-            let line_metrics = line.metrics();
-            let mut line_rect: Option<taffy::Rect<f32>> = None;
-
-            for item in line.items() {
-                match item {
-                    PositionedLayoutItem::GlyphRun(glyph_run) => {
-                        if !is_in_target(glyph_run.style().brush.id) {
-                            continue;
-                        }
-                        let x0 = glyph_run.offset();
-                        let x1 = x0 + glyph_run.advance();
-                        let y0 = line_metrics.block_min_coord;
-                        let y1 = line_metrics.block_max_coord;
-                        union(&mut line_rect, x0, y0, x1, y1);
-                    }
-                    PositionedLayoutItem::InlineBox(inline_box) => {
-                        if !is_in_target(NodeId::from_u64(inline_box.id)) {
-                            continue;
-                        }
-                        let x0 = inline_box.x;
-                        // https://drafts.csswg.org/css2/#inline-box-height
-                        // <https://drafts.csswg.org/cssom-view/#dom-element-getclientrects>).
-                        let y0 = line_metrics.block_min_coord;
-                        let y1 = line_metrics.block_max_coord;
-                        union(&mut line_rect, x0, y0, x0 + inline_box.width, y1);
-                    }
-                }
-            }
-
-            line_rect.map(to_border_box)
-        };
-        let mut fragments = layout.lines().filter_map(line_fragment).peekable();
-
-        let empty = match fragments.peek() {
-            Some(_) => None,
-            None => inline_layout.empty_inline_position(is_in_target),
+        .of(|inline| inline.node_id == self.id);
+        let inset = self.content_box_inset_of(layout_table, root);
+        for fragment in &mut fragments {
+            fragment.border_box = offset_rect(fragment.border_box, inset);
         }
-        .map(|(x, top, bottom)| {
-            to_border_box(taffy::Rect {
-                left: x,
-                top,
-                right: x,
-                bottom,
-            })
-        });
-        Some(fragments.chain(empty))
+        Some(fragments)
     }
 
-    fn line_rect_to_border_box<'a>(
+    fn content_box_inset_of(
+        &self,
+        layout_table: &crate::LayoutTable,
+        inline_root: &Node,
+    ) -> taffy::Point<f32> {
+        let layout = self.physical_unrounded_layout(layout_table, inline_root);
+        taffy::Point {
+            x: layout.padding.left + layout.border.left,
+            y: layout.padding.top + layout.border.top,
+        }
+    }
+
+    fn line_rect_to_inline_root<'a>(
         &'a self,
         tree: &'a NodeTree,
         layout_table: &'a crate::LayoutTable,
         inline_root: &'a Node,
         inline_layout: &'a TextLayout,
     ) -> impl Fn(taffy::Rect<f32>) -> taffy::Rect<f32> + Copy + 'a {
-        let root_layout = self.physical_unrounded_layout(layout_table, inline_root);
-        let content_box_inset = root_layout.padding + root_layout.border;
-        let content_box_width = root_layout.content_box_width();
+        let content_box_width = self
+            .physical_unrounded_layout(layout_table, inline_root)
+            .content_box_width();
         let scale = inline_layout.layout.scale();
         let block_offset = inline_layout.block_offset;
         let relative = inline_layout.relative_offset(tree, layout_table, self);
         move |line_relative: taffy::Rect<f32>| {
-            let rect = inline_root.line_rect_to_content_box(
+            inline_root.line_rect_to_content_box(
                 layout_table,
                 taffy::Rect {
                     left: relative.x + line_relative.left / scale,
@@ -632,13 +642,7 @@ impl LayoutNodeExt for Node {
                     bottom: relative.y + block_offset + line_relative.bottom / scale,
                 },
                 content_box_width,
-            );
-            taffy::Rect {
-                left: content_box_inset.left + rect.left,
-                top: content_box_inset.top + rect.top,
-                right: content_box_inset.left + rect.right,
-                bottom: content_box_inset.top + rect.bottom,
-            }
+            )
         }
     }
 
@@ -676,10 +680,11 @@ impl LayoutNodeExt for Node {
         if whole.start == whole.end || (!collapsed && start >= end) {
             return Vec::new();
         }
-        let to_border_box =
-            self.line_rect_to_border_box(tree, layout_table, inline_root, inline_layout);
+        let to_content_box =
+            self.line_rect_to_inline_root(tree, layout_table, inline_root, inline_layout);
+        let inset = self.content_box_inset_of(layout_table, inline_root);
         let mut boxes = Vec::new();
-        for line in inline_layout.layout.lines() {
+        for line in inline_layout.visible_lines() {
             let baseline = line.metrics().baseline;
             let line_text = line.text_range();
             let visible_end = inline_layout.end_without_hanging_spaces(line_text.clone());
@@ -745,7 +750,10 @@ impl LayoutNodeExt for Node {
             }
             boxes.extend(current.map(|(open, _)| open));
         }
-        boxes.into_iter().map(to_border_box).collect()
+        boxes
+            .into_iter()
+            .map(|rect| offset_rect(to_content_box(rect), inset))
+            .collect()
     }
 
     // https://drafts.csswg.org/css-writing-modes-4/#block-flow
@@ -781,6 +789,25 @@ impl LayoutNodeExt for Node {
             right,
             top: rect.left,
             bottom: rect.right,
+        }
+    }
+
+    // https://drafts.csswg.org/css-writing-modes-4/#logical-to-physical
+    fn line_sides_to_physical<T>(
+        &self,
+        layout: &crate::LayoutTable,
+        sides: taffy::Rect<T>,
+    ) -> taffy::Rect<T> {
+        let (left, right) = match self.vertical_lines(layout) {
+            None => return sides,
+            Some(VerticalLines::FromLeft) => (sides.top, sides.bottom),
+            Some(VerticalLines::FromRight) => (sides.bottom, sides.top),
+        };
+        taffy::Rect {
+            left,
+            right,
+            top: sides.left,
+            bottom: sides.right,
         }
     }
 
@@ -822,10 +849,10 @@ impl LayoutNodeExt for Node {
         let mut current = self;
         let static_element = self.is_statically_positioned(styles);
 
-        if let Some(mut fragments) = self.inline_fragment_boxes(tree, styles, layout_table) {
-            if let Some(first) = fragments.next() {
-                x += first.left;
-                y += first.top;
+        if let Some(fragments) = self.inline_fragments(tree, styles, layout_table) {
+            if let Some(first) = fragments.first() {
+                x += first.border_box.left;
+                y += first.border_box.top;
             }
             let Some(inline_root) = self.inline_root_ancestor(tree, layout_table) else {
                 return crate::util::Point { x, y };
@@ -920,23 +947,14 @@ impl LayoutNodeExt for Node {
             inline = wm.direction().is_rtl();
             block = wm.block_left_is_end();
             vertical = wm.swaps_axes();
-            if self.display_style(styles).is_some_and(|display| {
-                matches!(
-                    display.inside(),
-                    DisplayInside::Flex | DisplayInside::WebkitBox
-                )
-            }) {
-                let position = style.get_position();
-                let row = matches!(
-                    position.flex_direction,
-                    FlexDirection::Row | FlexDirection::RowReverse
-                );
+            if self.display_style(styles).is_some_and(is_flex_container) {
+                let main_axis = main_axis(&style);
+                let row = matches!(main_axis, FlexDirection::Row | FlexDirection::RowReverse);
                 let reverse = matches!(
-                    position.flex_direction,
+                    main_axis,
                     FlexDirection::RowReverse | FlexDirection::ColumnReverse
                 );
-                let wrap_reverse = position
-                    .flex_wrap
+                let wrap_reverse = line_wrapping(&style)
                     .contains(servo_style::values::computed::FlexWrap::WRAP_REVERSE);
                 inline ^= if row { reverse } else { wrap_reverse };
                 block ^= if row { wrap_reverse } else { reverse };

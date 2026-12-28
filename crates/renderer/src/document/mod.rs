@@ -276,6 +276,8 @@ enum Task {
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-dialog-toggle-event-task
     ToggleEvent(crate::dom::tree::NodeId),
+    // https://drafts.csswg.org/css-contain-2/#content-visibility-auto-state-changed
+    ContentVisibilityChange(layout::web_dom::content_visibility::ContentVisibilityChange),
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element:close-event
     DialogClose(crate::dom::tree::NodeId),
     // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
@@ -447,7 +449,7 @@ fn subresource_request(
             Some(net::csp::Destination::Img),
         ),
         RequestKind::Font => (
-            crate::protocol::RequestPolicy::Font,
+            crate::protocol::RequestPolicy::Font { crossorigin },
             Some(net::csp::Destination::Font),
         ),
         RequestKind::Object => (
@@ -6390,10 +6392,14 @@ impl Document {
 
     fn held_subresource(
         &self,
-        url: &url::Url,
-        crossorigin: Option<::dom::request::CorsSetting>,
+        request: &::dom::request::Request,
         destination: Option<net::csp::Destination>,
     ) -> Option<HeldSubresource> {
+        // https://w3c.github.io/webappsec-subresource-integrity/#does-response-match-metadatalist — the network checks the bytes against the metadata.
+        if request.integrity.is_some() {
+            return None;
+        }
+        let url = &request.url;
         // https://w3c.github.io/FileAPI/#blob-url-entry — a blob URL names bytes the document already holds, so it never reaches the network.
         if url.scheme() == "blob"
             && let Some(record) = self.world.borrow().object_url(url.as_str())
@@ -6404,7 +6410,7 @@ impl Document {
             return None;
         }
         self.subresource_bytes
-            .get(&(url.clone(), crossorigin))
+            .get(&(url.clone(), request.crossorigin))
             .map(HeldSubresource::Delivered)
     }
 
@@ -6457,11 +6463,7 @@ impl Document {
                     parsed
                         .document
                         .base
-                        .forget_unawaited_image_request(&layout::ImageKey {
-                            url: request.url.clone(),
-                            crossorigin: request.crossorigin,
-                            referrer_policy: request.referrer_policy,
-                        })
+                        .forget_unawaited_image_request(&layout::ImageKey::of(request))
                 })
     }
 
@@ -6502,12 +6504,8 @@ impl Document {
             {
                 self.start_link_sheet_request(link, fetch_id);
             }
-            let held = self.held_subresource(&incoming.url, incoming.crossorigin, destination);
-            let key = layout::ImageKey {
-                url: incoming.url.clone(),
-                crossorigin: incoming.crossorigin,
-                referrer_policy: incoming.referrer_policy,
-            };
+            let held = self.held_subresource(&incoming, destination);
+            let key = layout::ImageKey::of(&incoming);
             let image_initiator = self.image_initiator(element);
             let request = DocumentResourceRequest {
                 id: fetch_id,
@@ -6564,6 +6562,7 @@ impl Document {
             );
             self.resource_requests.insert(fetch_id, request);
             dial.req.image_initiator = image_initiator;
+            dial.req.integrity = incoming.integrity;
             dial.req.referrer = referrer;
             dial.req.referrer_policy = referrer_policy;
             dial.req.csp = destination.map(|destination| Box::new(self.redirect_gate(destination)));
@@ -6602,10 +6601,10 @@ impl Document {
     ) -> (crate::protocol::ReferrerRequest, net::ReferrerPolicy) {
         if let Some(sheet) = style_sheet {
             // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
-            let policy = self
-                .style_policies
-                .get(sheet.as_str())
-                .copied()
+            // https://drafts.csswg.org/css-values-5/#apply-request-modifiers-from-url-value
+            let policy = request_policy
+                .map(crate::protocol::referrer_policy)
+                .or_else(|| self.style_policies.get(sheet.as_str()).copied())
                 .or(self.world.borrow().doc().policy.referrer_policy)
                 .unwrap_or_default();
             (crate::protocol::ReferrerRequest::Url(sheet), policy)

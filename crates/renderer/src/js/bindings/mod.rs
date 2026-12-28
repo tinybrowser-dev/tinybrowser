@@ -102,10 +102,10 @@ pub(super) use webidl::{
     webidl_unsigned_long,
 };
 pub(super) use window::{
-    fire_animation_event, fire_csp_violations, fire_dialog_close, fire_dom_content_loaded,
-    fire_file_picker_cancel, fire_node_error, fire_node_load, fire_ready_state_change,
-    fire_scroll_event, fire_selectionchange, fire_text_control_select, fire_toggle_task,
-    fire_window_load, font_face_recheck, font_face_settled, install_location,
+    fire_animation_event, fire_content_visibility_change, fire_csp_violations, fire_dialog_close,
+    fire_dom_content_loaded, fire_file_picker_cancel, fire_node_error, fire_node_load,
+    fire_ready_state_change, fire_scroll_event, fire_selectionchange, fire_text_control_select,
+    fire_toggle_task, fire_window_load, font_face_recheck, font_face_settled, install_location,
     window_add_event_listener, window_dispatch_event, window_dispatch_trusted_event,
     window_remove_event_listener,
 };
@@ -1052,7 +1052,7 @@ fn resolved_style<'js>(
     match computed_pseudo_element(pseudo) {
         Some(pseudo) => base
             .as_ref()
-            .resolved_pseudo_style_value(id, pseudo, &property),
+            .resolved_pseudo_style_value(id, &pseudo, &property),
         None if pseudo != 0 => String::new(),
         None => base.as_ref().resolved_style_value(id, &property),
     }

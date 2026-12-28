@@ -4,12 +4,14 @@ use parley::ContentWidths;
 use super::TextBrush;
 use crate::LayoutNodeExt;
 use crate::node::{Node, VerticalLines};
+use crate::parley_web::PhysicalSide;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InlineLayoutBoxKind {
     Inline,
     Floated,
     Absolute,
+    Edge(PhysicalSide),
 }
 
 #[derive(Clone, Copy)]
@@ -17,6 +19,45 @@ pub struct InlineLayoutBox {
     pub node_id: NodeId,
     pub text_index: usize,
     pub kind: InlineLayoutBoxKind,
+}
+
+/// <https://drafts.csswg.org/css-inline-3/#content-area>
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ContentArea {
+    pub(crate) ascent: f32,
+    pub(crate) descent: f32,
+}
+
+/// <https://drafts.csswg.org/css-box-4/#box-model>
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxEdges {
+    pub margin: taffy::Rect<f32>,
+    pub border: taffy::Rect<f32>,
+    pub padding: taffy::Rect<f32>,
+}
+
+impl BoxEdges {
+    pub(crate) const ZERO: Self = Self {
+        margin: taffy::Rect::ZERO,
+        border: taffy::Rect::ZERO,
+        padding: taffy::Rect::ZERO,
+    };
+
+    pub(crate) fn map(self, f: impl Fn(taffy::Rect<f32>) -> taffy::Rect<f32>) -> Self {
+        Self {
+            margin: f(self.margin),
+            border: f(self.border),
+            padding: f(self.padding),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InlineElement {
+    pub(crate) node_id: NodeId,
+    pub(crate) rtl: bool,
+    pub(crate) content_area: Option<ContentArea>,
+    pub(crate) edges: Option<BoxEdges>,
 }
 
 // https://drafts.csswg.org/css-inline-3/#invisible-line-boxes
@@ -27,6 +68,12 @@ pub struct EmptyInline {
     pub follows_pending_space: bool,
     // https://drafts.csswg.org/css-text-3/#white-space-phase-1
     pub holds_collapsed_space: bool,
+}
+
+pub(crate) struct EmptyInlinePosition {
+    pub(crate) x: f32,
+    pub(crate) baseline: f32,
+    pub(crate) in_line_box: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +125,7 @@ pub struct TextLayout {
     pub content_widths: Option<ContentWidths>,
     pub layout: parley::layout::Layout<TextBrush>,
     pub(crate) boxes: Vec<InlineLayoutBox>,
+    pub(crate) inlines: Vec<InlineElement>,
     pub(crate) empty_inlines: Vec<EmptyInline>,
     pub(crate) relative_inlines: Vec<RelativeInline>,
     pub block_offset: f32,
@@ -85,9 +133,34 @@ pub struct TextLayout {
     pub content_box_subpixel_offset: taffy::Point<f32>,
     pub offset_map: TextOffsetMap,
     pub(crate) labels_width: Option<f32>,
+    pub clamped_lines: Option<ClampedLines>,
+}
+
+/// <https://drafts.csswg.org/css-overflow-4/#clamp-point>
+#[derive(Clone)]
+pub struct ClampedLines {
+    pub visible_lines: usize,
+    pub cut: Option<f32>,
+    pub ellipsis: Option<parley::layout::Layout<TextBrush>>,
 }
 
 impl TextLayout {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the id is an index into `boxes`"
+    )]
+    pub(crate) fn placed_box(&self, inline_box: &parley::PositionedInlineBox) -> &InlineLayoutBox {
+        &self.boxes[inline_box.id as usize]
+    }
+
+    pub fn visible_lines(&self) -> impl Iterator<Item = parley::Line<'_, TextBrush>> + Clone {
+        let count = self
+            .clamped_lines
+            .as_ref()
+            .map_or(usize::MAX, |clamped| clamped.visible_lines);
+        self.layout.lines().take(count)
+    }
+
     #[must_use]
     pub fn new() -> Self {
         TextLayout::default()
@@ -99,30 +172,11 @@ impl TextLayout {
             .get_or_insert_with(|| self.layout.calculate_content_widths())
     }
 
-    #[must_use]
-    pub fn is_inline_box_char(&self, byte_index: usize) -> bool {
-        self.text
-            .get(byte_index..)
-            .is_some_and(|rest| rest.starts_with(INLINE_BOX_CHAR))
-            && self
-                .boxes
-                .iter()
-                .any(|b| b.text_index == byte_index && b.kind == InlineLayoutBoxKind::Inline)
-    }
-
-    #[must_use]
-    pub fn inline_box_char_index(&self, node_id: NodeId) -> Option<usize> {
-        self.boxes
-            .iter()
-            .find(|b| b.node_id == node_id && b.kind == InlineLayoutBoxKind::Inline)
-            .map(|b| b.text_index)
-    }
-
     // https://drafts.csswg.org/css-inline-3/#invisible-line-boxes
     pub(crate) fn empty_inline_position(
         &self,
         matches: impl Fn(NodeId) -> bool,
-    ) -> Option<(f32, f32, f32)> {
+    ) -> Option<EmptyInlinePosition> {
         let empty = self
             .empty_inlines
             .iter()
@@ -137,7 +191,11 @@ impl TextLayout {
         let before = self.layout.primary_caret(empty.text_index);
         let after = self.layout.primary_caret(empty.text_index + kept_space);
         let (Some(before), Some(after)) = (before, after) else {
-            return Some((0.0, 0.0, 0.0));
+            return Some(EmptyInlinePosition {
+                x: 0.0,
+                baseline: 0.0,
+                in_line_box: false,
+            });
         };
         let wraps_after_space = before.0.text_range().start != after.0.text_range().start;
         let (line, x) = if empty.holds_collapsed_space && wraps_after_space {
@@ -146,12 +204,16 @@ impl TextLayout {
             after
         };
         let metrics = line.metrics();
-        let bottom = if self.text.is_empty() {
-            metrics.block_min_coord
-        } else {
-            metrics.block_max_coord
-        };
-        Some((x, metrics.block_min_coord, bottom))
+        let in_line_box = !self.text.is_empty();
+        Some(EmptyInlinePosition {
+            x,
+            baseline: if in_line_box {
+                metrics.baseline
+            } else {
+                metrics.block_min_coord
+            },
+            in_line_box,
+        })
     }
 
     /// <https://drafts.csswg.org/css-text-3/#white-space-phase-2>
@@ -206,10 +268,6 @@ impl TextLayout {
                 .iter()
                 .find(|inline| inline.node_id == node.id)
         })
-    }
-
-    pub fn boxes_in_document_order(&self) -> impl Iterator<Item = (usize, NodeId)> + '_ {
-        self.boxes.iter().map(|b| (b.text_index, b.node_id))
     }
 }
 

@@ -103,9 +103,12 @@ pub(crate) fn is_disabled_form_control(base: layout::DocRef<'_>, node: NodeId) -
 pub(crate) fn is_focusable(ctx: &Ctx<'_>, node: NodeId) -> Result<bool> {
     let world = world_for_node(ctx, node)?;
     let world = world.borrow();
-    let Some(parsed) = world.document(node) else {
+    let Some(mut parsed) = world.document_mut(node) else {
         return Ok(false);
     };
+    parsed
+        .base_mut()
+        .resolve_if_needed(world.runtime.animation_seconds());
     Ok(is_focusable_in(parsed.base(), node))
 }
 
@@ -156,6 +159,10 @@ pub(crate) fn is_focusable_in(base: layout::DocRef<'_>, node: NodeId) -> bool {
 
 // https://drafts.csswg.org/css-display-3/#valdef-display-none
 fn is_rendered(base: layout::DocRef<'_>, node: NodeId) -> bool {
+    // https://drafts.csswg.org/css-contain-2/#cv-notes — contents skipped by `content-visibility: auto` stay focusable
+    if base.is_in_hidden_contents(node) {
+        return false;
+    }
     let mut cursor = Some(node);
     while let Some(current) = cursor {
         let display = base.resolved_style_value(current, "display");
@@ -374,7 +381,12 @@ fn update_focus(ctx: &Ctx<'_>, target: NodeId, selection: SelectionOnFocus) -> R
             Some(node),
         )?;
     }
-    if !is_focusable(ctx, node)? {
+    // https://html.spec.whatwg.org/multipage/interaction.html#focus-update-steps — the events can remove the node, but the lost focus itself must not restyle it: `:focus-within` still matches the common ancestors, as in Chromium
+    let is_still_focusable = world
+        .borrow()
+        .document(node)
+        .is_some_and(|parsed| is_focusable_in(parsed.base(), node));
+    if !is_still_focusable {
         return Ok(());
     }
     world.borrow_mut().set_active_element(document, Some(node));
@@ -459,7 +471,7 @@ fn select_start_of_editing_host(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
             node: first_caret_container(base, node),
             offset: 0,
         };
-        parsed.document.set_document_selection_range(
+        parsed.doc_mut().set_document_selection_range(
             RangeState {
                 start,
                 end: start,
@@ -564,9 +576,12 @@ pub(crate) fn focusable_area_of(ctx: &Ctx<'_>, target: NodeId) -> Result<Option<
     let world = world_for_node(ctx, target)?;
     let world = world.borrow();
     let focused = world.active_element_in_document_of(target);
-    let Some(parsed) = world.document(target) else {
+    let Some(mut parsed) = world.document_mut(target) else {
         return Ok(None);
     };
+    parsed
+        .base_mut()
+        .resolve_if_needed(world.runtime.animation_seconds());
     Ok(focusable_area(parsed.base(), target, focused))
 }
 
@@ -656,9 +671,12 @@ pub(crate) fn focus_container(ctx: &Ctx<'_>, container: NodeId) -> Result<bool> 
     let world = world_for_node(ctx, container)?;
     let child = {
         let world = world.borrow();
-        let rendered = world
-            .document(container)
-            .is_some_and(|parsed| is_rendered(parsed.base(), container));
+        let rendered = world.document_mut(container).is_some_and(|mut parsed| {
+            parsed
+                .base_mut()
+                .resolve_if_needed(world.runtime.animation_seconds());
+            is_rendered(parsed.base(), container)
+        });
         world.frame_for_container(container).filter(|_| rendered)
     };
     let Some(child) = child else {

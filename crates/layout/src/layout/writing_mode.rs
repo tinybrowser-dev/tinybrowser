@@ -14,7 +14,7 @@ impl DocRef<'_> {
     pub(crate) fn root_layout_wm(&self, root_id: crate::NodeId) -> WritingMode {
         let root = &self.nodes[root_id];
         let wm = root.writing_mode(&self.styles);
-        if root.has_containment(&self.styles) {
+        if !root.containment(&self.styles).is_empty() {
             return wm;
         }
         root.children_iter(self.nodes)
@@ -25,7 +25,7 @@ impl DocRef<'_> {
                     .downcast_element()
                     .is_some_and(|el| *el.name.local == *"body")
             })
-            .filter(|body| !body.has_containment(&self.styles))
+            .filter(|body| body.containment(&self.styles).is_empty())
             .map_or(wm, |body| body.writing_mode(&self.styles))
     }
 }
@@ -48,8 +48,7 @@ impl LayoutPassState<'_> {
     ) -> LayoutOutput {
         let node_wm = self.layout_wm_of(dom_node_id(node_id));
         let parent_wm = core::mem::replace(&mut self.layout_wm, node_wm);
-        let parent_align_axis_is_inline =
-            core::mem::replace(&mut self.current_align_axis_is_inline, false);
+        let parent_item_context = core::mem::take(&mut self.item_context);
 
         let mut output = if node_wm.is_vertical() == parent_wm.is_vertical() {
             let mut output = self.compute_child_layout_in_current_wm(node_id, inputs, block_ctx);
@@ -94,7 +93,7 @@ impl LayoutPassState<'_> {
         }
 
         self.layout_wm = parent_wm;
-        self.current_align_axis_is_inline = parent_align_axis_is_inline;
+        self.item_context = parent_item_context;
         output
     }
 

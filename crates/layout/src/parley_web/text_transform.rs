@@ -13,8 +13,8 @@ use std::fmt;
 use std::range::Range;
 use writeable::Writeable;
 
-use super::TextChange;
 use super::collapse::is_collapsible;
+use super::{TextChange, is_inline_edge_char};
 
 const CASE_MAPPER: CaseMapperBorrowed<'static> = CaseMapper::new();
 const TITLECASE_MAPPER: TitlecaseMapperBorrowed<'static> = TitlecaseMapper::new();
@@ -561,12 +561,13 @@ fn capitalize(
     buffer: &mut String,
     output: &mut OutputSink<'_>,
 ) {
-    let context_len = context.len();
-    let combined = if context.is_empty() {
+    // https://drafts.csswg.org/css-text-3/#text-transform-property — inline box boundaries don't separate words
+    buffer.clear();
+    buffer.extend(context.chars().filter(|&c| !is_inline_edge_char(c)));
+    let context_len = buffer.len();
+    let combined = if context_len == 0 {
         text
     } else {
-        buffer.clear();
-        buffer.push_str(context);
         buffer.push_str(text);
         buffer
     };

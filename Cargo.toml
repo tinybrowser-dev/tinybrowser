@@ -5,7 +5,7 @@ cargo-features = [
 ]
 
 [workspace]
-exclude = ["third_party/rquickjs", "third_party/weedle4", "third_party/fontconfig-parser", "third_party/html5ever"]
+exclude = ["third_party/rquickjs", "third_party/weedle4", "third_party/fontconfig-parser", "third_party/html5ever", "third_party/stylo"]
 members = [
     "crates/browser",
     "crates/cdp",
@@ -98,6 +98,19 @@ web_atoms = { path = "third_party/html5ever/web_atoms" }
 # The xml5ever parser fork, shared with `layout` so the XML name and
 # processing-instruction grammar has one implementation.
 xml5ever = { path = "third_party/html5ever/xml5ever" }
+# The Stylo fork enables properties and selectors its Servo build leaves out. Its
+# crates share types, so all of them come from the fork.
+selectors = { path = "third_party/stylo/selectors" }
+servo_arc = { path = "third_party/stylo/servo_arc" }
+stylo = { path = "third_party/stylo/style" }
+stylo_atoms = { path = "third_party/stylo/stylo_atoms" }
+stylo_derive = { path = "third_party/stylo/style_derive" }
+stylo_dom = { path = "third_party/stylo/stylo_dom" }
+stylo_malloc_size_of = { path = "third_party/stylo/malloc_size_of" }
+stylo_static_prefs = { path = "third_party/stylo/stylo_static_prefs" }
+stylo_traits = { path = "third_party/stylo/style_traits" }
+to_shmem = { path = "third_party/stylo/to_shmem" }
+to_shmem_derive = { path = "third_party/stylo/to_shmem_derive" }
 rquickjs = { path = "third_party/rquickjs" }
 rquickjs-core = { path = "third_party/rquickjs/core" }
 rquickjs-macro = { path = "third_party/rquickjs/macro" }

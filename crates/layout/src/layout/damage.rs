@@ -2,23 +2,21 @@ use crate::stylo_taffy::CopyStyleGetters;
 use dom::NodeId;
 use markup5ever::local_name;
 use style::StyledNodeExt;
+use style::item_layout::lays_out_items;
 
-use crate::document::{ImageKey, PendingImage};
-use crate::node::NodeFlags;
+use crate::document::PendingImage;
+use crate::node::{NodeFlags, StyleImageUrl};
 use crate::stylo_driver::StyleNode;
 use crate::{DocMut, StyleTable, node::ImageResourceData, node::Status, util::ImageLayerKind};
 use dom::tree::NodeTree;
 use servo_style::matching::StyleChange;
 use servo_style::properties::ComputedValues;
 use servo_style::selector_parser::{PseudoElement, RestyleDamage};
-use servo_style::servo_arc::Arc as ServoArc;
 use servo_style::shared_lock::StylesheetGuards;
-use servo_style::url::ComputedUrl;
 use servo_style::values::generics::image::Image as StyloImage;
-use servo_style::values::specified::box_::DisplayInside;
 use servo_style::values::specified::box_::DisplayOutside;
+use servo_style::values::specified::box_::{Display, DisplayInside};
 use thin_vec::ThinVec;
-use url::Url;
 
 pub(crate) use style::{
     ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC, ONLY_RELAYOUT, REORDER_CHILDREN,
@@ -62,10 +60,7 @@ impl DocMut<'_> {
         }
 
         let reorder = damage_from_children.contains(REORDER_CHILDREN)
-            && matches!(
-                self.layout.display_constructed_as(node_id).inside(),
-                DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
-            );
+            && lays_out_items(self.layout.display_constructed_as(node_id));
         damage_from_children.remove(REORDER_CHILDREN);
         damage |= damage_from_children;
 
@@ -264,15 +259,14 @@ impl DocMut<'_> {
 pub(crate) fn sort_layout_children_by_order(
     nodes: &NodeTree,
     styles: &StyleTable,
+    container: Display,
     layout_children: &mut ThinVec<NodeId>,
 ) {
-    if layout_children
-        .iter()
-        .all(|id| nodes[*id].order(styles) == 0)
-    {
+    let order = |id: &NodeId| nodes[*id].order_in(container, styles);
+    if layout_children.iter().all(|id| order(id) == 0) {
         return;
     }
-    layout_children.sort_by_cached_key(|id| nodes[*id].order(styles));
+    layout_children.sort_by_cached_key(order);
 }
 
 impl DocMut<'_> {
@@ -372,20 +366,15 @@ impl DocMut<'_> {
             let new_image = match url {
                 Some(new_url) => {
                     let old_image = elem_images[idx].as_ref();
-                    let old_image_url = old_image.map(|data| &data.url);
-                    if old_image_url.is_some_and(|old_url| **new_url == **old_url) {
+                    if old_image.is_some_and(|data| data.url == *new_url) {
                         continue;
                     }
 
-                    let key = ImageKey {
-                        url: (**new_url).clone(),
-                        crossorigin: None,
-                        referrer_policy: None,
-                    };
+                    let key = new_url.key();
                     if let Some(cached_image) = doc
                         .image_cache
-                        .get(&**new_url)
-                        .and_then(|by_crossorigin| by_crossorigin.get(&None))
+                        .get(&key.url)
+                        .and_then(|by_mode| by_mode.get(&key.fetch_mode()))
                     {
                         Some(ImageResourceData {
                             url: new_url.clone(),
@@ -399,20 +388,21 @@ impl DocMut<'_> {
                         }
                         Some(ImageResourceData::new(new_url.clone()))
                     } else {
-                        let style_sheet = doc.image_referrers.get(new_url.as_str()).cloned();
-                        let request = crate::net::stamped_request(
-                            (**new_url).clone(),
-                            doc.abort_signal.as_ref(),
-                        )
-                        .kind(dom::request::RequestKind::Image)
-                        .style_sheet(style_sheet);
+                        let style_sheet = doc.image_referrers.get(key.url.as_str()).cloned();
+                        let mut request =
+                            crate::net::stamped_request(key.url.clone(), doc.abort_signal.as_ref())
+                                .kind(dom::request::RequestKind::Image)
+                                .style_sheet(style_sheet);
+                        request.crossorigin = key.crossorigin;
+                        request.integrity.clone_from(&key.integrity);
+                        request.referrer_policy = key.referrer_policy;
                         let request_id = doc.next_resource_request_id;
                         doc.next_resource_request_id =
                             doc.next_resource_request_id.wrapping_add(1).max(1);
                         doc.in_flight_resources.insert(
                             request_id,
                             crate::net::PendingResourceKind::Image {
-                                request_url: (**new_url).clone(),
+                                request_url: key.url.clone(),
                                 kind: kind.image_type(idx),
                                 key: key.clone(),
                             },
@@ -443,18 +433,18 @@ impl DocMut<'_> {
 
 pub(crate) fn layer_urls(
     images: &[servo_style::values::computed::image::Image],
-) -> Vec<Option<ServoArc<Url>>> {
+) -> Vec<Option<StyleImageUrl>> {
     images
         .iter()
         .map(|image| match image {
-            StyloImage::Url(ComputedUrl::Valid(url)) => Some(url.clone()),
+            StyloImage::Url(url) => StyleImageUrl::of(url),
             _ => None,
         })
         .collect()
 }
 
 // https://drafts.csswg.org/css-content/#content-property
-pub(crate) fn content_urls(style: &ComputedValues) -> Vec<Option<ServoArc<Url>>> {
+pub(crate) fn content_urls(style: &ComputedValues) -> Vec<Option<StyleImageUrl>> {
     use servo_style::values::computed::counters::{Content, ContentItem};
     let Content::Items(items) = &style.get_counters().content else {
         return Vec::new();
@@ -462,7 +452,7 @@ pub(crate) fn content_urls(style: &ComputedValues) -> Vec<Option<ServoArc<Url>>>
     items.items[..items.alt_start]
         .iter()
         .map(|item| match item {
-            ContentItem::Image(StyloImage::Url(ComputedUrl::Valid(url))) => Some(url.clone()),
+            ContentItem::Image(StyloImage::Url(url)) => StyleImageUrl::of(url),
             _ => None,
         })
         .collect()

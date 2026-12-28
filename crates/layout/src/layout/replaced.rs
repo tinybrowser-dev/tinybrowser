@@ -1,22 +1,9 @@
-use crate::node::ElementData;
-use markup5ever::local_name;
 use servo_style::values::computed::Display;
 use servo_style::values::specified::box_::DisplayOutside;
 use taffy::{
     AvailableSpace, BoxSizing, CalcHandle, CoreStyle, LayoutInput, LayoutOutput, MaybeMath,
     MaybeResolve, RequestedAxis, ResolveOrZero as _, RunMode, Size, SizingMode,
 };
-
-pub(crate) fn is_replaced_element(element: &ElementData) -> bool {
-    let tag_name = &element.name.local;
-    element.represents_object_image()
-        || *tag_name == local_name!("img")
-        || *tag_name == local_name!("svg")
-        || *tag_name == local_name!("canvas")
-        || *tag_name == local_name!("video")
-        || *tag_name == local_name!("embed")
-        || *tag_name == local_name!("iframe")
-}
 
 // https://drafts.csswg.org/css-images/#intrinsic-dimensions
 #[derive(Debug, Clone, Copy, Default)]
@@ -383,16 +370,6 @@ pub fn compute_replaced_layout(
     };
 
     LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size))
-}
-
-pub(crate) fn is_replaced_box(element: &ElementData) -> bool {
-    let tag_name = &element.name.local;
-    is_replaced_element(element)
-        || *tag_name == local_name!("input")
-        || *tag_name == local_name!("textarea")
-        || *tag_name == local_name!("button")
-        // https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
-        || *tag_name == local_name!("select")
 }
 
 // https://drafts.csswg.org/css-display/#layout-specific-display
