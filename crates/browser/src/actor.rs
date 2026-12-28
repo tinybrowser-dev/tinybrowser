@@ -2110,6 +2110,7 @@ struct Tab {
     // https://w3c.github.io/webdriver-bidi/#event-script-message — held until the tab has a subscriber.
     held_bindings: std::collections::VecDeque<TabEvent>,
     dropped_held_bindings: usize,
+    histories_stale: bool,
 }
 
 const MAX_HELD_BINDINGS: usize = 64;
@@ -2190,6 +2191,7 @@ impl Tab {
             subscribers: events.subscribers,
             held_bindings: std::collections::VecDeque::new(),
             dropped_held_bindings: 0,
+            histories_stale: false,
         }
     }
 
@@ -3896,7 +3898,7 @@ impl Tab {
             | BrowserEvent::ScrollRestorationChanged { .. } => self.history.persist(frame, event),
             BrowserEvent::HistoryRevision { revision } => {
                 self.history.acknowledge(*revision);
-                self.sync_histories().await;
+                self.histories_stale = true;
             }
             BrowserEvent::HistoryUpdated {
                 url,
@@ -3911,6 +3913,7 @@ impl Tab {
                 deltas,
                 steps_since,
             } => {
+                self.sync_stale_histories().await;
                 for delta in deltas {
                     self.record_event(TabEvent::HistoryTraversal { delta: *delta })
                         .await;
@@ -4450,7 +4453,15 @@ impl Tab {
             .and_then(|entry| self.history.entry_url(entry))
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-the-history-object-length-and-index — the renderer drops a snapshot older than its last revision, so one snapshot answers every revision already queued.
+    async fn sync_stale_histories(&mut self) {
+        if self.histories_stale {
+            self.sync_histories().await;
+        }
+    }
+
     async fn sync_histories(&mut self) {
+        self.histories_stale = false;
         if !self.binding.is_attached() {
             return;
         }
@@ -5048,6 +5059,7 @@ async fn coordinator_loop(
             }
             Wake::Renderer(wake) => {
                 handle_renderer_wake(&mut tab, &server, &mut waiters, wake).await;
+                drain_renderer_events(&mut tab, &server, &mut waiters).await;
             }
             Wake::Delivery(Some(message)) => {
                 let _result = tab.deliver_window_message(message).await;
@@ -5173,6 +5185,7 @@ async fn drain_renderer_events(tab: &mut Tab, server: &TabServer, waiters: &mut 
             break;
         }
     }
+    tab.sync_stale_histories().await;
 }
 
 async fn handle_command(
