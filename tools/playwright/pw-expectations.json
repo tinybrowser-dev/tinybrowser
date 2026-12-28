@@ -119,10 +119,6 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toContain(expected) // indexOf"
   },
-  "page-fill.spec.ts::should throw on unsupported inputs": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toContain(expected) // indexOf"
-  },
   "page-goto.spec.ts::js redirect overrides url bar navigation ": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
