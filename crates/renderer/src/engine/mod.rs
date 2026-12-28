@@ -2406,7 +2406,9 @@ impl Engine {
             if self.runtime.stop.is_set() {
                 return false;
             }
-            if steps >= MAX_DRAIN_STEPS || std::time::Instant::now() >= yield_deadline {
+            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a slice that starts new frames can use up its time, so it still runs one task before it ends.
+            if steps >= MAX_DRAIN_STEPS || steps > 0 && std::time::Instant::now() >= yield_deadline
+            {
                 return self.has_ready_work();
             }
             steps += 1;
@@ -2415,7 +2417,7 @@ impl Engine {
             frames.clear();
             frames.extend(self.frames.keys().copied());
             for &frame in &frames {
-                if std::time::Instant::now() >= yield_deadline {
+                if ran && std::time::Instant::now() >= yield_deadline {
                     return self.has_ready_work();
                 }
                 let more = self
