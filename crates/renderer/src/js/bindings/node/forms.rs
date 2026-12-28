@@ -1,8 +1,8 @@
 use super::super::{
     CollectionKind, LegacyNullString, WebIdlCodeUnits, WebIdlString, WebIdlUnsignedLong,
-    destroy_child_navigables, document_base_url_string, handler_target, host, live_collection,
-    schedule_mutation_delivery, set_attribute_sync, throw_dom, with_node_data, world,
-    world_for_node, wrap_node,
+    destroy_child_navigables, document_base_url_string, document_url_string, handler_target, host,
+    live_collection, schedule_mutation_delivery, set_attribute_sync, throw_dom, with_node_data,
+    world, world_for_node, wrap_node,
 };
 
 use crate::js::world::SameObject;
@@ -14,6 +14,7 @@ use crate::dom::tree::{NodeId, attr, form_owner_of, html_namespace};
 use std::str::FromStr;
 
 use super::JsNode;
+use super::document::document_encoding;
 use super::element::{content_attr, reflect_ulong};
 use super::media::is_image_input;
 
@@ -722,13 +723,14 @@ impl JsNode {
             .borrow()
             .document(self.handle.0)
             .and_then(|parsed| attr(parsed.base(), self.handle.0, "action").map(ToOwned::to_owned));
-        let base = document_base_url_string(&ctx, self.handle.0);
-        let Some(raw) = raw else {
-            return Ok(base);
+        let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+            return Ok(document_url_string(&ctx, self.handle.0));
         };
+        let base = document_base_url_string(&ctx, self.handle.0);
+        let encoding = document_encoding(&ctx, self.handle.0);
         Ok(url::Url::parse(&base)
             .ok()
-            .and_then(|base| base.join(&raw).ok())
+            .and_then(|base| ::dom::encoding_parse_url(&raw, &base, encoding))
             .map_or(raw, |url| url.to_string()))
     }
 
@@ -738,13 +740,14 @@ impl JsNode {
         let raw = world.borrow().document(self.handle.0).and_then(|parsed| {
             attr(parsed.base(), self.handle.0, "formaction").map(ToOwned::to_owned)
         });
-        let base = document_base_url_string(&ctx, self.handle.0);
-        let Some(raw) = raw else {
-            return Ok(base);
+        let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+            return Ok(document_url_string(&ctx, self.handle.0));
         };
+        let base = document_base_url_string(&ctx, self.handle.0);
+        let encoding = document_encoding(&ctx, self.handle.0);
         Ok(url::Url::parse(&base)
             .ok()
-            .and_then(|base| base.join(&raw).ok())
+            .and_then(|base| ::dom::encoding_parse_url(&raw, &base, encoding))
             .map_or(raw, |url| url.to_string()))
     }
 

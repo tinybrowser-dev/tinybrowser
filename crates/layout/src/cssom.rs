@@ -598,12 +598,8 @@ impl DocMut<'_> {
         }
     }
 
-    #[expect(
-        clippy::unused_self,
-        reason = "method belongs to document/painter API surface"
-    )]
     fn stylesheet_loader(&self) -> StylesheetLoader {
-        StylesheetLoader::new(0, None)
+        StylesheetLoader::new(0, None, self.character_set)
     }
 
     fn resolve_rule_list_with_ancestors(

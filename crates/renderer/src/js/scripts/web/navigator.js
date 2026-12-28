@@ -111,7 +111,7 @@ import { __tbIsReadableStream } from './stream_data.js';
       throw new DOMException('The URL does not contain a %s placeholder.', 'SyntaxError');
     }
     // https://html.spec.whatwg.org/multipage/system-state.html#normalize-protocol-handler-parameters
-    const resolved = host.__tbResolveUrl(url, undefined);
+    const resolved = host.__tbEncodingParseUrl(url);
     if (resolved == null) {
       throw new DOMException('The URL is invalid.', 'SyntaxError');
     }

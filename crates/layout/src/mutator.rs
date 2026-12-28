@@ -2139,6 +2139,7 @@ impl DocumentMutator<'_> {
         let rel_attr = node.attr(local_name!("rel"));
         let href_attr = node.attr(local_name!("href"));
         let media_attr = node.attr(local_name!("media")).map(str::to_owned);
+        let charset_attr = node.attr(local_name!("charset")).map(str::to_owned);
 
         let (Some(rels), Some(href)) = (rel_attr, href_attr) else {
             return;
@@ -2158,10 +2159,8 @@ impl DocumentMutator<'_> {
             && media_attr
                 .as_deref()
                 .is_none_or(|media| self.doc.media_matches(media));
-        self.fetch_stylesheet(target_id, url, critical);
-    }
-    fn fetch_stylesheet(&mut self, owner: NodeId, url: url::Url, critical: bool) -> usize {
-        self.doc.fetch_stylesheet(owner, url, critical)
+        self.doc
+            .fetch_stylesheet(target_id, url, charset_attr.as_deref(), critical);
     }
 
     // https://www.w3.org/TR/xml-stylesheet/
@@ -2202,7 +2201,9 @@ impl DocumentMutator<'_> {
         let Some(url) = self.doc.resolve_url(href) else {
             return;
         };
-        let request_id = self.fetch_stylesheet(node_id, url, false);
+        let request_id = self
+            .doc
+            .fetch_stylesheet(node_id, url, value("charset"), false);
         self.doc.pi_stylesheet_requests.insert(node_id, request_id);
     }
 

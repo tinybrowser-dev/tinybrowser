@@ -83,6 +83,8 @@ pub enum FocusSource {
 pub struct BaseDocument {
     id: usize,
     pub(crate) url: DocumentUrl,
+    // https://dom.spec.whatwg.org/#concept-document-encoding
+    pub(crate) character_set: &'static encoding_rs::Encoding,
     pub(crate) url_extra_data: UrlExtraData,
     pub(crate) viewport: Viewport,
     pub(crate) media_type: MediaType,
@@ -714,6 +716,7 @@ impl BaseDocument {
                     media: import.media,
                     import_rule: import.import_rule,
                     import_depth: import.import_depth,
+                    environment_encoding: import.environment_encoding,
                 },
             );
         }
@@ -738,6 +741,31 @@ impl DocMut<'_> {
         }
     }
 
+    // https://drafts.csswg.org/css-syntax-3/#input-byte-stream
+    fn parse_loaded_sheet(
+        &mut self,
+        bytes: &Bytes,
+        (protocol, environment): (
+            Option<&'static encoding_rs::Encoding>,
+            &'static encoding_rs::Encoding,
+        ),
+        url: &Url,
+        media: ServoArc<Locked<MediaList>>,
+        import_depth: usize,
+    ) -> ServoArc<Stylesheet> {
+        let (sheet, imports) = crate::net::parse_stylesheet_bytes(
+            bytes,
+            protocol,
+            environment,
+            url,
+            media,
+            &self.guard,
+            import_depth,
+        );
+        self.enqueue_import_requests(imports);
+        ServoArc::new(sheet)
+    }
+
     pub fn deliver_resource(
         &mut self,
         request_id: usize,
@@ -753,21 +781,19 @@ impl DocMut<'_> {
             PendingResourceKind::Stylesheet {
                 node_id,
                 request_url,
+                environment_encoding,
             } => {
                 let media = ServoArc::new(self.guard.wrap(MediaList::empty()));
-                let (sheet, imports) =
-                    crate::net::parse_stylesheet_bytes(&bytes, &request_url, media, &self.guard, 0);
-                self.enqueue_import_requests(imports);
+                let encodings = (info.charset, environment_encoding);
+                let sheet = self.parse_loaded_sheet(&bytes, encodings, &request_url, media, 0);
                 ResourceLoadResponse {
-                    request_id,
                     node_id: Some(node_id),
-                    request_url: request_url.to_string(),
-                    resolved_url: Some(resolved_url),
-                    image_key: None,
-                    object_generation: None,
-                    origin_clean: false,
-                    font_face: None,
-                    result: Ok(Resource::Css(DocumentStyleSheet(ServoArc::new(sheet)))),
+                    ..ResourceLoadResponse::new(
+                        request_id,
+                        &request_url,
+                        resolved_url,
+                        Ok(Resource::Css(DocumentStyleSheet(sheet))),
+                    )
                 }
             }
             PendingResourceKind::NestedStylesheet {
@@ -775,26 +801,17 @@ impl DocMut<'_> {
                 media,
                 import_rule,
                 import_depth,
+                environment_encoding,
             } => {
-                let (sheet, imports) = crate::net::parse_stylesheet_bytes(
-                    &bytes,
-                    &request_url,
-                    media,
-                    &self.guard,
-                    import_depth,
-                );
-                self.enqueue_import_requests(imports);
-                ResourceLoadResponse {
+                let encodings = (info.charset, environment_encoding);
+                let sheet =
+                    self.parse_loaded_sheet(&bytes, encodings, &request_url, media, import_depth);
+                ResourceLoadResponse::new(
                     request_id,
-                    node_id: None,
-                    request_url: request_url.to_string(),
-                    resolved_url: Some(resolved_url),
-                    image_key: None,
-                    object_generation: None,
-                    origin_clean: false,
-                    font_face: None,
-                    result: Ok(Resource::ImportedCss(import_rule, ServoArc::new(sheet))),
-                }
+                    &request_url,
+                    resolved_url,
+                    Ok(Resource::ImportedCss(import_rule, sheet)),
+                )
             }
             PendingResourceKind::FontFace {
                 node_id,
@@ -803,45 +820,43 @@ impl DocMut<'_> {
                 format,
                 overrides,
             } => ResourceLoadResponse {
-                request_id,
                 node_id,
-                request_url: request_url.to_string(),
-                resolved_url: Some(resolved_url),
-                image_key: None,
-                object_generation: None,
-                origin_clean: false,
                 font_face: Some(key),
-                result: crate::net::parse_font_bytes(format, overrides, bytes),
+                ..ResourceLoadResponse::new(
+                    request_id,
+                    &request_url,
+                    resolved_url,
+                    crate::net::parse_font_bytes(format, overrides, bytes),
+                )
             },
             PendingResourceKind::Image {
                 request_url,
                 kind,
                 key,
             } => ResourceLoadResponse {
-                request_id,
-                node_id: None,
-                request_url: request_url.to_string(),
-                resolved_url: Some(resolved_url),
                 image_key: Some(key),
-                object_generation: None,
                 origin_clean: info.origin_clean,
-                font_face: None,
-                result: crate::net::parse_image_bytes(kind, &self.font_ctx, bytes),
+                ..ResourceLoadResponse::new(
+                    request_id,
+                    &request_url,
+                    resolved_url,
+                    crate::net::parse_image_bytes(kind, &self.font_ctx, bytes),
+                )
             },
             PendingResourceKind::ObjectImage {
                 node_id,
                 request_url,
                 generation,
             } => ResourceLoadResponse {
-                request_id,
                 node_id: Some(node_id),
-                request_url: request_url.to_string(),
-                resolved_url: Some(resolved_url),
-                image_key: None,
                 object_generation: Some(generation),
                 origin_clean: info.origin_clean,
-                font_face: None,
-                result: crate::net::parse_image_bytes(ImageType::Image, &self.font_ctx, bytes),
+                ..ResourceLoadResponse::new(
+                    request_id,
+                    &request_url,
+                    resolved_url,
+                    crate::net::parse_image_bytes(ImageType::Image, &self.font_ctx, bytes),
+                )
             },
         };
         self.load_resource(response);
@@ -856,71 +871,38 @@ impl DocMut<'_> {
             PendingResourceKind::Stylesheet {
                 node_id,
                 request_url,
+                ..
             } => ResourceLoadResponse {
-                request_id,
                 node_id: Some(node_id),
-                request_url: request_url.to_string(),
-                resolved_url: Some(url),
-                image_key: None,
-                object_generation: None,
-                origin_clean: false,
-                font_face: None,
-                result: Err(error),
+                ..ResourceLoadResponse::new(request_id, &request_url, url, Err(error))
             },
-            PendingResourceKind::NestedStylesheet { request_url, .. } => ResourceLoadResponse {
-                request_id,
-                node_id: None,
-                request_url: request_url.to_string(),
-                resolved_url: Some(url),
-                image_key: None,
-                object_generation: None,
-                origin_clean: false,
-                font_face: None,
-                result: Err(error),
-            },
+            PendingResourceKind::NestedStylesheet { request_url, .. } => {
+                ResourceLoadResponse::new(request_id, &request_url, url, Err(error))
+            }
             PendingResourceKind::FontFace {
                 node_id,
                 request_url,
                 key,
                 ..
             } => ResourceLoadResponse {
-                request_id,
                 node_id,
-                request_url: request_url.to_string(),
-                resolved_url: Some(url),
-                image_key: None,
-                object_generation: None,
-                origin_clean: false,
                 font_face: Some(key),
-                result: Err(error),
+                ..ResourceLoadResponse::new(request_id, &request_url, url, Err(error))
             },
             PendingResourceKind::Image {
                 request_url, key, ..
             } => ResourceLoadResponse {
-                request_id,
-                node_id: None,
-                request_url: request_url.to_string(),
-                resolved_url: Some(url),
                 image_key: Some(key),
-                object_generation: None,
-                origin_clean: false,
-                font_face: None,
-                result: Err(error),
+                ..ResourceLoadResponse::new(request_id, &request_url, url, Err(error))
             },
             PendingResourceKind::ObjectImage {
                 node_id,
                 request_url,
                 generation,
             } => ResourceLoadResponse {
-                request_id,
                 node_id: Some(node_id),
-                request_url: request_url.to_string(),
-                resolved_url: Some(url),
-                image_key: None,
                 object_generation: Some(generation),
-                origin_clean: false,
-                font_face: None,
-                result: Err(error),
+                ..ResourceLoadResponse::new(request_id, &request_url, url, Err(error))
             },
         };
         self.load_resource(response);
@@ -1025,6 +1007,7 @@ impl BaseDocument {
         let mut doc = Self {
             id,
             doc_id,
+            character_set: config.character_set,
             quirks_mode: from_style_quirks_mode(quirks_mode),
             quirks_locked,
             geometry_generation: AtomicU64::new(1),
@@ -1288,6 +1271,14 @@ impl BaseDocument {
         let parsed = DocumentUrl::from(Url::parse(url).unwrap());
         self.url_extra_data = parsed.url_extra_data();
         self.url = parsed;
+    }
+
+    pub const fn character_set(&self) -> &'static encoding_rs::Encoding {
+        self.character_set
+    }
+
+    pub const fn set_character_set(&mut self, encoding: &'static encoding_rs::Encoding) {
+        self.character_set = encoding;
     }
 
     pub fn base_url(&self) -> &Url {
@@ -2267,8 +2258,9 @@ impl DocMut<'_> {
 }
 
 impl BaseDocument {
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#encoding-parsing-a-url
     pub fn resolve_url(&self, raw: &str) -> Option<url::Url> {
-        self.url.resolve_relative(raw)
+        self.url.resolve_relative(raw, self.character_set)
     }
 }
 
@@ -2285,7 +2277,17 @@ impl DocRef<'_> {
 impl DocMut<'_> {
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
     /// <https://www.w3.org/TR/xml-stylesheet/>).
-    pub fn fetch_stylesheet(&mut self, owner: NodeId, url: url::Url, critical: bool) -> usize {
+    pub fn fetch_stylesheet(
+        &mut self,
+        owner: NodeId,
+        url: url::Url,
+        charset: Option<&str>,
+        critical: bool,
+    ) -> usize {
+        // https://drafts.csswg.org/css-syntax-3/#environment-encoding
+        let environment_encoding = charset
+            .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+            .unwrap_or(self.character_set);
         let element = self
             .get_node(owner)
             .is_some_and(|node| node.element_data().is_some())
@@ -2309,6 +2311,7 @@ impl DocMut<'_> {
             PendingResourceKind::Stylesheet {
                 node_id: owner,
                 request_url: url,
+                environment_encoding,
             },
         );
         if critical && self.resource_loading_enabled {
@@ -2363,7 +2366,7 @@ impl BaseDocument {
     }
 
     pub fn make_stylesheet(&mut self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
-        let loader = StylesheetLoader::new(0, None);
+        let loader = StylesheetLoader::new(0, None, self.character_set);
         let data = Stylesheet::from_str(
             css.as_ref(),
             self.url_extra_data.clone(),

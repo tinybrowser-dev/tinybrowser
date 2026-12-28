@@ -1382,7 +1382,7 @@ fn follow_link(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
         let download = crate::dom::tree::attr(base, node, "download").map(str::to_owned);
         let url = spec
             .as_deref()
-            .and_then(|spec| world.resolve_relative(spec));
+            .and_then(|spec| world.encoding_parse_url(spec));
         (spec, target, rel, referrer_policy, download, url)
     };
     let Some(spec) = spec else {
@@ -1435,7 +1435,7 @@ fn download_hyperlink(world: &World, spec: &str, filename: String) -> bool {
     {
         return true;
     }
-    let Ok(url) = world.main_base_url().join(spec) else {
+    let Some(url) = world.encoding_parse_url(spec) else {
         return true;
     };
     if !crate::protocol::HyperlinkDownload::allows(&doc.origin, &url) {

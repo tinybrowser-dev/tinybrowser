@@ -3,9 +3,8 @@
 use rquickjs::{Ctx, Result, Value};
 
 use std::borrow::Cow;
-use std::fmt::Write as _;
 
-use encoding_rs::{EncoderResult, Encoding};
+use encoding_rs::Encoding;
 use url::quirks;
 
 const PROTOCOL: u32 = 0;
@@ -24,6 +23,7 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
         bridge,
         ctx,
         [
+            ("__tbEncodingParseUrl", 1, wrap_encoding_parse_url),
             ("__tbUrlParts", 2, wrap_url_parts),
             ("__tbUrlSetPart", 4, wrap_url_set_part),
             ("__tbElementUrlParts", 2, wrap_element_url_parts),
@@ -33,6 +33,13 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
         ],
     );
     Ok(())
+}
+
+// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#encoding-parsing-a-url
+fn encoding_parse_url(ctx: Ctx<'_>, spec: String) -> Option<String> {
+    let world = crate::js::bindings::world(&ctx).ok()?;
+    let url = world.borrow().encoding_parse_url(&spec)?;
+    Some(url.into())
 }
 
 // https://url.spec.whatwg.org/#concept-url-parser
@@ -71,7 +78,7 @@ fn element_document_url<'js>(
     let id = crate::js::bindings::host_node_id(ctx, element)?;
     let world = crate::js::bindings::world(ctx).ok()?;
     let world = world.borrow();
-    let encoding = world.document(id)?.character_set;
+    let encoding = world.document(id)?.base().character_set();
     Some((world.document_base_url_of(id), encoding))
 }
 
@@ -83,6 +90,7 @@ fn url_serialize_params(pairs: Vec<Vec<String>>) -> String {
     serialize_params(&pairs)
 }
 
+crate::js::host_fn::host_fn!(wrap_encoding_parse_url = encoding_parse_url(ctx, spec: String) -> Option<String>);
 crate::js::host_fn::host_fn!(wrap_url_parts = url_parts(spec: String, base: String) -> Option<Vec<String>>);
 crate::js::host_fn::host_fn!(wrap_url_set_part = url_set_part(spec: String, base: String, part: u32, value: String) -> Option<String>);
 crate::js::host_fn::host_fn!(wrap_element_url_parts = element_url_parts(ctx, element: Value<'js>, spec: String) -> Option<Vec<String>>);
@@ -207,54 +215,8 @@ pub(super) fn strip_ascii_tab_newline(value: &str) -> Cow<'_, str> {
 fn resolve(spec: &str, base: &str, encoding: &'static encoding_rs::Encoding) -> Option<url::Url> {
     url::Url::parse(base)
         .ok()
-        .and_then(|base| encoding_parse_url(spec, &base, encoding))
+        .and_then(|base| ::dom::encoding_parse_url(spec, &base, encoding))
         .or_else(|| url::Url::parse(spec).ok())
-}
-
-// https://url.spec.whatwg.org/#concept-url-parser
-// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#parse-a-url
-pub(super) fn encoding_parse_url(
-    href: &str,
-    base: &url::Url,
-    encoding: &'static encoding_rs::Encoding,
-) -> Option<url::Url> {
-    let mut url = base.join(href).ok()?;
-    // https://url.spec.whatwg.org/#query-state
-    if encoding == encoding_rs::UTF_8 || !matches!(url.scheme(), "ftp" | "file" | "http" | "https")
-    {
-        return Some(url);
-    }
-    let before_fragment = href.split('#').next().unwrap_or_default();
-    let Some((_, raw)) = before_fragment.split_once('?') else {
-        return Some(url);
-    };
-    // https://url.spec.whatwg.org/#string-percent-encode-after-encoding
-    let mut encoder = encoding.new_encoder();
-    let mut query = String::with_capacity(raw.len());
-    let mut remaining = raw;
-    let mut buffer = [0u8; 256];
-    loop {
-        let (result, read, written) =
-            encoder.encode_from_utf8_without_replacement(remaining, &mut buffer, true);
-        // https://url.spec.whatwg.org/#percent-encode
-        query.push_str(
-            &percent_encoding::percent_encode(
-                &buffer[..written],
-                &percent_encoding::AsciiSet::EMPTY,
-            )
-            .to_string(),
-        );
-        remaining = &remaining[read..];
-        match result {
-            EncoderResult::InputEmpty => break,
-            EncoderResult::OutputFull => {}
-            EncoderResult::Unmappable(ch) => {
-                let _ = write!(query, "%26%23{}%3B", ch as u32);
-            }
-        }
-    }
-    url.set_query(Some(&query));
-    Some(url)
 }
 
 // https://url.spec.whatwg.org/#concept-url-host

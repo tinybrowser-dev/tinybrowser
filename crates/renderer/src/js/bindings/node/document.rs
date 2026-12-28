@@ -1497,7 +1497,7 @@ impl JsNode {
 
     // https://encoding.spec.whatwg.org/#dom-document-characterset
     pub(super) fn character_set(&self, ctx: &Ctx<'_>) -> &'static str {
-        document_character_set(ctx, self.handle.0)
+        document_encoding(ctx, self.handle.0).name()
     }
 
     // https://dom.spec.whatwg.org/#dom-document-contenttype
@@ -2129,16 +2129,16 @@ pub(super) fn document_first_child(
     })
 }
 
-pub(super) fn document_character_set(ctx: &Ctx<'_>, id: NodeId) -> &'static str {
+pub(super) fn document_encoding(ctx: &Ctx<'_>, id: NodeId) -> &'static encoding_rs::Encoding {
     world(ctx)
         .ok()
         .and_then(|world| {
             world
                 .borrow()
                 .document(id)
-                .map(|parsed| parsed.character_set.name())
+                .map(|parsed| parsed.base().character_set())
         })
-        .unwrap_or(encoding_rs::UTF_8.name())
+        .unwrap_or(encoding_rs::UTF_8)
 }
 
 pub(super) fn element_by_id<'js>(ctx: &Ctx<'js>, root: NodeId, id: &str) -> Result<Value<'js>> {

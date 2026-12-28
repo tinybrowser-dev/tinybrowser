@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -16,14 +17,65 @@ impl DocumentUrl {
     }
 
     #[must_use]
-    pub fn resolve_relative(&self, raw: &str) -> Option<Url> {
+    pub fn resolve_relative(
+        &self,
+        raw: &str,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> Option<Url> {
         if cfg!(windows)
             && let Some(path) = windows_absolute_path_as_url_path(raw)
         {
             return self.base_url.join(&path).ok();
         }
-        self.base_url.join(raw).ok()
+        encoding_parse_url(raw, &self.base_url, encoding)
     }
+}
+
+// https://url.spec.whatwg.org/#concept-url-parser
+// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#encoding-parsing-a-url
+#[must_use]
+pub fn encoding_parse_url(
+    href: &str,
+    base: &Url,
+    encoding: &'static encoding_rs::Encoding,
+) -> Option<Url> {
+    let mut url = base.join(href).ok()?;
+    // https://url.spec.whatwg.org/#query-state
+    if encoding == encoding_rs::UTF_8 || !matches!(url.scheme(), "ftp" | "file" | "http" | "https")
+    {
+        return Some(url);
+    }
+    let before_fragment = href.split('#').next().unwrap_or_default();
+    let Some((_, raw)) = before_fragment.split_once('?') else {
+        return Some(url);
+    };
+    // https://url.spec.whatwg.org/#string-percent-encode-after-encoding
+    let mut encoder = encoding.new_encoder();
+    let mut query = String::with_capacity(raw.len());
+    let mut remaining = raw;
+    let mut buffer = [0u8; 256];
+    loop {
+        let (result, read, written) =
+            encoder.encode_from_utf8_without_replacement(remaining, &mut buffer, true);
+        // https://url.spec.whatwg.org/#percent-encode
+        query.push_str(
+            &percent_encoding::percent_encode(
+                &buffer[..written],
+                &percent_encoding::AsciiSet::EMPTY,
+            )
+            .to_string(),
+        );
+        remaining = &remaining[read..];
+        match result {
+            encoding_rs::EncoderResult::InputEmpty => break,
+            encoding_rs::EncoderResult::OutputFull => {}
+            encoding_rs::EncoderResult::Unmappable(ch) => {
+                let _ = write!(query, "%26%23{}%3B", ch as u32);
+            }
+        }
+    }
+    url.set_query(Some(&query));
+    Some(url)
 }
 
 impl Default for DocumentUrl {

@@ -289,14 +289,10 @@ fn location_must_replace(owner: &Rc<RefCell<World>>, user_activated: bool) -> bo
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
 fn parse_location(ctx: &Ctx<'_>, caller: &Rc<RefCell<World>>, value: &str) -> Result<url::Url> {
-    let caller = caller.borrow();
-    let doc = caller.doc();
-    let base = doc
-        .base_url
-        .clone()
-        .unwrap_or_else(|| doc.document_url.clone());
-    base.join(value)
-        .map_err(|_| super::throw_dom(ctx, "SyntaxError", "invalid URL"))
+    caller
+        .borrow()
+        .encoding_parse_url(value)
+        .ok_or_else(|| super::throw_dom(ctx, "SyntaxError", "invalid URL"))
 }
 
 // https://webidl.spec.whatwg.org/#dfn-throw — a Location setter throws in the realm of its window, unless that window is cross-origin to the caller.

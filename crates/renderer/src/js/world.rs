@@ -3600,15 +3600,19 @@ impl World {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fallback-base-url
+    // https://html.spec.whatwg.org/multipage/webappapis.html#api-base-url
     pub(crate) fn resolve_relative(&self, spec: &str) -> Option<Url> {
-        let doc = self.doc.borrow();
-        Url::parse(spec).ok().or_else(|| {
-            doc.document_url
-                .join(spec)
-                .ok()
-                .or_else(|| doc.base_url.as_ref().and_then(|base| base.join(spec).ok()))
-        })
+        self.main_base_url().join(spec).ok()
+    }
+
+    pub(crate) fn main_character_set(&self) -> &'static encoding_rs::Encoding {
+        self.main_document()
+            .map_or(encoding_rs::UTF_8, |parsed| parsed.base().character_set())
+    }
+
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#encoding-parsing-a-url
+    pub(crate) fn encoding_parse_url(&self, spec: &str) -> Option<Url> {
+        ::dom::encoding_parse_url(spec, &self.main_base_url(), self.main_character_set())
     }
 
     pub(crate) fn url_matches_origin(&self, url: &Url) -> bool {

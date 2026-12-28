@@ -630,41 +630,49 @@ const NOSCRIPT_HIDDEN_CSS: &str = "@namespace html url(http://www.w3.org/1999/xh
 
 enum HeldSubresource {
     Blob(crate::protocol::BlobRecord),
-    Delivered(::dom::request::Bytes),
+    Delivered(DeliveredSubresource),
+}
+
+#[derive(Clone)]
+struct DeliveredSubresource {
+    bytes: ::dom::request::Bytes,
+    charset: Option<&'static encoding_rs::Encoding>,
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
 #[derive(Default)]
 struct SubresourceBytes {
-    entries: HashMap<SubresourceKey, (::dom::request::Bytes, u64)>,
+    entries: HashMap<SubresourceKey, (DeliveredSubresource, u64)>,
     order: VecDeque<(SubresourceKey, u64)>,
     total: usize,
     next_sequence: u64,
 }
 
 impl SubresourceBytes {
-    fn get(&self, key: &SubresourceKey) -> Option<::dom::request::Bytes> {
-        self.entries.get(key).map(|(bytes, _)| bytes.clone())
+    fn get(&self, key: &SubresourceKey) -> Option<DeliveredSubresource> {
+        self.entries
+            .get(key)
+            .map(|(delivered, _)| delivered.clone())
     }
 
-    fn insert(&mut self, key: SubresourceKey, value: ::dom::request::Bytes) {
-        if value.len() > SUBRESOURCE_ENTRY_MAX {
+    fn insert(&mut self, key: SubresourceKey, value: DeliveredSubresource) {
+        if value.bytes.len() > SUBRESOURCE_ENTRY_MAX {
             return;
         }
         if let Some((previous, _)) = self.entries.remove(&key) {
-            self.total = self.total.saturating_sub(previous.len());
+            self.total = self.total.saturating_sub(previous.bytes.len());
         }
-        while self.total + value.len() > SUBRESOURCE_CACHE_CAPACITY {
+        while self.total + value.bytes.len() > SUBRESOURCE_CACHE_CAPACITY {
             let Some((oldest_key, oldest_sequence)) = self.order.pop_front() else {
                 break;
             };
             if matches!(self.entries.get(&oldest_key), Some((_, sequence)) if *sequence == oldest_sequence)
                 && let Some((evicted, _)) = self.entries.remove(&oldest_key)
             {
-                self.total = self.total.saturating_sub(evicted.len());
+                self.total = self.total.saturating_sub(evicted.bytes.len());
             }
         }
-        self.total += value.len();
+        self.total += value.bytes.len();
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1);
         self.order.push_back((key.clone(), sequence));
@@ -1301,9 +1309,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#parse-a-url
     #[must_use]
     pub(crate) fn resolve_frame_url(&self, spec: &str) -> Option<Url> {
-        Url::parse(spec)
-            .or_else(|_| self.base_url().join(spec))
-            .ok()
+        self.world.borrow().encoding_parse_url(spec)
     }
 
     // https://w3c.github.io/FileAPI/#blob-url-obtain-object
@@ -2846,7 +2852,6 @@ impl Document {
         let config = self.layout_config();
         let documents = Rc::clone(&self.world.borrow().runtime.documents);
         let mut parsed = documents.borrow_mut().create_empty_html(config);
-        parsed.character_set = encoding_rs::UTF_8;
         if let Some(header) = self.response.content_type.as_deref() {
             parsed.content_type = crate::xml::document_content_type(header);
         }
@@ -2885,7 +2890,7 @@ impl Document {
                 let same_origin = container.doc().origin == world.doc().origin;
                 container
                     .main_document()
-                    .map(|parsed| parsed.character_set)
+                    .map(|parsed| parsed.base().character_set())
                     .filter(|encoding| {
                         same_origin
                             && *encoding != encoding_rs::UTF_16BE
@@ -3021,7 +3026,7 @@ impl Document {
         self.response.character_set = encoding;
         let world = self.world.borrow();
         if let Some(mut parsed) = world.main_document_mut() {
-            parsed.character_set = encoding;
+            parsed.base_mut().set_character_set(encoding);
         }
     }
 
@@ -3872,7 +3877,7 @@ impl Document {
             let Some(mut parsed) = world.main_document_mut() else {
                 return;
             };
-            parsed.character_set = charset;
+            parsed.base_mut().set_character_set(charset);
             if let Some(header) = content_type.as_deref() {
                 parsed.content_type = crate::xml::document_content_type(header);
             }
@@ -3918,7 +3923,10 @@ impl Document {
         self.response.sniff_content_type();
         // https://html.spec.whatwg.org/multipage/parsing.html#xml-parser
         // https://mimesniff.spec.whatwg.org/#xml-mime-type
-        let config = self.layout_config();
+        let config = layout::DocumentConfig {
+            character_set: self.response.character_set,
+            ..self.layout_config()
+        };
         let documents = Rc::clone(&self.world.borrow().runtime.documents);
         let parsed = if let Some(content_type) = self
             .response
@@ -3930,7 +3938,6 @@ impl Document {
                 documents
                     .borrow_mut()
                     .parse_xml_navigated(&buffer, content_type, config);
-            parsed.character_set = self.response.character_set;
             if let Some(header) = self.response.content_type.as_deref() {
                 parsed.content_type = crate::xml::document_content_type(header);
             }
@@ -3954,7 +3961,6 @@ impl Document {
                 buffer
             };
             let mut parsed = documents.borrow_mut().parse_html(&markup, config);
-            parsed.character_set = self.response.character_set;
             // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-document-content-type
             if let Some(header) = self.response.content_type.as_deref() {
                 parsed.content_type = crate::xml::document_content_type(header);
@@ -4386,7 +4392,7 @@ impl Document {
             return false;
         }
         let run = crate::js::parser_run_mode(mode);
-        let Ok(url) = Self::resolve_script_url(base, src) else {
+        let Ok(url) = self.resolve_script_url(base, src) else {
             self.reject_script(id, run);
             return false;
         };
@@ -4597,7 +4603,7 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
     pub(crate) fn base_url(&self) -> Url {
-        // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fallback-base-url
+        // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
         self.world.borrow().main_base_url()
     }
 
@@ -4609,10 +4615,10 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
-    fn resolve_script_url(base: &Url, spec: &str) -> Result<Url, TabError> {
-        let url = Url::parse(spec)
-            .or_else(|_| base.join(spec))
-            .map_err(|_| TabError::InvalidUrl { spec: spec.into() })?;
+    fn resolve_script_url(&self, base: &Url, spec: &str) -> Result<Url, TabError> {
+        let encoding = self.world.borrow().main_character_set();
+        let url = ::dom::encoding_parse_url(spec, base, encoding)
+            .ok_or_else(|| TabError::InvalidUrl { spec: spec.into() })?;
         if !matches!(
             url.scheme(),
             "http" | "https" | "data" | "blob" | web_origin::EXTENSION_SCHEME
@@ -5178,10 +5184,19 @@ impl Document {
         }
         self.resource_response_pending = true;
         let shared = ::dom::request::Bytes::from(body.unwrap_or_default().to_vec());
+        // https://drafts.csswg.org/css-syntax-3/#protocol-encoding
+        let charset = outcome
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .and_then(|(_, value)| crate::sniff::charset_from_content_type(value));
         if !destination.is_some_and(net::csp::Destination::settles_as_image) {
             self.subresource_bytes.insert(
                 (request.key.url.clone(), request.key.crossorigin),
-                shared.clone(),
+                DeliveredSubresource {
+                    bytes: shared.clone(),
+                    charset,
+                },
             );
         }
         self.ingest_document_resource(
@@ -5189,7 +5204,10 @@ impl Document {
             request.resource_id,
             outcome.final_url.to_string(),
             shared,
-            ::dom::request::ResponseInfo { origin_clean },
+            ::dom::request::ResponseInfo {
+                origin_clean,
+                charset,
+            },
         );
         if destination == Some(net::csp::Destination::StyleSheet) {
             self.stylesheet_delivered(request.key.url.as_str(), request.node);
@@ -6031,7 +6049,7 @@ impl Document {
                 );
             }
             crate::js::ScriptElementSource::Src(src, blob) => {
-                match Self::resolve_script_url(&self.base_url(), src) {
+                match self.resolve_script_url(&self.base_url(), src) {
                     Ok(url) => {
                         let violations = self.script_url_violations(&url, element);
                         if !violations.is_empty() {
@@ -6330,19 +6348,22 @@ impl Document {
         held: HeldSubresource,
         request: DocumentResourceRequest,
     ) {
-        let bytes = match held {
+        let DeliveredSubresource { bytes, charset } = match held {
             HeldSubresource::Blob(record) => {
                 // https://w3c.github.io/FileAPI/#blob-url-entry — the entry's type is the response's Content-Type.
                 if request.destination == Some(net::csp::Destination::Object) {
-                    let headers = [("content-type".to_owned(), record.content_type)];
+                    let headers = [("content-type".to_owned(), record.content_type.clone())];
                     if !self.object_resource_is_image(request.node, &headers, &record.contents) {
                         self.fail_document_resource(request);
                         return;
                     }
                 }
-                ::dom::request::Bytes::from(record.contents)
+                DeliveredSubresource {
+                    charset: crate::sniff::charset_from_content_type(&record.content_type),
+                    bytes: ::dom::request::Bytes::from(record.contents),
+                }
             }
-            HeldSubresource::Delivered(bytes) => bytes,
+            HeldSubresource::Delivered(delivered) => delivered,
         };
         self.resource_response_pending = true;
         self.ingest_document_resource(
@@ -6352,6 +6373,7 @@ impl Document {
             bytes,
             ::dom::request::ResponseInfo {
                 origin_clean: false,
+                charset,
             },
         );
         if request.destination == Some(net::csp::Destination::StyleSheet) {
@@ -6575,6 +6597,7 @@ impl Document {
                 ::dom::request::Bytes::new(),
                 ::dom::request::ResponseInfo {
                     origin_clean: false,
+                    charset: None,
                 },
             );
         }

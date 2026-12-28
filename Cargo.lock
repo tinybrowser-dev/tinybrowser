@@ -823,6 +823,7 @@ dependencies = [
  "http",
  "icu_segmenter",
  "markup5ever",
+ "percent-encoding",
  "serde",
  "slotmap",
  "stylo_atoms",

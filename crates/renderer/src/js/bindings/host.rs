@@ -989,7 +989,7 @@ pub(crate) fn reflect_url_string(
             return Ok(crate::dom_string::DomString::default());
         };
         let raw = crate::dom::tree::attr(parsed.base(), id, content).map(str::to_owned);
-        let encoding = parsed.character_set;
+        let encoding = parsed.base().character_set();
         (raw, encoding)
     };
     let Some(raw) = raw else {
@@ -1013,7 +1013,7 @@ fn reflect_url_string_checked(
             .ok_or_else(|| Exception::throw_type(ctx, "stale node"))?;
         check_node_interface(ctx, parsed.view(), id, interface)?;
         let raw = crate::dom::tree::attr(parsed.base(), id, content).map(str::to_owned);
-        let encoding = parsed.character_set;
+        let encoding = parsed.base().character_set();
         (raw, encoding)
     };
     let Some(raw) = raw else {
@@ -1031,7 +1031,7 @@ fn resolved_reflected_url(
     let base = super::document::document_base_url_string(ctx, id);
     url::Url::parse(&base)
         .ok()
-        .and_then(|base| crate::js::url_parts::encoding_parse_url(&raw, &base, encoding))
+        .and_then(|base| ::dom::encoding_parse_url(&raw, &base, encoding))
         .map_or(raw, |url| url.to_string())
         .into()
 }

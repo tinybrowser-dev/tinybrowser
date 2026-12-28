@@ -52,12 +52,6 @@ impl DocMut<'_> {
             self.invalidate_inline_contexts();
         }
 
-        if self.has_pending_critical_resources() {
-            // https://html.spec.whatwg.org/multipage/dom.html#render-blocked — the embedder stops treating a document as render-blocked after its UA-defined timeout, so consume the invalidation here; a resource arrival sets it again.
-            self.has_changes = false;
-            return;
-        }
-
         // https://drafts.csswg.org/cssom-view/#scroll-an-element
         self.animation_time_ms = current_time_for_animations * 1000.0;
         self.resolve_scroll_animation();

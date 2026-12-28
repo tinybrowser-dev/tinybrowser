@@ -936,7 +936,7 @@ impl Document {
                 .classic_script_results
                 .insert(element, crate::js::world::ClassicScriptResult::Pending);
         }
-        let Ok(url) = Self::resolve_script_url(&self.base_url(), &src) else {
+        let Ok(url) = self.resolve_script_url(&self.base_url(), &src) else {
             self.reject_script(element, run);
             return;
         };
@@ -1058,7 +1058,7 @@ impl Document {
                 );
             }
             crate::js::ScriptElementSource::Src(src, blob) => {
-                match Self::resolve_script_url(&self.base_url(), &src) {
+                match self.resolve_script_url(&self.base_url(), &src) {
                     Ok(url) => {
                         let violations = self.script_url_violations(&url, element);
                         if !violations.is_empty() {
