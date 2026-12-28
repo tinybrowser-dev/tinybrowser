@@ -809,6 +809,22 @@ impl TabRegistry {
         }
     }
 
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a renderer names the calling frame, so only a frame it hosts may answer; the frames of one renderer stay indistinguishable, as in Chromium.
+    pub(crate) fn caller_sandbox(
+        &self,
+        tab: TabId,
+        host: crate::wire::RendererAssignmentId,
+        frame: renderer::FrameId,
+    ) -> Option<renderer::SandboxFlags> {
+        let records = self.lock();
+        let record = records.get(&tab)?;
+        record
+            .frames
+            .hosts_frame(host, frame)
+            .then(|| record.frames.sandbox(frame))
+            .flatten()
+    }
+
     pub(crate) fn set_main_url(&self, tab: TabId, url: String) -> Result<(), RegistryError> {
         let changed = {
             let mut records = self.lock();
@@ -2408,6 +2424,15 @@ mod tests {
             tabs.hosted_frame(tab, intruder, renderer::FrameId::MAIN)
                 .is_none(),
             "another renderer cannot read the URL or worlds of this document"
+        );
+        assert_eq!(
+            tabs.caller_sandbox(tab, owner, renderer::FrameId::MAIN),
+            Some(renderer::SandboxFlags::empty())
+        );
+        assert_eq!(
+            tabs.caller_sandbox(tab, intruder, renderer::FrameId::MAIN),
+            None,
+            "another renderer cannot call as this document"
         );
         assert!(
             tabs.hosted_frame(tab, owner, renderer::FrameId::new(9))

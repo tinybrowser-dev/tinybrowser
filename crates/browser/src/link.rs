@@ -1504,8 +1504,11 @@ fn plan_window_open(
     let Some(tab) = assignment.tab() else {
         return Err(RendererViolation);
     };
-    let Some(active) = context.tabs.frame_sandbox(tab, source.frame) else {
-        return Err(RendererViolation);
+    let Some(active) = context
+        .tabs
+        .caller_sandbox(tab, assignment.id(), source.frame)
+    else {
+        return Ok(WindowOpenPlan::Refused);
     };
     if active.blocks_auxiliary_navigation() {
         logging::debug!(
@@ -1685,8 +1688,16 @@ impl WindowRouter<'_> {
         };
         if let Some(url) = url.and_then(navigable_popup_url) {
             // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-navigation-browsing-context-flag
-            let Some(active) = context.tabs.frame_sandbox(caller, source.frame) else {
-                return Err(RendererViolation);
+            let Some(active) = context
+                .tabs
+                .caller_sandbox(caller, assignment.id(), source.frame)
+            else {
+                return send_reply(
+                    &context.responder,
+                    id,
+                    ServicePayload::reply::<browsing::NavigateNamed>(&None),
+                )
+                .await;
             };
             let created_by_caller = context.tabs.opener(target) == Some(caller)
                 && context.tabs.opener_frame(target) == Some(source.frame);
@@ -3286,7 +3297,9 @@ impl ServiceContext {
             }) => {
                 let target = self.tabs.find_by_name(caller, &name)?;
                 if let Some(url) = url.and_then(navigable_popup_url) {
-                    let active = self.tabs.frame_sandbox(caller, source.frame)?;
+                    let active = self
+                        .tabs
+                        .caller_sandbox(caller, assignment.id(), source.frame)?;
                     let created_by_caller = self.tabs.opener(target) == Some(caller)
                         && self.tabs.opener_frame(target) == Some(source.frame);
                     if target == caller || !active.blocks_navigation() || created_by_caller {
