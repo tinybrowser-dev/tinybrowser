@@ -229,6 +229,7 @@ fn port(scheme: &str, index: &str) -> Option<String> {
         "wss" => &[8889],
         "h2" => &[9000],
         "webtransport-h3" => &[11000],
+        "websocket-h3" | "websocket-h3-https" => &[11001],
         "dns" => &[8053],
         _ => return None,
     };

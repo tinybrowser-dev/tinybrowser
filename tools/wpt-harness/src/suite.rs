@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::services;
 use crate::wrapper::Wrapper;
 
 pub use wpt_report::Kind;
@@ -189,6 +190,9 @@ fn collect_leaf(
             continue;
         }
         let url = entry[0].as_str().unwrap_or(path);
+        if services::needs_websocket_h3(url) {
+            continue;
+        }
         let url_path = url.split('?').next().unwrap_or(url);
         let source = match Wrapper::for_url(url_path) {
             Some((_wrapper, source)) => source,
