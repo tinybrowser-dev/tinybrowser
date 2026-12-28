@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use bytes::Bytes;
 use dial::body::{BodyEvent, BodyMode, BodyReader};
 use dial::{BodyStream, DialDelivery, DialHead, Dialer, StreamInput};
 use net::{Agent, AgentOptions, Method, Request, Transport};
@@ -1057,9 +1058,6 @@ impl TabNetworkHandle {
         cache: net::RequestCache,
         deadline: Instant,
     ) -> Option<RequestMeta> {
-        let body_size = (!navigation.body.is_empty())
-            .then(|| u64::try_from(navigation.body.len()).ok())
-            .flatten();
         let mut meta = self.broker.is_active().then(|| RequestMeta {
             request_id: self.broker.next_request_id(),
             tab: self.tab_id(),
@@ -1072,7 +1070,7 @@ impl TabNetworkHandle {
             cookies: Vec::new(),
             resource_type: ResourceType::Document,
             initiator_type: None,
-            body_size,
+            body: (!navigation.body.is_empty()).then(|| Bytes::copy_from_slice(&navigation.body)),
         })?;
         let probe = self.build_nav_request(
             PreparedNavRequest {
@@ -1733,14 +1731,13 @@ impl TabNetworkHandle {
             cookies: Vec::new(),
             resource_type: resource_type_for(request.policy.kind()),
             initiator_type: request.initiator_type,
-            body_size: request
+            body: request
                 .has_body()
-                .then(|| u64::try_from(request.body.len()).unwrap_or(u64::MAX)),
+                .then(|| Bytes::copy_from_slice(&request.body)),
         });
         if let Some(ref meta) = request_meta {
             // https://w3c.github.io/webdriver-bidi/#clone-network-request-body
-            self.broker
-                .record_request_body(meta.request_id, meta.tab, request);
+            self.broker.record_request_body(meta);
         }
         if self.broker.is_blocked_url(tab, request.url.as_str()) {
             if let Some(ref meta) = request_meta {
@@ -1946,11 +1943,10 @@ impl TabNetworkHandle {
                 effective.cache = net::RequestCache::Reload;
             }
             if let Some(meta) = request_meta.as_mut() {
-                meta.body_size = effective
+                meta.body = effective
                     .has_body()
-                    .then(|| u64::try_from(effective.body.len()).unwrap_or(u64::MAX));
-                self.broker
-                    .record_request_body(meta.request_id, meta.tab, &effective);
+                    .then(|| Bytes::copy_from_slice(&effective.body));
+                self.broker.record_request_body(meta);
             }
             self.exchange(DialExchange {
                 request: &effective,

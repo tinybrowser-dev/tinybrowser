@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use renderer::FrameId;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use url::Url;
@@ -337,7 +338,7 @@ pub(crate) struct RequestMeta {
     pub(crate) resource_type: ResourceType,
     // https://w3c.github.io/webdriver-bidi/#type-network-request-data
     pub(crate) initiator_type: Option<net::RequestInitiator>,
-    pub(crate) body_size: Option<u64>,
+    pub(crate) body: Option<Bytes>,
 }
 
 #[derive(Clone, Debug)]
@@ -363,7 +364,7 @@ pub enum NetworkEvent {
         request_cookies: Vec<net::Cookie>,
         resource_type: ResourceType,
         initiator_type: Option<net::RequestInitiator>,
-        body_size: Option<u64>,
+        body: Option<Bytes>,
         timestamp_ms: u64,
         is_blocked: bool,
         intercepts: Vec<InterceptId>,
@@ -379,7 +380,7 @@ pub enum NetworkEvent {
         request_cookies: Vec<net::Cookie>,
         resource_type: ResourceType,
         initiator_type: Option<net::RequestInitiator>,
-        body_size: Option<u64>,
+        body: Option<Bytes>,
         status: u16,
         status_text: String,
         headers: Vec<(String, String)>,
@@ -400,7 +401,7 @@ pub enum NetworkEvent {
         request_cookies: Vec<net::Cookie>,
         resource_type: ResourceType,
         initiator_type: Option<net::RequestInitiator>,
-        body_size: Option<u64>,
+        body: Option<Bytes>,
         status: u16,
         status_text: String,
         headers: Vec<(String, String)>,
@@ -422,7 +423,7 @@ pub enum NetworkEvent {
         request_cookies: Vec<net::Cookie>,
         resource_type: ResourceType,
         initiator_type: Option<net::RequestInitiator>,
-        body_size: Option<u64>,
+        body: Option<Bytes>,
         status: u16,
         status_text: String,
         headers: Vec<(String, String)>,
@@ -442,7 +443,7 @@ pub enum NetworkEvent {
         request_cookies: Vec<net::Cookie>,
         resource_type: ResourceType,
         initiator_type: Option<net::RequestInitiator>,
-        body_size: Option<u64>,
+        body: Option<Bytes>,
         error_text: String,
         timestamp_ms: u64,
     },
@@ -629,7 +630,7 @@ impl Drop for PendingGuard<'_> {
 struct CachedBody {
     request_id: NetworkRequestId,
     tab: Option<TabId>,
-    bytes: Vec<u8>,
+    bytes: Bytes,
 }
 
 #[derive(Default)]
@@ -865,7 +866,7 @@ impl NetworkBroker {
     pub fn response_body_with_tab(
         &self,
         request_id: NetworkRequestId,
-    ) -> Option<(Option<TabId>, Vec<u8>)> {
+    ) -> Option<(Option<TabId>, Bytes)> {
         let state = self.state.lock();
         state
             .bodies
@@ -885,21 +886,16 @@ impl NetworkBroker {
         state.bodies.push_back(CachedBody {
             request_id,
             tab,
-            bytes: body.to_vec(),
+            bytes: Bytes::copy_from_slice(body),
         });
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-network-getData
-    pub fn record_request_body(
-        &self,
-        request_id: NetworkRequestId,
-        tab: Option<TabId>,
-        request: &net::DialRequest,
-    ) {
-        if !self.has_subscribers()
-            || !request.has_body()
-            || request.body.len() > MAX_CACHED_BODY_BYTES
-        {
+    pub(crate) fn record_request_body(&self, meta: &RequestMeta) {
+        let Some(body) = meta.body.as_ref() else {
+            return;
+        };
+        if !self.has_subscribers() || body.len() > MAX_CACHED_BODY_BYTES {
             return;
         }
         let mut state = self.state.lock();
@@ -908,11 +904,11 @@ impl NetworkBroker {
         }
         state
             .request_bodies
-            .retain(|entry| entry.request_id != request_id);
+            .retain(|entry| entry.request_id != meta.request_id);
         state.request_bodies.push_back(CachedBody {
-            request_id,
-            tab,
-            bytes: request.body.clone(),
+            request_id: meta.request_id,
+            tab: meta.tab,
+            bytes: body.clone(),
         });
     }
 
@@ -920,7 +916,7 @@ impl NetworkBroker {
     pub fn request_body_with_tab(
         &self,
         request_id: NetworkRequestId,
-    ) -> Option<(Option<TabId>, Vec<u8>)> {
+    ) -> Option<(Option<TabId>, Bytes)> {
         let state = self.state.lock();
         state
             .request_bodies
@@ -972,7 +968,7 @@ impl NetworkBroker {
             request_cookies: meta.cookies.clone(),
             resource_type: meta.resource_type,
             initiator_type: meta.initiator_type,
-            body_size: meta.body_size,
+            body: meta.body.clone(),
             timestamp_ms: now_millis(),
             is_blocked: false,
             intercepts: Vec::new(),
@@ -1029,7 +1025,7 @@ impl NetworkBroker {
             request_cookies: meta.cookies.clone(),
             resource_type: meta.resource_type,
             initiator_type: meta.initiator_type,
-            body_size: meta.body_size,
+            body: meta.body.clone(),
             timestamp_ms: now_millis(),
             is_blocked,
             intercepts: matching,
@@ -1088,7 +1084,7 @@ impl NetworkBroker {
             request_cookies: req.cookies.clone(),
             resource_type: req.resource_type,
             initiator_type: req.initiator_type,
-            body_size: req.body_size,
+            body: req.body.clone(),
             status: resp.status,
             status_text: resp.status_text.clone(),
             headers: resp.headers.clone(),
@@ -1154,7 +1150,7 @@ impl NetworkBroker {
             request_cookies: req.cookies.clone(),
             resource_type: req.resource_type,
             initiator_type: req.initiator_type,
-            body_size: req.body_size,
+            body: req.body.clone(),
             status: resp.status,
             status_text: resp.status_text.clone(),
             headers: resp.headers.clone(),
@@ -1272,7 +1268,7 @@ impl NetworkBroker {
                 request_cookies: req.cookies.clone(),
                 resource_type: req.resource_type,
                 initiator_type: req.initiator_type,
-                body_size: req.body_size,
+                body: req.body.clone(),
                 status: resp.status,
                 status_text: resp.status_text.clone(),
                 headers: resp.headers.clone(),
@@ -1347,7 +1343,7 @@ impl NetworkBroker {
             request_cookies: req.cookies.clone(),
             resource_type: req.resource_type,
             initiator_type: req.initiator_type,
-            body_size: req.body_size,
+            body: req.body.clone(),
             status: resp.status,
             status_text: resp.status_text.clone(),
             headers: resp.headers.clone(),
@@ -1370,7 +1366,7 @@ impl NetworkBroker {
             request_cookies: req.cookies.clone(),
             resource_type: req.resource_type,
             initiator_type: req.initiator_type,
-            body_size: req.body_size,
+            body: req.body.clone(),
             error_text: error_text.to_owned(),
             timestamp_ms: now_millis(),
         });

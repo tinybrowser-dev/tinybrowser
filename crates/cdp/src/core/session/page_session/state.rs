@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroUsize;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -83,6 +84,8 @@ pub(in crate::core::session) struct PageState {
     // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetCrashed
     crash_reported: bool,
     pub(in crate::core::session) network_enabled: bool,
+    // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-enable
+    pub(in crate::core::session) max_post_data_size: Option<NonZeroUsize>,
     pub(in crate::core::session) fetch_intercepts: Vec<InterceptId>,
     pub(in crate::core::session) compiled_scripts: CompiledScripts,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-lifecycleEvent
@@ -117,6 +120,7 @@ impl PageState {
             prompts: None,
             crash_reported: false,
             network_enabled: false,
+            max_post_data_size: None,
             fetch_intercepts: Vec::new(),
             compiled_scripts: CompiledScripts::default(),
             current_loader: None,

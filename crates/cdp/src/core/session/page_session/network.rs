@@ -1,5 +1,8 @@
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroUsize;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{InterceptId, NavigationId, NetworkEvent, NetworkRequestId};
 use cdp_protocol as protocol;
 use serde_json::Value;
@@ -60,7 +63,7 @@ impl PageState {
             request_id: protocol::network::RequestId(loader_id.clone()),
             loader_id: protocol::network::LoaderId(loader_id),
             document_url: url.clone(),
-            request: network_request(url, "GET".to_owned(), Vec::new()),
+            request: network_request(url, "GET".to_owned(), Vec::new(), PostData::default()),
             timestamp: protocol::network::MonotonicTime(timestamp),
             wall_time: wall_time(),
             initiator: other_initiator(),
@@ -159,6 +162,7 @@ impl PageState {
             method,
             headers,
             resource_type,
+            body,
             is_blocked,
             intercepts,
             ..
@@ -168,11 +172,15 @@ impl PageState {
         };
         let frame_id = self.protocol_frame_id(frame);
         let resource_type = resource_type_of(resource_type);
-        let request = network_request(url.clone(), method, headers);
         if self.owns_fetch_pause(is_blocked, &intercepts) {
             self.push_event(&protocol::fetch::RequestPausedEvent {
                 request_id: fetch_request_id(request_id),
-                request: request.clone(),
+                request: network_request(
+                    url.clone(),
+                    method.clone(),
+                    headers.clone(),
+                    PostData::of(body.as_deref(), None),
+                ),
                 frame_id: frame_id.clone(),
                 resource_type,
                 response_error_reason: None,
@@ -187,8 +195,13 @@ impl PageState {
             self.push_event(&protocol::network::RequestWillBeSentEvent {
                 request_id: network_request_id(request_id),
                 loader_id: protocol::network::LoaderId(self.current_loader_id()),
-                document_url: url,
-                request,
+                document_url: url.clone(),
+                request: network_request(
+                    url,
+                    method,
+                    headers,
+                    PostData::of(body.as_deref(), self.max_post_data_size),
+                ),
                 timestamp: protocol::network::MonotonicTime(timestamp),
                 wall_time: wall_time(),
                 initiator: other_initiator(),
@@ -211,6 +224,7 @@ impl PageState {
             method,
             request_headers,
             resource_type,
+            body,
             status,
             status_text,
             headers,
@@ -226,7 +240,12 @@ impl PageState {
         }
         self.push_event(&protocol::fetch::RequestPausedEvent {
             request_id: fetch_request_id(request_id),
-            request: network_request(url, method, request_headers),
+            request: network_request(
+                url,
+                method,
+                request_headers,
+                PostData::of(body.as_deref(), None),
+            ),
             frame_id: self.protocol_frame_id(frame),
             resource_type: resource_type_of(resource_type),
             response_error_reason: None,
@@ -252,6 +271,7 @@ impl PageState {
             method,
             request_headers,
             resource_type,
+            body,
             challenge,
             challenger_origin,
             is_blocked,
@@ -266,7 +286,12 @@ impl PageState {
         }
         self.push_event(&protocol::fetch::AuthRequiredEvent {
             request_id: fetch_request_id(request_id),
-            request: network_request(url, method, request_headers),
+            request: network_request(
+                url,
+                method,
+                request_headers,
+                PostData::of(body.as_deref(), None),
+            ),
             frame_id: self.protocol_frame_id(frame),
             resource_type: resource_type_of(resource_type),
             auth_challenge: protocol::fetch::AuthChallenge {
@@ -364,20 +389,50 @@ fn response_charset(headers: &[(String, String)]) -> String {
         .unwrap_or_default()
 }
 
+// https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_network_agent.cc — FormDataToString: a body over the session's limit is only announced, so the client asks for it with getRequestPostData
+#[derive(Default)]
+struct PostData {
+    present: bool,
+    text: Option<String>,
+    entries: Option<Vec<protocol::network::PostDataEntry>>,
+}
+
+impl PostData {
+    fn of(body: Option<&[u8]>, limit: Option<NonZeroUsize>) -> Self {
+        let Some(body) = body.filter(|body| !body.is_empty()) else {
+            return Self::default();
+        };
+        if limit.is_some_and(|limit| body.len() > limit.get()) {
+            return Self {
+                present: true,
+                ..Self::default()
+            };
+        }
+        Self {
+            present: true,
+            text: Some(String::from_utf8_lossy(body).into_owned()),
+            entries: Some(vec![protocol::network::PostDataEntry {
+                bytes: Some(BASE64_STANDARD.encode(body)),
+            }]),
+        }
+    }
+}
+
 // https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Request
 fn network_request(
     url: String,
     method: String,
     headers: Vec<(String, String)>,
+    post_data: PostData,
 ) -> protocol::network::Request {
     protocol::network::Request {
         url,
         url_fragment: None,
         method,
         headers: request_header_object(headers),
-        post_data: None,
-        has_post_data: None,
-        post_data_entries: None,
+        post_data: post_data.text,
+        has_post_data: post_data.present.then_some(true),
+        post_data_entries: post_data.entries,
         mixed_content_type: None,
         // https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_network_agent.cc — ResourcePriorityJSON; this engine has no priority scheduler, so every request reports Blink's default kMedium
         initial_priority: protocol::network::ResourcePriority::Medium,

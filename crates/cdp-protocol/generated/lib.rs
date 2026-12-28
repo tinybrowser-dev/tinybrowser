@@ -4505,13 +4505,13 @@ pub mod network {
         }
     }
 
-    /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getResponseBody>
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getRequestPostData>
     #[derive(Clone)]
-    pub struct GetResponseBodyParams {
+    pub struct GetRequestPostDataParams {
         pub request_id: RequestId,
     }
 
-    impl crate::FromValue for GetResponseBodyParams {
+    impl crate::FromValue for GetRequestPostDataParams {
         fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
             let map = crate::as_object(value)?;
             Ok(Self {
@@ -4533,6 +4533,37 @@ pub mod network {
     impl crate::ToValue for RequestId {
         fn to_value(&self) -> serde_json::Value {
             self.0.to_value()
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getRequestPostData>
+    #[derive(Clone)]
+    pub struct GetRequestPostDataResult {
+        pub post_data: String,
+        pub base_64_encoded: bool,
+    }
+
+    impl crate::ToValue for GetRequestPostDataResult {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "postData", &self.post_data);
+            crate::put_val(&mut map, "base64Encoded", &self.base_64_encoded);
+            serde_json::Value::Object(map)
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getResponseBody>
+    #[derive(Clone)]
+    pub struct GetResponseBodyParams {
+        pub request_id: RequestId,
+    }
+
+    impl crate::FromValue for GetResponseBodyParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                request_id: crate::req_parse(map, "requestId")?,
+            })
         }
     }
 
@@ -5645,6 +5676,8 @@ pub mod network {
         GetAllCookies(GetAllCookiesParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getCookies>
         GetCookies(GetCookiesParams),
+        /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getRequestPostData>
+        GetRequestPostData(GetRequestPostDataParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-getResponseBody>
         GetResponseBody(GetResponseBodyParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setBlockedURLs>
@@ -5676,6 +5709,7 @@ pub mod network {
                 "enable" => params_of(params).map(Self::Enable),
                 "getAllCookies" => params_of(params).map(Self::GetAllCookies),
                 "getCookies" => params_of(params).map(Self::GetCookies),
+                "getRequestPostData" => params_of(params).map(Self::GetRequestPostData),
                 "getResponseBody" => params_of(params).map(Self::GetResponseBody),
                 "setBlockedURLs" => params_of(params).map(Self::SetBlockedUrLs),
                 "setBypassServiceWorker" => params_of(params).map(Self::SetBypassServiceWorker),
@@ -10314,6 +10348,11 @@ impl Method for network::GetAllCookiesParams {
 impl Method for network::GetCookiesParams {
     const NAME: &'static str = "Network.getCookies";
     type Result = network::GetCookiesResult;
+}
+
+impl Method for network::GetRequestPostDataParams {
+    const NAME: &'static str = "Network.getRequestPostData";
+    type Result = network::GetRequestPostDataResult;
 }
 
 impl Method for network::GetResponseBodyParams {
