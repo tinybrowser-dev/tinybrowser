@@ -259,6 +259,33 @@ fn a_navigation_keeps_the_blob_its_url_named_when_the_url_is_revoked() {
     );
 }
 
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#potentially-delays-the-load-event
+// https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks
+#[test]
+fn a_page_loads_after_its_iframes_also_when_one_opens_its_stream_in_its_load_event() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-load-order");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const pages = {
+                 src: '<iframe src=/child onload=parent.order.push(1)></iframe>',
+                 srcdoc: '<iframe srcdoc=x onload=parent.order.push(1)></iframe>',
+                 opened: '<iframe srcdoc=\"<body onload=document.open()>\" onload=parent.order.push(1)></iframe>',
+             };
+             const orders = {};
+             for (const [name, page] of Object.entries(pages)) {
+                 window.order = [];
+                 frame.srcdoc = `<body onload='parent.order.push(2)'>${page}`;
+                 await Promise.race([loaded(), new Promise(resolve => setTimeout(resolve, 3000))]);
+                 orders[name] = order;
+             }
+             return orders;"
+        ),
+        json!({ "src": [1, 2], "srcdoc": [1, 2], "opened": [1, 2] })
+    );
+}
+
 // https://github.com/whatwg/html/issues/11562
 #[test]
 fn the_later_of_a_reload_and_a_navigation_wins() {

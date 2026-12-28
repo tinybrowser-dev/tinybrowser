@@ -11,6 +11,7 @@ use super::{
 use crate::body_streams::BodyEvent;
 use crate::document::dials::AdoptedDials;
 use crate::dom::tree::NodeId;
+use crate::js::world::DocumentLifecycle;
 use crate::js::{JsFetchId, RealmRequest};
 use crate::protocol::{
     BodyPart, BodyRead, BrowserEvent, RendererEvent, StreamId, TimerId, UploadId, UploadPart,
@@ -120,11 +121,11 @@ impl Document {
         self.timers.has_due(self.world.borrow().runtime.now())
     }
 
-    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — a frame with a `src` delays the load event from its insertion, before the engine starts its navigation.
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element — a frame with a `src` or a `srcdoc` delays the load event from its insertion, before the engine starts its navigation.
     pub(in crate::document) fn frame_load_unstarted(&self) -> bool {
         self.new_frames.borrow().iter().any(|created| {
-            self.frame_srcdoc(created.container).is_none()
-                && self.frame_src(created.container).is_some()
+            self.frame_srcdoc(created.container).is_some()
+                || self.frame_src(created.container).is_some()
         }) || self.world.borrow().has_container_navigations()
     }
 
@@ -346,10 +347,21 @@ impl Document {
     }
 
     pub(crate) fn waiting_for_load(&self) -> bool {
-        self.world.borrow().main_ready_state() != crate::ReadyState::Complete
+        (self.world.borrow().main_ready_state() != crate::ReadyState::Complete
+            && !self.reopened_after_load())
             || self.dials.has_pending_frame_load()
             || self.has_pending_frame_install()
             || self.response.body.is_some()
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks — "The document open steps do not affect whether a Document is ready for post-load tasks", so an open stream blocks no parent
+    fn reopened_after_load(&self) -> bool {
+        let world = self.world.borrow();
+        let doc = world.doc();
+        doc.lifecycle == DocumentLifecycle::CompletelyLoaded
+            && doc
+                .document
+                .is_some_and(|document| doc.state.html_parsers.contains_key(&document))
     }
 
     pub(in crate::document) fn launch_queued_dials(&mut self) {
