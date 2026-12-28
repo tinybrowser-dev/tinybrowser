@@ -1978,6 +1978,44 @@ impl JsRealm {
         })
     }
 
+    // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events
+    pub(crate) fn update_animations(&self, frame_time: f64) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                bindings::web_animations::update_animations(&ctx, frame_time)?;
+                Ok(())
+            })
+        })
+    }
+
+    // https://drafts.csswg.org/web-animations-1/#waiting-for-the-associated-effect
+    pub(crate) fn start_pending_animations(&self) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                bindings::web_animations::start_pending_animations(&ctx)?;
+                Ok(())
+            })
+        })
+    }
+
+    // https://drafts.csswg.org/web-animations-1/#pending-animation-event-queue
+    pub(crate) fn send_playback_events(&self) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                bindings::web_animations::send_playback_events(&ctx)?;
+                Ok(())
+            })
+        })
+    }
+
+    pub(crate) fn animation_update_requested(&self) -> bool {
+        self.world
+            .borrow()
+            .handles
+            .animation_clock
+            .update_requested()
+    }
+
     // https://drafts.csswg.org/css-animations-1/#events
     pub(crate) fn fire_animation_events(
         &self,

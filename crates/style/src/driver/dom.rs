@@ -28,7 +28,7 @@ use servo_style::values::AtomString;
 use servo_style::{
     context::{QuirksMode, SharedStyleContext},
     dom::{LayoutIterator, NodeInfo, OpaqueNode, TDocument, TElement, TNode, TShadowRoot},
-    properties::PropertyDeclarationBlock,
+    properties::{Importance, PropertyDeclarationBlock},
     selector_parser::{NonTSPseudoClass, SelectorImpl},
     servo_arc::{Arc, ArcBorrow},
     shared_lock::{Locked, SharedRwLock},
@@ -192,6 +192,13 @@ impl<'a> StyleNode<'a> {
     #[must_use]
     pub fn style_slot(&self) -> Option<&'a StyleSlot> {
         self.styles().and_then(|styles| styles.get(self.node.id))
+    }
+
+    #[inline]
+    #[must_use]
+    fn script_rule(self) -> Option<&'a super::script_animations::ScriptRule> {
+        self.styles()
+            .and_then(|styles| styles.script_rule(self.node.id))
     }
 
     #[inline]
@@ -912,6 +919,9 @@ impl<'a> TElement for StyleNode<'a> {
         if !self.may_have_animations() {
             return false;
         }
+        if self.script_rule().is_some() {
+            return true;
+        }
         let key = AnimationSetKey::new_for_non_pseudo(TNode::opaque(&TElement::as_node(self)));
         context
             .animations
@@ -946,6 +956,10 @@ impl<'a> TElement for StyleNode<'a> {
         &self,
         context: &SharedStyleContext,
     ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
+        // https://drafts.csswg.org/web-animations-1/#applying-the-composited-result
+        if let Some(rule) = self.script_rule() {
+            return Some(rule.declarations.clone());
+        }
         let opaque = TNode::opaque(&TElement::as_node(self));
         context.animations.get_animation_declarations(
             &AnimationSetKey::new_for_non_pseudo(opaque),
@@ -959,11 +973,22 @@ impl<'a> TElement for StyleNode<'a> {
         context: &SharedStyleContext,
     ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
         let opaque = TNode::opaque(&TElement::as_node(self));
-        context.animations.get_transition_declarations(
+        let transitions = context.animations.get_transition_declarations(
             &AnimationSetKey::new_for_non_pseudo(opaque),
             context.current_time_for_animations,
             self.guard(),
-        )
+        )?;
+        // https://drafts.csswg.org/web-animations-1/#animation-composite-order — a script animation composes over a transition, although transitions cascade above animations.
+        let Some(script) = self.script_rule() else {
+            return Some(transitions);
+        };
+        let mut kept = PropertyDeclarationBlock::new();
+        for declaration in transitions.read_with(context.guards.author).declarations() {
+            if !script.properties.contains(declaration.id()) {
+                kept.push(declaration.clone(), Importance::Normal);
+            }
+        }
+        (!kept.is_empty()).then(|| Arc::new(self.guard().wrap(kept)))
     }
 
     fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {

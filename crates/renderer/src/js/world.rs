@@ -1341,6 +1341,7 @@ pub(crate) struct RealmHandles {
     pub(crate) bridge: Option<Persistent<Object<'static>>>,
     pub(crate) deferred: crate::js::deferred::Definitions,
     pub(crate) pending_timings: crate::js::bindings::PendingTimings,
+    pub(crate) animation_clock: crate::js::bindings::web_animations::AnimationClock,
     pub(crate) location_object: Option<Persistent<Object<'static>>>,
     // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
     pub(crate) current_event: Option<Persistent<Value<'static>>>,

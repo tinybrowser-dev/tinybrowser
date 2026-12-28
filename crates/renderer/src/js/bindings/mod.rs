@@ -39,6 +39,7 @@ mod range;
 mod scheduler;
 mod selection;
 mod service_worker;
+pub(crate) mod web_animations;
 mod webidl;
 mod window;
 mod xpath;
@@ -1020,6 +1021,7 @@ fn install_host_functions(ctx: &Ctx<'_>) -> Result<()> {
     parsing::install_xhr_parse(ctx)?;
     parsing::install_document_parse(ctx)?;
     cssom_host::install(ctx)?;
+    web_animations::install(ctx)?;
     origin::install(ctx)?;
     selection::install(ctx)?;
     pointer::install(ctx)?;

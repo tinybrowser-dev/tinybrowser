@@ -40,6 +40,7 @@ mod sticky;
 mod stylesheets;
 mod transforms;
 mod user_input;
+mod web_animations;
 mod webdriver;
 mod websocket;
 mod window;

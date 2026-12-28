@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -9,12 +10,13 @@ use servo_style::properties::{
     ComputedValues, Importance, PropertyDeclaration, PropertyDeclarationBlock, PropertyId,
     SourcePropertyDeclaration, parse_style_attribute,
 };
-use servo_style::selector_parser::RestyleDamage;
+use servo_style::selector_parser::{PseudoElement, RestyleDamage};
 use servo_style::servo_arc::Arc as ServoArc;
 use servo_style::shared_lock::{Locked, SharedRwLock};
 use servo_style::stylesheets::{CssRuleType, DocumentStyleSheet, UrlExtraData};
 
 use crate::damage::ALL_DAMAGE;
+use crate::driver::script_animations::{EffectTarget, ScriptRule};
 use crate::driver::{PresentationalHints, author_parser_context};
 use crate::styled_node::{AtomicSelectorFlags, ShadowStyles};
 use crate::stylo_data::{ComputedStyleRef, StyleDataRef, StyloData};
@@ -104,6 +106,7 @@ pub struct StyleTable {
     element_stylesheets: NodeMap<DocumentStyleSheet>,
     shadow_styles: NodeMap<ShadowStyleSlot>,
     frame_margins: FrameMarginHints,
+    script_rules: HashMap<NodeId, Vec<(Option<PseudoElement>, ScriptRule)>>,
 }
 
 impl StyleTable {
@@ -147,11 +150,13 @@ impl StyleTable {
         self.style_attributes.remove(id);
         self.element_stylesheets.remove(id);
         self.shadow_styles.remove(id);
+        self.script_rules.remove(&id);
         self.slots.remove(id)
     }
 
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.script_rules.clear();
     }
 
     #[inline]
@@ -341,6 +346,44 @@ impl StyleTable {
     #[inline]
     pub fn frame_margins_mut(&mut self) -> &mut FrameMarginHints {
         &mut self.frame_margins
+    }
+
+    #[must_use]
+    pub fn script_rules(&self, id: NodeId) -> Option<&[(Option<PseudoElement>, ScriptRule)]> {
+        self.script_rules.get(&id).map(Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn script_rule(&self, id: NodeId) -> Option<&ScriptRule> {
+        let rules = self.script_rules(id)?;
+        rules
+            .iter()
+            .find_map(|(pseudo, rule)| pseudo.is_none().then_some(rule))
+    }
+
+    // https://drafts.csswg.org/web-animations-1/#applying-the-composited-result — an animation-only restyle starts no transitions; a pseudo-element needs a full match to lose its rule.
+    pub fn set_script_rule(
+        &mut self,
+        tree: &NodeTree,
+        target: &EffectTarget,
+        rule: Option<ScriptRule>,
+    ) {
+        let hint = if rule.is_none() && target.pseudo.is_some() {
+            RestyleHint::RESTYLE_SELF
+        } else {
+            RestyleHint::RESTYLE_CSS_ANIMATIONS
+        };
+        let rules = self.script_rules.entry(target.node).or_default();
+        rules.retain(|(pseudo, _)| *pseudo != target.pseudo);
+        if let Some(rule) = rule {
+            rules.push((target.pseudo, rule));
+            if let Some(slot) = self.slots.get(target.node) {
+                slot.may_have_animations.store(true, Ordering::Relaxed);
+            }
+        } else if rules.is_empty() {
+            self.script_rules.remove(&target.node);
+        }
+        self.set_restyle_hint(tree, target.node, hint);
     }
 
     #[inline]

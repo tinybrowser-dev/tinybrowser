@@ -23,6 +23,7 @@ export const __tbMath = Object.assign(Object.create(null), {
 });
 export const __tbDateNow = Date.now;
 export const __tbMaxSafeInteger = Number.MAX_SAFE_INTEGER;
+export const __tbPromiseThen = Promise.prototype.then;
 export const __tbSetConstructor = Set;
 export const __tbSetHas = Set.prototype.has;
 export const __tbSetAdd = Set.prototype.add;

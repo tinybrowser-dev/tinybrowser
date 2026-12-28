@@ -26,6 +26,7 @@ pub mod query_selector;
 mod relative_selectors;
 pub mod resolve;
 pub mod resolved_style;
+pub mod script_animations;
 pub mod scrolling;
 pub mod serialize;
 pub mod stylo_driver;

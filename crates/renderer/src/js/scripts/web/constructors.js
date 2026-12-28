@@ -3,6 +3,7 @@ import { Object, Symbol } from '../primordials.js';
 
 export const __tbEventConstructor = globalThis.Event;
 export const __tbEventTargetConstructor = globalThis.EventTarget;
+export const { Document, Element, Node, ShadowRoot } = globalThis;
 export const __tbDOMException = globalThis.DOMException;
 // https://storage.spec.whatwg.org/#quotaexceedederror
 export class QuotaExceededError extends __tbDOMException {

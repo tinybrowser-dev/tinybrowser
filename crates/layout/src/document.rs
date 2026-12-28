@@ -66,6 +66,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use style::driver::script_animations::ScriptAnimations;
 use style::{DocumentUrlExt, StyledNodeExt, from_style_quirks_mode, to_style_quirks_mode};
 use style_dom::ElementState;
 use url::Url;
@@ -120,6 +121,7 @@ pub struct BaseDocument {
 
     pub(crate) stylist: Stylist,
     pub(crate) animations: DocumentAnimationSet,
+    pub(crate) script_animations: ScriptAnimations,
     pub(crate) guard: SharedRwLock,
     pub(crate) snapshots: SnapshotMap,
 
@@ -1041,6 +1043,7 @@ impl BaseDocument {
             root_node_id: NodeId::default(),
             stylist,
             animations: DocumentAnimationSet::default(),
+            script_animations: ScriptAnimations::default(),
             snapshots,
             nodes_to_id,
             viewport,
@@ -1849,6 +1852,7 @@ impl DocMut<'_> {
         }
         self.snapshots.clear();
         self.animations = DocumentAnimationSet::default();
+        self.script_animations.clear_results();
         self.scroll_animations = ScrollAnimations::default();
         self.pending_scrolls.clear();
         self.pending_scrollends.clear();

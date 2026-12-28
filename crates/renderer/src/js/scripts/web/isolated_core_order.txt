@@ -21,3 +21,4 @@ geometry.js
 cssom_geometry.js
 window.js
 selection.js
+defer web_animations.js

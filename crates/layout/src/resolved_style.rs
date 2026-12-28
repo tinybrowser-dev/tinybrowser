@@ -48,9 +48,20 @@ fn format_matrix_component(v: f64) -> String {
     format!("{rounded}")
 }
 
-fn format_matrix(m: &euclid::default::Transform3D<f64>, is_3d: bool) -> String {
+// https://drafts.csswg.org/css-transforms-2/#serialization-of-the-computed-value — Chromium and Firefox look at the matrix, so a 3D function with a flat result is a matrix().
+fn format_matrix(m: &euclid::default::Transform3D<f64>) -> String {
     let c = format_matrix_component;
-    if is_3d {
+    if m.is_2d() {
+        format!(
+            "matrix({}, {}, {}, {}, {}, {})",
+            c(m.m11),
+            c(m.m12),
+            c(m.m21),
+            c(m.m22),
+            c(m.m41),
+            c(m.m42)
+        )
+    } else {
         format!(
             "matrix3d({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
             c(m.m11),
@@ -69,16 +80,6 @@ fn format_matrix(m: &euclid::default::Transform3D<f64>, is_3d: bool) -> String {
             c(m.m42),
             c(m.m43),
             c(m.m44)
-        )
-    } else {
-        format!(
-            "matrix({}, {}, {}, {}, {}, {})",
-            c(m.m11),
-            c(m.m12),
-            c(m.m21),
-            c(m.m22),
-            c(m.m41),
-            c(m.m42)
         )
     }
 }
@@ -626,10 +627,10 @@ impl DocRef<'_> {
                         self.layout.final_layout(node_id),
                         box_styles.transform_box,
                     );
-                    if let Ok((matrix, is_3d)) =
+                    if let Ok((matrix, _)) =
                         transform.to_transform_3d_matrix_f64(Some(&reference_box))
                     {
-                        return format_matrix(&matrix, is_3d);
+                        return format_matrix(&matrix);
                     }
                 }
             }

@@ -44,14 +44,12 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
+    // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events
     fn animation_frames_pending(&self) -> bool {
-        self.js
-            .get()
-            .is_some_and(crate::js::JsRealm::has_pending_animation_frames)
-            || self
-                .isolated_js
-                .values()
-                .any(|(_, js)| js.has_pending_animation_frames())
+        let pending = |js: &crate::js::JsRealm| {
+            js.has_pending_animation_frames() || js.animation_update_requested()
+        };
+        self.js.get().is_some_and(pending) || self.isolated_js.values().any(|(_, js)| pending(js))
     }
 
     // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
@@ -247,9 +245,14 @@ impl Document {
     }
 
     // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events
-    pub(crate) fn update_animations_and_send_events(&mut self) {
+    pub(crate) fn update_animations_and_send_events(&mut self, now: Instant) {
+        let timestamp = self.performance_now_at(now);
+        self.fire_js(|js| js.update_animations(timestamp));
+        self.for_each_isolated_realm(|js| js.update_animations(timestamp));
         let _passes = self.settle_layout();
         self.send_animation_events();
+        self.fire_js(crate::js::JsRealm::send_playback_events);
+        self.for_each_isolated_realm(crate::js::JsRealm::send_playback_events);
     }
 
     // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — the resolve that produced the events dispatches them in the same step, instead of a later task.
@@ -273,6 +276,8 @@ impl Document {
         let timestamp = self.performance_now_at(now);
         self.fire_js(|js| js.run_animation_frame_callbacks(timestamp));
         self.for_each_isolated_realm(|js| js.run_animation_frame_callbacks(timestamp));
+        self.fire_js(crate::js::JsRealm::start_pending_animations);
+        self.for_each_isolated_realm(crate::js::JsRealm::start_pending_animations);
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — "Recalculate styles and update layout for doc" runs before each gather, so a callback's style change is laid out and gathered again before the update paints.
