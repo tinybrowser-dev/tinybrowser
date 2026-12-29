@@ -1,4 +1,4 @@
-import { putRgba } from "../engine"
+import { applyRenderDelta } from "../engine"
 import type { AutomationStep } from "../worker/protocol"
 import type { WorkerBrowser, WorkerTab } from "../worker/client"
 
@@ -25,6 +25,7 @@ export function sleep(ms: number): Promise<void> {
 export class Stage {
   readonly browser: WorkerBrowser
   private readonly host: StageHost
+  private readonly screenTabs = new Map<number, number>()
 
   constructor(host: StageHost) {
     this.browser = host.browser
@@ -79,21 +80,28 @@ export class Stage {
 
   async paint(screen: number, tab: WorkerTab, deferBlankFrame = false): Promise<void> {
     const { width, height, scale } = this.size(screen)
-    const frame = await tab.render(width, height, { scale, deferBlankFrame })
+    const { canvas } = this.screen(screen)
+    const context = canvas.getContext("2d")
+    if (context === null) throw new Error("canvas has no 2d context")
+    const fullFrame = this.screenTabs.get(screen) !== tab.tabId || canvas.width === 0
+    const frame = await tab.render(width, height, { scale, deferBlankFrame, fullFrame })
     if (frame.skipped) return
-    putRgba(this.resize(screen, frame.width, frame.height), frame)
+    applyRenderDelta(context, frame)
+    this.screenTabs.set(screen, tab.tabId)
   }
 
   async automate(screen: number, step: AutomationStep): Promise<void> {
     const png = await this.browser.automate(step)
     const bitmap = await createImageBitmap(new Blob([new Uint8Array(png)], { type: "image/png" }))
     this.resize(screen, bitmap.width, bitmap.height).drawImage(bitmap, 0, 0)
+    this.screenTabs.delete(screen)
     bitmap.close()
   }
 
   clear(screen: number): void {
     const { canvas } = this.screen(screen)
     this.resize(screen, canvas.width, canvas.height)
+    this.screenTabs.delete(screen)
     this.note(screen, null)
   }
 

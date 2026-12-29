@@ -5,7 +5,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult"
 import type { InputEvent } from "@tinybrowser/wasm"
 
 import type { ubolAtom } from "../browser-runtime"
-import { canvasPoint, formatError, keyInputEvent, putRgba } from "../engine"
+import { applyRenderDelta, canvasPoint, formatError, keyInputEvent } from "../engine"
 import type { DemoContext, WorkerOpenedTab } from "../panels/context"
 import type { WorkerExtension, WorkerTab } from "../worker/client"
 import { setCanvasScale } from "../scale"
@@ -118,12 +118,14 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
   let pressed = false
   let painting = false
+  let paintedTabId: number | null = null
 
   async function disposeViews(): Promise<void> {
     for (const entry of views.values()) {
       if (!(await entry.tab.isDisposed())) await entry.tab.dispose()
     }
     views.clear()
+    paintedTabId = null
   }
 
   function clearScheduledViewRefresh(): void {
@@ -267,14 +269,14 @@ export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }
       if (context === null) return
       const { width, height } = viewSize(untrack(view), tab)
       await applySize(tab, width, height)
-      const frame = await tab.render(width, height)
+      const fullFrame = paintedTabId !== tab.tabId || canvas.width === 0
+      const frame = await tab.render(width, height, { fullFrame })
       if (frame.skipped) return
-      canvas.width = frame.width
-      canvas.height = frame.height
+      applyRenderDelta(context, frame)
+      paintedTabId = tab.tabId
       canvas.style.width = `${width}px`
       canvas.style.height = `${height}px`
       setCanvasScale(canvas, frame.width / width)
-      putRgba(context, frame)
       setBlank(false)
       setError(null)
     } catch (cause: unknown) {

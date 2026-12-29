@@ -1,8 +1,8 @@
 import type { InputEvent } from "@tinybrowser/wasm"
-import { drawPaintDiffOverlay } from "./overlays"
+import { drawPaintDeltaOverlay } from "./overlays"
 import { canvasScale, setCanvasScale } from "./scale"
 import type { WorkerRenderOptions, WorkerTab, WorkerUserContext } from "./worker/client"
-import type { WireHopRecord } from "./worker/protocol"
+import type { RenderDeltaResult, WireHopRecord } from "./worker/protocol"
 
 export type HopRecord = WireHopRecord
 
@@ -15,7 +15,6 @@ export interface SessionState {
   label: string
   context: WorkerUserContext
   tab: WorkerTab
-  lastRgba: Uint8Array | null
   lastSource: { kind: "url"; url: string } | { kind: "html"; url: string; html: string }
   navigated: boolean
   contentReady: boolean
@@ -149,16 +148,31 @@ export function clearOverlayCanvas(target: HTMLCanvasElement): void {
   if (ctx) ctx.clearRect(0, 0, target.width, target.height)
 }
 
-export function putRgba(
+const canvasTabIds = new WeakMap<HTMLCanvasElement, number>()
+
+export function applyRenderDelta(
   context: CanvasRenderingContext2D,
-  frame: { rgba: Uint8Array; width: number; height: number },
+  delta: RenderDeltaResult,
 ): void {
-  const { rgba } = frame
-  const pixels =
-    rgba.buffer instanceof ArrayBuffer
-      ? new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength)
-      : new Uint8ClampedArray(rgba)
-  context.putImageData(new ImageData(pixels, frame.width, frame.height), 0, 0)
+  const { canvas } = context
+  if (canvas.width !== delta.width || canvas.height !== delta.height) {
+    canvas.width = delta.width
+    canvas.height = delta.height
+  }
+  // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-drawimage — shift existing pixels on scroll before blitting dirty patches.
+  if (!delta.fullFrame && (delta.scrollDx !== 0 || delta.scrollDy !== 0)) {
+    context.globalCompositeOperation = "copy"
+    context.drawImage(canvas, delta.scrollDx, delta.scrollDy)
+    context.globalCompositeOperation = "source-over"
+  }
+  for (const patch of delta.patches) {
+    const { rgba } = patch
+    const pixels =
+      rgba.buffer instanceof ArrayBuffer
+        ? new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength)
+        : new Uint8ClampedArray(rgba)
+    context.putImageData(new ImageData(pixels, patch.width, patch.height), patch.x, patch.y)
+  }
 }
 
 export async function paintCanvas(options: {
@@ -190,32 +204,36 @@ export async function paintCanvas(options: {
   const ctx = targetCanvas.getContext("2d")
   if (!ctx) return { skipped: false }
   try {
-    const renderOptions: WorkerRenderOptions = { scale: window.devicePixelRatio }
+    const scale = window.devicePixelRatio
+    const expectedWidth = Math.max(1, Math.round(width * scale))
+    const expectedHeight = Math.max(1, Math.round(height * scale))
+    const needsFullFrame =
+      canvasTabIds.get(targetCanvas) !== session.tab.tabId ||
+      targetCanvas.width !== expectedWidth ||
+      targetCanvas.height !== expectedHeight
+    const renderOptions: WorkerRenderOptions = { scale }
     if (deferBlankFrame !== undefined) renderOptions.deferBlankFrame = deferBlankFrame
+    if (needsFullFrame) renderOptions.fullFrame = true
     const frame = await session.tab.render(width, height, renderOptions)
     if (frame.skipped) {
       return { skipped: true }
     }
-    targetCanvas.width = frame.width
-    targetCanvas.height = frame.height
-    targetOverlay.width = frame.width
-    targetOverlay.height = frame.height
+    applyRenderDelta(ctx, frame)
+    canvasTabIds.set(targetCanvas, session.tab.tabId)
+    if (targetOverlay.width !== frame.width || targetOverlay.height !== frame.height) {
+      targetOverlay.width = frame.width
+      targetOverlay.height = frame.height
+    }
     setCanvasScale(targetCanvas, frame.width / width)
     setCanvasScale(targetOverlay, frame.width / width)
 
-    putRgba(ctx, frame)
-
     let diffTimer: ReturnType<typeof setTimeout> | undefined
 
-    if (paintDiffEnabled && session.lastRgba !== null && isPrimary) {
-      const summary = drawPaintDiffOverlay(targetOverlay, session.lastRgba, frame.rgba)
+    if (paintDiffEnabled && isPrimary && !frame.fullFrame && frame.patches.length > 0) {
+      const summary = drawPaintDeltaOverlay(targetOverlay, frame)
       if (summary && summary.changedPixels > 0) {
         diffTimer = setTimeout(onClearDiff, 650)
       }
-    }
-
-    if (isPrimary) {
-      session.lastRgba = paintDiffEnabled ? new Uint8Array(frame.rgba) : null
     }
 
     return { diffTimer, skipped: false }

@@ -50,9 +50,25 @@ export interface HopStartInfo {
   url: string
 }
 
-export type RenderResult =
-  | { skipped: true }
-  | { skipped: false; width: number; height: number; rgba: Uint8Array }
+export interface WireRenderPatch {
+  x: number
+  y: number
+  width: number
+  height: number
+  rgba: Uint8Array
+}
+
+export interface RenderDeltaResult {
+  skipped: false
+  width: number
+  height: number
+  fullFrame: boolean
+  scrollDx: number
+  scrollDy: number
+  patches: Array<WireRenderPatch>
+}
+
+export type RenderResult = { skipped: true } | RenderDeltaResult
 
 export interface WorkerScreenshotOptions {
   width: number
@@ -215,6 +231,7 @@ export type WorkerRequest =
       height: number
       scale: number
       deferBlankFrame?: boolean
+      fullFrame?: boolean
     }
   | {
       kind: "request"

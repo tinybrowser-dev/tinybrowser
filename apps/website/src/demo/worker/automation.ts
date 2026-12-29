@@ -1,17 +1,17 @@
 import { Bidi } from "@tinybrowser/sdk/promise"
-import type { TinyBrowser } from "@tinybrowser/wasm"
+import type { TinyBrowserPromise } from "@tinybrowser/wasm/promise"
 
 import type { AutomationStep } from "./protocol"
 
 type BidiClient = Awaited<ReturnType<typeof Bidi.connect>>
 
 export class Automation {
-  private readonly browser: TinyBrowser
+  private readonly browser: TinyBrowserPromise
   private client: BidiClient | null = null
   private context: string | null = null
   private queue: Promise<unknown> = Promise.resolve()
 
-  constructor(browser: TinyBrowser) {
+  constructor(browser: TinyBrowserPromise) {
     this.browser = browser
   }
 
@@ -24,12 +24,12 @@ export class Automation {
     })
   }
 
-  whileDisconnected<T>(operation: () => T): Promise<T> {
+  whileDisconnected<T>(operation: () => Promise<T> | T): Promise<T> {
     return this.enqueue(async () => {
       const client = this.client
       this.client = null
       await client?.close()
-      return operation()
+      return await operation()
     })
   }
 
@@ -41,7 +41,7 @@ export class Automation {
 
   private async connect(): Promise<BidiClient> {
     if (this.client !== null) return this.client
-    const client = await Bidi.connect(this.browser.bidiSocket())
+    const client = await Bidi.connect(await this.browser.bidiSocket())
     await client.session["new"]({ capabilities: {} })
     this.client = client
     return client

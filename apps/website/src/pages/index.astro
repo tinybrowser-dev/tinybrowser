@@ -52,10 +52,11 @@ await using browser = await createTinyBrowser({
   files: {},
 })
 
-const tab = browser.createUserContext().createTab()
+const context = await browser.createUserContext()
+const tab = await context.createTab()
 const result = await tab.navigate("https://example.com/", { waitUntil: "networkidle" })
 
-console.log(result.ok, result.reason, tab.title())`
+console.log(result.ok, result.reason, await tab.title())`
 const repoBlob = "https://github.com/tinybrowser-dev/tinybrowser/blob/main"
 const docsBase = `${repoBlob}/docs`
 
@@ -83,12 +84,15 @@ const Browser = TinyBrowser.layer({ instantiate }).pipe(
   Layer.provide(Wasi.layerLogger),
 )
 
-const program = Effect.gen(function* () {
-  const browser = yield* TinyBrowser
-  const tab = browser.createUserContext().createTab()
-  const result = yield* Effect.promise(() => tab.navigate("https://example.com/"))
-  return [result.reason, tab.title()]
-})
+const program = Effect.scoped(
+  Effect.gen(function* () {
+    const browser = yield* TinyBrowser
+    const context = yield* browser.createUserContext()
+    const tab = yield* context.createTab
+    const result = yield* tab.navigate("https://example.com/")
+    return [result.reason, yield* tab.title]
+  }),
+)
 
 console.log(await Effect.runPromise(program.pipe(Effect.provide(Browser))))`
 const embedEffectCode = `const Browser = TinyBrowser.layer({ instantiate }).pipe(
@@ -126,7 +130,7 @@ const snapshotEffectCode = `const program = Effect.gen(function* () {
     },
   }).pipe(Layer.provide(hostLayer))
 })`
-const snapshotCode = `const snapshot = browser.prepareSnapshot({
+const snapshotCode = `const snapshot = await browser.prepareSnapshot({
   mode: "live-tabs",
   inFlightIo: "abort-pending",
   dropRenderCaches: false,
@@ -150,14 +154,16 @@ await page.goto("https://todomvc.com/examples/react/dist/")
 await input.pressSequentially("try tinybrowser")
 await input.press("Enter")
 await page.locator(".toggle").click()`
-const extensionEffectCode = `const program = Effect.gen(function* () {
-  const browser = yield* TinyBrowser
-  return browser.installExtension(
-    { type: "archive", bytes: crx },
-    { grant: "declared" },
-  )
-})`
-const extensionWasmCode = `const extension = browser.installExtension(
+const extensionEffectCode = `const program = Effect.scoped(
+  Effect.gen(function* () {
+    const browser = yield* TinyBrowser
+    return yield* browser.installExtension(
+      { type: "archive", bytes: crx },
+      { grant: "declared" },
+    )
+  }),
+)`
+const extensionWasmCode = `const extension = await browser.installExtension(
   { type: "archive", bytes: crx },
   { grant: "declared" },
 )`
@@ -213,7 +219,8 @@ const agentPrompt = `Set up tinybrowser, a tiny embeddable browser for infrastru
       <strong>WEE WOO:</strong> still very experimental. Not all Web APIs are implemented yet (check
       the <a href="/wpt">WPT page</a> for what works), JS runs on QuickJS-ng with no JIT (JS heavy
       pages are slower than V8), there's no out-of-process iframe isolation yet, OS sandboxing isn't
-      battle-tested, and rendering is headless one-shot PNGs only.
+      battle-tested, and rendering is CPU-only (Vello CPU with tiled dirty tracking and raw pixel
+      deltas).
     </p>
   </section>
 

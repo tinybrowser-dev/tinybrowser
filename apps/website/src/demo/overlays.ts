@@ -137,41 +137,36 @@ export function drawAgentRefsOverlay(
   ctx.restore()
 }
 
-export function drawPaintDiffOverlay(
+export function drawPaintDeltaOverlay(
   canvas: HTMLCanvasElement,
-  previous: Uint8Array,
-  current: Uint8Array,
+  delta: {
+    width: number
+    height: number
+    patches: ReadonlyArray<{ x: number; y: number; width: number; height: number }>
+  },
 ): PaintDiffSummary | null {
-  if (previous.byteLength !== current.byteLength || current.byteLength === 0) {
-    return null
-  }
+  const totalPixels = delta.width * delta.height
+  if (totalPixels === 0 || delta.patches.length === 0) return null
   const ctx = canvas.getContext("2d")
   if (!ctx) return null
-  const width = canvas.width
-  const height = canvas.height
-  if (width * height * 4 !== current.byteLength) return null
 
-  const overlay = ctx.createImageData(width, height)
-  const dst = overlay.data
   let changedPixels = 0
-  const totalPixels = width * height
-
-  for (let offset = 0; offset < current.byteLength; offset += 4) {
-    const dr = Math.abs((current[offset] ?? 0) - (previous[offset] ?? 0))
-    const dg = Math.abs((current[offset + 1] ?? 0) - (previous[offset + 1] ?? 0))
-    const db = Math.abs((current[offset + 2] ?? 0) - (previous[offset + 2] ?? 0))
-    if (dr + dg + db > 12) {
-      changedPixels += 1
-      dst[offset] = 255
-      dst[offset + 1] = 90
-      dst[offset + 2] = 31
-      dst[offset + 3] = 115
-    }
+  ctx.save()
+  ctx.fillStyle = "rgba(255, 90, 31, 0.28)"
+  ctx.strokeStyle = "rgba(255, 90, 31, 0.72)"
+  ctx.lineWidth = 1
+  for (const patch of delta.patches) {
+    changedPixels += patch.width * patch.height
+    ctx.fillRect(patch.x, patch.y, patch.width, patch.height)
+    ctx.strokeRect(
+      patch.x + 0.5,
+      patch.y + 0.5,
+      Math.max(0, patch.width - 1),
+      Math.max(0, patch.height - 1),
+    )
   }
+  ctx.restore()
 
-  if (changedPixels > 0) {
-    ctx.putImageData(overlay, 0, 0)
-  }
-  const percent = totalPixels > 0 ? (changedPixels / totalPixels) * 100 : 0
+  const percent = (changedPixels / totalPixels) * 100
   return { changedPixels, totalPixels, percent }
 }

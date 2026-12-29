@@ -468,7 +468,6 @@ export function DemoApp(props: { lab: LabId }) {
       ...seed,
       context,
       tab: await context.createTab(),
-      lastRgba: null,
       navigated: false,
       contentReady: false,
       viewport: null,
@@ -659,7 +658,6 @@ export function DemoApp(props: { lab: LabId }) {
       setUrl(normalized)
     }
     resetInspection()
-    session.lastRgba = null
     session.lastSource = { kind: "url", url: normalized }
     return runPump(session, {
       freshNavigation: true,
@@ -673,7 +671,6 @@ export function DemoApp(props: { lab: LabId }) {
     html: string,
   ): Promise<boolean> {
     resetInspection()
-    session.lastRgba = null
     session.lastSource = { kind: "html", url: targetUrl, html }
     return runPump(session, {
       freshNavigation: true,
@@ -842,7 +839,6 @@ export function DemoApp(props: { lab: LabId }) {
       lastSource: { kind: "url", url: promoted.url },
       context: promoted.context,
       tab: promoted.tab,
-      lastRgba: null,
       navigated: true,
       contentReady: true,
       viewport: null,
@@ -955,9 +951,7 @@ export function DemoApp(props: { lab: LabId }) {
   }
 
   function togglePaintDiff(): void {
-    const next = !paintDiffEnabled()
-    setPaintDiffEnabled(next)
-    if (!next && sessionA !== null) sessionA.lastRgba = null
+    setPaintDiffEnabled(!paintDiffEnabled())
   }
 
   async function applyUserAgent(preset: UserAgentPreset): Promise<void> {

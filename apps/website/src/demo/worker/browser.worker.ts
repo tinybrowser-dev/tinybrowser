@@ -1,6 +1,4 @@
-import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
-import * as ManagedRuntime from "effect/ManagedRuntime"
 import { unzipSync } from "fflate"
 import {
   MemoryFileSystem,
@@ -13,16 +11,19 @@ import {
   WebSocketFactory,
   domWebSocket,
   fetchHttpClientLayer,
-  type BrowserExtension,
   type BrowserSnapshot,
-  type BrowserTab,
   type HopSettledInfo,
-  type IdleOptions,
-  type NavigationOptions,
   type ScreenshotRequest,
-  type TinyBrowser as TinyBrowserInstance,
-  type UserContext,
 } from "@tinybrowser/wasm"
+import {
+  createTinyBrowserFromLayer,
+  type BrowserExtensionPromise,
+  type BrowserTabPromise,
+  type PromiseIdleOptions,
+  type PromiseNavigationOptions,
+  type TinyBrowserPromise,
+  type UserContextPromise,
+} from "@tinybrowser/wasm/promise"
 import { instantiate } from "@tinybrowser/wasm/instantiate"
 
 import { UBOL_PUBLIC_PATH } from "../../lib/ubol"
@@ -106,7 +107,7 @@ function isBlankFrame(rgba: Uint8Array): boolean {
 
 function mainTabIdOf(owner: bigint): number | null {
   for (const [tabId, { tab, contextId }] of tabs) {
-    if (contexts.has(contextId) && !tab.isDisposed() && tab.owner() === owner) return tabId
+    if (contexts.has(contextId) && tab.owner === owner) return tabId
   }
   return null
 }
@@ -181,27 +182,31 @@ const BrowserLayer = TinyBrowser.layer({ instantiate }).pipe(
   Layer.provide(Wasi.layer()),
 )
 
-const initialRuntime = ManagedRuntime.make(BrowserLayer)
-let mainRuntime: { dispose: () => Promise<void> } = initialRuntime
-
-let browser: TinyBrowserInstance | undefined
-let installedExtension: BrowserExtension | null = null
+let browser: TinyBrowserPromise | undefined
+let browserInit: Promise<TinyBrowserPromise> | undefined
+let installedExtension: BrowserExtensionPromise | null = null
 let automation: Automation | null = null
 let ubolFiles: Record<string, Uint8Array> | undefined
 let ubolPromise: Promise<Record<string, Uint8Array>> | undefined
 
-const contexts = new Map<number, UserContext>()
-const tabs = new Map<number, { tab: BrowserTab; contextId: number }>()
+interface TabEntry {
+  tab: BrowserTabPromise
+  contextId: number
+  stopEvents: () => Promise<void>
+}
+
+const contexts = new Map<number, UserContextPromise>()
+const tabs = new Map<number, TabEntry>()
 const viewports = new Map<number, { width: number; height: number; scale: number }>()
+const skippedBlankTabs = new Set<number>()
 const abortControllers = new Map<number, AbortController>()
 
 interface ForkEntry {
   forkId: number
   tabId: number
-  runtime: { dispose: () => Promise<void> }
-  instance: TinyBrowserInstance
-  context: UserContext
-  tab: BrowserTab
+  instance: TinyBrowserPromise
+  context: UserContextPromise
+  tab: BrowserTabPromise
   markMain: () => void
 }
 
@@ -231,78 +236,91 @@ function loadUbolFiles(): Promise<Record<string, Uint8Array>> {
   return ubolPromise
 }
 
-async function ensureBrowser(fonts: ReadonlyArray<Uint8Array> = []): Promise<TinyBrowserInstance> {
+async function ensureBrowser(fonts: ReadonlyArray<Uint8Array> = []): Promise<TinyBrowserPromise> {
   if (browser !== undefined) return browser
-  const instance = await initialRuntime.runPromise(
-    Effect.gen(function* () {
-      return yield* TinyBrowser
-    }),
-  )
+  browserInit ??= createTinyBrowserFromLayer(BrowserLayer).catch((cause: unknown) => {
+    browserInit = undefined
+    throw cause
+  })
+  const instance = await browserInit
   browser = instance
-  for (const font of fonts) instance.registerFont(font)
+  for (const font of fonts) await instance.registerFont(font)
   return instance
 }
 
-async function untilNoInFlightIo(instance: TinyBrowserInstance): Promise<void> {
+async function untilNoInFlightIo(instance: TinyBrowserPromise): Promise<void> {
   while (instance.bridge.inFlightCount > 0) {
     await new Promise((resolve) => setTimeout(resolve, IN_FLIGHT_POLL_MS))
   }
 }
 
-function registerTab(tab: BrowserTab, contextId: number): number {
+async function registerTab(tab: BrowserTabPromise, contextId: number): Promise<number> {
   const tabId = nextTabId
   nextTabId += 1
-  tabs.set(tabId, { tab, contextId })
-  tab.setEventListener((entry) => {
-    post({ kind: "tab-event", tabId, entry })
-  })
+  const iterator = (await tab.events())[Symbol.asyncIterator]()
+  let stopped = false
+  const pump = (async () => {
+    while (!stopped) {
+      const next = await iterator.next()
+      if (next.done) break
+      post({ kind: "tab-event", tabId, entry: next.value })
+    }
+  })().catch(() => undefined)
+  const stopEvents = async (): Promise<void> => {
+    if (stopped) return
+    stopped = true
+    await iterator.return?.(undefined).catch(() => undefined)
+    await pump
+  }
+  tabs.set(tabId, { tab, contextId, stopEvents })
   return tabId
 }
 
-function getContext(contextId: number): UserContext {
+function getContext(contextId: number): UserContextPromise {
   const context = contexts.get(contextId)
   if (context === undefined) throw new Error(`unknown user context: ${contextId}`)
   return context
 }
 
-function getTab(tabId: number): BrowserTab {
+function getTab(tabId: number): BrowserTabPromise {
   const entry = tabs.get(tabId)
   if (entry === undefined) throw new Error(`unknown tab: ${tabId}`)
   return entry.tab
 }
 
-function setViewportCached(tabId: number, width: number, height: number): void {
+async function setViewportCached(tabId: number, width: number, height: number): Promise<void> {
   const tab = getTab(tabId)
-  tab.setViewport(width, height)
+  await tab.setViewport(width, height)
   const cached = viewports.get(tabId)
-  viewports.set(tabId, { width, height, scale: cached?.scale ?? tab.deviceScaleFactor() })
+  viewports.set(tabId, { width, height, scale: cached?.scale ?? (await tab.deviceScaleFactor()) })
 }
 
-function setScaleCached(tabId: number, scale: number): void {
+async function setScaleCached(tabId: number, scale: number): Promise<void> {
   const tab = getTab(tabId)
-  tab.setDeviceScaleFactor(scale)
+  await tab.setDeviceScaleFactor(scale)
   const cached = viewports.get(tabId)
   if (cached !== undefined) viewports.set(tabId, { ...cached, scale })
 }
 
-function disposeTabById(tabId: number): void {
+async function disposeTabById(tabId: number): Promise<void> {
   const entry = tabs.get(tabId)
   if (entry === undefined) return
   tabs.delete(tabId)
   viewports.delete(tabId)
-  entry.tab.setEventListener(null)
-  if (!entry.tab.isDisposed()) entry.tab.dispose()
+  skippedBlankTabs.delete(tabId)
+  await entry.stopEvents()
+  if (!(await entry.tab.isDisposed())) await entry.tab.close()
 }
 
-function disposeContextById(contextId: number): void {
+async function disposeContextById(contextId: number): Promise<void> {
   const context = contexts.get(contextId)
   if (context === undefined) return
   contexts.delete(contextId)
   for (const [tabId, entry] of Array.from(tabs.entries())) {
     if (entry.contextId !== contextId) continue
-    disposeTabById(tabId)
+    await disposeTabById(tabId)
   }
-  if (!context.isDisposed()) context.dispose()
+  if (!(await context.isDisposed())) await context.close()
 }
 
 async function withAbort<T>(
@@ -318,42 +336,30 @@ async function withAbort<T>(
   }
 }
 
-function applyOptions<Wait extends string>(
-  options: {
-    waitUntil?: Wait
-    timeoutMs?: number
-    maxSteps?: number
-    maxIdleSteps?: number
-  },
-  request: {
-    readonly waitUntil?: Wait | undefined
-    readonly timeoutMs?: number | undefined
-    readonly maxSteps?: number | undefined
-    readonly maxIdleSteps?: number | undefined
-  },
-): void {
-  if (request.waitUntil !== undefined) options.waitUntil = request.waitUntil
-  if (request.timeoutMs !== undefined) options.timeoutMs = request.timeoutMs
-  if (request.maxSteps !== undefined) options.maxSteps = request.maxSteps
-  if (request.maxIdleSteps !== undefined) options.maxIdleSteps = request.maxIdleSteps
-}
-
 function navigationOptions(
   request: Extract<WorkerRequest, { method: "navigate" | "setContent" | "traverseHistory" }>,
   signal: AbortSignal,
-): NavigationOptions {
-  const options: NavigationOptions = { signal }
-  applyOptions(options, request)
-  return options
+): PromiseNavigationOptions {
+  return {
+    signal,
+    ...(request.waitUntil === undefined ? {} : { waitUntil: request.waitUntil }),
+    ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+    ...(request.maxSteps === undefined ? {} : { maxSteps: request.maxSteps }),
+    ...(request.maxIdleSteps === undefined ? {} : { maxIdleSteps: request.maxIdleSteps }),
+  }
 }
 
 function idleOptions(
   request: Extract<WorkerRequest, { method: "waitForIdle" }>,
   signal: AbortSignal,
-): IdleOptions {
-  const options: IdleOptions = { signal }
-  applyOptions(options, request)
-  return options
+): PromiseIdleOptions {
+  return {
+    signal,
+    ...(request.waitUntil === undefined ? {} : { waitUntil: request.waitUntil }),
+    ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+    ...(request.maxSteps === undefined ? {} : { maxSteps: request.maxSteps }),
+    ...(request.maxIdleSteps === undefined ? {} : { maxIdleSteps: request.maxIdleSteps }),
+  }
 }
 
 async function handleRequest(request: WorkerRequest): Promise<void> {
@@ -368,14 +374,14 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
       case "setUbolEnabled": {
         const instance = await ensureBrowser()
         if (!request.enabled) {
-          if (installedExtension !== null && !installedExtension.isUninstalled()) {
-            installedExtension.uninstall()
+          if (installedExtension !== null && !(await installedExtension.isUninstalled())) {
+            await installedExtension.uninstall()
           }
           installedExtension = null
           respond(request, null)
           return
         }
-        if (installedExtension !== null && !installedExtension.isUninstalled()) {
+        if (installedExtension !== null && !(await installedExtension.isUninstalled())) {
           respond(request, {
             id: installedExtension.id,
             name: installedExtension.name,
@@ -384,7 +390,7 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
           return
         }
         const files = await loadUbolFiles()
-        installedExtension = instance.installExtension(
+        installedExtension = await instance.installExtension(
           { type: "files", files, rootPathForId: "/extensions/ubol" },
           { grant: "declared" },
         )
@@ -399,62 +405,63 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         const instance = await ensureBrowser()
         const contextId = nextContextId
         nextContextId += 1
-        contexts.set(contextId, instance.createUserContext())
+        contexts.set(contextId, await instance.createUserContext())
         respond(request, contextId)
         return
       }
       case "disposeUserContext": {
-        disposeContextById(request.contextId)
+        await disposeContextById(request.contextId)
         respond(request, undefined)
         return
       }
       case "createTab": {
-        const tabId = registerTab(getContext(request.contextId).createTab(), request.contextId)
+        const tab = await getContext(request.contextId).createTab()
+        const tabId = await registerTab(tab, request.contextId)
         respond(request, tabId)
         return
       }
       case "disposeTab": {
-        disposeTabById(request.tabId)
+        await disposeTabById(request.tabId)
         respond(request, undefined)
         return
       }
       case "getCookies": {
-        respond(request, getContext(request.contextId).getCookies())
+        respond(request, await getContext(request.contextId).getCookies())
         return
       }
       case "contextLocalStorage": {
-        respond(request, getContext(request.contextId).localStorage(request.url))
+        respond(request, await getContext(request.contextId).localStorage(request.url))
         return
       }
       case "setCookie": {
-        respond(request, getContext(request.contextId).setCookie(request.url, request.header))
+        respond(request, await getContext(request.contextId).setCookie(request.url, request.header))
         return
       }
       case "deleteCookies": {
-        getContext(request.contextId).deleteCookies()
+        await getContext(request.contextId).deleteCookies()
         respond(request, undefined)
         return
       }
       case "clearLocalStorage": {
-        getContext(request.contextId).clearLocalStorage(request.url)
+        await getContext(request.contextId).clearLocalStorage(request.url)
         respond(request, undefined)
         return
       }
       case "takeOpenedTabs": {
-        const opened = getContext(request.contextId).takeOpenedTabs()
-        respond(
-          request,
-          opened.map((entry) => {
-            const tabId = registerTab(entry.tab, request.contextId)
+        const opened = await getContext(request.contextId).takeOpenedTabs()
+        const entries = await Promise.all(
+          opened.map(async (entry) => {
+            const tabId = await registerTab(entry.tab, request.contextId)
             let url = ""
             try {
-              url = entry.tab.url()
+              url = await entry.tab.url()
             } catch {
               url = ""
             }
             return { tabId, url }
           }),
         )
+        respond(request, entries)
         return
       }
       case "navigate": {
@@ -493,26 +500,115 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         const tab = getTab(request.tabId)
         const cached = viewports.get(request.tabId)
         if (cached?.width !== request.width || cached?.height !== request.height) {
-          setViewportCached(request.tabId, request.width, request.height)
+          await setViewportCached(request.tabId, request.width, request.height)
         }
         if (cached?.scale !== request.scale) {
-          setScaleCached(request.tabId, request.scale)
+          await setScaleCached(request.tabId, request.scale)
         }
-        const frame = await tab.render(request.width, request.height)
-        if (request.deferBlankFrame === true && isBlankFrame(frame.rgba)) {
-          respond(request, { skipped: true })
+        if (request.fullFrame === true) {
+          const frame = await tab.render(request.width, request.height)
+          if (request.deferBlankFrame === true && isBlankFrame(frame.rgba)) {
+            skippedBlankTabs.add(request.tabId)
+            respond(request, { skipped: true })
+            return
+          }
+          skippedBlankTabs.delete(request.tabId)
+          const transferred = transferableBytes(frame.rgba)
+          respond(
+            request,
+            {
+              skipped: false,
+              width: frame.width,
+              height: frame.height,
+              fullFrame: true,
+              scrollDx: 0,
+              scrollDy: 0,
+              patches: [
+                {
+                  x: 0,
+                  y: 0,
+                  width: frame.width,
+                  height: frame.height,
+                  rgba: transferred.bytes,
+                },
+              ],
+            },
+            [transferred.buffer],
+          )
           return
         }
-        const transferred = transferableBytes(frame.rgba)
+        const delta = await tab.renderDelta(request.width, request.height)
+        if (request.deferBlankFrame === true) {
+          const firstPatch = delta.patches[0]
+          if (
+            delta.fullFrame &&
+            delta.patches.length === 1 &&
+            firstPatch !== undefined &&
+            isBlankFrame(firstPatch.rgba)
+          ) {
+            skippedBlankTabs.add(request.tabId)
+            respond(request, { skipped: true })
+            return
+          }
+          if (
+            !delta.fullFrame &&
+            delta.patches.length === 0 &&
+            skippedBlankTabs.has(request.tabId)
+          ) {
+            respond(request, { skipped: true })
+            return
+          }
+        }
+        if (skippedBlankTabs.delete(request.tabId) && !delta.fullFrame) {
+          const frame = await tab.render(request.width, request.height)
+          const transferred = transferableBytes(frame.rgba)
+          respond(
+            request,
+            {
+              skipped: false,
+              width: frame.width,
+              height: frame.height,
+              fullFrame: true,
+              scrollDx: 0,
+              scrollDy: 0,
+              patches: [
+                {
+                  x: 0,
+                  y: 0,
+                  width: frame.width,
+                  height: frame.height,
+                  rgba: transferred.bytes,
+                },
+              ],
+            },
+            [transferred.buffer],
+          )
+          return
+        }
+        const transferables: Array<Transferable> = []
+        const patches = delta.patches.map((patch) => {
+          const transferred = transferableBytes(patch.rgba)
+          transferables.push(transferred.buffer)
+          return {
+            x: patch.x,
+            y: patch.y,
+            width: patch.width,
+            height: patch.height,
+            rgba: transferred.bytes,
+          }
+        })
         respond(
           request,
           {
             skipped: false,
-            width: frame.width,
-            height: frame.height,
-            rgba: transferred.bytes,
+            width: delta.width,
+            height: delta.height,
+            fullFrame: delta.fullFrame,
+            scrollDx: delta.scrollDx,
+            scrollDy: delta.scrollDy,
+            patches,
           },
-          [transferred.buffer],
+          transferables,
         )
         return
       }
@@ -534,7 +630,7 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
       case "evaluate": {
         respond(
           request,
-          getTab(request.tabId).evaluate(
+          await getTab(request.tabId).evaluate(
             request.source,
             request.timeoutMs === undefined ? undefined : { timeoutMs: request.timeoutMs },
           ),
@@ -542,51 +638,54 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         return
       }
       case "dispatchInput": {
-        getTab(request.tabId).dispatchInput(request.event)
+        await getTab(request.tabId).dispatchInput(request.event)
         respond(request, undefined)
         return
       }
       case "setViewport": {
-        setViewportCached(request.tabId, request.width, request.height)
+        await setViewportCached(request.tabId, request.width, request.height)
         respond(request, undefined)
         return
       }
       case "setDeviceScaleFactor": {
-        setScaleCached(request.tabId, request.scale)
+        await setScaleCached(request.tabId, request.scale)
         respond(request, undefined)
         return
       }
       case "deviceScaleFactor": {
-        respond(request, getTab(request.tabId).deviceScaleFactor())
+        respond(request, await getTab(request.tabId).deviceScaleFactor())
         return
       }
       case "url": {
-        respond(request, getTab(request.tabId).url())
+        respond(request, await getTab(request.tabId).url())
         return
       }
       case "title": {
-        respond(request, getTab(request.tabId).title())
+        respond(request, await getTab(request.tabId).title())
         return
       }
       case "text": {
-        respond(request, getTab(request.tabId).text())
+        respond(request, await getTab(request.tabId).text())
         return
       }
       case "lastResponse": {
-        respond(request, getTab(request.tabId).lastResponse())
+        respond(request, await getTab(request.tabId).lastResponse())
         return
       }
       case "contentSize": {
-        respond(request, getTab(request.tabId).contentSize(request.frame))
+        respond(request, await getTab(request.tabId).contentSize(request.frame))
         return
       }
       case "canGoBackForward": {
         const tab = getTab(request.tabId)
-        respond(request, { canGoBack: tab.canGoBack(), canGoForward: tab.canGoForward() })
+        respond(request, {
+          canGoBack: await tab.canGoBack(),
+          canGoForward: await tab.canGoForward(),
+        })
         return
       }
       case "step": {
-        const stepped = getTab(request.tabId).step()
+        const stepped = await getTab(request.tabId).step()
         respond(request, {
           delayMs: stepped.delayMs,
           eventTags: stepped.events.map((entry) => entry.event.tag),
@@ -594,12 +693,12 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         return
       }
       case "setUserAgentOverride": {
-        getTab(request.tabId).setUserAgentOverride(request.preset)
+        await getTab(request.tabId).setUserAgentOverride(request.preset)
         respond(request, undefined)
         return
       }
       case "sessionStorage": {
-        respond(request, getTab(request.tabId).sessionStorage(request.url))
+        respond(request, await getTab(request.tabId).sessionStorage(request.url))
         return
       }
       case "clearSessionStorage": {
@@ -609,94 +708,94 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
       }
       case "inFlightCount": {
         const instance = await ensureBrowser()
-        respond(request, instance.bridge.inFlightFor(getTab(request.tabId).owner()))
+        respond(request, instance.bridge.inFlightFor(getTab(request.tabId).owner))
         return
       }
       case "isClosed": {
-        respond(request, getTab(request.tabId).isClosed())
+        respond(request, await getTab(request.tabId).isClosed())
         return
       }
       case "isDisposed": {
-        respond(request, getTab(request.tabId).isDisposed())
+        respond(request, await getTab(request.tabId).isDisposed())
         return
       }
       case "querySelectorAll": {
-        respond(request, getTab(request.tabId).querySelectorAll(request.selector))
+        respond(request, await getTab(request.tabId).querySelectorAll(request.selector))
         return
       }
       case "hitTest": {
-        respond(request, getTab(request.tabId).hitTest(request.x, request.y))
+        respond(request, await getTab(request.tabId).hitTest(request.x, request.y))
         return
       }
       case "nodeBox": {
-        respond(request, getTab(request.tabId).nodeBox(request.handle))
+        respond(request, await getTab(request.tabId).nodeBox(request.handle))
         return
       }
       case "nodeBoxes": {
         const tab = getTab(request.tabId)
-        respond(
-          request,
-          request.handles.map((handle) => {
+        const boxes = await Promise.all(
+          request.handles.map(async (handle) => {
             try {
-              return tab.nodeBox(handle)
+              return await tab.nodeBox(handle)
             } catch {
               return null
             }
           }),
         )
+        respond(request, boxes)
         return
       }
       case "nodeState": {
-        respond(request, getTab(request.tabId).nodeState(request.handle))
+        respond(request, await getTab(request.tabId).nodeState(request.handle))
         return
       }
       case "scrollIntoView": {
-        getTab(request.tabId).scrollIntoView(request.handle)
+        await getTab(request.tabId).scrollIntoView(request.handle)
         respond(request, undefined)
         return
       }
       case "getFullAXTree": {
-        respond(request, getTab(request.tabId).getFullAXTree(request.options))
+        respond(request, await getTab(request.tabId).getFullAXTree(request.options))
         return
       }
       case "snapshotElements": {
         const tab = getTab(request.tabId)
-        const raw = tab.evaluate(request.expression)
-        const handles = tab.querySelectorAll("*")
+        const raw = await tab.evaluate(request.expression)
+        const handles = await tab.querySelectorAll("*")
         respond(request, { raw, handles })
         return
       }
       case "extensionActionView": {
-        if (installedExtension === null || installedExtension.isUninstalled()) {
+        if (installedExtension === null || (await installedExtension.isUninstalled())) {
           throw new Error("extension is not installed")
         }
-        const view = installedExtension.actionView(getTab(request.tabId))
+        const view = await installedExtension.actionView(getTab(request.tabId))
         respond(request, { tab: view.tab === undefined ? null : Number(view.tab) })
         return
       }
       case "extensionTriggerAction": {
-        if (installedExtension === null || installedExtension.isUninstalled()) {
+        if (installedExtension === null || (await installedExtension.isUninstalled())) {
           respond(request, null)
           return
         }
         const page = tabs.get(request.tabId)
         if (page === undefined) throw new Error(`unknown tab: ${request.tabId}`)
-        const tab = installedExtension.triggerAction(page.tab)
+        const tab = await installedExtension.triggerAction(page.tab)
         if (tab === null) {
           respond(request, null)
           return
         }
-        respond(request, { tabId: registerTab(tab, page.contextId) })
+        respond(request, { tabId: await registerTab(tab, page.contextId) })
         return
       }
       case "fitPopup": {
         const tab = getTab(request.tabId)
         const clamp = (value: number, max: number): number =>
           Math.max(request.minSize, Math.min(Math.ceil(value), max))
-        setViewportCached(request.tabId, request.minSize, request.minSize)
-        const width = clamp(tab.contentSize().width, request.maxWidth)
-        setViewportCached(request.tabId, width, request.minSize)
-        const height = clamp(tab.contentSize().height, request.maxHeight)
+        await setViewportCached(request.tabId, request.minSize, request.minSize)
+        const width = clamp((await tab.contentSize()).width, request.maxWidth)
+        await setViewportCached(request.tabId, width, request.minSize)
+        const height = clamp((await tab.contentSize()).height, request.maxHeight)
         respond(request, { width, height })
         return
       }
@@ -708,19 +807,19 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         const activeContextId = activeContext?.id ?? null
         const activeTabId = entry === undefined ? null : entry.tab.id.toString()
         const started = performance.now()
-        const prepare = (): BrowserSnapshot => {
+        const prepare = async (): Promise<BrowserSnapshot> => {
           try {
-            return instance.prepareSnapshot({
+            return await instance.prepareSnapshot({
               mode: "live-tabs",
               inFlightIo: "abort-pending",
               dropRenderCaches: false,
             })
           } finally {
-            if (instance.isFrozen()) instance.unfreezeSnapshot()
+            if (await instance.isFrozen()) await instance.unfreezeSnapshot()
           }
         }
         const snapshot =
-          automation === null ? prepare() : await automation.whileDisconnected(prepare)
+          automation === null ? await prepare() : await automation.whileDisconnected(prepare)
         const captureMs = Math.max(1, Math.round(performance.now() - started))
         const snapshotId = nextSnapshotId
         nextSnapshotId += 1
@@ -846,30 +945,19 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         )
 
         const started = performance.now()
-        const forkRuntime = ManagedRuntime.make(forkLayer)
+        const forkInstance = await createTinyBrowserFromLayer(forkLayer)
         try {
-          const {
-            instance: forkInstance,
-            context,
-            tab,
-          } = await forkRuntime.runPromise(
-            Effect.gen(function* () {
-              const inst = yield* TinyBrowser
-              const ctx = yield* TinyBrowser.bindUserContext(targetCtxMeta.id)
-              const boundTab = ctx.bindTab(targetTabId)
-              return { instance: inst, context: ctx, tab: boundTab }
-            }),
-          )
+          const context = await forkInstance.bindUserContext(targetCtxMeta.id)
+          const tab = await context.bindTab(targetTabId)
           const restoreMs = Math.max(1, Math.round(performance.now() - started))
           const forkId = nextForkId
           nextForkId += 1
-          const tabId = registerTab(tab, -forkId)
-          setScaleCached(tabId, request.scale)
-          setViewportCached(tabId, request.width, request.height)
+          const tabId = await registerTab(tab, -forkId)
+          await setScaleCached(tabId, request.scale)
+          await setViewportCached(tabId, request.width, request.height)
           forks.set(forkId, {
             forkId,
             tabId,
-            runtime: forkRuntime,
             instance: forkInstance,
             context,
             tab,
@@ -882,11 +970,11 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
             tabId,
             restoreMs,
             networkHops,
-            url: tab.url(),
-            title: tab.title(),
+            url: await tab.url(),
+            title: await tab.title(),
           })
         } catch (cause: unknown) {
-          await forkRuntime.dispose()
+          await forkInstance.close()
           throw cause
         }
         return
@@ -898,23 +986,26 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         const newContextId = nextContextId
         nextContextId += 1
         contexts.set(newContextId, fork.context)
-        tabs.set(fork.tabId, { tab: fork.tab, contextId: newContextId })
+        const existingTab = tabs.get(fork.tabId)
+        if (existingTab !== undefined) {
+          tabs.set(fork.tabId, { ...existingTab, contextId: newContextId })
+        }
         for (const ctxId of Array.from(contexts.keys())) {
           if (ctxId === newContextId) continue
-          disposeContextById(ctxId)
+          await disposeContextById(ctxId)
         }
-        const oldRuntime = mainRuntime
-        mainRuntime = fork.runtime
+        const oldBrowser = browser
         browser = fork.instance
-        installedExtension = fork.instance.getExtensions()[0] ?? null
+        browserInit = Promise.resolve(fork.instance)
+        installedExtension = (await fork.instance.getExtensions())[0] ?? null
         automation = null
         fork.markMain()
-        await oldRuntime.dispose()
+        if (oldBrowser !== undefined) await oldBrowser.close()
         respond(request, {
           contextId: newContextId,
           tabId: fork.tabId,
-          url: fork.tab.url(),
-          title: fork.tab.title(),
+          url: await fork.tab.url(),
+          title: await fork.tab.title(),
         })
         return
       }
@@ -922,9 +1013,9 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         const fork = forks.get(request.forkId)
         if (fork !== undefined) {
           forks.delete(request.forkId)
-          disposeTabById(fork.tabId)
-          if (!fork.context.isDisposed()) fork.context.dispose()
-          await fork.runtime.dispose()
+          await disposeTabById(fork.tabId)
+          if (!(await fork.context.isDisposed())) await fork.context.close()
+          await fork.instance.close()
         }
         respond(request, undefined)
         return

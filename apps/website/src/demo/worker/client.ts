@@ -68,6 +68,7 @@ export interface WorkerIdleOptions {
 export interface WorkerRenderOptions {
   scale?: number
   deferBlankFrame?: boolean
+  fullFrame?: boolean
 }
 
 function optionFields<Wait extends string>(
@@ -470,6 +471,7 @@ export class WorkerTab {
       scale: options?.scale ?? globalThis.devicePixelRatio ?? 1,
     }
     if (options?.deferBlankFrame !== undefined) fields.deferBlankFrame = options.deferBlankFrame
+    if (options?.fullFrame !== undefined) fields.fullFrame = options.fullFrame
     return this.browser.request("render", fields)
   }
 

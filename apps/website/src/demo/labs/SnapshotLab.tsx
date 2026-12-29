@@ -1,5 +1,6 @@
 import { For, Show, createMemo, createSignal, flush, onSettled } from "solid-js"
 
+import { applyRenderDelta } from "../engine"
 import type { DemoContext } from "../panels/context"
 import { formatBytes } from "../shell/console"
 import type { SnapshotMetaWire, WorkerBrowser, WorkerFork } from "../worker/client"
@@ -13,21 +14,6 @@ interface ForkCardState {
   height: number
   scale: number
   canvas: HTMLCanvasElement | null
-}
-
-function paintRgba(
-  canvas: HTMLCanvasElement,
-  frame: { rgba: Uint8Array; width: number; height: number },
-): void {
-  if (canvas.width !== frame.width || canvas.height !== frame.height) {
-    canvas.width = frame.width
-    canvas.height = frame.height
-  }
-  const context = canvas.getContext("2d")
-  if (context === null) return
-  const clamped = new Uint8ClampedArray(frame.rgba.byteLength)
-  clamped.set(frame.rgba)
-  context.putImageData(new ImageData(clamped, frame.width, frame.height), 0, 0)
 }
 
 export function SnapshotLab(props: {
@@ -80,12 +66,15 @@ export function SnapshotLab(props: {
   async function paintFork(card: ForkCardState): Promise<void> {
     const canvas = forkCanvases.get(card.fork.forkId) ?? card.canvas
     if (canvas === null) return
+    const context = canvas.getContext("2d")
+    if (context === null) return
     const result = await card.fork.tab.render(card.width, card.height, {
       scale: card.scale,
       deferBlankFrame: false,
+      fullFrame: true,
     })
     if (!result.skipped) {
-      paintRgba(canvas, result)
+      applyRenderDelta(context, result)
     }
   }
 
