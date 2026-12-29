@@ -3,8 +3,8 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
-import type { createServer } from "node:http";
-import type * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import { createServer } from "node:http";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 
 import type { CdpServeTarget } from "../serve-cdp.js";
 import { layerCdpRoutes } from "../serve-cdp.js";
@@ -77,22 +77,9 @@ function resolveMaxMessageBytes(options: ServeOptions): number {
   return value;
 }
 
-interface NodePlatform {
-  readonly createServer: typeof createServer;
-  readonly nodeHttpServer: typeof NodeHttpServer;
-}
-
-async function loadNodePlatform(): Promise<NodePlatform> {
-  const [http, nodeHttpServer] = await Promise.all([
-    import("node:http"),
-    import("@effect/platform-node/NodeHttpServer"),
-  ]);
-  return { createServer: http.createServer, nodeHttpServer };
-}
-
-function platformLayer(platform: NodePlatform, options: ServeOptions) {
+function platformLayer(options: ServeOptions) {
   const maxPayload = resolveMaxMessageBytes(options);
-  return platform.nodeHttpServer.layer(() => platform.createServer(), {
+  return NodeHttpServer.layer(() => createServer(), {
     host: resolveHost(options),
     port: resolvePort(options),
     websocket: { maxPayload },
@@ -118,12 +105,11 @@ export async function serveCdp(
   target: CdpPromiseServeTarget,
   options: ServeOptions = {},
 ): Promise<CdpServerHandle> {
-  const platform = await loadNodePlatform();
   const runtime = ManagedRuntime.make(
     HttpRouter.serve(
       layerCdpRoutes(unwrapCdpTarget(target)),
       ROUTER_OPTIONS,
-    ).pipe(Layer.provideMerge(platformLayer(platform, options))),
+    ).pipe(Layer.provideMerge(platformLayer(options))),
   );
   try {
     const { authority, port } = serverAddress(
@@ -147,7 +133,6 @@ export async function serveWebDriver(
   target: WebDriverPromiseServeTarget,
   options: WebDriverServeOptions = {},
 ): Promise<WebDriverServerHandle> {
-  const platform = await loadNodePlatform();
   const runtime = ManagedRuntime.make(
     HttpRouter.serve(
       layerWebDriverRoutes(
@@ -157,7 +142,7 @@ export async function serveWebDriver(
           : { maxBodyBytes: options.maxBodyBytes },
       ),
       ROUTER_OPTIONS,
-    ).pipe(Layer.provideMerge(platformLayer(platform, options))),
+    ).pipe(Layer.provideMerge(platformLayer(options))),
   );
   try {
     const [server, serving] = await runtime.runPromise(

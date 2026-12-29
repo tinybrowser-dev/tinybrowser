@@ -56,7 +56,8 @@ console.log(result.ok, result.reason, await tab.title())
 | Entry | Contents |
 | --- | --- |
 | `@tinybrowser/wasm` | Effect-native API: `TinyBrowser`, `WasmModule`, `Network`, `ProxyHttpClient`, `ProxyWebSocket`, `Wasi`, `MemoryFileSystem`, scoped contexts/tabs/extensions, `Stream` events & pixel deltas, state & snapshot schemas |
-| `@tinybrowser/wasm/promise` | Promise facade (`createTinyBrowser`, `restoreTinyBrowser`, `createTinyBrowserFromLayer`, `serveCdp`, `serveWebDriver`) |
+| `@tinybrowser/wasm/promise` | Platform-agnostic Promise facade (`createTinyBrowser`, `restoreTinyBrowser`, `createTinyBrowserFromLayer`) |
+| `@tinybrowser/wasm/promise/node` | Node HTTP server helpers (`serveCdp`, `serveWebDriver`; requires `@effect/platform-node`) |
 | `@tinybrowser/wasm/wasi` | WASI shim and asset URLs |
 | `@tinybrowser/wasm/instantiate` | Generated component `instantiate` function |
 | `@tinybrowser/wasm/core.wasm` | Main core Wasm module (`core2.wasm`, `core3.wasm` are companion modules) |

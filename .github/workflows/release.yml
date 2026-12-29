@@ -352,7 +352,7 @@ jobs:
         run: bun run build
       - name: Check @tinybrowser/wasm
         working-directory: packages/wasm
-        run: bun run check
+        run: bun run check && bun run check:browser-bundle
       - name: Check protocol codegen
         working-directory: tools/protocol-codegen
         run: bun run check
@@ -375,6 +375,7 @@ jobs:
           for file in \
             dist/index.js dist/index.d.ts \
             dist/promise/index.js dist/promise/index.d.ts \
+            dist/promise/node.js dist/promise/node.d.ts \
             dist/wasm/tinybrowser.js \
             dist/wasm/tinybrowser.core.wasm \
             dist/wasm/tinybrowser.core2.wasm \

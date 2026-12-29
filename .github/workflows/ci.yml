@@ -139,6 +139,9 @@ jobs:
       - name: Wasm package declarations
         working-directory: packages/wasm
         run: bunx tsc -p tsconfig.build.json
+      - name: Wasm browser bundle check
+        working-directory: packages/wasm
+        run: bun run check:browser-bundle
       - name: SDK typecheck against the wasm package
         working-directory: packages/sdk
         run: bun run typecheck
@@ -158,6 +161,13 @@ jobs:
       - name: Executor tests
         working-directory: apps/executor
         run: bun run test
+      - name: Executor deploy bundle
+        working-directory: apps/executor
+        run: |
+          set -euo pipefail
+          outdir="$(mktemp -d)"
+          trap 'rm -rf "$outdir"' EXIT
+          bun run stage -- --out "$outdir"
       - name: Website check
         working-directory: apps/website
         run: bun run check:ci

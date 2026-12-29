@@ -5,6 +5,7 @@
       "entry": [
         "src/index.ts",
         "src/promise/index.ts",
+        "src/promise/node.ts",
         "src/instantiate.ts",
         "src/wasi-entry.ts",
         "examples/*.ts"

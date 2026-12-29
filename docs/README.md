@@ -19,7 +19,7 @@ the canonical reference.
 | Exact WIT contract: types, resources, host imports | [`crates/wasm/wit/browser.wit`](../crates/wasm/wit/browser.wit) |
 | Wasm driver: `waitUntil`, pump budgets, snapshots, Effect services | [`packages/wasm/src/driver.ts`](../packages/wasm/src/driver.ts) |
 | Public TypeScript types and raw WIT bindings | [`packages/wasm/src/types.ts`](../packages/wasm/src/types.ts) |
-| Promise wrapper and `serveCdp` / `serveWebDriver` | [`packages/wasm/src/promise/index.ts`](../packages/wasm/src/promise/index.ts) |
+| Promise wrapper and Node `serveCdp` / `serveWebDriver` | [`packages/wasm/src/promise/index.ts`](../packages/wasm/src/promise/index.ts), [`packages/wasm/src/promise/node.ts`](../packages/wasm/src/promise/node.ts) |
 | `HttpClient` transport, hop proxy, WebSocket relay | [`packages/wasm/src/network.ts`](../packages/wasm/src/network.ts), [`packages/wasm/src/web-socket-relay.ts`](../packages/wasm/src/web-socket-relay.ts) |
 | Wasm module loading and in-memory `FileSystem` | [`packages/wasm/src/wasm-module.ts`](../packages/wasm/src/wasm-module.ts), [`packages/wasm/src/memory-file-system.ts`](../packages/wasm/src/memory-file-system.ts) |
 | Snapshot save and multi-clone restore example | [`packages/wasm/examples/snapshot-demo.ts`](../packages/wasm/examples/snapshot-demo.ts) |

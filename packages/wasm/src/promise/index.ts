@@ -229,15 +229,3 @@ export type {
   WebSocketLike,
 } from "../types.js";
 export { WebSocketFactory, domWebSocket, headerWebSocket } from "../web-socket.js";
-
-export { serveCdp, serveWebDriver } from "./serve.js";
-export type {
-  CdpPromiseServeTarget,
-  CdpServeTarget,
-  CdpServerHandle,
-  ServeOptions,
-  WebDriverPromiseServeTarget,
-  WebDriverServeOptions,
-  WebDriverServeTarget,
-  WebDriverServerHandle,
-} from "./serve.js";
