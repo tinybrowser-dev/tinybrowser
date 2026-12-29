@@ -135,11 +135,15 @@ impl DocumentPainter<'_, '_> {
     fn ink_in_parent(&self, frag_id: FragmentId, parent: Affine) -> Rect {
         let frag = self.dom.fragment_tree().get(frag_id);
         let mut ink = self.ink_overflow(frag_id);
-        if let Some(filter) = frag
-            .style
-            .as_deref()
-            .and_then(|style| convert_filters(&style.get_effects().filter.0, ink))
-        {
+        if let Some(filter) = frag.style.as_deref().and_then(|style| {
+            convert_filters(
+                self.dom,
+                &style.get_effects().filter.0,
+                ink,
+                self.scale,
+                false,
+            )
+        }) {
             ink = expanded(ink, filter.expansion_rect());
         }
         self.fragment_transform(frag, parent)
@@ -211,56 +215,8 @@ impl<'dom, 'a> ElementCx<'dom, 'a> {
         let mask_pushed = self.maybe_push_css_mask_layer(scene);
 
         // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty — backdrop-filter has no effect on the root element and otherwise clips the backdrop root image to the element's border box.
-        let has_filter = !effects.filter.0.is_empty() || has_backdrop_filter;
-        let (effects_pushed, backdrop_pushed) = if effects.opacity < 1.0 || has_filter {
-            let ink = ink(self).expand();
-            let filter = convert_filters(&effects.filter.0, ink).map(Arc::new);
-            let backdrop_filter = if has_backdrop_filter {
-                convert_filters(&effects.backdrop_filter.0, ink).map(Arc::new)
-            } else {
-                None
-            };
-            let region = filter
-                .as_ref()
-                .map_or(ink, |filter| expanded(ink, filter.expansion_rect()));
-            let effects_pushed = layers.maybe_push_layer(
-                scene,
-                effects.opacity < 1.0 || filter.is_some(),
-                LayerEffects {
-                    blend_mode: BlendMode::default(),
-                    opacity: effects.opacity,
-                    filter,
-                    backdrop_filter: None,
-                },
-                transform,
-                &region,
-            );
-            let backdrop_pushed = if backdrop_filter.is_some() {
-                layers.maybe_push_layer(
-                    scene,
-                    true,
-                    LayerEffects {
-                        blend_mode: BlendMode::default(),
-                        opacity: super::ALMOST_OPAQUE,
-                        filter: None,
-                        backdrop_filter,
-                    },
-                    transform,
-                    &self.frame.border_box_shape(),
-                )
-            } else {
-                layers.maybe_push_layer(
-                    scene,
-                    has_backdrop_filter,
-                    LayerEffects::opacity(super::ALMOST_OPAQUE),
-                    Affine::IDENTITY,
-                    &context.viewport_rect(),
-                )
-            };
-            (effects_pushed, backdrop_pushed)
-        } else {
-            (false, false)
-        };
+        let (effects_pushed, backdrop_pushed) =
+            self.push_filter_and_backdrop_layers(scene, has_backdrop_filter, ink);
 
         paint(self, scene);
         self.transform = transform;
@@ -278,6 +234,74 @@ impl<'dom, 'a> ElementCx<'dom, 'a> {
         if blend_layer_pushed {
             scene.pop_layer();
         }
+    }
+
+    fn push_filter_and_backdrop_layers<S: PaintScene>(
+        &self,
+        scene: &mut S,
+        has_backdrop_filter: bool,
+        ink: impl FnOnce(&Self) -> Rect,
+    ) -> (bool, bool) {
+        let context = self.context;
+        let layers = &context.layer_manager;
+        let effects = self.style.get_effects();
+        let has_filter = !effects.filter.0.is_empty() || has_backdrop_filter;
+        if effects.opacity >= 1.0 && !has_filter {
+            return (false, false);
+        }
+        let ink = ink(self).expand();
+        let filter = convert_filters(context.dom, &effects.filter.0, ink, context.scale, false)
+            .map(Arc::new);
+        let backdrop_filter = if has_backdrop_filter {
+            convert_filters(
+                context.dom,
+                &effects.backdrop_filter.0,
+                self.frame.border_box,
+                context.scale,
+                true,
+            )
+            .map(Arc::new)
+        } else {
+            None
+        };
+        let region = filter
+            .as_ref()
+            .map_or(ink, |filter| expanded(ink, filter.expansion_rect()));
+        let effects_pushed = layers.maybe_push_layer(
+            scene,
+            effects.opacity < 1.0 || filter.is_some(),
+            LayerEffects {
+                blend_mode: BlendMode::default(),
+                opacity: effects.opacity,
+                filter,
+                backdrop_filter: None,
+            },
+            self.transform,
+            &region,
+        );
+        let backdrop_pushed = if backdrop_filter.is_some() {
+            layers.maybe_push_layer(
+                scene,
+                true,
+                LayerEffects {
+                    blend_mode: BlendMode::default(),
+                    opacity: super::ALMOST_OPAQUE,
+                    filter: None,
+                    backdrop_filter,
+                },
+                self.transform,
+                &self.frame.border_box_shape(),
+            )
+        } else {
+            layers.maybe_push_layer(
+                scene,
+                has_backdrop_filter,
+                LayerEffects::opacity(super::ALMOST_OPAQUE),
+                Affine::IDENTITY,
+                &context.viewport_rect(),
+            )
+        };
+        (effects_pushed, backdrop_pushed)
     }
 
     // https://drafts.csswg.org/css2/#propdef-z-index

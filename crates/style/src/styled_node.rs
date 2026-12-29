@@ -8,9 +8,9 @@ use servo_style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use servo_style::dom::OpaqueNode;
 use servo_style::properties::ComputedValues;
 use servo_style::properties::generated::longhands::position::computed_value::T as Position;
-use servo_style::values::computed::{Contain, Rotate};
+use servo_style::values::computed::{Contain, Perspective, Rotate, ViewTransitionName};
 use servo_style::values::generics::transform::{Scale, Translate};
-use servo_style::values::specified::box_::Display;
+use servo_style::values::specified::box_::{Display, WillChangeBits};
 
 use crate::containment::{BoxKind, used_containment};
 use crate::copy_getters::CopyStyleGetters;
@@ -202,6 +202,28 @@ impl StyledNodeExt for Node {
             || !matches!(box_style.rotate, Rotate::None)
             || !matches!(box_style.scale, Scale::None)
             || !matches!(box_style.translate, Translate::None)
+            || !matches!(box_style.perspective, Perspective::None)
+        {
+            return true;
+        }
+
+        // https://drafts.csswg.org/css-view-transitions-1/#view-transition-name-prop
+        if style.get_ui().view_transition_name != ViewTransitionName::none() {
+            return true;
+        }
+
+        // https://drafts.csswg.org/css-will-change/#will-change
+        let wc = box_style.will_change.bits;
+        if wc.intersects(
+            WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL
+                | WillChangeBits::OPACITY
+                | WillChangeBits::TRANSFORM
+                | WillChangeBits::PERSPECTIVE
+                | WillChangeBits::CONTAIN
+                | WillChangeBits::VIEW_TRANSITION_NAME
+                | WillChangeBits::BACKDROP_ROOT,
+        ) || (wc.contains(WillChangeBits::Z_INDEX)
+            && (position != Position::Static || is_flex_or_grid_item))
         {
             return true;
         }

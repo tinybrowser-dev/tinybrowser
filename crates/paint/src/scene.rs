@@ -420,6 +420,22 @@ pub enum EdgeMode {
     Wrap,
 }
 
+#[derive(Clone, Debug)]
+pub struct SvgFilterRef {
+    pub hash: u64,
+    pub filter: Arc<usvg::filter::Filter>,
+    pub expansion: Rect,
+    pub scale: f64,
+}
+
+impl PartialEq for SvgFilterRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash
+            && self.expansion == other.expansion
+            && self.scale.to_bits() == other.scale.to_bits()
+    }
+}
+
 // https://drafts.fxtf.org/filter-effects-1/#FilterProperty
 #[derive(Clone, Debug, PartialEq)]
 pub enum FilterEffect {
@@ -441,15 +457,21 @@ pub enum FilterEffect {
     },
     ColorMatrix([f32; 20]),
     Flood(Color),
+    Svg(SvgFilterRef),
 }
 
 impl FilterEffect {
     #[must_use]
     pub const fn blur(std_deviation: f32) -> Self {
+        Self::blur_with_edge_mode(std_deviation, EdgeMode::None)
+    }
+
+    #[must_use]
+    pub const fn blur_with_edge_mode(std_deviation: f32, edge_mode: EdgeMode) -> Self {
         Self::Blur {
             std_deviation_x: std_deviation,
             std_deviation_y: std_deviation,
-            edge_mode: EdgeMode::None,
+            edge_mode,
         }
     }
 
@@ -686,6 +708,12 @@ impl Filter {
                     y1 = y1.max(y1 + dy);
                 }
                 FilterEffect::ColorMatrix(_) | FilterEffect::Flood(_) => {}
+                FilterEffect::Svg(svg) => {
+                    x0 = x0.min(x0 + svg.expansion.x0);
+                    y0 = y0.min(y0 + svg.expansion.y0);
+                    x1 = x1.max(x1 + svg.expansion.x1);
+                    y1 = y1.max(y1 + svg.expansion.y1);
+                }
             }
         }
         Rect::new(x0, y0, x1, y1)

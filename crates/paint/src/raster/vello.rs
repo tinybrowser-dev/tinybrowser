@@ -4,7 +4,9 @@ use std::sync::Arc;
 use glifo::FontEmbolden;
 use kurbo::{Affine, Diagonal2, Rect, Shape};
 use peniko::{BlendMode, Color, Compose, Fill, ImageAlphaType, ImageData, ImageFormat, Mix};
-use vello_common::filter_effects::{EdgeMode as VelloEdgeMode, FilterGraph, FilterPrimitive};
+use vello_common::filter_effects::{
+    CustomFilter, CustomFilterRef, EdgeMode as VelloEdgeMode, FilterGraph, FilterPrimitive,
+};
 use vello_common::paint::ImageSource;
 use vello_common::pixmap::PixelMetadata;
 use vello_cpu::{PaintType, Pixmap, RenderContext, Resources};
@@ -748,6 +750,13 @@ fn convert_filter(filter: &Filter) -> Option<vello_common::filter_effects::Filte
             FilterEffect::Offset { dx, dy } => FilterPrimitive::Offset { dx: *dx, dy: *dy },
             FilterEffect::ColorMatrix(matrix) => FilterPrimitive::ColorMatrix { matrix: *matrix },
             FilterEffect::Flood(color) => FilterPrimitive::Flood { color: *color },
+            FilterEffect::Svg(svg) => {
+                FilterPrimitive::Custom(CustomFilterRef(Arc::new(SvgPixelFilter {
+                    filter: Arc::clone(&svg.filter),
+                    expansion: svg.expansion,
+                    scale: svg.scale,
+                })))
+            }
         };
         last = Some(graph.add(primitive, None));
     }
@@ -762,6 +771,56 @@ fn convert_edge_mode(mode: EdgeMode) -> VelloEdgeMode {
         EdgeMode::None => VelloEdgeMode::None,
         EdgeMode::Duplicate => VelloEdgeMode::Duplicate,
         EdgeMode::Wrap => VelloEdgeMode::Wrap,
+    }
+}
+
+#[derive(Debug)]
+struct SvgPixelFilter {
+    filter: Arc<usvg::filter::Filter>,
+    expansion: Rect,
+    scale: f64,
+}
+
+impl CustomFilter for SvgPixelFilter {
+    // https://drafts.fxtf.org/filter-effects-1/#FilterElement
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "filtra affine coefficients are f32"
+    )]
+    fn apply(
+        &self,
+        pixels: &mut [u8],
+        width: u16,
+        height: u16,
+        pixmap_origin: (u16, u16),
+        transform: Affine,
+    ) {
+        let local_offset =
+            Affine::translate((-f64::from(pixmap_origin.0), -f64::from(pixmap_origin.1)))
+                * transform
+                * Affine::scale(self.scale);
+        let [m0, m1, m2, m3, tx, ty] = local_offset.as_coeffs();
+        let sx = m0.hypot(m1);
+        let sy = m2.hypot(m3);
+        if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+            return;
+        }
+        let scale_x = if m0 < 0.0 { -sx } else { sx };
+        let scale_y = if m3 < 0.0 { -sy } else { sy };
+        let filtra_transform =
+            filtra::Transform::new(scale_x as f32, scale_y as f32, tx as f32, ty as f32);
+        let mut pool = filtra::cpu::BufferPool::new(0);
+        filtra::apply(
+            &self.filter,
+            filtra::cpu::PixmapMut::from_data(pixels, u32::from(width), u32::from(height)),
+            &mut pool,
+            filtra_transform,
+            |_img_group, _subregion, _rect, _data| {},
+        );
+    }
+
+    fn filter_expansion(&self) -> Rect {
+        self.expansion
     }
 }
 

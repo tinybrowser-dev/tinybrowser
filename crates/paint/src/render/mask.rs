@@ -120,10 +120,6 @@ impl ElementCx<'_, '_> {
             || self.context.dom.before(self.node.id).is_some()
             || self.context.dom.after(self.node.id).is_some();
 
-        let effects = self.style.get_effects();
-        let has_filter = convert_filters(&effects.filter.0, kurbo::Rect::ZERO).is_some()
-            || convert_filters(&effects.backdrop_filter.0, kurbo::Rect::ZERO).is_some();
-
         paints_background
             || paints_border
             || paints_outline
@@ -131,7 +127,27 @@ impl ElementCx<'_, '_> {
             || paints_replaced
             || paints_text
             || paints_descendant
-            || has_filter
+            || self.has_active_filter()
+    }
+
+    fn has_active_filter(&self) -> bool {
+        let effects = self.style.get_effects();
+        convert_filters(
+            self.context.dom,
+            &effects.filter.0,
+            self.frame.border_box,
+            self.context.scale,
+            false,
+        )
+        .is_some()
+            || convert_filters(
+                self.context.dom,
+                &effects.backdrop_filter.0,
+                self.frame.border_box,
+                self.context.scale,
+                true,
+            )
+            .is_some()
     }
 
     pub(super) fn maybe_push_css_mask_layer(&self, scene: &mut impl PaintScene) -> bool {

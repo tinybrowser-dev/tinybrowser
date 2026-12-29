@@ -896,6 +896,9 @@ fn mix_filter(mut h: u64, filter: &Filter) -> u64 {
                     h = mix_f32(h, comp);
                 }
             }
+            FilterEffect::Svg(svg) => {
+                h = mix(mix(h, 6), svg.hash);
+            }
         }
     }
     h
