@@ -37,12 +37,14 @@ pub(crate) fn resolve_until_settled(base: &mut layout::DocMut<'_>, animation_sec
 pub(crate) struct ScenePainter {
     rasterizer: paint::Rasterizer,
     last_frame: Option<FrameId>,
+    last_doc_id: Option<u32>,
     paint_seq: u64,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct PaintTarget {
     pub(crate) frame: FrameId,
+    pub(crate) doc_id: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) scale: f64,
@@ -54,6 +56,7 @@ impl ScenePainter {
         Self {
             rasterizer: paint::Rasterizer::new(),
             last_frame: None,
+            last_doc_id: None,
             paint_seq: 0,
         }
     }
@@ -74,9 +77,10 @@ impl ScenePainter {
         sub_documents: Option<&dyn paint::ExternalSubDocumentProvider>,
     ) -> Result<paint::RasterOutput, RenderError> {
         check_dims(target.width, target.height)?;
-        if self.last_frame != Some(target.frame) {
+        if self.last_frame != Some(target.frame) || self.last_doc_id != Some(target.doc_id) {
             self.rasterizer.invalidate();
             self.last_frame = Some(target.frame);
+            self.last_doc_id = Some(target.doc_id);
         }
         let visual_zoom = target.scale / base.viewport().scale_f64();
         let mut scene = paint::Scene::new();

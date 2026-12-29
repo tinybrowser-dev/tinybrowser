@@ -2203,6 +2203,7 @@ impl Engine {
         let world = document.world();
         let (output, passes) = {
             let world = world.borrow();
+            let doc_id = world.main_document_id().unwrap_or(0);
             let Some(mut parsed) = world.main_document_mut() else {
                 return Err(TabError::RendererUnavailable {
                     message: "no document to render".into(),
@@ -2225,6 +2226,7 @@ impl Engine {
             let painted = self.scene.paint_incremental(
                 crate::render::PaintTarget {
                     frame,
+                    doc_id,
                     width,
                     height,
                     scale: viewport.device_scale_factor.get(),

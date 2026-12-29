@@ -88,8 +88,11 @@ impl VelloWorker {
         self.layer_stack.clear();
         self.frame = self.frame.wrapping_add(1);
 
+        // https://drafts.fxtf.org/compositing-1/#rootgroup — keep the root canvas transparent unless backdrop-filter needs the initial white canvas backdrop; otherwise composite over white on blit.
+        let prefill_white =
+            !omit_background && binned.is_some_and(|b| !b.backdrop_regions.is_empty());
         let mut ctx = self.render_ctx.take().expect("render context initialized");
-        if !omit_background {
+        if prefill_white {
             ctx.set_transform(Affine::IDENTITY);
             ctx.set_paint(PaintType::Solid(Color::WHITE));
             ctx.reset_paint_transform();
@@ -309,7 +312,7 @@ impl VelloWorker {
                     anti_aliasing,
                     ..
                 } => {
-                    let shifted = offset * *transform;
+                    let shifted = snap_near_upright(offset * *transform);
                     ctx.set_aliasing_threshold(aliasing_threshold(*anti_aliasing));
                     ctx.set_transform(shifted);
                     self.set_paint(ctx, brush, shifted, None);
@@ -549,6 +552,17 @@ fn push_clip(
     } else {
         ctx.push_clip_layer(&clip.to_bez_path());
         ClipKind::ClipLayer
+    }
+}
+
+fn snap_near_upright(transform: Affine) -> Affine {
+    const EPS: f64 = 1e-6;
+    let [a, b, c, d, tx, ty] = transform.as_coeffs();
+    if b.abs() <= EPS && c.abs() <= EPS {
+        let d = if (a - d).abs() <= EPS { a } else { d };
+        Affine::new([a, 0.0, 0.0, d, tx, ty])
+    } else {
+        transform
     }
 }
 

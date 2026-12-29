@@ -175,6 +175,7 @@ impl Rasterizer {
             .sum();
 
         if !dirty_rects.is_empty() {
+            let prefill_white = !omit_background && !new_binned.backdrop_regions.is_empty();
             let threads = pool::thread_count();
             if threads > 1 && dirty_pixels >= PARALLEL_MIN_DIRTY_PIXELS {
                 let tasks = split_tasks_for_threads(&dirty_rects, &new_binned, threads);
@@ -192,6 +193,7 @@ impl Rasterizer {
                         result.render_rect,
                         &result.pixels,
                         omit_background,
+                        prefill_white,
                     );
                 }
             } else {
@@ -210,6 +212,7 @@ impl Rasterizer {
                         render_rect,
                         src,
                         omit_background,
+                        prefill_white,
                     );
                 }
             }
@@ -332,6 +335,7 @@ fn blit_region(
     render_rect: PixelRect,
     src_pixels: &[u8],
     omit_background: bool,
+    prefill_white: bool,
 ) {
     let dst_stride = (dst_width as usize) * 4;
     let src_stride = (render_rect.width as usize) * 4;
@@ -353,10 +357,30 @@ fn blit_region(
             {
                 *dst = unpremultiply(*src);
             }
-        } else {
+        } else if prefill_white {
             dst_row.copy_from_slice(src_row);
+        } else {
+            for (dst, src) in dst_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0)
+            {
+                *dst = over_white(*src);
+            }
         }
     }
+}
+
+fn over_white(pixel: [u8; 4]) -> [u8; 4] {
+    let [red, green, blue, alpha] = pixel;
+    let inv = u8::MAX - alpha;
+    [
+        red.saturating_add(inv),
+        green.saturating_add(inv),
+        blue.saturating_add(inv),
+        u8::MAX,
+    ]
 }
 
 fn unpremultiply(pixel: [u8; 4]) -> [u8; 4] {

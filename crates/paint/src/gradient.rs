@@ -143,14 +143,15 @@ fn linear_gradient(
         peniko::Extend::Pad
     });
 
-    let (first_offset, last_offset) = resolve_length_color_stops(
+    if let Some((first_offset, last_offset)) = resolve_length_color_stops(
         current_color,
         items,
         gradient_length,
         &mut gradient,
         repeating,
-    );
-    if repeating && gradient.stops.len() > 1 {
+        StopDomain::Unbounded,
+    ) && gradient.stops.len() > 1
+    {
         gradient.kind = peniko::GradientKind::Linear(LinearGradientPosition {
             start: start + (end - start) * f64::from(first_offset),
             end: end + (start - end) * f64::from(1.0 - last_offset),
@@ -240,14 +241,15 @@ fn radial_gradient(
 
     let gradient_transform = {
         if let Some(gradient_scale) = gradient_scale {
-            let (first_offset, last_offset) = resolve_length_color_stops(
+            let scale = if let Some((first_offset, last_offset)) = resolve_length_color_stops(
                 current_color,
                 items,
                 CSSPixelLength::new(gradient_scale.x as f32),
                 &mut gradient,
                 repeating,
-            );
-            let scale = if repeating && gradient.stops.len() >= 2 {
+                StopDomain::NonNegative,
+            ) && gradient.stops.len() >= 2
+            {
                 f64::from(last_offset - first_offset)
             } else {
                 1.0
@@ -279,14 +281,15 @@ fn conic_gradient(
             peniko::Extend::Pad
         });
 
-    let (first_offset, last_offset) = resolve_angle_color_stops(
+    if let Some((first_offset, last_offset)) = resolve_angle_color_stops(
         current_color,
         items,
         CSSPixelLength::new(1.0),
         &mut gradient,
         repeating,
-    );
-    if repeating && gradient.stops.len() >= 2 {
+    ) && repeating
+        && gradient.stops.len() >= 2
+    {
         gradient.kind = peniko::GradientKind::Sweep(SweepGradientPosition {
             center: Point::new(0.0, 0.0),
             start_angle: std::f32::consts::PI * 2.0 * first_offset,
@@ -302,6 +305,13 @@ fn conic_gradient(
     (gradient, gradient_transform)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopDomain {
+    Unbounded,
+    NonNegative,
+    Unit,
+}
+
 #[inline]
 fn resolve_length_color_stops(
     current_color: &AbsoluteColor,
@@ -309,13 +319,15 @@ fn resolve_length_color_stops(
     gradient_length: CSSPixelLength,
     gradient: &mut Gradient,
     repeating: bool,
-) -> (f32, f32) {
+    domain: StopDomain,
+) -> Option<(f32, f32)> {
     resolve_color_stops(
         current_color,
         items,
         gradient_length,
         gradient,
         repeating,
+        domain,
         |gradient_length: CSSPixelLength, position: &LengthPercentage| -> Option<f32> {
             position
                 .to_percentage_of(gradient_length)
@@ -324,6 +336,104 @@ fn resolve_length_color_stops(
     )
 }
 
+fn lerp_dynamic_color(a: DynamicColor, b: DynamicColor, t: f32) -> DynamicColor {
+    let t = t.clamp(0.0, 1.0);
+    let [ar, ag, ab, aa] = a.components;
+    let [br, bg, bb, ba] = b.components;
+    DynamicColor::from_alpha_color(Color::new([
+        ar + t * (br - ar),
+        ag + t * (bg - ag),
+        ab + t * (bb - ab),
+        aa + t * (ba - aa),
+    ]))
+}
+
+fn clip_stops_to_range(stops: &[ColorStop], min_t: f32, max_t: f32) -> Vec<ColorStop> {
+    if stops.is_empty() {
+        return Vec::new();
+    }
+    let first = stops[0];
+    let last = *stops.last().unwrap();
+    if last.offset <= min_t {
+        return vec![
+            ColorStop {
+                color: last.color,
+                offset: min_t,
+            },
+            ColorStop {
+                color: last.color,
+                offset: max_t,
+            },
+        ];
+    }
+    if first.offset >= max_t {
+        return vec![
+            ColorStop {
+                color: first.color,
+                offset: min_t,
+            },
+            ColorStop {
+                color: first.color,
+                offset: max_t,
+            },
+        ];
+    }
+
+    let mut out: Vec<ColorStop> = Vec::with_capacity(stops.len() + 2);
+    for idx in 0..stops.len() {
+        let cur = stops[idx];
+        if cur.offset < min_t {
+            if let Some(&next) = stops.get(idx + 1)
+                && next.offset > min_t
+            {
+                let t = (min_t - cur.offset) / (next.offset - cur.offset);
+                out.push(ColorStop {
+                    color: lerp_dynamic_color(cur.color, next.color, t),
+                    offset: min_t,
+                });
+            }
+            continue;
+        }
+        if cur.offset > max_t {
+            if idx > 0 {
+                let prev = stops[idx - 1];
+                if prev.offset < max_t {
+                    let t = (max_t - prev.offset) / (cur.offset - prev.offset);
+                    out.push(ColorStop {
+                        color: lerp_dynamic_color(prev.color, cur.color, t),
+                        offset: max_t,
+                    });
+                }
+            }
+            break;
+        }
+        out.push(cur);
+    }
+
+    if let Some(&first_in) = out.first()
+        && first_in.offset > min_t
+    {
+        out.insert(
+            0,
+            ColorStop {
+                color: first_in.color,
+                offset: min_t,
+            },
+        );
+    }
+    if let Some(&last_in) = out.last()
+        && last_in.offset < max_t
+        && max_t.is_finite()
+    {
+        out.push(ColorStop {
+            color: last_in.color,
+            offset: max_t,
+        });
+    }
+    out
+}
+
+// https://drafts.csswg.org/css-images-3/#color-stop-fixup
 #[expect(
     clippy::cast_precision_loss,
     clippy::float_cmp,
@@ -337,92 +447,124 @@ fn resolve_color_stops<T>(
     gradient_length: CSSPixelLength,
     gradient: &mut Gradient,
     repeating: bool,
+    domain: StopDomain,
     item_resolver: impl Fn(CSSPixelLength, &T) -> Option<f32>,
-) -> (f32, f32) {
-    let mut hint: Option<f32> = None;
+) -> Option<(f32, f32)> {
+    struct RawStop {
+        color: DynamicColor,
+        offset: Option<f32>,
+        hint_before: Option<f32>,
+    }
 
-    for (idx, item) in items.iter().enumerate() {
-        let (color, offset) = match item {
+    let mut raw: Vec<RawStop> = Vec::with_capacity(items.len());
+    let mut pending_hint: Option<f32> = None;
+    for item in items {
+        match item {
             GenericGradientItem::SimpleColorStop(color) => {
-                let step = 1.0 / (items.len() as f32 - 1.0);
-                (
-                    color.resolve_to_absolute(current_color).as_dynamic_color(),
-                    step * idx as f32,
-                )
+                raw.push(RawStop {
+                    color: color.resolve_to_absolute(current_color).as_dynamic_color(),
+                    offset: None,
+                    hint_before: pending_hint.take(),
+                });
             }
             GenericGradientItem::ComplexColorStop { color, position } => {
-                let offset = item_resolver(gradient_length, position);
-                if let Some(offset) = offset {
-                    (
-                        color.resolve_to_absolute(current_color).as_dynamic_color(),
-                        offset,
-                    )
-                } else {
+                let Some(offset) = item_resolver(gradient_length, position) else {
+                    continue;
+                };
+                if !offset.is_finite() {
                     continue;
                 }
+                raw.push(RawStop {
+                    color: color.resolve_to_absolute(current_color).as_dynamic_color(),
+                    offset: Some(offset),
+                    hint_before: pending_hint.take(),
+                });
             }
             GenericGradientItem::InterpolationHint(position) => {
-                hint = item_resolver(gradient_length, position);
-                continue;
+                pending_hint = item_resolver(gradient_length, position).filter(|v| v.is_finite());
             }
-        };
-
-        if idx == 0 && !repeating && offset != 0.0 {
-            gradient
-                .stops
-                .push(peniko::ColorStop { color, offset: 0.0 });
         }
+    }
 
-        match hint {
-            None => gradient.stops.push(peniko::ColorStop { color, offset }),
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.len() == 1 {
+        let color = raw[0].color;
+        gradient.stops.push(ColorStop { color, offset: 0.0 });
+        gradient.stops.push(ColorStop { color, offset: 1.0 });
+        return None;
+    }
+
+    if raw[0].offset.is_none() {
+        raw[0].offset = Some(0.0);
+    }
+    if raw.last().unwrap().offset.is_none() {
+        raw.last_mut().unwrap().offset = Some(1.0);
+    }
+
+    let mut max_pos = raw[0].offset.unwrap();
+    for stop in raw.iter_mut().skip(1) {
+        if let Some(pos) = stop.offset {
+            if pos < max_pos {
+                stop.offset = Some(max_pos);
+            } else {
+                max_pos = pos;
+            }
+        }
+    }
+
+    let mut idx = 0;
+    while idx < raw.len() {
+        if raw[idx].offset.is_none() {
+            let start = idx - 1;
+            let mut end = idx + 1;
+            while end < raw.len() && raw[end].offset.is_none() {
+                end += 1;
+            }
+            let start_pos = raw[start].offset.unwrap();
+            let end_pos = raw[end].offset.unwrap();
+            let count = (end - start) as f32;
+            for step in 1..(end - start) {
+                raw[start + step].offset =
+                    Some(start_pos + (end_pos - start_pos) * (step as f32 / count));
+            }
+            idx = end;
+        } else {
+            idx += 1;
+        }
+    }
+
+    let mut stops: Vec<ColorStop> = Vec::with_capacity(raw.len());
+    for stop in raw {
+        let offset = stop.offset.unwrap();
+        let color = stop.color;
+        match stop.hint_before {
+            None => stops.push(ColorStop { color, offset }),
             Some(hint) => {
-                let &last_stop = gradient.stops.last().unwrap();
-
+                let &last_stop = stops.last().unwrap();
                 if hint <= last_stop.offset {
-                    match gradient.stops.len() {
-                        0 => (),
-                        1 => {
-                            gradient.stops.pop();
-                        }
-                        _ => {
-                            let prev_stop = gradient.stops[gradient.stops.len() - 2];
-                            if prev_stop.offset == hint {
-                                gradient.stops.pop();
-                            }
-                        }
-                    }
-                    gradient.stops.push(peniko::ColorStop {
-                        color,
-                        offset: hint,
-                    });
-                } else if hint >= offset {
-                    gradient.stops.push(peniko::ColorStop {
-                        color: last_stop.color,
-                        offset: hint,
-                    });
-                    gradient.stops.push(peniko::ColorStop {
+                    stops.push(ColorStop {
                         color,
                         offset: last_stop.offset,
                     });
+                    stops.push(ColorStop { color, offset });
+                } else if hint >= offset {
+                    stops.push(ColorStop {
+                        color: last_stop.color,
+                        offset,
+                    });
+                    stops.push(ColorStop { color, offset });
                 } else if hint == f32::midpoint(last_stop.offset, offset) {
-                    gradient.stops.push(peniko::ColorStop { color, offset });
+                    stops.push(ColorStop { color, offset });
                 } else {
                     let mid_point = (hint - last_stop.offset) / (offset - last_stop.offset);
                     let mut interpolate_stop = |cur_offset: f32| {
                         let relative_offset =
                             (cur_offset - last_stop.offset) / (offset - last_stop.offset);
                         let multiplier = relative_offset.powf(0.5f32.log(mid_point));
-                        let [last_r, last_g, last_b, last_a] = last_stop.color.components;
-                        let [r, g, b, a] = color.components;
-
-                        let color = Color::new([
-                            (last_r + multiplier * (r - last_r)),
-                            (last_g + multiplier * (g - last_g)),
-                            (last_b + multiplier * (b - last_b)),
-                            (last_a + multiplier * (a - last_a)),
-                        ]);
-                        gradient.stops.push(peniko::ColorStop {
-                            color: DynamicColor::from_alpha_color(color),
+                        stops.push(ColorStop {
+                            color: lerp_dynamic_color(last_stop.color, color, multiplier),
                             offset: cur_offset,
                         });
                     };
@@ -442,34 +584,114 @@ fn resolve_color_stops<T>(
                             interpolate_stop(hint + (offset - hint) * (i as f32) / 13.0);
                         }
                     }
-                    gradient.stops.push(peniko::ColorStop { color, offset });
+                    stops.push(ColorStop { color, offset });
                 }
             }
         }
     }
 
-    if repeating && gradient.stops.len() > 1 {
-        let first_offset = gradient.stops.first().unwrap().offset;
-        let last_offset = gradient.stops.last().unwrap().offset;
-        if first_offset != 0.0 || last_offset != 1.0 {
-            let scale_inv = 1e-7_f32.max(1.0 / (last_offset - first_offset));
-            for stop in &mut *gradient.stops {
-                stop.offset = (stop.offset - first_offset) * scale_inv;
+    if repeating && stops.len() > 1 {
+        let first_offset = stops.first().unwrap().offset;
+        let last_offset = stops.last().unwrap().offset;
+        if last_offset <= first_offset {
+            let color = stops.last().unwrap().color;
+            gradient.extend = peniko::Extend::Pad;
+            gradient.stops.push(ColorStop { color, offset: 0.0 });
+            gradient.stops.push(ColorStop { color, offset: 1.0 });
+            return None;
+        }
+        let span = last_offset - first_offset;
+        for mut stop in stops {
+            stop.offset = ((stop.offset - first_offset) / span).clamp(0.0, 1.0);
+            gradient.stops.push(stop);
+        }
+        return Some((first_offset, last_offset));
+    }
+
+    match domain {
+        StopDomain::Unit => {
+            let clipped = clip_stops_to_range(&stops, 0.0, 1.0);
+            gradient.stops.extend(clipped);
+            None
+        }
+        StopDomain::NonNegative => {
+            let max_off = stops.last().unwrap().offset;
+            if max_off <= 0.0 {
+                let color = stops.last().unwrap().color;
+                gradient.stops.push(ColorStop { color, offset: 0.0 });
+                gradient.stops.push(ColorStop { color, offset: 1.0 });
+                return None;
+            }
+            let target_max = max_off.max(1.0);
+            let mut clipped = clip_stops_to_range(&stops, 0.0, target_max);
+            if target_max > 1.0 {
+                for stop in &mut clipped {
+                    stop.offset = (stop.offset / target_max).clamp(0.0, 1.0);
+                }
+                gradient.stops.extend(clipped);
+                Some((0.0, target_max))
+            } else {
+                gradient.stops.extend(clipped);
+                None
             }
         }
-        (first_offset, last_offset)
-    } else {
-        if gradient.stops.len() > 1 {
-            let last_stop = &gradient.stops.last().unwrap();
-            if last_stop.offset < 1.0 {
-                let last_stop = ColorStop {
-                    offset: 1.0,
-                    ..(**last_stop)
-                };
-                gradient.stops.push(last_stop);
+        StopDomain::Unbounded => {
+            let first_offset = stops.first().unwrap().offset;
+            let last_offset = stops.last().unwrap().offset;
+            if last_offset <= first_offset {
+                let first_color = stops.first().unwrap().color;
+                let last_color = stops.last().unwrap().color;
+                if last_offset <= 0.0 {
+                    gradient.stops.push(ColorStop {
+                        color: last_color,
+                        offset: 0.0,
+                    });
+                    gradient.stops.push(ColorStop {
+                        color: last_color,
+                        offset: 1.0,
+                    });
+                } else if first_offset >= 1.0 {
+                    gradient.stops.push(ColorStop {
+                        color: first_color,
+                        offset: 0.0,
+                    });
+                    gradient.stops.push(ColorStop {
+                        color: first_color,
+                        offset: 1.0,
+                    });
+                } else {
+                    gradient.stops.push(ColorStop {
+                        color: first_color,
+                        offset: 0.0,
+                    });
+                    gradient.stops.push(ColorStop {
+                        color: first_color,
+                        offset: first_offset,
+                    });
+                    gradient.stops.push(ColorStop {
+                        color: last_color,
+                        offset: first_offset,
+                    });
+                    gradient.stops.push(ColorStop {
+                        color: last_color,
+                        offset: 1.0,
+                    });
+                }
+                return None;
+            }
+            if first_offset < 0.0 || last_offset > 1.0 {
+                let span = last_offset - first_offset;
+                for mut stop in stops {
+                    stop.offset = ((stop.offset - first_offset) / span).clamp(0.0, 1.0);
+                    gradient.stops.push(stop);
+                }
+                Some((first_offset, last_offset))
+            } else {
+                let clipped = clip_stops_to_range(&stops, 0.0, 1.0);
+                gradient.stops.extend(clipped);
+                None
             }
         }
-        (0.0, 1.0)
     }
 }
 
@@ -484,13 +706,14 @@ fn resolve_angle_color_stops(
     gradient_length: CSSPixelLength,
     gradient: &mut Gradient,
     repeating: bool,
-) -> (f32, f32) {
+) -> Option<(f32, f32)> {
     resolve_color_stops(
         current_color,
         items,
         gradient_length,
         gradient,
         repeating,
+        StopDomain::Unit,
         |_gradient_length: CSSPixelLength, position: &AngleOrPercentage| -> Option<f32> {
             match position {
                 AngleOrPercentage::Angle(angle) => {

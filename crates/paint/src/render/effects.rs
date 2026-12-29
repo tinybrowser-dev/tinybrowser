@@ -202,12 +202,18 @@ impl<'dom, 'a> ElementCx<'dom, 'a> {
         );
         let mask_pushed = self.maybe_push_css_mask_layer(scene);
 
-        // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty — backdrop-filter clips the backdrop root image to the element's border box.
-        let has_filter = !effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty();
+        // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty — backdrop-filter has no effect on the root element and otherwise clips the backdrop root image to the element's border box.
+        let is_root = context.root_element_id == Some(self.node.id);
+        let has_backdrop_filter = !is_root && !effects.backdrop_filter.0.is_empty();
+        let has_filter = !effects.filter.0.is_empty() || has_backdrop_filter;
         let (effects_pushed, backdrop_pushed) = if effects.opacity < 1.0 || has_filter {
             let ink = ink(self).expand();
             let filter = convert_filters(&effects.filter.0, ink).map(Arc::new);
-            let backdrop_filter = convert_filters(&effects.backdrop_filter.0, ink).map(Arc::new);
+            let backdrop_filter = if has_backdrop_filter {
+                convert_filters(&effects.backdrop_filter.0, ink).map(Arc::new)
+            } else {
+                None
+            };
             let region = filter
                 .as_ref()
                 .map_or(ink, |filter| expanded(ink, filter.expansion_rect()));
