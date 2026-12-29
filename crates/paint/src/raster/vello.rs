@@ -192,12 +192,13 @@ impl VelloWorker {
                     let clip_path = clip.to_bez_path();
                     ctx.set_transform(shifted);
                     ctx.set_fill_rule(*fill);
+                    let has_backdrop = backdrop_filter.is_some();
                     if let Some(bf) = backdrop_filter.as_deref().and_then(convert_filter) {
                         ctx.push_backdrop_filter(&clip_path, Some(*alpha), bf);
                     }
                     let converted_filter = filter.as_deref().and_then(convert_filter);
                     ctx.push_layer(
-                        Some(&clip_path),
+                        if has_backdrop { None } else { Some(&clip_path) },
                         Some(*blend),
                         Some(*alpha),
                         None,

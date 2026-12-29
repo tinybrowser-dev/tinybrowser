@@ -670,9 +670,14 @@ fn render_filtered_group<S: PaintScene>(
             filtra::cpu::PixmapMut::from_data(&mut pixels, width, height),
             &mut pool,
             filtra_transform,
-            |img_group, _subregion, rect, data| {
+            |img_group, subregion, rect, data| {
                 let mut img_scene = Scene::new();
-                render_group(&mut img_scene, img_group, Affine::IDENTITY, patterns);
+                render_group(
+                    &mut img_scene,
+                    img_group,
+                    Affine::translate((f64::from(subregion.x), f64::from(subregion.y))),
+                    patterns,
+                );
                 let img_offset =
                     Affine::translate((-f64::from(rect.x0), -f64::from(rect.y0))) * local_offset;
                 if let Some(rendered) = crate::raster::render_scene_premul(

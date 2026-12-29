@@ -139,7 +139,7 @@ impl BinnedScene {
                         local_clip.x1 + fpad.2,
                         local_clip.y1 + fpad.3,
                     );
-                    let clip_bbox = if filter.is_some() {
+                    let clip_bbox = if filter.is_some() || backdrop_filter.is_some() {
                         active_clip
                     } else {
                         intersect_non_empty(active_clip, expanded_clip)

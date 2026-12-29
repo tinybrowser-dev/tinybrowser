@@ -7,7 +7,7 @@ use layout::{FragmentId, InlineFragment, NodeId, StyledNodeExt};
 use peniko::BlendMode;
 use servo_style::computed_values::isolation::T as Isolation;
 use servo_style::properties::ComputedValues;
-use servo_style::values::computed::OutlineStyle;
+use servo_style::values::computed::{OutlineStyle, ViewTransitionName};
 use servo_style::values::specified::box_::WillChangeBits;
 use taffy::Layout;
 
@@ -156,6 +156,18 @@ fn expanded(rect: Rect, by: Rect) -> Rect {
     )
 }
 
+// https://drafts.fxtf.org/filter-effects-2/#BackdropRoot
+// https://drafts.csswg.org/css-view-transitions-1/#view-transition-name-prop
+fn establishes_backdrop_root(style: &ComputedValues) -> bool {
+    let wc = style.get_box().will_change.bits;
+    let will_change_backdrop_root = wc.contains(WillChangeBits::BACKDROP_ROOT)
+        || (wc.contains(WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL)
+            && !wc.contains(WillChangeBits::POSITION));
+    style.get_box().isolation == Isolation::Isolate
+        || will_change_backdrop_root
+        || style.get_ui().view_transition_name != ViewTransitionName::none()
+}
+
 impl<'dom, 'a> ElementCx<'dom, 'a> {
     // https://drafts.fxtf.org/filter-effects-1/#placement
     // https://drafts.csswg.org/css-color-4/#transparency
@@ -171,14 +183,10 @@ impl<'dom, 'a> ElementCx<'dom, 'a> {
         let effects = style.get_effects();
         let transform = self.transform;
 
-        // https://drafts.fxtf.org/filter-effects-2/#BackdropRoot
+        let is_root = context.root_element_id == Some(self.node.id);
+        let has_backdrop_filter = !is_root && !effects.backdrop_filter.0.is_empty();
         let blend = convert_blend_mode(effects.mix_blend_mode);
-        let isolate = style.get_box().isolation == Isolation::Isolate
-            || style
-                .get_box()
-                .will_change
-                .bits
-                .contains(WillChangeBits::BACKDROP_ROOT);
+        let isolate = establishes_backdrop_root(&style);
         let blend_layer_pushed = layers.maybe_push_layer(
             scene,
             isolate || blend != BlendMode::default(),
@@ -203,8 +211,6 @@ impl<'dom, 'a> ElementCx<'dom, 'a> {
         let mask_pushed = self.maybe_push_css_mask_layer(scene);
 
         // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty — backdrop-filter has no effect on the root element and otherwise clips the backdrop root image to the element's border box.
-        let is_root = context.root_element_id == Some(self.node.id);
-        let has_backdrop_filter = !is_root && !effects.backdrop_filter.0.is_empty();
         let has_filter = !effects.filter.0.is_empty() || has_backdrop_filter;
         let (effects_pushed, backdrop_pushed) = if effects.opacity < 1.0 || has_filter {
             let ink = ink(self).expand();
@@ -229,18 +235,28 @@ impl<'dom, 'a> ElementCx<'dom, 'a> {
                 transform,
                 &region,
             );
-            let backdrop_pushed = layers.maybe_push_layer(
-                scene,
-                backdrop_filter.is_some(),
-                LayerEffects {
-                    blend_mode: BlendMode::default(),
-                    opacity: super::ALMOST_OPAQUE,
-                    filter: None,
-                    backdrop_filter,
-                },
-                transform,
-                &self.frame.border_box_shape(),
-            );
+            let backdrop_pushed = if backdrop_filter.is_some() {
+                layers.maybe_push_layer(
+                    scene,
+                    true,
+                    LayerEffects {
+                        blend_mode: BlendMode::default(),
+                        opacity: super::ALMOST_OPAQUE,
+                        filter: None,
+                        backdrop_filter,
+                    },
+                    transform,
+                    &self.frame.border_box_shape(),
+                )
+            } else {
+                layers.maybe_push_layer(
+                    scene,
+                    has_backdrop_filter,
+                    LayerEffects::opacity(super::ALMOST_OPAQUE),
+                    Affine::IDENTITY,
+                    &context.viewport_rect(),
+                )
+            };
             (effects_pushed, backdrop_pushed)
         } else {
             (false, false)
