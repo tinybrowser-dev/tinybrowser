@@ -2,11 +2,11 @@ use rt::SyncRwLock;
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use rt::JoinHandle;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 
 use crate::assignment::{Assignment, AssignmentClient, AssignmentRegistry};
 use crate::browser::TabRegistry;
@@ -14,38 +14,19 @@ use crate::carrier::RendererCarrier;
 use crate::context::{PartitionServices, UserContextId};
 use crate::link::{
     RendererCallPolicy, RendererHandle, RendererLock, RendererServices, RendererSetup,
-    RendererSlot, spawn_process, wake_slot_waiters,
+    spawn_process,
 };
 use crate::network::TabNetworkHandle;
 use crate::site::Site;
 use crate::storage::SessionStorage;
 use crate::wire::HostNotice;
+pub(crate) use crate::wire::{BrowsingContextGroupId, RendererGroup};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RendererId(pub(crate) u64);
 
-// https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct BrowsingContextGroupId(u64);
-
-impl BrowsingContextGroupId {
-    #[must_use]
-    pub(crate) fn new(raw: u64) -> Self {
-        Self(raw)
-    }
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-formalism
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum RendererGroup {
-    BrowsingContext(BrowsingContextGroupId),
-    // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a worker is not a browsing context, so it holds no browsing context group.
-    ServiceWorker,
-}
-
 #[derive(Clone, Debug)]
 pub enum SpawnError {
-    BudgetExhausted,
     Stopped,
     Launch(Arc<io::Error>),
 }
@@ -65,7 +46,6 @@ impl SpawnError {
 impl fmt::Display for SpawnError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BudgetExhausted => formatter.write_str("renderer process budget exhausted"),
             Self::Stopped => formatter.write_str("renderer manager stopped"),
             Self::Launch(error) => error.fmt(formatter),
         }
@@ -75,7 +55,7 @@ impl fmt::Display for SpawnError {
 impl std::error::Error for SpawnError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::BudgetExhausted | Self::Stopped => None,
+            Self::Stopped => None,
             Self::Launch(error) => Some(error.as_ref()),
         }
     }
@@ -85,16 +65,9 @@ impl From<SpawnError> for io::Error {
     fn from(error: SpawnError) -> Self {
         match error {
             SpawnError::Stopped => Self::new(io::ErrorKind::BrokenPipe, error),
-            SpawnError::BudgetExhausted | SpawnError::Launch(_) => Self::other(error),
+            SpawnError::Launch(_) => Self::other(error),
         }
     }
-}
-
-fn is_budget_exhausted(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .and_then(|cause| cause.downcast_ref::<SpawnError>())
-        .is_some_and(|error| matches!(error, SpawnError::BudgetExhausted))
 }
 
 #[derive(Clone, Debug)]
@@ -147,10 +120,6 @@ struct ManagerInner {
     tabs: TabRegistry,
     carrier: Arc<dyn RendererCarrier>,
     next: AtomicU64,
-    slots: Arc<Semaphore>,
-    spawning: Arc<AtomicUsize>,
-    teardowns: Arc<AtomicUsize>,
-    slot_released: Arc<watch::Sender<u64>>,
     registry: Arc<AssignmentRegistry>,
     state: tokio::sync::Mutex<ManagerState>,
     spare_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
@@ -193,17 +162,12 @@ impl RendererProcessManager {
     ) -> Self {
         let (releases, release_rx) = mpsc::unbounded_channel();
         let (spare_gen, _spare_gen_rx) = watch::channel(0);
-        let (slot_released, _slot_released_rx) = watch::channel(0);
         let inner = Arc::new(ManagerInner {
             setup,
             clock,
             sessions,
             browser,
             tabs,
-            slots: Arc::new(Semaphore::new(carrier.renderer_limit())),
-            spawning: Arc::new(AtomicUsize::new(0)),
-            teardowns: Arc::new(AtomicUsize::new(0)),
-            slot_released: Arc::new(slot_released),
             carrier,
             next: AtomicU64::new(1),
             registry: Arc::new(AssignmentRegistry::new(releases)),
@@ -298,12 +262,9 @@ impl RendererProcessManager {
                 }
             }
             state.locks.clear();
-            // https://docs.rs/tokio/latest/tokio/sync/struct.Semaphore.html#method.close — a page waiting for a slot during shutdown fails at once instead of waiting for renderers that are already stopping.
-            self.inner.slots.close();
             (spare, live)
         };
         notify_spare(&self.inner);
-        wake_slot_waiters(&self.inner.slot_released);
         let inflight = self.inner.spare_task.lock().await.take();
         if let Some(handle) = inflight {
             // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a spare spawn that stopped returning cannot hold shutdown: its process is gone with the browser either way.
@@ -317,7 +278,7 @@ impl RendererProcessManager {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — sharing is keyed by the caller's browsing context group as well as its site, so an independently created tab never shares a blocking event loop with another group.
+    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — every tab and worker for the same (user context, site) shares one renderer process; browsing context group isolation runs inside that process.
     pub(crate) async fn acquire(
         &self,
         client: AssignmentClient,
@@ -334,12 +295,11 @@ impl RendererProcessManager {
                     client.clone(),
                     user_context.clone(),
                     site.clone(),
-                    group,
                     network.clone(),
                     partition.clone(),
                 )
                 .await?;
-            match process.assign(assignment.id()).await {
+            match process.assign(assignment.id(), group).await {
                 Ok(()) => {
                     fill_spare(&self.inner);
                     return Ok(assignment);
@@ -359,34 +319,66 @@ impl RendererProcessManager {
         client: AssignmentClient,
         user_context: UserContextId,
         site: Site,
-        group: RendererGroup,
         network: TabNetworkHandle,
         partition: PartitionServices,
     ) -> io::Result<(Arc<RendererHandle>, Arc<Assignment>)> {
         let lock = RendererLock {
-            user_context: user_context.clone(),
+            user_context,
             site: site.clone(),
-            group,
         };
-        let acquired = match self.take_spare().await? {
-            Some(spare) => {
-                spare.bind_spare(&partition, &self.inner.registry);
-                Acquired::Shared(spare)
+        let existing = {
+            let mut state = self.inner.state.lock().await;
+            if matches!(state.spare, Spare::ShuttingDown) {
+                return Err(SpawnError::Stopped.into());
             }
-            None => match self.acquire_process(lock.clone(), partition.clone()).await {
-                Ok(acquired) => acquired,
-                // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a spare that finished spawning while this page waited for a slot is the budget the page was waiting for, so the page adopts it instead of failing.
-                Err(error) if is_budget_exhausted(&error) => match self.take_spare().await? {
-                    Some(spare) => {
-                        spare.bind_spare(&partition, &self.inner.registry);
-                        Acquired::Shared(spare)
+            if let Some(process) = take_reusable(&mut state, &lock) {
+                let assignment = self.inner.registry.reserve(
+                    Arc::clone(&process),
+                    client,
+                    site,
+                    network,
+                    partition,
+                );
+                return Ok((process, assignment));
+            }
+            if let Some(spare) = take_ready_spare(&mut state) {
+                spare.bind_spare(&partition, &self.inner.registry);
+                record_lock(&mut state, lock.clone(), &spare);
+                let assignment = self.inner.registry.reserve(
+                    Arc::clone(&spare),
+                    client,
+                    site,
+                    network,
+                    partition,
+                );
+                return Ok((spare, assignment));
+            }
+            None::<Arc<RendererHandle>>
+        };
+        let acquired = match existing {
+            Some(process) => Acquired::Shared(process),
+            None => {
+                match spawn_renderer(&self.inner, Some((lock.clone(), partition.clone()))).await {
+                    Ok(process) => Acquired::Spawned(process),
+                    Err(error) => {
+                        let error = SpawnError::from_spawn(error);
+                        let mut state = self.inner.state.lock().await;
+                        if !matches!(state.spare, Spare::Spawning | Spare::ShuttingDown) {
+                            state.spare = Spare::Failed(error.clone());
+                        }
+                        return Err(error.into());
                     }
-                    None => return Err(error),
-                },
-                Err(error) => return Err(error),
-            },
+                }
+            }
         };
         let mut state = self.inner.state.lock().await;
+        if matches!(state.spare, Spare::ShuttingDown) {
+            drop(state);
+            if let Acquired::Spawned(process) = acquired {
+                process.shutdown().await;
+            }
+            return Err(SpawnError::Stopped.into());
+        }
         if matches!(state.spare, Spare::Failed(_)) {
             state.spare = Spare::Empty;
         }
@@ -397,91 +389,44 @@ impl RendererProcessManager {
             }
             Acquired::Shared(process) => process,
         };
-        let processes = state.locks.entry(lock).or_default();
-        if !processes.iter().any(|candidate| {
-            candidate
-                .upgrade()
-                .is_some_and(|candidate| Arc::ptr_eq(&candidate, &process))
-        }) {
-            processes.push(Arc::downgrade(&process));
-        }
+        record_lock(&mut state, lock, &process);
         let assignment =
             self.inner
                 .registry
                 .reserve(Arc::clone(&process), client, site, network, partition);
         Ok((process, assignment))
     }
+}
 
-    async fn take_spare(&self) -> io::Result<Option<Arc<RendererHandle>>> {
-        let mut state = self.inner.state.lock().await;
-        if matches!(state.spare, Spare::ShuttingDown) {
-            return Err(SpawnError::Stopped.into());
-        }
-        Ok(match std::mem::replace(&mut state.spare, Spare::Empty) {
-            Spare::Ready(handle) if handle.alive.load(Ordering::Relaxed) => Some(handle),
-            Spare::Ready(_) | Spare::Empty => None,
-            other @ (Spare::Spawning | Spare::Failed(_) | Spare::ShuttingDown) => {
-                state.spare = other;
-                None
-            }
-        })
-    }
+fn take_reusable(state: &mut ManagerState, lock: &RendererLock) -> Option<Arc<RendererHandle>> {
+    let candidates = state.locks.get_mut(lock)?;
+    candidates.retain(|candidate| {
+        candidate
+            .upgrade()
+            .is_some_and(|process| process.alive.load(Ordering::Relaxed))
+    });
+    candidates.iter().find_map(Weak::upgrade)
+}
 
-    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — Chromium's process limit is soft and it exceeds the limit rather than block, but ours is a hard embedder bound, so a full budget must still answer. A page waits only for a slot that is already on its way back or still being acquired, both of which settle within a bound; a live renderer never settles, and waiting for one would hang the navigation; a generation bump means one settled during the try, so the page retries before it gives up.
-    async fn acquire_process(
-        &self,
-        lock: RendererLock,
-        partition: PartitionServices,
-    ) -> io::Result<Acquired> {
-        loop {
-            let mut released = self.inner.slot_released.subscribe();
-            match spawn_slot(&self.inner, Some((lock.clone(), partition.clone()))).await {
-                Ok(Some(process)) => return Ok(Acquired::Spawned(process)),
-                Ok(None) => {
-                    if let Some(process) = self.reusable_process(&lock).await {
-                        return Ok(Acquired::Shared(process));
-                    }
-                    let settling = self.inner.spawning.load(Ordering::Acquire)
-                        + self.inner.teardowns.load(Ordering::Acquire);
-                    if settling == 0 {
-                        let starting = {
-                            let state = self.inner.state.lock().await;
-                            matches!(state.spare, Spare::Spawning)
-                        };
-                        if !starting {
-                            match released.has_changed() {
-                                Ok(true) => continue,
-                                Ok(false) => return Err(SpawnError::BudgetExhausted.into()),
-                                Err(_) => return Err(SpawnError::Stopped.into()),
-                            }
-                        }
-                    }
-                    if released.changed().await.is_err() {
-                        return Err(SpawnError::Stopped.into());
-                    }
-                }
-                Err(error) => {
-                    let error = SpawnError::from_spawn(error);
-                    let mut state = self.inner.state.lock().await;
-                    if !matches!(state.spare, Spare::Spawning | Spare::ShuttingDown) {
-                        state.spare = Spare::Failed(error.clone());
-                    }
-                    drop(state);
-                    return Err(error.into());
-                }
-            }
+fn take_ready_spare(state: &mut ManagerState) -> Option<Arc<RendererHandle>> {
+    match std::mem::replace(&mut state.spare, Spare::Empty) {
+        Spare::Ready(handle) if handle.alive.load(Ordering::Relaxed) => Some(handle),
+        Spare::Ready(_) | Spare::Empty => None,
+        other @ (Spare::Spawning | Spare::Failed(_) | Spare::ShuttingDown) => {
+            state.spare = other;
+            None
         }
     }
+}
 
-    async fn reusable_process(&self, lock: &RendererLock) -> Option<Arc<RendererHandle>> {
-        let mut state = self.inner.state.lock().await;
-        let candidates = state.locks.entry(lock.clone()).or_default();
-        candidates.retain(|candidate| {
-            candidate
-                .upgrade()
-                .is_some_and(|process| process.alive.load(Ordering::Relaxed))
-        });
-        candidates.iter().find_map(Weak::upgrade)
+fn record_lock(state: &mut ManagerState, lock: RendererLock, process: &Arc<RendererHandle>) {
+    let processes = state.locks.entry(lock).or_default();
+    if !processes.iter().any(|candidate| {
+        candidate
+            .upgrade()
+            .is_some_and(|candidate| Arc::ptr_eq(&candidate, process))
+    }) {
+        processes.push(Arc::downgrade(process));
     }
 }
 
@@ -511,13 +456,11 @@ async fn release_loop(
             (shutdown, !shutting_down)
         };
         if shutdown {
-            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a wedged page turn cannot be interrupted in-process, so one renderer's teardown must not hold back the release of every other renderer's slot.
+            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a wedged page turn cannot be interrupted in-process, so one renderer's teardown must not hold back other releases.
             rt::spawn(async move {
                 process.shutdown().await;
             });
         } else {
-            // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — another assignment took the process before its teardown began, so its slot is not coming back and a waiting page must stop waiting for it.
-            process.slot.cancel_teardown();
             drop(process);
         }
         if refill {
@@ -572,29 +515,21 @@ fn fill_spare(inner: &Arc<ManagerInner>) {
 
 // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/spare_render_process_host_manager_impl.cc — the spare is one object that moves Empty -> Spawning -> Ready or Failed; this is the only place a spawn result becomes a spare state.
 async fn launch_spare(inner: &Arc<ManagerInner>) -> Result<(), SpawnError> {
-    let result = spawn_slot(inner, None).await;
+    let result = spawn_renderer(inner, None).await;
     let mut shutdown_after = None;
     let outcome = {
         let mut state = inner.state.lock().await;
         if matches!(state.spare, Spare::ShuttingDown) {
-            if let Ok(Some(handle)) = result {
+            if let Ok(handle) = result {
                 shutdown_after = Some(handle);
             }
             Err(SpawnError::Stopped)
         } else {
             match result {
-                Ok(Some(spare)) => {
+                Ok(spare) => {
                     replay_fonts(inner, &spare);
                     state.spare = Spare::Ready(spare);
                     Ok(())
-                }
-                Ok(None) if has_live_renderer(&state) => {
-                    state.spare = Spare::Empty;
-                    Ok(())
-                }
-                Ok(None) => {
-                    state.spare = Spare::Failed(SpawnError::BudgetExhausted);
-                    Err(SpawnError::BudgetExhausted)
                 }
                 Err(error) => {
                     let error = SpawnError::from_spawn(error);
@@ -605,7 +540,6 @@ async fn launch_spare(inner: &Arc<ManagerInner>) -> Result<(), SpawnError> {
         }
     };
     notify_spare(inner);
-    wake_slot_waiters(&inner.slot_released);
     if let Some(handle) = shutdown_after {
         handle.shutdown().await;
     }
@@ -636,39 +570,10 @@ fn live_processes(state: &ManagerState) -> Vec<Arc<RendererHandle>> {
         .collect()
 }
 
-// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a slot whose process is still being acquired settles within the handshake timeout, and at once when its tab closes and cancels the acquisition, so a page may wait for it. A slot held by a live renderer settles only when that renderer's tab closes, which is not something a navigation may block on.
-struct SpawnInFlight {
-    spawning: Arc<AtomicUsize>,
-    released: Arc<watch::Sender<u64>>,
-}
-
-impl SpawnInFlight {
-    fn begin(inner: &ManagerInner) -> Self {
-        inner.spawning.fetch_add(1, Ordering::AcqRel);
-        Self {
-            spawning: Arc::clone(&inner.spawning),
-            released: Arc::clone(&inner.slot_released),
-        }
-    }
-}
-
-impl Drop for SpawnInFlight {
-    fn drop(&mut self) {
-        self.spawning.fetch_sub(1, Ordering::AcqRel);
-        wake_slot_waiters(&self.released);
-    }
-}
-
-async fn spawn_slot(
+async fn spawn_renderer(
     inner: &Arc<ManagerInner>,
     bound: Option<(RendererLock, PartitionServices)>,
-) -> io::Result<Option<Arc<RendererHandle>>> {
-    let slot = match Arc::clone(&inner.slots).try_acquire_owned() {
-        Ok(slot) => slot,
-        Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(None),
-        Err(tokio::sync::TryAcquireError::Closed) => return Err(SpawnError::Stopped.into()),
-    };
-    let in_flight = SpawnInFlight::begin(inner);
+) -> io::Result<Arc<RendererHandle>> {
     {
         let state = inner.state.lock().await;
         if matches!(state.spare, Spare::ShuttingDown) {
@@ -676,11 +581,6 @@ async fn spawn_slot(
         }
     }
     let id = RendererId(inner.next.fetch_add(1, Ordering::Relaxed));
-    let slot = RendererSlot::new(
-        slot,
-        Arc::clone(&inner.teardowns),
-        Arc::clone(&inner.slot_released),
-    );
     let process = Arc::new(
         spawn_process(
             id,
@@ -696,10 +596,8 @@ async fn spawn_slot(
                 policy: inner.policy,
                 extension_api: inner.browser.extension_api().clone(),
             },
-            slot,
         )
         .await?,
     );
-    drop(in_flight);
-    Ok(Some(process))
+    Ok(process)
 }

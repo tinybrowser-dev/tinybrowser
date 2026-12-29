@@ -100,7 +100,6 @@ fn try_install_all(
             transport: TransportConfig::native(NativeOptions::default()),
             carrier: Arc::new(ProcessCarrier::new(ProcessCarrierOptions {
                 sandbox: RendererSandbox::Disabled,
-                process_limit: 1,
                 fonts: FontConfig::default(),
                 env: Vec::new(),
                 log_level: Level::Info,

@@ -340,7 +340,6 @@ async fn serve_inner(
         data_home,
         port,
         sandbox,
-        process_limit,
         fonts,
         renderer_env,
         extensions,
@@ -383,7 +382,6 @@ async fn serve_inner(
         transport,
         carrier: Arc::new(ProcessCarrier::new(ProcessCarrierOptions {
             sandbox,
-            process_limit,
             fonts,
             env: renderer_env,
             log_level,

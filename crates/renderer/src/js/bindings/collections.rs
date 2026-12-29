@@ -5,7 +5,7 @@ use super::node::core::{
 use super::{live_collection, world, world_for_node, wrap_node};
 
 use rquickjs::{
-    Atom, Ctx, Exception, Function, Object, Result, Value,
+    Atom, Class, Ctx, Exception, Function, Object, Result, Value,
     class::{ExoticSetResult, Trace},
     object::Property,
 };
@@ -1337,30 +1337,113 @@ fn append_blank_options(ctx: &Ctx<'_>, select: NodeId, count: usize) -> Result<(
     apply_inserted(ctx, select, &options, true)
 }
 
+#[derive(Trace, rquickjs::JsLifetime)]
+pub(crate) struct JsStaticNodeList {
+    length: u32,
+}
+
+impl rquickjs::class::ClassU32Getter for JsStaticNodeList {
+    fn get_u32(&self) -> u32 {
+        self.length
+    }
+}
+
+impl<'js> rquickjs::class::JsClass<'js> for JsStaticNodeList {
+    const NAME: &'static str = "NodeList";
+    type Mutable = rquickjs::class::Readable;
+
+    fn prototype(ctx: &Ctx<'js>) -> Result<Option<Object<'js>>> {
+        world(ctx)?
+            .borrow()
+            .brand("NodeList")
+            .map(|proto| proto.restore(ctx))
+            .transpose()
+    }
+
+    fn constructor(_ctx: &Ctx<'js>) -> Result<Option<rquickjs::function::Constructor<'js>>> {
+        Ok(None)
+    }
+}
+
 // https://webidl.spec.whatwg.org/#legacy-platform-object-getownproperty
 pub(super) fn static_node_list<'js>(ctx: &Ctx<'js>, handles: &[Handle]) -> Result<Value<'js>> {
-    let prototype = world(ctx)?
-        .borrow()
-        .brand("NodeList")
-        .ok_or_else(|| Exception::throw_internal(ctx, "NodeList prototype missing"))?;
-    let list = Object::new(ctx.clone())?;
-    list.set_prototype(Some(&prototype.restore(ctx)?))?;
+    let length = u32::try_from(handles.len())
+        .map_err(|_| Exception::throw_range(ctx, "NodeList length too large"))?;
+    let list = Class::instance(ctx.clone(), JsStaticNodeList { length })?;
+    let object = list
+        .as_object()
+        .ok_or_else(|| Exception::throw_internal(ctx, "NodeList is not an object"))?;
     for (index, handle) in handles.iter().enumerate() {
-        list.prop(
-            index.to_string(),
+        let key = Atom::from_u32(
+            ctx.clone(),
+            u32::try_from(index)
+                .map_err(|_| Exception::throw_range(ctx, "NodeList index too large"))?,
+        )?;
+        object.prop(
+            key,
             Property::from(wrap_node(ctx, handle.0)?)
                 .enumerable()
                 .configurable(),
         )?;
     }
-    let length = u32::try_from(handles.len())
-        .map_err(|_| Exception::throw_range(ctx, "NodeList length too large"))?;
-    let finish: Function = crate::js::bridge::object(ctx)?.get("__tbFinishStaticNodeList")?;
-    let (): () = finish.call((list.clone(), length))?;
     Ok(list.into_value())
 }
 
+// https://dom.spec.whatwg.org/#dom-nodelist-item
+fn node_list_item<'js>(
+    ctx: Ctx<'js>,
+    this: rquickjs::function::This<Value<'js>>,
+    index: super::webidl::WebIdlUnsignedLong,
+) -> Result<Value<'js>> {
+    let Some(object) = this.0.as_object() else {
+        return Err(Exception::throw_type(&ctx, "Illegal invocation"));
+    };
+    let index = index.0;
+    if Class::<JsStaticNodeList>::from_object(object).is_some() {
+        let key = Atom::from_u32(ctx.clone(), index)?;
+        let value: Value<'js> = object.get(key)?;
+        return Ok(if value.is_undefined() {
+            Value::new_null(ctx)
+        } else {
+            value
+        });
+    }
+    if let Some(list) = Class::<JsNodeList>::from_object(object) {
+        return node_list_generated::NodeList::item(&*list.borrow(), ctx, index);
+    }
+    Err(Exception::throw_type(&ctx, "Illegal invocation"))
+}
+
 pub(crate) fn install_collection_brand(ctx: &Ctx<'_>) -> Result<()> {
+    let prototype = world(ctx)?
+        .borrow()
+        .brand("NodeList")
+        .ok_or_else(|| Exception::throw_internal(ctx, "NodeList prototype missing"))?
+        .restore(ctx)?;
+    let object_ctor: Object = ctx.globals().get("Object")?;
+    let get_own_desc: Function = object_ctor.get("getOwnPropertyDescriptor")?;
+    let length_desc: Object = get_own_desc.call((prototype.clone(), "length"))?;
+    let fallback_length: Function = length_desc.get("get")?;
+    let length_get = Class::<JsStaticNodeList>::getter_u32_or(ctx.clone(), fallback_length)?
+        .with_name("get length")?
+        .with_length(0)?;
+    prototype.prop(
+        "length",
+        super::host::Attribute {
+            getter: length_get,
+            setter: None,
+        },
+    )?;
+    let item_fn = Function::new(ctx.clone(), node_list_item)?
+        .with_name("item")?
+        .with_length(1)?;
+    prototype.prop(
+        "item",
+        Property::from(item_fn)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
     let bridge = crate::js::bridge::object(ctx)?;
     crate::js::host_fn::register_host_fns!(
         bridge,

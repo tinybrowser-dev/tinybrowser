@@ -420,6 +420,17 @@ th h2 {
   stroke-dasharray: 2 3;
 }
 
+.chart .chart-pin-bump line {
+  stroke: var(--fg-2);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.chart .chart-pin-label {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
 .chart .axis {
   fill: var(--fg-1);
   font-size: var(--text-sm);

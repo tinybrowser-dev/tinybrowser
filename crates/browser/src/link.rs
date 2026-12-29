@@ -106,12 +106,11 @@ type BrowserServiceResponder = exchange::Responder<BrowserToRenderer>;
 type RendererRouter = exchange::Router<RendererToBrowser>;
 type ResponseUpload = exchange::Upload<BrowserToRenderer, RendererToBrowser>;
 
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RendererLock {
     pub(crate) user_context: UserContextId,
     pub(crate) site: Site,
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
-    pub(crate) group: crate::manager::RendererGroup,
 }
 
 pub(crate) struct RendererHandle {
@@ -123,89 +122,6 @@ pub(crate) struct RendererHandle {
     pub(crate) assignments: AtomicUsize,
     events: SyncMutex<Option<EventSubscription>>,
     policy: RendererCallPolicy,
-    pub(crate) slot: RendererSlot,
-}
-
-// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a process leaves the renderer budget when its teardown finishes, not when its last tab lets go. A page may wait for that release, because the teardown is bounded and the process is already gone; a live renderer never gives its slot back, so waiting for one would hang.
-pub(crate) struct RendererSlot {
-    state: SyncMutex<SlotState>,
-    teardowns: Arc<AtomicUsize>,
-    released: Arc<watch::Sender<u64>>,
-}
-
-struct SlotState {
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    teardown: bool,
-}
-
-impl RendererSlot {
-    pub(crate) fn new(
-        permit: tokio::sync::OwnedSemaphorePermit,
-        teardowns: Arc<AtomicUsize>,
-        released: Arc<watch::Sender<u64>>,
-    ) -> Self {
-        Self {
-            state: SyncMutex::new(SlotState {
-                permit: Some(permit),
-                teardown: false,
-            }),
-            teardowns,
-            released,
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, SlotState> {
-        self.state.lock()
-    }
-
-    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a closing tab's page is on its way out before its task finishes shutting down, which is the window a page needing the budget must wait for.
-    pub(crate) fn begin_teardown(&self) {
-        let mut state = self.lock();
-        if state.teardown || state.permit.is_none() {
-            return;
-        }
-        state.teardown = true;
-        self.teardowns.fetch_add(1, Ordering::AcqRel);
-    }
-
-    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the process was adopted again before its teardown started, so its slot is not coming back.
-    pub(crate) fn cancel_teardown(&self) {
-        let canceled = {
-            let mut state = self.lock();
-            std::mem::take(&mut state.teardown)
-        };
-        if canceled {
-            self.teardowns.fetch_sub(1, Ordering::AcqRel);
-            wake_slot_waiters(&self.released);
-        }
-    }
-
-    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the process is gone: its slot is free no matter who still holds the handle.
-    pub(crate) fn release(&self) {
-        let (permit, teardown) = {
-            let mut state = self.lock();
-            (state.permit.take(), std::mem::take(&mut state.teardown))
-        };
-        let Some(permit) = permit else {
-            return;
-        };
-        if teardown {
-            self.teardowns.fetch_sub(1, Ordering::AcqRel);
-        }
-        drop(permit);
-        wake_slot_waiters(&self.released);
-    }
-}
-
-impl Drop for RendererSlot {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-pub(crate) fn wake_slot_waiters(released: &watch::Sender<u64>) {
-    let next = released.borrow().wrapping_add(1);
-    let _ = released.send(next);
 }
 
 pub(crate) struct ResponseWriter {
@@ -294,11 +210,15 @@ impl RendererHandle {
         self.tasks.lock().push(detach);
     }
 
-    pub(crate) async fn assign(&self, assignment: RendererAssignmentId) -> Result<(), TabError> {
+    pub(crate) async fn assign(
+        &self,
+        assignment: RendererAssignmentId,
+        group: crate::wire::RendererGroup,
+    ) -> Result<(), TabError> {
         let response = self
             .bounded(
                 self.client
-                    .call(RendererCall::Assign { assignment }, Queue::Data),
+                    .call(RendererCall::Assign { assignment, group }, Queue::Data),
             )
             .await?;
         settle_reply(
@@ -560,8 +480,6 @@ impl RendererHandle {
                 let _ = timeout(remaining, &mut task).await;
             }
         }
-        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the process is gone, so its slot returns to the budget here, even while another reference still holds this handle.
-        self.slot.release();
     }
 }
 
@@ -3616,7 +3534,6 @@ pub(crate) async fn spawn_process(
     id: RendererId,
     bound: Option<(RendererLock, PartitionServices)>,
     services: RendererServices,
-    slot: RendererSlot,
 ) -> io::Result<RendererHandle> {
     let RendererServices {
         setup,
@@ -3705,7 +3622,6 @@ pub(crate) async fn spawn_process(
         assignments: AtomicUsize::new(0),
         events: SyncMutex::new(events),
         policy,
-        slot,
     })
 }
 

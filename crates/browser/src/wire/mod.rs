@@ -37,6 +37,25 @@ impl RendererAssignmentId {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BrowsingContextGroupId(u64);
+
+impl BrowsingContextGroupId {
+    #[must_use]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-formalism
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RendererGroup {
+    BrowsingContext(BrowsingContextGroupId),
+    // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a worker is not a browsing context, so it holds no browsing context group.
+    ServiceWorker,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RgbaFrame {
     pub width: u32,
@@ -83,6 +102,7 @@ pub enum RendererCall {
     // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the browser learns that a pooled renderer is dead from the round trip, not from a notice that a closed link still accepts.
     Assign {
         assignment: RendererAssignmentId,
+        group: RendererGroup,
     },
     Command {
         assignment: RendererAssignmentId,
@@ -101,6 +121,11 @@ pub enum HostNotice {
         js_heap_limit: renderer::JsHeapLimit,
     },
     Shutdown,
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
+    Adopt {
+        assignment: RendererAssignmentId,
+        opener: RendererAssignmentId,
+    },
     Release {
         assignment: RendererAssignmentId,
     },

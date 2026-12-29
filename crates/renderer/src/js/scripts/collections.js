@@ -6,44 +6,6 @@ import { Array, Object, Proxy, Reflect, Symbol, TypeError, __tbApply } from './p
   delete host.__tbWindowNamedValue;
   delete host.__tbWindowNamedHas;
   const native = globalThis.NodeList.prototype;
-  // https://dom.spec.whatwg.org/#interface-nodelist — NodeList uses Array.prototype iterator methods, matching Chromium, WebKit, and WPT
-  // https://webidl.spec.whatwg.org/#legacy-platform-object-getownproperty
-  {
-    const lengthDesc = Object.getOwnPropertyDescriptor(native, 'length');
-    const nativeLength = lengthDesc.get;
-    const nativeItem = native.item;
-    class StaticNodeList extends function(list) { return list; } {
-      #length;
-      constructor(list, length) {
-        super(list);
-        this.#length = length;
-      }
-      static {
-        Object.defineProperty(native, 'length', {
-          get: function() {
-            try { return this.#length; } catch { return __tbApply(nativeLength, this, []); }
-          },
-          enumerable: lengthDesc.enumerable,
-          configurable: lengthDesc.configurable,
-        });
-        Object.defineProperty(native, 'item', {
-          value: function item(index) {
-            if (#length in this) {
-              const value = this[index >>> 0];
-              return value === undefined ? null : value;
-            }
-            return __tbApply(nativeItem, this, arguments);
-          },
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      }
-    }
-    host.__tbFinishStaticNodeList = function(list, length) {
-      new StaticNodeList(list, length);
-    };
-  }
   // https://webidl.spec.whatwg.org/#es-iterable
   function installValueIterable(ctor) {
     const proto = ctor.prototype;

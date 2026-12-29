@@ -887,9 +887,9 @@ pub(crate) fn install_constants(target: &Object<'_>, constants: &[Constant]) -> 
     Ok(())
 }
 
-struct Attribute<'js> {
-    getter: Function<'js>,
-    setter: Option<Function<'js>>,
+pub(crate) struct Attribute<'js> {
+    pub(crate) getter: Function<'js>,
+    pub(crate) setter: Option<Function<'js>>,
 }
 
 impl<'js> AsProperty<'js, ()> for Attribute<'js> {

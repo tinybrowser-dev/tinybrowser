@@ -19,7 +19,6 @@ const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
 
 pub struct ProcessCarrierOptions {
     pub sandbox: RendererSandbox,
-    pub process_limit: usize,
     pub fonts: renderer::FontConfig,
     pub env: Vec<(String, String)>,
     pub log_level: logging::Level,
@@ -43,10 +42,6 @@ impl ProcessCarrier {
 }
 
 impl RendererCarrier for ProcessCarrier {
-    fn renderer_limit(&self) -> usize {
-        self.options.process_limit
-    }
-
     fn spawn(
         &self,
         kill: watch::Receiver<bool>,
