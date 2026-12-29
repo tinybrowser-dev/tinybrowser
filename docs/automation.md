@@ -41,7 +41,7 @@ Point any WebDriver client at `http://127.0.0.1:<port>` (`POST /session` for Cla
 `@tinybrowser/wasm` exposes the same CDP and WebDriver routes on Effect's `HttpRouter`:
 
 ```ts
-import { serveCdp, serveWebDriver } from "@tinybrowser/wasm/promise"
+import { serveCdp, serveWebDriver } from "@tinybrowser/wasm/promise/node"
 
 const cdp = await serveCdp(browser, { port: 9222 })
 const driver = await serveWebDriver(browser, { port: 4444 })
@@ -98,5 +98,5 @@ const bidi = await Bidi.connect(await browser.bidiSocket())
 | --- | --- |
 | All CLI daemon commands, flags, and defaults | [`src/cli.rs`](../src/cli.rs) (or `tinybrowser daemon --help`) |
 | Native CDP & WebDriver server implementation | [`crates/cdp/`](../crates/cdp/), [`crates/webdriver/`](../crates/webdriver/), [`crates/server/`](../crates/server/) |
-| Wasm `serveCdp` / `serveWebDriver` and route layers | [`packages/wasm/src/promise/index.ts`](../packages/wasm/src/promise/index.ts) |
+| Wasm `serveCdp` / `serveWebDriver` and route layers | [`packages/wasm/src/promise/node.ts`](../packages/wasm/src/promise/node.ts) |
 | Generated CDP & BiDi clients and error tags | [`packages/sdk/src/`](../packages/sdk/src/), [`tools/protocol-codegen/`](../tools/protocol-codegen/) |

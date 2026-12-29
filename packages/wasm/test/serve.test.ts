@@ -18,7 +18,7 @@ import {
   layerWebDriverRoutes,
   WebDriverServing,
 } from "../src/serve-webdriver";
-import { serveCdp, serveWebDriver } from "../src/promise/serve";
+import { serveCdp, serveWebDriver } from "../src/promise/node";
 import type { GuardRejection } from "../src/serve-request";
 import { loopbackRejection } from "../src/serve-request";
 import { waitUntil } from "./test-support";

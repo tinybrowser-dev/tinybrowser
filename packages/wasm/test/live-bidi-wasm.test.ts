@@ -12,8 +12,8 @@ import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import type { TinyBrowserPromise } from "../dist/promise/index.js";
-import { serveWebDriver } from "../dist/promise/index.js";
-import type { WebDriverServerHandle } from "../dist/promise/index.js";
+import { serveWebDriver } from "../dist/promise/node.js";
+import type { WebDriverServerHandle } from "../dist/promise/node.js";
 import {
   browseEnvironment,
   launchLiveBrowser,

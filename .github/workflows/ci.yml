@@ -139,6 +139,9 @@ jobs:
       - name: Wasm package declarations
         working-directory: packages/wasm
         run: bunx tsc -p tsconfig.build.json
+      - name: Wasm browser bundle check
+        working-directory: packages/wasm
+        run: bun run check:browser-bundle
       - name: SDK typecheck against the wasm package
         working-directory: packages/sdk
         run: bun run typecheck
@@ -158,6 +161,25 @@ jobs:
       - name: Executor tests
         working-directory: apps/executor
         run: bun run test
+      - name: Executor deploy bundle
+        working-directory: apps/executor
+        run: |
+          set -euo pipefail
+          outdir="$(mktemp -d)"
+          trap 'rm -rf "$outdir"' EXIT
+          output="$(bun build index.ts \
+            --target=browser \
+            --minify \
+            --external=apps \
+            --external=apps/* \
+            --external=@tinybrowser/wasm/dist/wasm/*.wasm \
+            --external=@tinybrowser/wasm/instantiate \
+            --outfile="$outdir/index.ts" 2>&1)"
+          printf '%s\n' "$output"
+          if grep -q "Browser polyfill for module" <<<"$output"; then
+            echo "::error::apps/executor browser bundle pulled in a Node builtin polyfill"
+            exit 1
+          fi
       - name: Website check
         working-directory: apps/website
         run: bun run check:ci
