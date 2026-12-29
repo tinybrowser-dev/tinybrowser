@@ -4,8 +4,11 @@ import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { join } from "node:path";
 
-import type { BrowserTab, TinyBrowser } from "@tinybrowser/wasm";
-import type { TinyBrowserPromise } from "@tinybrowser/wasm/promise";
+import type {
+  BrowserTabPromise,
+  TinyBrowserPromise,
+  UserContextPromise,
+} from "@tinybrowser/wasm/promise";
 
 import { parseActions, runActions } from "../act.js";
 import { collectScrollMetrics, formatSnapshot } from "../snapshot.js";
@@ -134,18 +137,18 @@ async function startServer(): Promise<LiveServer> {
   };
 }
 
-function snapshotStored(tab: BrowserTab): StoredSnapshot {
-  const tree = tab.getFullAXTree({
+async function snapshotStored(tab: BrowserTabPromise): Promise<StoredSnapshot> {
+  const tree = await tab.getFullAXTree({
     includeIgnored: false,
     includeText: true,
     maxNodes: 2000,
     includeFrames: true,
   });
-  const scroll = collectScrollMetrics(tab);
+  const scroll = await collectScrollMetrics(tab);
   const result = formatSnapshot({
     tree,
-    url: tab.url(),
-    title: tab.title(),
+    url: await tab.url(),
+    title: await tab.title(),
     scroll,
   });
   return {
@@ -188,9 +191,12 @@ function fakeRef(
   return { ...base, ref, name, nth: 99 };
 }
 
-async function openApp(): Promise<{ tab: BrowserTab; context: ReturnType<TinyBrowser["createUserContext"]> }> {
-  const context = browser.createUserContext();
-  const tab = context.createTab();
+async function openApp(): Promise<{
+  tab: BrowserTabPromise;
+  context: UserContextPromise;
+}> {
+  const context = await browser.createUserContext();
+  const tab = await context.createTab();
   const navigation = await tab.navigate(`${live.baseUrl}${APP_PATH}`, {
     waitUntil: "load",
   });
@@ -249,7 +255,7 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
   test("clicks by ref, selector, and modifier-free pointer", async () => {
     const { tab, context } = await openApp();
     try {
-      const snapshot = snapshotStored(tab);
+      const snapshot = await snapshotStored(tab);
       const byRef = await runActions(
         tab,
         [{ op: "click", ref: refFor(snapshot, "button", "Increment") }],
@@ -257,23 +263,23 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
       );
       expect(byRef.ok).toBe(true);
       expect(byRef.executed).toBe(1);
-      expect(tab.evaluate("String(window.__count)")).toBe("1");
+      expect(await tab.evaluate("String(window.__count)")).toBe("1");
 
       const bySelector = await runActions(tab, [
         { op: "click", selector: "#increment" },
       ]);
       expect(bySelector.ok).toBe(true);
-      expect(tab.evaluate("String(window.__count)")).toBe("2");
+      expect(await tab.evaluate("String(window.__count)")).toBe("2");
     } finally {
-      tab.dispose();
-      context.dispose();
+      await tab.close();
+      await context.close();
     }
   });
 
   test("fills a field and presses a modified key", async () => {
     const { tab, context } = await openApp();
     try {
-      const snapshot = snapshotStored(tab);
+      const snapshot = await snapshotStored(tab);
       const result = await runActions(
         tab,
         [
@@ -293,19 +299,19 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
       );
       expect(result.ok).toBe(true);
       expect(result.executed).toBe(2);
-      expect(tab.evaluate("String(window.__fill)")).toBe("Ada");
-      expect(tab.evaluate("String(window.__change)")).toBe("Ada");
-      expect(tab.evaluate("String(window.__key)")).toBe("Enter:true:true");
+      expect(await tab.evaluate("String(window.__fill)")).toBe("Ada");
+      expect(await tab.evaluate("String(window.__change)")).toBe("Ada");
+      expect(await tab.evaluate("String(window.__key)")).toBe("Enter:true:true");
     } finally {
-      tab.dispose();
-      context.dispose();
+      await tab.close();
+      await context.close();
     }
   });
 
   test("selects options by label and index", async () => {
     const { tab, context } = await openApp();
     try {
-      const snapshot = snapshotStored(tab);
+      const snapshot = await snapshotStored(tab);
       const combobox = refFor(snapshot, "combobox", "");
       const result = await runActions(
         tab,
@@ -317,17 +323,17 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
       );
       expect(result.ok).toBe(true);
       expect(result.executed).toBe(2);
-      expect(tab.evaluate("String(window.__select)")).toBe("c");
+      expect(await tab.evaluate("String(window.__select)")).toBe("c");
     } finally {
-      tab.dispose();
-      context.dispose();
+      await tab.close();
+      await context.close();
     }
   });
 
   test("checks and unchecks only when the state changes", async () => {
     const { tab, context } = await openApp();
     try {
-      const snapshot = snapshotStored(tab);
+      const snapshot = await snapshotStored(tab);
       const checkbox = refFor(snapshot, "checkbox", "");
       const checked = await runActions(
         tab,
@@ -338,7 +344,7 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
         { snapshotId: snapshot.snapshotId, storedSnapshot: snapshot },
       );
       expect(checked.ok).toBe(true);
-      expect(tab.evaluate("String(window.__checked)")).toBe("true");
+      expect(await tab.evaluate("String(window.__checked)")).toBe("true");
 
       const unchecked = await runActions(
         tab,
@@ -346,17 +352,17 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
         { snapshotId: snapshot.snapshotId, storedSnapshot: snapshot },
       );
       expect(unchecked.ok).toBe(true);
-      expect(tab.evaluate("String(window.__checked)")).toBe("false");
+      expect(await tab.evaluate("String(window.__checked)")).toBe("false");
     } finally {
-      tab.dispose();
-      context.dispose();
+      await tab.close();
+      await context.close();
     }
   });
 
   test("hovers a node and scrolls the viewport", async () => {
     const { tab, context } = await openApp();
     try {
-      const snapshot = snapshotStored(tab);
+      const snapshot = await snapshotStored(tab);
       const hovered = await runActions(
         tab,
         [
@@ -374,17 +380,19 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
         { op: "scroll", direction: "down", amount: 4 },
       ]);
       expect(scrolled.ok).toBe(true);
-      expect(Number(tab.evaluate("String(window.scrollY)"))).toBeGreaterThan(0);
+      expect(
+        Number(await tab.evaluate("String(window.scrollY)")),
+      ).toBeGreaterThan(0);
     } finally {
-      tab.dispose();
-      context.dispose();
+      await tab.close();
+      await context.close();
     }
   });
 
   test("uploads a decoded base64 file", async () => {
     const { tab, context } = await openApp();
     try {
-      const snapshot = snapshotStored(tab);
+      const snapshot = await snapshotStored(tab);
       const result = await runActions(
         tab,
         [
@@ -403,19 +411,19 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
         { snapshotId: snapshot.snapshotId, storedSnapshot: snapshot },
       );
       expect(result.ok).toBe(true);
-      expect(tab.evaluate("String(window.__upload)")).toBe(
+      expect(await tab.evaluate("String(window.__upload)")).toBe(
         "1:note.txt:text/plain",
       );
     } finally {
-      tab.dispose();
-      context.dispose();
+      await tab.close();
+      await context.close();
     }
   });
 
   test("waits for text produced after a click", async () => {
     const { tab, context } = await openApp();
     try {
-      const snapshot = snapshotStored(tab);
+      const snapshot = await snapshotStored(tab);
       const result = await runActions(
         tab,
         [
@@ -426,17 +434,17 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
       );
       expect(result.ok).toBe(true);
       expect(result.executed).toBe(2);
-      expect(tab.text()).toContain("ready now");
+      expect(await tab.text()).toContain("ready now");
     } finally {
-      tab.dispose();
-      context.dispose();
+      await tab.close();
+      await context.close();
     }
   });
 
   test("rejects stale snapshots and stale refs", async () => {
     const { tab, context } = await openApp();
     try {
-      const snapshot = snapshotStored(tab);
+      const snapshot = await snapshotStored(tab);
       const increment = refFor(snapshot, "button", "Increment");
       const navigation = await tab.navigate(`${live.baseUrl}${OTHER_PATH}`, {
         waitUntil: "load",
@@ -453,7 +461,7 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
       expect(staleSnapshot.executed).toBe(0);
 
       await tab.navigate(`${live.baseUrl}${APP_PATH}`, { waitUntil: "load" });
-      const current = snapshotStored(tab);
+      const current = await snapshotStored(tab);
       const missing = {
         ...current,
         refs: [fakeRef(current, "e999", "Does Not Exist")],
@@ -472,15 +480,15 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
       expect(noSnapshot.ok).toBe(false);
       expect(noSnapshot.code).toBe("stale_snapshot");
     } finally {
-      tab.dispose();
-      context.dispose();
+      await tab.close();
+      await context.close();
     }
   });
 
   test("stops on the first failed action", async () => {
     const { tab, context } = await openApp();
     try {
-      const snapshot = snapshotStored(tab);
+      const snapshot = await snapshotStored(tab);
       const increment = refFor(snapshot, "button", "Increment");
       const result = await runActions(
         tab,
@@ -495,10 +503,10 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
       expect(result.executed).toBe(1);
       expect(result.haltedAt).toBe(1);
       expect(result.code).toBe("stale_ref");
-      expect(tab.evaluate("String(window.__count)")).toBe("1");
+      expect(await tab.evaluate("String(window.__count)")).toBe("1");
     } finally {
-      tab.dispose();
-      context.dispose();
+      await tab.close();
+      await context.close();
     }
   });
 });

@@ -1,4 +1,5 @@
 import * as Data from "effect/Data";
+import type * as Duration from "effect/Duration";
 
 export interface FetchHeader {
   name: string;
@@ -919,19 +920,18 @@ export interface StepResult {
 }
 
 export interface BudgetOptions {
-  timeoutMs?: number;
+  timeout?: Duration.Input;
   maxSteps?: number;
   maxIdleSteps?: number;
-  signal?: AbortSignal;
 }
 
-export class StateConversionError extends TypeError {
+export class StateConversionError extends Data.TaggedError("StateConversionError")<{
   readonly path: string;
-
-  constructor(path: string, message: string) {
-    super(`${path}: ${message}`);
-    this.name = "StateConversionError";
-    this.path = path;
+  readonly detail: string;
+}> {
+  constructor(path: string, detail: string) {
+    super({ path, detail });
+    this.message = `${path}: ${detail}`;
   }
 }
 

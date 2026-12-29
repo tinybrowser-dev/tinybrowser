@@ -1,8 +1,5 @@
-import type {
-  NavigationOptions,
-  NavigationResult,
-  WaitUntil,
-} from "@tinybrowser/wasm";
+import type { NavigationResult, WaitUntil } from "@tinybrowser/wasm";
+import type { PromiseNavigationOptions } from "@tinybrowser/wasm/promise";
 
 export interface PageSnapshot {
   readonly url: string;
@@ -32,7 +29,7 @@ export function navigationOptions(
     readonly maxSteps?: number | undefined;
   },
   signal: AbortSignal,
-): NavigationOptions {
+): PromiseNavigationOptions {
   const waitUntil = parseWaitUntil(input.waitUntil);
   return {
     ...(waitUntil === undefined ? {} : { waitUntil }),
@@ -104,7 +101,10 @@ export function pageOutput(
 const DEFAULT_EVAL_TIMEOUT_MS = 5000;
 
 export interface EvalTarget {
-  evaluate(expression: string, options?: { readonly timeoutMs?: number }): string;
+  evaluate(
+    expression: string,
+    options?: { readonly timeoutMs?: number },
+  ): Promise<string> | string;
 }
 
 export interface BrowseEvalInput {
@@ -116,7 +116,7 @@ export interface BrowseEvalInput {
 export function evalNavigationOptions(
   input: BrowseEvalInput,
   signal: AbortSignal,
-): NavigationOptions {
+): PromiseNavigationOptions {
   return navigationOptions(
     {
       ...(input.waitUntil === undefined ? {} : { waitUntil: input.waitUntil }),
@@ -133,15 +133,15 @@ export interface EvalPageOutput {
   navigation?: NavigationResultJson;
 }
 
-export function evalPage(
+export async function evalPage(
   target: EvalTarget,
   input: BrowseEvalInput & { readonly script: string },
   navigation: NavigationResult | undefined,
-): EvalPageOutput {
+): Promise<EvalPageOutput> {
   const result =
     navigation !== undefined && !navigation.ok
       ? undefined
-      : target.evaluate(input.script, {
+      : await target.evaluate(input.script, {
           timeoutMs: input.evalTimeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS,
         });
   return {

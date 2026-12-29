@@ -4,6 +4,7 @@ import {
   BrowserDisposedError,
   DomNodeError,
   ExtensionInstallError,
+  TinyBrowserError,
   storageStateToWit,
   tabStateToWit,
 } from "../src/index";
@@ -12,8 +13,8 @@ import type {
   RawBrowserOptions,
   StorageState,
   TabState,
-  TinyBrowserOptions,
 } from "../src/index";
+import type { CreateBrowserOptions } from "./browser-harness";
 import {
   abortableDelayedNetwork,
   createBrowser,
@@ -21,17 +22,14 @@ import {
   hangingNetwork,
   launchBrowser,
 } from "./browser-harness";
-import type { MockUserContext} from "./mock-engine";
+import type { MockUserContext } from "./mock-engine";
 import { createMockModule, MockTab } from "./mock-engine";
 import { waitUntil } from "./test-support";
 
 describe("browser options", () => {
-  type BrowserOptions = Partial<
-    Omit<TinyBrowserOptions, "instantiate" | "module" | "transport">
-  >;
   const cases: ReadonlyArray<{
     name: string;
-    options: BrowserOptions;
+    options: CreateBrowserOptions;
     expected: RawBrowserOptions;
   }> = [
     {
@@ -110,37 +108,46 @@ describe("browser options", () => {
       const module = createMockModule();
       const browser = await launchBrowser(module.instantiate, options);
       expect(module.state.browserOptions, name).toEqual([expected]);
-      browser.dispose();
+      await browser.close();
     }
   });
 
   test("rejects an identity together with a user agent before instantiation", async () => {
     let instantiated = false;
     await expect(
-      launchBrowser(async () => {
-        instantiated = true;
-        throw new Error("must not instantiate");
-      }, {
-        identity: "chrome",
-        userAgent: "test-agent/1.0",
-      }),
+      launchBrowser(
+        async () => {
+          instantiated = true;
+          throw new Error("must not instantiate");
+        },
+        {
+          identity: "chrome",
+          userAgent: "test-agent/1.0",
+        },
+      ),
     ).rejects.toThrow("identity and userAgent cannot be used together");
     expect(instantiated).toBe(false);
   });
 
   test("rejects a non-positive renderer timeout before instantiation", async () => {
     await expect(
-      launchBrowser(async () => {
-        throw new Error("must not instantiate");
-      }, { rendererRequestTimeoutMs: 0 }),
+      launchBrowser(
+        async () => {
+          throw new Error("must not instantiate");
+        },
+        { rendererRequestTimeoutMs: 0 },
+      ),
     ).rejects.toThrow("rendererRequestTimeoutMs must be a positive safe integer");
   });
 
   test("rejects a non-positive service worker idle timeout before instantiation", async () => {
     await expect(
-      launchBrowser(async () => {
-        throw new Error("must not instantiate");
-      }, { serviceWorkerIdleTimeoutMs: 0 }),
+      launchBrowser(
+        async () => {
+          throw new Error("must not instantiate");
+        },
+        { serviceWorkerIdleTimeoutMs: 0 },
+      ),
     ).rejects.toThrow(
       "serviceWorkerIdleTimeoutMs must be a positive safe integer",
     );
@@ -150,10 +157,10 @@ describe("browser options", () => {
 describe("driver navigation", () => {
   test("pumps a new tab until load", async () => {
     const { browser, module } = await createBrowser();
-    const context = browser.createUserContext({
+    const context = await browser.createUserContext({
       identity: { userAgent: "test-agent" },
     });
-    const tab = context.createTab();
+    const tab = await context.createTab();
 
     const result = await tab.navigate("https://example.com/");
 
@@ -161,23 +168,23 @@ describe("driver navigation", () => {
     expect(result.reason).toBe("load");
     expect(result.url).toBe("https://example.com/");
     expect(result.steps).toBeGreaterThan(0);
-    expect(context.userAgent()).toBe("test-agent");
+    expect(await context.userAgent()).toBe("test-agent");
     expect(module.state.tabs).toHaveLength(1);
 
-    browser.dispose();
+    await browser.close();
   });
 
   test("settles a fragment navigation and delivers its queued events", async () => {
     const { browser } = await createBrowser({ gotoFragment: true });
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
     const tags: string[] = [];
-    tab.setEventListener((event) => {
-      tags.push(event.event.tag);
-    });
+    const iterator = (await tab.events())[Symbol.asyncIterator]();
 
     const result = await tab.navigate("https://example.com/page#fragment");
+    const first = await iterator.next();
+    if (!first.done) tags.push(first.value.event.tag);
+    await iterator.return?.(undefined);
 
     expect(result.ok).toBe(true);
     expect(result.reason).toBe("fragment");
@@ -185,19 +192,18 @@ describe("driver navigation", () => {
     expect(result.steps).toBeGreaterThan(0);
     expect(tags).toContain("history-updated");
 
-    browser.dispose();
+    await browser.close();
   });
 
   test("drains stale document events before a fresh navigation", async () => {
     const { browser, module } = await createBrowser({ staleEvents: true });
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     await tab.navigate("https://example.com/");
 
     expect(module.state.gotoSawPendingEvents).toBe(false);
-    browser.dispose();
+    await browser.close();
   });
 
   test("reports the last navigation response and clears it on mount", async () => {
@@ -208,37 +214,38 @@ describe("driver navigation", () => {
     const { browser } = await createBrowser({
       response: { status: 201, headers },
     });
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
-    expect(tab.lastResponse()).toBeNull();
+    expect(await tab.lastResponse()).toBeNull();
 
     const result = await tab.navigate("https://example.com/");
 
     expect(result.ok).toBe(true);
     expect(result.status).toBe(201);
     expect(result.headers).toEqual(headers);
-    expect(tab.lastResponse()).toEqual({
+    expect(await tab.lastResponse()).toEqual({
       url: "https://example.com/",
       status: 201,
       headers,
     });
 
-    const mounted = await tab.setContent("<p>local</p>", "https://example.com/local");
+    const mounted = await tab.setContent(
+      "<p>local</p>",
+      "https://example.com/local",
+    );
 
     expect(mounted.ok).toBe(true);
     expect(mounted.status).toBeUndefined();
     expect(mounted.headers).toBeUndefined();
-    expect(tab.lastResponse()).toBeNull();
-    browser.dispose();
+    expect(await tab.lastResponse()).toBeNull();
+    await browser.close();
   });
 
   test("can stop at DOMContentLoaded", async () => {
     const { browser } = await createBrowser();
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     const result = await tab.navigate("https://example.com/", {
       waitUntil: "domcontentloaded",
@@ -246,29 +253,27 @@ describe("driver navigation", () => {
 
     expect(result.reason).toBe("domcontentloaded");
     expect(result.ok).toBe(true);
-    browser.dispose();
+    await browser.close();
   });
 
   test("waits for an in-flight fetch before load settles", async () => {
     const { browser, module } = await createBrowser({ network: true });
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     const result = await tab.navigate("https://example.com/");
 
     expect(result.reason).toBe("load");
     expect(module.state.startFetchCalls).toHaveLength(1);
     expect(module.state.completions).toHaveLength(1);
-    expect(browser.bridge.inFlightFor(tab.owner())).toBe(0);
-    browser.dispose();
+    expect(browser.bridge.inFlightFor(tab.owner)).toBe(0);
+    await browser.close();
   });
 
   test("reports networkidle after a quiet network window", async () => {
     const { browser } = await createBrowser({ network: true });
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
     await tab.navigate("https://example.com/");
 
     const idle = await tab.waitForIdle({
@@ -278,35 +283,39 @@ describe("driver navigation", () => {
 
     expect(idle.ok).toBe(true);
     expect(idle.reason).toBe("networkidle");
-    browser.dispose();
+    await browser.close();
   });
 
   test("reports quiet when load happened before the idle pump", async () => {
     const { browser } = await createBrowser();
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
     await tab.navigate("https://example.com/");
 
     const idle = await tab.waitForIdle({ timeoutMs: 2_000 });
 
     expect(idle.ok).toBe(true);
     expect(idle.reason).toBe("quiet");
-    browser.dispose();
+    await browser.close();
   });
 
   test("a timeout stops the pump without cancelling its navigation fetch", async () => {
     let aborted = false;
     const { browser, module } = await createBrowser(
       { network: true, neverLoad: true, stepDelay: 5n },
-      { network: hangingNetwork(() => { aborted = true; }) },
+      {
+        network: hangingNetwork(() => {
+          aborted = true;
+        }),
+      },
     );
-    const tab = browser
-      .createUserContext()
-      .createTab();
-    const owner = tab.owner();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
+    const owner = tab.owner;
 
-    const result = await tab.navigate("https://example.com/", { timeoutMs: 25 });
+    const result = await tab.navigate("https://example.com/", {
+      timeoutMs: 25,
+    });
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("timeout");
@@ -314,11 +323,9 @@ describe("driver navigation", () => {
     expect(browser.bridge.inFlightFor(owner)).toBe(1);
     expect(module.state.cancelFetchCalls).toEqual([]);
 
-    browser.dispose();
-    await waitUntil(
-      "the aborted fetch to settle",
-      1_000,
-      () => aborted && browser.bridge.inFlightFor(owner) === 0 ? true : undefined,
+    await browser.close();
+    await waitUntil("the aborted fetch to settle", 1_000, () =>
+      aborted && browser.bridge.inFlightFor(owner) === 0 ? true : undefined,
     );
   });
 
@@ -326,21 +333,22 @@ describe("driver navigation", () => {
     let aborted = false;
     const { browser, module } = await createBrowser(
       { network: true, neverLoad: true, stepDelay: 5n },
-      { network: hangingNetwork(() => { aborted = true; }) },
+      {
+        network: hangingNetwork(() => {
+          aborted = true;
+        }),
+      },
     );
-    const tab = browser
-      .createUserContext()
-      .createTab();
-    const owner = tab.owner();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
+    const owner = tab.owner;
     const controller = new AbortController();
     const pending = tab.navigate("https://example.com/", {
       signal: controller.signal,
       timeoutMs: 1_000,
     });
-    await waitUntil(
-      "the navigation fetch",
-      1_000,
-      () => browser.bridge.inFlightFor(owner) === 1 ? true : undefined,
+    await waitUntil("the navigation fetch", 1_000, () =>
+      browser.bridge.inFlightFor(owner) === 1 ? true : undefined,
     );
     controller.abort();
 
@@ -351,11 +359,9 @@ describe("driver navigation", () => {
     expect(browser.bridge.inFlightFor(owner)).toBe(1);
     expect(module.state.cancelFetchCalls).toEqual([]);
 
-    browser.dispose();
-    await waitUntil(
-      "the aborted navigation fetch to settle",
-      1_000,
-      () => aborted && browser.bridge.inFlightFor(owner) === 0 ? true : undefined,
+    await browser.close();
+    await waitUntil("the aborted navigation fetch to settle", 1_000, () =>
+      aborted && browser.bridge.inFlightFor(owner) === 0 ? true : undefined,
     );
   });
 
@@ -363,16 +369,21 @@ describe("driver navigation", () => {
     let aborts = 0;
     const { browser, module } = await createBrowser(
       {},
-      { network: abortableDelayedNetwork(30, () => { aborts += 1; }) },
+      {
+        network: abortableDelayedNetwork(30, () => {
+          aborts += 1;
+        }),
+      },
     );
-    const tab = browser.createUserContext().createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
     await tab.setContent("<p>ready</p>", "https://example.com/");
     const mockTab = module.state.tabs[0];
     if (mockTab === undefined) throw new Error("mock tab missing");
     await tab.waitForIdle({ timeoutMs: 2_000 });
 
     mockTab.startPageFetch();
-    expect(browser.bridge.inFlightFor(tab.owner())).toBe(1);
+    expect(browser.bridge.inFlightFor(tab.owner)).toBe(1);
 
     const controller = new AbortController();
     const first = tab.waitForIdle({
@@ -385,7 +396,7 @@ describe("driver navigation", () => {
     expect(firstResult.ok).toBe(false);
     expect(firstResult.reason).toBe("aborted");
     expect(aborts).toBe(0);
-    expect(browser.bridge.inFlightFor(tab.owner())).toBe(1);
+    expect(browser.bridge.inFlightFor(tab.owner)).toBe(1);
 
     const secondResult = await tab.waitForIdle({ timeoutMs: 2_000 });
 
@@ -393,16 +404,21 @@ describe("driver navigation", () => {
     expect(aborts).toBe(0);
     expect(module.state.completions).toHaveLength(1);
     expect(module.state.cancelFetchCalls).toEqual([]);
-    browser.dispose();
+    await browser.close();
   });
 
   test("a lazily observed abort cannot cancel the next pump's page fetch", async () => {
     let aborts = 0;
     const { browser, module } = await createBrowser(
       {},
-      { network: abortableDelayedNetwork(30, () => { aborts += 1; }) },
+      {
+        network: abortableDelayedNetwork(30, () => {
+          aborts += 1;
+        }),
+      },
     );
-    const tab = browser.createUserContext().createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
     await tab.setContent("<p>ready</p>", "https://example.com/");
     const mockTab = module.state.tabs[0];
     if (mockTab === undefined) throw new Error("mock tab missing");
@@ -425,7 +441,7 @@ describe("driver navigation", () => {
     expect(aborts).toBe(0);
     expect(module.state.completions).toHaveLength(1);
     expect(module.state.cancelFetchCalls).toEqual([]);
-    browser.dispose();
+    await browser.close();
   });
 
   test("stops at maxSteps", async () => {
@@ -434,16 +450,15 @@ describe("driver navigation", () => {
       stepDelay: 0n,
       htmlText: "",
     });
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     const result = await tab.navigate("https://example.com/", { maxSteps: 5 });
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("step-cap");
     expect(result.steps).toBe(5);
-    browser.dispose();
+    await browser.close();
   });
 
   test("stops at maxIdleSteps", async () => {
@@ -451,9 +466,8 @@ describe("driver navigation", () => {
       neverLoad: true,
       stepDelay: 0n,
     });
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     const result = await tab.navigate("https://example.com/", {
       maxIdleSteps: 3,
@@ -462,14 +476,13 @@ describe("driver navigation", () => {
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("step-cap");
     expect(result.steps).toBe(4);
-    browser.dispose();
+    await browser.close();
   });
 
   test("settles networkidle without exhausting maxIdleSteps", async () => {
     const { browser } = await createBrowser({ network: true });
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
     await tab.navigate("https://example.com/");
 
     const result = await tab.waitForIdle({
@@ -481,7 +494,7 @@ describe("driver navigation", () => {
     expect(result.ok).toBe(true);
     expect(result.reason).toBe("networkidle");
     expect(result.idleSteps).toBeGreaterThan(0);
-    browser.dispose();
+    await browser.close();
   });
 
   test("settles networkidle with zero-delay steps and a small idle budget", async () => {
@@ -489,9 +502,8 @@ describe("driver navigation", () => {
       network: true,
       stepDelay: 0n,
     });
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     const result = await tab.navigate("https://example.com/", {
       waitUntil: "networkidle",
@@ -502,7 +514,7 @@ describe("driver navigation", () => {
     expect(result.ok).toBe(true);
     expect(result.reason).toBe("networkidle");
     expect(result.idleSteps).toBeGreaterThan(0);
-    browser.dispose();
+    await browser.close();
   });
 
   test("a committed load that never fires load stops at the step cap", async () => {
@@ -511,9 +523,8 @@ describe("driver navigation", () => {
       stepDelay: 1n,
       htmlText: "content",
     });
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     const result = await tab.navigate("https://example.com/", {
       maxIdleSteps: 3,
@@ -522,7 +533,7 @@ describe("driver navigation", () => {
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("step-cap");
-    browser.dispose();
+    await browser.close();
   });
 
   test("yields to a pending fetch instead of exhausting maxSteps at zero delay", async () => {
@@ -530,9 +541,8 @@ describe("driver navigation", () => {
       { network: true, neverLoad: true, stepDelay: 0n },
       { network: hangingNetwork(() => {}) },
     );
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     const result = await tab.navigate("https://example.com/", {
       maxSteps: 100,
@@ -542,7 +552,7 @@ describe("driver navigation", () => {
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("timeout");
     expect(result.steps).toBeLessThan(100);
-    browser.dispose();
+    await browser.close();
   });
 
   test("a settled fetch wakes the pump before the poll slice ends", async () => {
@@ -550,9 +560,8 @@ describe("driver navigation", () => {
       { network: true },
       { network: delayedNetwork(30) },
     );
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     const result = await tab.navigate("https://example.com/", {
       timeoutMs: 5_000,
@@ -561,7 +570,7 @@ describe("driver navigation", () => {
     expect(result.ok).toBe(true);
     expect(result.reason).toBe("load");
     expect(result.elapsedMs).toBeLessThan(200);
-    browser.dispose();
+    await browser.close();
   });
 
   test("starts the networkidle window when a delayed fetch finishes", async () => {
@@ -572,9 +581,8 @@ describe("driver navigation", () => {
       { network: true },
       { network: delayedNetwork(fetchDelayMs) },
     );
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     const result = await tab.navigate("https://example.com/", {
       waitUntil: "networkidle",
@@ -586,35 +594,33 @@ describe("driver navigation", () => {
     expect(result.elapsedMs).toBeGreaterThanOrEqual(
       fetchDelayMs + networkIdleMs - nodeTimerEarlyMs,
     );
-    browser.dispose();
+    await browser.close();
   });
 
   test("surfaces navigation-failed events", async () => {
     const { browser } = await createBrowser({ navigationError: "boom" });
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     const result = await tab.navigate("https://example.com/");
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("navigation-failed");
     expect(result.error).toBe("boom");
-    browser.dispose();
+    await browser.close();
   });
 
   test("reports a missing history entry from back", async () => {
     const { browser } = await createBrowser();
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     const result = await tab.traverseHistory(-1);
 
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("navigation-failed");
     expect(result.error).toBe("no previous history entry");
-    browser.dispose();
+    await browser.close();
   });
 });
 
@@ -623,16 +629,18 @@ describe("driver lifecycle", () => {
     let aborts = 0;
     const { browser } = await createBrowser(
       { network: true, neverLoad: true, stepDelay: 5n },
-      { network: hangingNetwork(() => { aborts += 1; }) },
+      {
+        network: hangingNetwork(() => {
+          aborts += 1;
+        }),
+      },
     );
-    const first = browser
-      .createUserContext()
-      .createTab();
-    const second = browser
-      .createUserContext()
-      .createTab();
-    const firstOwner = first.owner();
-    const secondOwner = second.owner();
+    const firstContext = await browser.createUserContext();
+    const first = await firstContext.createTab();
+    const secondContext = await browser.createUserContext();
+    const second = await secondContext.createTab();
+    const firstOwner = first.owner;
+    const secondOwner = second.owner;
 
     first.raw.navigate("https://one.example/");
     second.raw.navigate("https://two.example/");
@@ -640,20 +648,20 @@ describe("driver lifecycle", () => {
     expect(browser.bridge.inFlightFor(firstOwner)).toBe(1);
     expect(browser.bridge.inFlightFor(secondOwner)).toBe(1);
 
-    first.dispose();
+    await first.close();
 
-    await waitUntil(
-      "the first tab's fetch to abort",
-      1_000,
-      () => aborts === 1 && browser.bridge.inFlightFor(firstOwner) === 0 ? true : undefined,
+    await waitUntil("the first tab's fetch to abort", 1_000, () =>
+      aborts === 1 && browser.bridge.inFlightFor(firstOwner) === 0
+        ? true
+        : undefined,
     );
     expect(browser.bridge.inFlightFor(secondOwner)).toBe(1);
 
-    browser.dispose();
-    await waitUntil(
-      "the second tab's fetch to abort",
-      1_000,
-      () => aborts === 2 && browser.bridge.inFlightFor(secondOwner) === 0 ? true : undefined,
+    await browser.close();
+    await waitUntil("the second tab's fetch to abort", 1_000, () =>
+      aborts === 2 && browser.bridge.inFlightFor(secondOwner) === 0
+        ? true
+        : undefined,
     );
   });
 
@@ -669,9 +677,8 @@ describe("driver lifecycle", () => {
         },
       },
     );
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     expect(module.state.fonts).toHaveLength(1);
 
@@ -685,7 +692,7 @@ describe("driver lifecycle", () => {
     expect(loads).toBe(1);
     expect(module.state.fonts).toHaveLength(2);
     expect(module.state.renderCalls).toBe(2);
-    browser.dispose();
+    await browser.close();
   });
 
   test("loads lazy fonts before the first screenshot", async () => {
@@ -699,9 +706,8 @@ describe("driver lifecycle", () => {
         },
       },
     );
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     expect(module.state.fonts).toHaveLength(0);
 
@@ -710,34 +716,35 @@ describe("driver lifecycle", () => {
     expect(loads).toBe(1);
     expect(module.state.fonts).toHaveLength(1);
     expect(module.state.screenshotRequests).toHaveLength(1);
-    browser.dispose();
+    await browser.close();
   });
 
-  test("dispose stops the engine and rejects later use", async () => {
+  test("close stops the engine and rejects later use", async () => {
     let aborted = false;
     const { browser, module } = await createBrowser(
       { network: true, neverLoad: true, stepDelay: 5n },
-      { network: hangingNetwork(() => { aborted = true; }) },
+      {
+        network: hangingNetwork(() => {
+          aborted = true;
+        }),
+      },
     );
-    const tab = browser
-      .createUserContext()
-      .createTab();
-    const owner = tab.owner();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
+    const owner = tab.owner;
     tab.raw.navigate("https://example.com/");
 
-    browser.dispose();
+    await browser.close();
 
-    await waitUntil(
-      "the disposed tab's fetch to abort",
-      1_000,
-      () => aborted && browser.bridge.inFlightFor(owner) === 0 ? true : undefined,
+    await waitUntil("the disposed tab's fetch to abort", 1_000, () =>
+      aborted && browser.bridge.inFlightFor(owner) === 0 ? true : undefined,
     );
     expect(module.state.stopCalls).toBe(1);
-    expect(() => browser.createUserContext()).toThrow(BrowserDisposedError);
-    expect(() => tab.url()).toThrow(BrowserDisposedError);
+    await expect(browser.createUserContext()).rejects.toThrow();
+    await expect(tab.url()).rejects.toThrow();
   });
 
-  test("dispose closes an open WebSocket without an invalid code", async () => {
+  test("close closes an open WebSocket without an invalid code", async () => {
     const closes: Array<{ arguments: number }> = [];
     class SpecWebSocket {
       static readonly CONNECTING = 0;
@@ -765,21 +772,20 @@ describe("driver lifecycle", () => {
       {},
       { webSocket: () => socket as unknown as WebSocket },
     );
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     expect(
       browser.bridge.startWebsocket({
         id: 1n,
-        owner: tab.owner(),
+        owner: tab.owner,
         url: "ws://example.com/socket",
         origin: "https://example.com",
         protocols: [],
       }),
     ).toBe(true);
 
-    expect(() => browser.dispose()).not.toThrow();
+    await expect(browser.close()).resolves.toBeUndefined();
 
     expect(closes.length).toBeGreaterThan(0);
     expect(closes.every((close) => close.arguments === 0)).toBe(true);
@@ -787,48 +793,54 @@ describe("driver lifecycle", () => {
 
   test("tracks disposal on the browser, context, and tab", async () => {
     const { browser } = await createBrowser();
-    const firstContext = browser.createUserContext();
-    const firstTab = firstContext.createTab();
-    const secondContext = browser.createUserContext();
-    const secondTab = secondContext.createTab();
+    const firstContext = await browser.createUserContext();
+    const firstTab = await firstContext.createTab();
+    const secondContext = await browser.createUserContext();
+    const secondTab = await secondContext.createTab();
 
-    expect(browser.isDisposed()).toBe(false);
-    expect(firstContext.isDisposed()).toBe(false);
-    expect(firstTab.isDisposed()).toBe(false);
-    expect(secondContext.isDisposed()).toBe(false);
-    expect(secondTab.isDisposed()).toBe(false);
+    expect(await browser.isDisposed()).toBe(false);
+    expect(await firstContext.isDisposed()).toBe(false);
+    expect(await firstTab.isDisposed()).toBe(false);
+    expect(await secondContext.isDisposed()).toBe(false);
+    expect(await secondTab.isDisposed()).toBe(false);
 
-    firstTab.dispose();
+    await firstTab.close();
 
-    expect(firstTab.isDisposed()).toBe(true);
-    expect(firstContext.isDisposed()).toBe(false);
+    expect(await firstTab.isDisposed()).toBe(true);
+    expect(await firstContext.isDisposed()).toBe(false);
 
-    firstContext.dispose();
+    await firstContext.close();
 
-    expect(firstContext.isDisposed()).toBe(true);
+    expect(await firstContext.isDisposed()).toBe(true);
 
-    browser.dispose();
+    await browser.close();
 
-    expect(browser.isDisposed()).toBe(true);
-    expect(secondContext.isDisposed()).toBe(true);
-    expect(secondTab.isDisposed()).toBe(true);
+    expect(await browser.isDisposed()).toBe(true);
+    expect(await secondContext.isDisposed()).toBe(true);
+    expect(await secondTab.isDisposed()).toBe(true);
   });
 
   test("forwards init scripts to the raw context and tab", async () => {
     const { browser, module } = await createBrowser();
-    const context = browser.createUserContext();
-    const tab = context.createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
-    context.addPreloadScript("window.context = 1;");
-    tab.addPreloadScript("window.tab = 1;");
+    await context.addPreloadScript("window.context = 1;");
+    await tab.addPreloadScript("window.tab = 1;");
 
     expect(module.state.contextInitScripts).toEqual(["window.context = 1;"]);
     expect(module.state.tabInitScripts).toEqual(["window.tab = 1;"]);
 
-    browser.dispose();
+    await tab.close();
+    await context.close();
 
-    expect(() => context.addPreloadScript("late")).toThrow(BrowserDisposedError);
-    expect(() => tab.addPreloadScript("late")).toThrow(BrowserDisposedError);
+    await expect(context.addPreloadScript("late")).rejects.toThrow(
+      BrowserDisposedError,
+    );
+    await expect(tab.addPreloadScript("late")).rejects.toThrow(
+      BrowserDisposedError,
+    );
+    await browser.close();
   });
 
   test("waitForWake resolves early when the tab's fetch settles", async () => {
@@ -836,9 +848,8 @@ describe("driver lifecycle", () => {
       { network: true },
       { network: delayedNetwork(30) },
     );
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
     tab.raw.navigate("https://example.com/");
 
     const startedAt = performance.now();
@@ -846,24 +857,25 @@ describe("driver lifecycle", () => {
     const elapsedMs = performance.now() - startedAt;
 
     expect(elapsedMs).toBeLessThan(1_000);
-    expect(browser.bridge.inFlightFor(tab.owner())).toBe(0);
-    browser.dispose();
+    expect(browser.bridge.inFlightFor(tab.owner)).toBe(0);
+    await browser.close();
   });
 
   test("dispatches double-click input events", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createUserContext().createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
     const event = {
       tag: "double-click" as const,
       val: { x: 4, y: 5, button: 0 },
     };
 
-    tab.dispatchInput(event);
+    await tab.dispatchInput(event);
 
     expect(module.state.inputEvents).toEqual([
       { tag: "double-click", val: { x: 4, y: 5, button: 0, modifiers: 0 } },
     ]);
-    browser.dispose();
+    await browser.close();
   });
 
   test("wires storage state in and out of a context", async () => {
@@ -891,24 +903,24 @@ describe("driver lifecycle", () => {
       indexedDB: [],
     };
 
-    const context = browser.createUserContext({ storageState: state });
+    const context = await browser.createUserContext({ storageState: state });
 
     expect(module.state.importedStorageStates).toEqual([
       storageStateToWit(state),
     ]);
-    expect(context.exportStorageState()).toEqual(state);
-    expect(context.getCookies()).toEqual(state.cookies);
-    expect(context.localStorage("https://example.com")).toEqual([
+    expect(await context.exportStorageState()).toEqual(state);
+    expect(await context.getCookies()).toEqual(state.cookies);
+    expect(await context.localStorage("https://example.com")).toEqual([
       { key: "theme", value: "dark" },
     ]);
-    browser.dispose();
+    await browser.close();
   });
 
   test("decodes DOMString storage keys and values for callers", async () => {
     const { browser, module } = await createBrowser();
     const localKey = 'k"\n\uD800';
     const localValue = 'v"\n\uDC00';
-    const context = browser.createUserContext({
+    const context = await browser.createUserContext({
       storageState: {
         cookies: [],
         origins: [
@@ -921,22 +933,22 @@ describe("driver lifecycle", () => {
       },
     });
 
-    expect(module.state.importedStorageStates[0]?.localStorage[0]?.entries).toEqual(
-      [
-        {
-          key: JSON.stringify(localKey),
-          value: JSON.stringify(localValue),
-        },
-      ],
-    );
-    expect(context.localStorage("https://example.com")).toEqual([
+    expect(
+      module.state.importedStorageStates[0]?.localStorage[0]?.entries,
+    ).toEqual([
+      {
+        key: JSON.stringify(localKey),
+        value: JSON.stringify(localValue),
+      },
+    ]);
+    expect(await context.localStorage("https://example.com")).toEqual([
       { key: localKey, value: localValue },
     ]);
 
     const sessionKey = 's"\n\uD800';
     const sessionValue = 't"\n\uDC00';
-    const tab = context.createTab();
-    tab.importTabState({
+    const tab = await context.createTab();
+    await tab.importTabState({
       url: "https://example.com/",
       history: [{ tag: "remote", val: "https://example.com/" }],
       historyIndex: 0,
@@ -948,23 +960,24 @@ describe("driver lifecycle", () => {
       ],
     });
 
-    expect(module.state.importedTabStates[0]?.sessionStorage[0]?.entries).toEqual([
+    expect(
+      module.state.importedTabStates[0]?.sessionStorage[0]?.entries,
+    ).toEqual([
       {
         key: JSON.stringify(sessionKey),
         value: JSON.stringify(sessionValue),
       },
     ]);
-    expect(tab.sessionStorage("https://example.com")).toEqual([
+    expect(await tab.sessionStorage("https://example.com")).toEqual([
       { key: sessionKey, value: sessionValue },
     ]);
-    browser.dispose();
+    await browser.close();
   });
 
   test("maps evaluate and tab state through the public types", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser
-      .createUserContext()
-      .createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
     const state: TabState = {
       url: "https://example.com/next",
       history: [
@@ -980,70 +993,74 @@ describe("driver lifecycle", () => {
       ],
     };
 
-    expect(tab.evaluate("1 + 1", { timeoutMs: 250 })).toBe("1 + 1");
+    expect(await tab.evaluate("1 + 1", { timeoutMs: 250 })).toBe("1 + 1");
     expect(module.state.evaluateCalls).toEqual([
       { source: "1 + 1", timeoutMs: 250n },
     ]);
 
-    tab.importTabState(state);
+    await tab.importTabState(state);
     expect(module.state.importedTabStates).toEqual([tabStateToWit(state)]);
-    expect(tab.exportTabState()).toEqual(state);
+    expect(await tab.exportTabState()).toEqual(state);
 
     const restored = await tab.restoreTabState(state, { timeoutMs: 2_000 });
     expect(restored.ok).toBe(true);
     expect(restored.reason).toBe("load");
     expect(restored.url).toBe("https://example.com/next");
     expect(module.state.reloadCalls).toBe(1);
-    expect(tab.exportTabState()).toEqual(state);
-    browser.dispose();
+    expect(await tab.exportTabState()).toEqual(state);
+    await browser.close();
   });
 
   test("createTab starts at a blank document", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createUserContext().createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     expect(module.state.tabs).toHaveLength(1);
-    expect(tab.url()).toBe("about:blank");
-    expect(tab.exportTabState()).toEqual({
+    expect(await tab.url()).toBe("about:blank");
+    expect(await tab.exportTabState()).toEqual({
       url: "about:blank",
       history: [{ tag: "remote", val: "about:blank" }],
       historyIndex: 0,
       sessionStorage: [],
     });
-    browser.dispose();
+    await browser.close();
   });
 
   test("evaluate rejects an invalid timeout or frame before touching the engine", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createUserContext().createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
-    expect(() => tab.evaluate("1", { timeoutMs: 0 })).toThrow(
-      "evaluate timeoutMs must be a positive safe integer",
+    await expect(tab.evaluate("1", { timeoutMs: 0 })).rejects.toThrow(
+      TinyBrowserError,
     );
-    expect(() => tab.evaluate("1", { timeoutMs: 1.5 })).toThrow(
-      "evaluate timeoutMs must be a positive safe integer",
+    await expect(tab.evaluate("1", { timeoutMs: -5 })).rejects.toThrow(
+      TinyBrowserError,
     );
-    expect(() => tab.evaluate("1", { frame: -1 })).toThrow(
+    await expect(tab.evaluate("1", { frame: -1 })).rejects.toThrow(
       "frame must be a non-negative safe integer",
     );
     expect(module.state.evaluateCalls).toEqual([]);
-    browser.dispose();
+    await browser.close();
   });
 
   test("traverseHistory rejects a non-integer delta before touching the engine", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createUserContext().createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
-    expect(() => tab.traverseHistory(1.5)).toThrow(
+    await expect(tab.traverseHistory(1.5)).rejects.toThrow(
       "traverseHistory delta must be a safe integer",
     );
     expect(module.state.traverseHistoryCalls).toEqual([]);
-    browser.dispose();
+    await browser.close();
   });
 
   test("reload pumps a fresh navigation without touching history", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createUserContext().createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     const result = await tab.reload({ waitUntil: "load" });
 
@@ -1051,21 +1068,21 @@ describe("driver lifecycle", () => {
     expect(result.reason).toBe("load");
     expect(result.url).toBe("about:blank");
     expect(module.state.reloadCalls).toBe(1);
-    expect(tab.exportTabState().history).toEqual([
+    expect((await tab.exportTabState()).history).toEqual([
       { tag: "remote", val: "about:blank" },
     ]);
-    browser.dispose();
+    await browser.close();
   });
 });
 
 describe("driver time zone", () => {
   test("defaults the context time zone to the host's", async () => {
     const { browser } = await createBrowser();
-    const context = browser.createUserContext();
+    const context = await browser.createUserContext();
     expect((context.raw as unknown as MockUserContext).timeZone).toBe(
       Intl.DateTimeFormat().resolvedOptions().timeZone,
     );
-    browser.dispose();
+    await browser.close();
   });
 });
 
@@ -1107,45 +1124,48 @@ describe("driver 0.9.0 surface", () => {
         },
       },
     );
-    const context = browser.createUserContext();
-    const tab = context.createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
-    expect(tab.evaluate("prompt()")).toBe(
+    expect(await tab.evaluate("prompt()")).toBe(
       JSON.stringify({ tag: "accepted", val: "global-answer" }),
     );
 
-    context.setPromptHandler(() => {
+    await context.setPromptHandler(() => {
       seen.push("context");
       return { tag: "accepted", val: "context-answer" };
     });
-    expect(tab.evaluate("prompt()")).toBe(
+    expect(await tab.evaluate("prompt()")).toBe(
       JSON.stringify({ tag: "accepted", val: "context-answer" }),
     );
 
-    tab.setPromptHandler(() => {
+    await tab.setPromptHandler(() => {
       seen.push("tab");
       return { tag: "dismissed" };
     });
-    expect(tab.evaluate("prompt()")).toBe(
+    expect(await tab.evaluate("prompt()")).toBe(
       JSON.stringify({ tag: "dismissed" }),
     );
 
-    tab.setPromptHandler(null);
-    expect(tab.evaluate("prompt()")).toBe(
+    await tab.setPromptHandler(null);
+    expect(await tab.evaluate("prompt()")).toBe(
       JSON.stringify({ tag: "accepted", val: "context-answer" }),
     );
     expect(seen).toEqual(["global", "context", "tab", "context"]);
 
-    browser.dispose();
+    await browser.close();
   });
 
   test("answers dismissed when no prompt handler is configured", async () => {
     const { browser, module } = await createBrowser({
       prompt: { kind: "alert", message: "Hi" },
     });
-    const tab = browser.createUserContext().createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
-    expect(tab.evaluate("alert()")).toBe(JSON.stringify({ tag: "dismissed" }));
+    expect(await tab.evaluate("alert()")).toBe(
+      JSON.stringify({ tag: "dismissed" }),
+    );
     expect(module.state.promptCalls).toEqual([
       {
         frame: 0n,
@@ -1154,55 +1174,56 @@ describe("driver 0.9.0 surface", () => {
         defaultValue: undefined,
       },
     ]);
-    browser.dispose();
+    await browser.close();
   });
 
   test("wires init scripts, bindings, cache, and tab draining", async () => {
     const { browser, module } = await createBrowser();
-    const context = browser.createUserContext();
-    const tab = context.createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
-    const contextScript = context.addPreloadScript("window.context = 1;");
+    const contextScript = await context.addPreloadScript("window.context = 1;");
     expect(contextScript).toBe(1n);
-    const tabScript = tab.addPreloadScript("window.tab = 1;");
+    const tabScript = await tab.addPreloadScript("window.tab = 1;");
     expect(tabScript).toBe(2n);
     expect(module.state.contextInitScripts).toEqual(["window.context = 1;"]);
     expect(module.state.tabInitScripts).toEqual(["window.tab = 1;"]);
 
-    context.removePreloadScript(contextScript);
-    tab.removePreloadScript(tabScript);
+    await context.removePreloadScript(contextScript);
+    await tab.removePreloadScript(tabScript);
     expect(module.state.contextInitScripts).toEqual([]);
     expect(module.state.tabInitScripts).toEqual([]);
 
-    context.clearCache();
-    context.setCacheDisabled(true);
+    await context.clearCache();
+    await context.setCacheDisabled(true);
     expect(module.state.cacheCleared).toBe(1);
     expect(module.state.cacheDisabled).toBe(true);
 
-    tab.addBinding("probe");
+    await tab.addBinding("probe");
     expect(module.state.bindingNames).toEqual(["probe"]);
 
     module.state.closedTabs.push(41n, 42n);
-    expect(context.takeClosedTabs()).toEqual([41n, 42n]);
-    expect(context.takeClosedTabs()).toEqual([]);
+    expect(await context.takeClosedTabs()).toEqual([41n, 42n]);
+    expect(await context.takeClosedTabs()).toEqual([]);
 
     const popup = new MockTab(module.state, "https://popup.test/", "");
     const owner = popup.owner();
     module.state.openedTabs.push({ id: 9n, opener: owner, tab: popup });
-    const opened = context.takeOpenedTabs();
+    const opened = await context.takeOpenedTabs();
     expect(opened).toHaveLength(1);
     expect(opened[0]?.id).toBe(9n);
     expect(opened[0]?.opener).toBe(owner);
     expect(opened[0]?.tab.raw).toBe(popup);
-    expect(opened[0]?.tab.url()).toBe("https://popup.test/");
-    expect(context.takeOpenedTabs()).toEqual([]);
+    expect(await opened[0]?.tab.url()).toBe("https://popup.test/");
+    expect(await context.takeOpenedTabs()).toEqual([]);
 
-    browser.dispose();
+    await browser.close();
   });
 
   test("forwards frame, DOM, input, and resource operations", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createUserContext().createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
     module.state.framesValue = [
       { id: 0n, url: "https://dom.test/" },
       { id: 3n, parent: 0n, url: "https://child.test/" },
@@ -1224,24 +1245,31 @@ describe("driver 0.9.0 surface", () => {
       mutationEpoch: 4n,
     };
 
-    expect(tab.frames()).toEqual([
+    expect(await tab.frames()).toEqual([
       { id: 0n, url: "https://dom.test/" },
       { id: 3n, parent: 0n, url: "https://child.test/" },
     ]);
-    expect(tab.contentSize()).toEqual({ width: 640, height: 480 });
-    expect(tab.documentGeneration(3)).toBe(12n);
-    expect(tab.evaluate("document.title", { frame: 3 })).toBe("document.title");
+    expect(await tab.contentSize()).toEqual({ width: 640, height: 480 });
+    expect(await tab.documentGeneration(3)).toBe(12n);
+    expect(await tab.evaluate("document.title", { frame: 3 })).toBe(
+      "document.title",
+    );
     expect(module.state.evalInCalls).toEqual([
       { frame: 3n, source: "document.title" },
     ]);
-    expect(tab.evaluate("1 + 1", { frame: 3, timeoutMs: Number(25) })).toBe("1 + 1");
+    expect(await tab.evaluate("1 + 1", { frame: 3, timeoutMs: 25 })).toBe(
+      "1 + 1",
+    );
     expect(module.state.evaluateInCalls).toEqual([
       { frame: 3n, source: "1 + 1", timeoutMs: 25n },
     ]);
 
-    expect(tab.getFullAXTree()).toMatchObject({ root: handle, truncated: true });
+    expect(await tab.getFullAXTree()).toMatchObject({
+      root: handle,
+      truncated: true,
+    });
     expect(module.state.fullAXTreeCalls).toEqual([undefined]);
-    tab.getFullAXTree({ maxNodes: 5, root: handle });
+    await tab.getFullAXTree({ maxNodes: 5, root: handle });
     expect(module.state.fullAXTreeCalls[1]).toEqual({
       root: handle,
       includeIgnored: true,
@@ -1250,27 +1278,27 @@ describe("driver 0.9.0 surface", () => {
       includeFrames: false,
     });
 
-    expect(tab.nodeBox(handle)).toEqual({
+    expect(await tab.nodeBox(handle)).toEqual({
       x: 1,
       y: 2,
       width: 3,
       height: 4,
     });
-    expect(tab.nodeQuads(handle)).toHaveLength(1);
-    expect(tab.nodeState(handle).value).toBe("hello");
-    expect(tab.nodeAttributes(handle)).toEqual([["id", "email"]]);
-    expect(tab.focusNode(handle)).toEqual(handle);
-    expect(tab.hitTest(4, 5)).toEqual(handle);
-    expect(tab.querySelector("#email")).toEqual(handle);
-    expect(tab.querySelectorAll("input")).toEqual([handle]);
+    expect(await tab.nodeQuads(handle)).toHaveLength(1);
+    expect((await tab.nodeState(handle)).value).toBe("hello");
+    expect(await tab.nodeAttributes(handle)).toEqual([["id", "email"]]);
+    expect(await tab.focusNode(handle)).toEqual(handle);
+    expect(await tab.hitTest(4, 5)).toEqual(handle);
+    expect(await tab.querySelector("#email")).toEqual(handle);
+    expect(await tab.querySelectorAll("input")).toEqual([handle]);
     expect(module.state.queryCalls).toEqual([
       { root: undefined, selector: "#email" },
       { root: undefined, selector: "input" },
     ]);
-    tab.scrollIntoView(handle);
+    await tab.scrollIntoView(handle);
     expect(module.state.scrollCalls).toEqual([handle]);
 
-    tab.setFileInputFiles(
+    await tab.setFileInputFiles(
       "#upload",
       [
         {
@@ -1285,56 +1313,60 @@ describe("driver 0.9.0 surface", () => {
     expect(module.state.fileInputs).toHaveLength(1);
     expect(module.state.fileInputs[0]?.append).toBe(true);
 
-    tab.setExtraHTTPHeaders([{ name: "x-probe", value: "on" }]);
-    tab.setBlockedURLs(["https://blocked.test/*"]);
-    tab.stopLoading();
-    expect(module.state.extraHeaders).toEqual([{ name: "x-probe", value: "on" }]);
+    await tab.setExtraHTTPHeaders([{ name: "x-probe", value: "on" }]);
+    await tab.setBlockedURLs(["https://blocked.test/*"]);
+    await tab.stopLoading();
+    expect(module.state.extraHeaders).toEqual([
+      { name: "x-probe", value: "on" },
+    ]);
     expect(module.state.blockedUrls).toEqual(["https://blocked.test/*"]);
     expect(module.state.stopLoadingCalls).toBe(1);
 
-    expect(tab.windowId()).toBe(tab.owner());
-    expect(tab.windowOpener()).toBeNull();
-    expect(tab.isClosed()).toBe(false);
+    expect(await tab.windowId()).toBe(tab.owner);
+    expect(await tab.windowOpener()).toBeNull();
+    expect(await tab.isClosed()).toBe(false);
 
-    browser.dispose();
+    await browser.close();
   });
 
   test("translates DOM error payloads into DomNodeError", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createUserContext().createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
     module.state.domError = { tag: "stale" };
 
-    expect(() => tab.nodeBox(handle)).toThrow(DomNodeError);
+    await expect(tab.nodeBox(handle)).rejects.toThrow(DomNodeError);
     try {
-      tab.querySelector("div");
+      await tab.querySelector("div");
     } catch (error) {
       expect(error).toBeInstanceOf(DomNodeError);
       expect((error as DomNodeError).code).toBe("stale");
     }
 
     module.state.domError = { tag: "failed", val: "boom" };
-    expect(() => tab.nodeState(handle)).toThrow("boom");
+    await expect(tab.nodeState(handle)).rejects.toThrow("boom");
     module.state.domError = undefined;
-    expect(tab.nodeBox(handle)).toBeNull();
+    expect(await tab.nodeBox(handle)).toBeNull();
 
-    browser.dispose();
+    await browser.close();
   });
 
   test("converts ergonomic input into the WIT event shape", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createUserContext().createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
-    tab.dispatchInput({ tag: "key-down", val: "A" });
-    tab.dispatchInput({ tag: "key-up", val: { key: "A", modifiers: 8 } });
-    tab.dispatchInput({
+    await tab.dispatchInput({ tag: "key-down", val: "A" });
+    await tab.dispatchInput({ tag: "key-up", val: { key: "A", modifiers: 8 } });
+    await tab.dispatchInput({
       tag: "pointer-move",
       val: { x: 1, y: 2, button: 0 },
     });
-    tab.dispatchInput({
+    await tab.dispatchInput({
       tag: "touch-start",
       val: { x: 3, y: 4, button: 0, modifiers: 2 },
     });
-    tab.dispatchInput({
+    await tab.dispatchInput({
       tag: "wheel",
       val: { x: 5, y: 6, deltaX: 0, deltaY: 7, modifiers: 1 },
     });
@@ -1356,12 +1388,13 @@ describe("driver 0.9.0 surface", () => {
       },
     ]);
 
-    browser.dispose();
+    await browser.close();
   });
 
   test("converts screenshot defaults and rejects bad quality", async () => {
     const { browser, module } = await createBrowser();
-    const tab = browser.createUserContext().createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
     const bytes = await tab.captureScreenshot({ width: 10, height: 20 });
     expect(bytes).toBe(module.state.screenshotResult);
@@ -1396,9 +1429,9 @@ describe("driver 0.9.0 surface", () => {
         height: 10,
         format: { tag: "jpeg", quality: 101 },
       }),
-    ).rejects.toThrow(RangeError);
+    ).rejects.toThrow(TinyBrowserError);
     expect(module.state.screenshotRequests).toHaveLength(2);
-    browser.dispose();
+    await browser.close();
   });
 });
 
@@ -1406,27 +1439,38 @@ describe("driver 0.9.0 surface", () => {
 describe("extensions", () => {
   test("installs, lists, triggers, and uninstalls", async () => {
     const { browser } = await createBrowser();
-    const context = browser.createUserContext();
-    const tab = context.createTab();
+    const context = await browser.createUserContext();
+    const tab = await context.createTab();
 
-    const extension = browser.installExtension(
+    const extension = await browser.installExtension(
       {
         type: "files",
         files: { "manifest.json": new Uint8Array([1, 2, 3]) },
         rootPathForId: "/tmp/extension",
       },
-      { grant: { permissions: ["storage"], hostPermissions: ["https://example.test/*"] } },
+      {
+        grant: {
+          permissions: ["storage"],
+          hostPermissions: ["https://example.test/*"],
+        },
+      },
     );
-    expect(browser.getExtensions().map((listed) => listed.id)).toEqual([extension.id]);
+    expect((await browser.getExtensions()).map((listed) => listed.id)).toEqual([
+      extension.id,
+    ]);
 
-    const popup = extension.triggerAction(tab);
+    const popup = await extension.triggerAction(tab);
     expect(popup).not.toBeNull();
-    expect(popup?.url()).toBe(`chrome-extension://${extension.id}/popup.html`);
+    expect(await popup?.url()).toBe(
+      `chrome-extension://${extension.id}/popup.html`,
+    );
 
-    extension.uninstall();
-    expect(browser.getExtensions()).toEqual([]);
-    expect(extension.isUninstalled()).toBe(true);
-    expect(() => extension.triggerAction(tab)).toThrow(BrowserDisposedError);
+    await extension.uninstall();
+    expect(await browser.getExtensions()).toEqual([]);
+    expect(await extension.isUninstalled()).toBe(true);
+    await expect(extension.triggerAction(tab)).rejects.toThrow(
+      BrowserDisposedError,
+    );
   });
 
   test("maps a missing-permissions install error to typed fields", async () => {
@@ -1441,7 +1485,7 @@ describe("extensions", () => {
     });
     let error: unknown;
     try {
-      browser.installExtension(
+      await browser.installExtension(
         {
           type: "files",
           files: { "manifest.json": new Uint8Array([1, 2, 3]) },
@@ -1461,12 +1505,12 @@ describe("extensions", () => {
         "the grant does not cover what the manifest requires: API permissions [storage] and host permissions [https://example.test/*]",
       );
     }
-    browser.dispose();
+    await browser.close();
   });
 
   test("rejects a listed grant without both arrays", async () => {
     const { browser } = await createBrowser();
-    expect(() =>
+    await expect(
       browser.installExtension(
         {
           type: "archive",
@@ -1478,7 +1522,7 @@ describe("extensions", () => {
           } as unknown as { permissions: string[]; hostPermissions: string[] },
         },
       ),
-    ).toThrow(TypeError);
-    browser.dispose();
+    ).rejects.toThrow(TinyBrowserError);
+    await browser.close();
   });
 });

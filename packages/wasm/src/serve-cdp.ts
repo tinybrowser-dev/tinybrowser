@@ -10,7 +10,7 @@ import * as HttpServer from "effect/http/HttpServer";
 import * as Layer from "effect/Layer";
 import type * as Scope from "effect/Scope";
 
-import type { TinyBrowser } from "./driver.js";
+import type { BrowserError, TinyBrowserService } from "./driver.js";
 import type { CdpCoreAdapter } from "./protocol.js";
 import {
   guardedRoute,
@@ -27,7 +27,7 @@ import { stepLoop } from "./step-loop.js";
 
 export type { CdpCoreAdapter } from "./protocol.js";
 
-export type CdpServeTarget = CdpCoreAdapter | TinyBrowser;
+export type CdpServeTarget = CdpCoreAdapter | TinyBrowserService;
 
 const PAGE_TARGET = /^\+?[0-9]+$/;
 
@@ -179,12 +179,31 @@ function routes(state: CdpRouteState): ReadonlyArray<HttpRouter.Route> {
 }
 
 export function layerCdpRoutes(
+  target: CdpCoreAdapter,
+): Layer.Layer<never, never, HttpRouter.HttpRouter | HttpServer.HttpServer>;
+export function layerCdpRoutes(
   target: CdpServeTarget,
-): Layer.Layer<never, never, HttpRouter.HttpRouter | HttpServer.HttpServer> {
+): Layer.Layer<
+  never,
+  BrowserError,
+  HttpRouter.HttpRouter | HttpServer.HttpServer
+>;
+export function layerCdpRoutes(
+  target: CdpServeTarget,
+): Layer.Layer<
+  never,
+  BrowserError,
+  HttpRouter.HttpRouter | HttpServer.HttpServer
+> {
   return Layer.effectDiscard(
     Effect.gen(function* () {
-      const core = "openSession" in target ? target : target.createCdpAdapter();
-      yield* Effect.addFinalizer(() => Effect.sync(() => core.dispose?.()));
+      let core: CdpCoreAdapter;
+      if ("openSession" in target) {
+        core = target;
+        yield* Effect.addFinalizer(() => Effect.sync(() => core.dispose?.()));
+      } else {
+        core = yield* target.createCdpAdapter;
+      }
       const authority = serverAddress(
         (yield* HttpServer.HttpServer).address,
       ).authority;

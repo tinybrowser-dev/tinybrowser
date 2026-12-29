@@ -210,19 +210,19 @@ describe("browse eval", () => {
     expect(options.signal).toBe(controller.signal);
   });
 
-  test("evaluates with the default budget when no navigation happened", () => {
+  test("evaluates with the default budget when no navigation happened", async () => {
     const { calls, target } = recordingTarget();
 
-    const output = evalPage(target, { script: "1 + 1" }, undefined);
+    const output = await evalPage(target, { script: "1 + 1" }, undefined);
 
     expect(calls).toEqual([{ source: "1 + 1", timeoutMs: 5000 }]);
     expect(output).toEqual({ result: "1 + 1:5000" });
   });
 
-  test("evaluates with the eval budget and keeps a successful navigation", () => {
+  test("evaluates with the eval budget and keeps a successful navigation", async () => {
     const { calls, target } = recordingTarget();
 
-    const output = evalPage(
+    const output = await evalPage(
       target,
       { script: "document.title", evalTimeoutMs: 250 },
       navigationResult({ idleSteps: 7 }),
@@ -240,10 +240,10 @@ describe("browse eval", () => {
     });
   });
 
-  test("skips evaluation when navigation fails and keeps the navigation error", () => {
+  test("skips evaluation when navigation fails and keeps the navigation error", async () => {
     const { calls, target } = recordingTarget();
 
-    const output = evalPage(
+    const output = await evalPage(
       target,
       { script: "document.title" },
       navigationResult({

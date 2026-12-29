@@ -10,7 +10,6 @@
         "examples/*.ts"
       ],
       "project": ["src/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "examples/**/*.ts"],
-      "ignore": ["src/driver.ts"],
       "ignoreDependencies": ["@bytecodealliance/jco", "binaryen"]
     },
     "packages/sdk": {

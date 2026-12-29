@@ -3,14 +3,13 @@ import { Socket } from "node:net";
 import { join } from "node:path";
 
 import { headerWebSocket } from "../dist/index.js";
-import type { FetchLike, WasiSinks } from "../dist/index.js";
 import { createTinyBrowser, restoreTinyBrowser } from "../dist/promise/index.js";
 import type {
   BrowserSnapshot,
   RestoreSnapshotOptions,
-  RestoreTinyBrowserOptions,
-  TinyBrowserOptions,
+  RestoreTinyBrowserPromiseOptions,
   TinyBrowserPromise,
+  TinyBrowserPromiseOptions,
 } from "../dist/promise/index.js";
 import { instantiate } from "../dist/wasm/tinybrowser.js";
 import { waitUntil } from "./test-support.js";
@@ -21,10 +20,9 @@ export const CORE_MODULES = [
   "tinybrowser.core3.wasm",
 ] as const;
 
-export type LiveLaunchOptions = Partial<TinyBrowserOptions> & {
-  wasi?: WasiSinks;
-  fetch?: FetchLike;
-};
+export type LiveLaunchOptions = Partial<
+  Omit<TinyBrowserPromiseOptions, "instantiate" | "module" | "webSocket" | "files">
+>;
 
 export async function loadCoreModuleBytes(
   directory: string,
@@ -39,12 +37,13 @@ export async function loadCoreModuleBytes(
 }
 
 export type LiveRestoreOptions = Partial<
-  Omit<RestoreTinyBrowserOptions, "snapshot" | "restore">
+  Omit<
+    RestoreTinyBrowserPromiseOptions,
+    "instantiate" | "module" | "webSocket" | "files" | "snapshot" | "restore"
+  >
 > & {
   snapshot: BrowserSnapshot;
   restore: RestoreSnapshotOptions;
-  wasi?: WasiSinks;
-  fetch?: FetchLike;
 };
 
 export async function restoreLiveBrowser(

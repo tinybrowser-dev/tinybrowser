@@ -1,4 +1,4 @@
-import type { BrowserTab } from "@tinybrowser/wasm";
+import type { BrowserTabPromise } from "@tinybrowser/wasm/promise";
 
 export interface MarkdownOptions {
   readonly onlyMainContent?: boolean;
@@ -546,16 +546,18 @@ function parseBlock(value: unknown): ContentBlock | undefined {
   }
 }
 
-export function extractMarkdown(
-  tab: BrowserTab,
+export async function extractMarkdown(
+  tab: BrowserTabPromise,
   options: MarkdownOptions = {},
-): MarkdownResult {
+): Promise<MarkdownResult> {
   const onlyMainContent = options.onlyMainContent !== false;
   const maxChars =
     options.maxChars === undefined
       ? DEFAULT_MARKDOWN_CHARS
       : Math.max(Math.trunc(options.maxChars), MIN_MARKDOWN_CHARS);
-  const raw = tab.evaluate(markdownScript(onlyMainContent), { timeoutMs: MARKDOWN_TIMEOUT_MS });
+  const raw = await tab.evaluate(markdownScript(onlyMainContent), {
+    timeoutMs: MARKDOWN_TIMEOUT_MS,
+  });
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -836,8 +838,12 @@ function parseStructuredTable(value: unknown): StructuredTable | undefined {
   return { headers, rows };
 }
 
-export function extractStructured(tab: BrowserTab): StructuredExtract {
-  const raw = tab.evaluate(structuredScript(), { timeoutMs: STRUCTURED_TIMEOUT_MS });
+export async function extractStructured(
+  tab: BrowserTabPromise,
+): Promise<StructuredExtract> {
+  const raw = await tab.evaluate(structuredScript(), {
+    timeoutMs: STRUCTURED_TIMEOUT_MS,
+  });
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);

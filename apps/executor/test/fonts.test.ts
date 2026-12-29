@@ -2,8 +2,10 @@ import { describe, test, expect, beforeAll, afterAll } from "vitest";
 
 import { join } from "node:path";
 
-import type { BrowserTab, TinyBrowser } from "@tinybrowser/wasm";
-import type { TinyBrowserPromise } from "@tinybrowser/wasm/promise";
+import type {
+  BrowserTabPromise,
+  TinyBrowserPromise,
+} from "@tinybrowser/wasm/promise";
 
 import { executorFonts } from "../fonts.js";
 import { HAS_WASM_DIST, WASM_DIRECTORY } from "./wasm-dist.js";
@@ -48,13 +50,13 @@ async function createBrowser(withFonts: boolean): Promise<TinyBrowserPromise> {
   });
 }
 
-function settle(tab: BrowserTab): void {
+async function settle(tab: BrowserTabPromise): Promise<void> {
   for (let attempt = 0; attempt < 200; attempt += 1) {
-    if (tab.step().settled) return;
+    if ((await tab.step()).settled) return;
   }
 }
 
-async function inkPixels(tab: BrowserTab): Promise<number> {
+async function inkPixels(tab: BrowserTabPromise): Promise<number> {
   const frame = await tab.render(240, 80);
   let ink = 0;
   for (let offset = 0; offset < frame.rgba.length; offset += 4) {
@@ -70,11 +72,11 @@ async function inkPixels(tab: BrowserTab): Promise<number> {
 }
 
 async function renderSample(
-  browser: TinyBrowser,
+  browser: TinyBrowserPromise,
   text: string,
 ): Promise<number> {
-  const context = browser.createUserContext();
-  const tab = context.createTab();
+  const context = await browser.createUserContext();
+  const tab = await context.createTab();
   await tab.setContent(
     '<!doctype html><html><body style="margin:0;background:#ffffff;color:#000000;font-size:48px">' +
       text +
@@ -82,11 +84,11 @@ async function renderSample(
     "http://tinybrowser.invalid/",
   );
   try {
-    settle(tab);
+    await settle(tab);
     return await inkPixels(tab);
   } finally {
-    tab.dispose();
-    context.dispose();
+    await tab.close();
+    await context.close();
   }
 }
 

@@ -4,8 +4,8 @@
 
 ## Two entries
 
-- `@tinybrowser/wasm` — **Effect API** (`TinyBrowser.layer`). You supply dependencies as Effect layers (`WasmModule`, `Network`, `WebSocketFactory`, `Wasi`, `FileSystem.FileSystem`).
-- `@tinybrowser/wasm/promise` — **Promise API** (`createTinyBrowser`). A `ManagedRuntime` over the same layer taking plain values.
+- `@tinybrowser/wasm` — **Effect-native API** (`TinyBrowser`, `TinyBrowser.layer`, `TinyBrowser.make`). Every operation on `TinyBrowserService`, `UserContext`, `BrowserTab`, and `BrowserExtension` returns an `Effect` or `Stream`, with `Scope`-managed resource lifecycles, typed tagged errors (`BrowserDisposedError`, `SnapshotError`, `BindError`, `DomNodeError`, `ExtensionInstallError`, `TinyBrowserError`), fiber interruption, and pull-based pixel delta streams (`tab.streamDeltas`). You supply dependencies as Effect layers (`WasmModule`, `Network`, `WebSocketFactory`, `Wasi`, `FileSystem.FileSystem`).
+- `@tinybrowser/wasm/promise` — **Promise facade** (`createTinyBrowser`, `restoreTinyBrowser`, `createTinyBrowserFromLayer`). A thin `ManagedRuntime` + `Scope` wrapper over the same Effect core, returning `Promise`s and `AsyncIterable`s.
 
 `effect` ^4.2.1 is a peer dependency.
 
@@ -46,9 +46,10 @@ await using browser = await createTinyBrowser({
   files: {},
 })
 
-const tab = browser.createUserContext().createTab()
+const context = await browser.createUserContext()
+const tab = await context.createTab()
 const result = await tab.navigate("https://example.com/", { waitUntil: "networkidle" })
-console.log(result.ok, result.reason, tab.title())
+console.log(result.ok, result.reason, await tab.title())
 ```
 
 ## Cloudflare Workers
@@ -59,8 +60,8 @@ Import the `.wasm` subpaths as precompiled `WebAssembly.Module` values (they shi
 import coreWasm from "@tinybrowser/wasm/core.wasm"
 import core2Wasm from "@tinybrowser/wasm/core2.wasm"
 import core3Wasm from "@tinybrowser/wasm/core3.wasm"
+import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
-import * as ManagedRuntime from "effect/ManagedRuntime"
 
 import { instantiate } from "@tinybrowser/wasm/instantiate"
 import {
@@ -93,15 +94,19 @@ export default {
       Layer.provide(MemoryFileSystem.layer({})),
       Layer.provide(Wasi.layer()),
     )
-    const runtime = ManagedRuntime.make(layer)
-    try {
-      const browser = await runtime.runPromise(TinyBrowser)
-      const tab = browser.createUserContext().createTab()
-      await tab.navigate("https://example.com/")
-      return new Response(tab.title())
-    } finally {
-      await runtime.dispose()
-    }
+
+    const title = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const browser = yield* TinyBrowser
+          const context = yield* browser.createUserContext()
+          const tab = yield* context.createTab
+          yield* tab.navigate("https://example.com/")
+          return yield* tab.title
+        }),
+      ).pipe(Effect.provide(layer)),
+    )
+    return new Response(title)
   },
 }
 ```
@@ -130,11 +135,12 @@ Reference relay implementations live in [`apps/website/src/pages/api/hop.ts`](..
 
 `NavigationResult.ok` is `true` only when the requested `waitUntil` condition was met (`false` for `timeout`, `aborted`, `step-cap`, `navigation-failed`). A timeout or `AbortSignal` stops waiting without aborting in-flight page `fetch()` calls; call `tab.stopLoading()` or dispose the tab to stop them explicitly.
 
-### Viewport, screenshots, and fonts
+### Viewport, rendering, pixel deltas, and fonts
 
 - `tab.setViewport(width, height)` persists across subsequent navigations.
-- `tab.setDeviceScaleFactor(value)` (positive finite, default `1`) drives `devicePixelRatio`, `resolution` media queries, `srcset`, and scaled `render()` / `captureScreenshot()` output (screenshot clips remain in CSS pixels).
-- The engine embeds a 5.2 KiB Basic Latin sans-serif fallback font. Pass WOFF2 subsets via `fonts` at creation or `loadFonts` before the first `render()` / `captureScreenshot()` so layout metrics match the first paint.
+- `tab.setDeviceScaleFactor(value)` (positive finite, default `1`) drives `devicePixelRatio`, `resolution` media queries, `srcset`, and scaled `render()` / `renderDelta()` / `captureScreenshot()` output (screenshot clips remain in CSS pixels).
+- `tab.renderDelta(width, height)` pulls raw RGBA tile deltas (scroll shifts plus changed patches; empty `patches` on unchanged frames). `tab.streamDeltas(width, height, { interval?, skipEmpty? })` exposes a pull-based Effect `Stream` (or `AsyncIterable` in `@tinybrowser/wasm/promise`) with backpressure.
+- The engine embeds a 5.2 KiB Basic Latin sans-serif fallback font. Pass WOFF2 subsets via `fonts` at creation or `loadFonts` before the first `render()` / `renderDelta()` / `captureScreenshot()` so layout metrics match the first paint.
 
 ### Options & surface checks
 

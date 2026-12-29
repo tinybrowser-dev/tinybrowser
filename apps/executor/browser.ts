@@ -3,10 +3,11 @@ import core2Wasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core2.wasm";
 import core3Wasm from "@tinybrowser/wasm/dist/wasm/tinybrowser.core3.wasm";
 import { instantiate } from "@tinybrowser/wasm/instantiate";
 import { CORE_MODULE_NAMES, MemoryFileSystem, WebSocketFactory, headerWebSocket, makeFetchHttpClient, makeNetwork, Network, TinyBrowser, WasmModule, Wasi } from "@tinybrowser/wasm";
-import type { BrowserTab, FetchLike, FetchOutcome, FetchRequest, FrameEvent, NavigationOptions, NetworkService, PromptHandler, TabState, UserContext } from "@tinybrowser/wasm";
+import type { FetchLike, FetchOutcome, FetchRequest, FrameEvent, NetworkService, PromptHandler, TabState } from "@tinybrowser/wasm";
+import { createTinyBrowserFromLayer } from "@tinybrowser/wasm/promise";
+import type { BrowserTabPromise, PromiseNavigationOptions, TinyBrowserPromise, UserContextPromise } from "@tinybrowser/wasm/promise";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as ManagedRuntime from "effect/ManagedRuntime";
 import type * as HttpClient from "effect/http/HttpClient";
 
 import { executorFonts } from "./fonts.js";
@@ -80,19 +81,18 @@ function stableTabState(state: TabState): TabState {
   return { ...state, url };
 }
 
-let browserPromise: Promise<TinyBrowser> | undefined;
+let browserPromise: Promise<TinyBrowserPromise> | undefined;
 
-async function createBrowser(): Promise<TinyBrowser> {
+async function createBrowser(): Promise<TinyBrowserPromise> {
   try {
-    const runtime = ManagedRuntime.make(BROWSER_LAYER);
-    return await runtime.runPromise(TinyBrowser);
+    return await createTinyBrowserFromLayer(BROWSER_LAYER);
   } catch (error) {
     browserPromise = undefined;
     throw error;
   }
 }
 
-function getBrowser(): Promise<TinyBrowser> {
+function getBrowser(): Promise<TinyBrowserPromise> {
   if (browserPromise === undefined) {
     browserPromise = createBrowser();
   }
@@ -109,20 +109,20 @@ function promptHandler(policy: SessionProfile["dialogPolicy"]): PromptHandler {
   return () => ({ tag: "dismissed" });
 }
 
-function applyProfile(
-  context: UserContext,
-  tab: BrowserTab,
+async function applyProfile(
+  context: UserContextPromise,
+  tab: BrowserTabPromise,
   profile: SessionProfile,
-): void {
+): Promise<void> {
   for (const script of profile.initScripts ?? []) {
-    context.addPreloadScript(script);
+    await context.addPreloadScript(script);
   }
-  context.setPromptHandler(promptHandler(profile.dialogPolicy));
+  await context.setPromptHandler(promptHandler(profile.dialogPolicy));
   const viewport = profile.viewport ?? DEFAULT_VIEWPORT;
-  tab.setDeviceScaleFactor(viewport.deviceScaleFactor ?? 1);
-  tab.setViewport(viewport.width, viewport.height);
+  await tab.setDeviceScaleFactor(viewport.deviceScaleFactor ?? 1);
+  await tab.setViewport(viewport.width, viewport.height);
   if (profile.extraHeaders !== undefined && profile.extraHeaders.length > 0) {
-    tab.setExtraHTTPHeaders(
+    await tab.setExtraHTTPHeaders(
       profile.extraHeaders.map((header) => ({
         name: header.name,
         value: header.value,
@@ -130,7 +130,7 @@ function applyProfile(
     );
   }
   if (profile.blockedUrls !== undefined && profile.blockedUrls.length > 0) {
-    tab.setBlockedURLs([...profile.blockedUrls]);
+    await tab.setBlockedURLs([...profile.blockedUrls]);
   }
 }
 
@@ -170,7 +170,7 @@ function consoleLog(event: FrameEvent): LogEntryInput | undefined {
 }
 
 function drainTabLogs(
-  tab: BrowserTab,
+  tab: BrowserTabPromise,
   captured: readonly FrameEvent[] = [],
 ): LogEntryInput[] {
   const entries: LogEntryInput[] = [];
@@ -204,17 +204,17 @@ export interface CapturedSnapshot {
   readonly handle?: string;
 }
 
-export function captureSnapshot(
-  tab: BrowserTab,
+export async function captureSnapshot(
+  tab: BrowserTabPromise,
   options: CaptureSnapshotOptions = {},
-): CapturedSnapshot {
-  const tree = tab.getFullAXTree({
+): Promise<CapturedSnapshot> {
+  const tree = await tab.getFullAXTree({
     includeIgnored: false,
     includeText: true,
     maxNodes: SNAPSHOT_MAX_NODES,
     includeFrames: options.includeFrames === true,
   });
-  const scroll = collectScrollMetrics(tab);
+  const scroll = await collectScrollMetrics(tab);
   const sql = options.sql;
   const sessionId = options.sessionId;
   const tabId = options.tabId;
@@ -227,8 +227,8 @@ export function captureSnapshot(
   const result = formatSnapshot(
     {
       tree,
-      url: tab.url(),
-      title: tab.title(),
+      url: await tab.url(),
+      title: await tab.title(),
       scroll,
       ...(previous === undefined ? {} : { previous }),
     },
@@ -277,12 +277,12 @@ export interface SessionTabOptions {
   readonly fetch: FetchLike;
   readonly userAgent?: string;
   readonly restore?: boolean;
-  readonly navigation?: NavigationOptions;
+  readonly navigation?: PromiseNavigationOptions;
 }
 
 interface SessionTab {
-  readonly context: UserContext;
-  readonly tab: BrowserTab;
+  readonly context: UserContextPromise;
+  readonly tab: BrowserTabPromise;
   readonly tabId: string;
   readonly storedState: TabState | undefined;
   drainLogs(): LogEntryInput[];
@@ -301,17 +301,22 @@ export async function withSessionTab<T>(
   const storedState = loadTabState(sql, options.sessionId, options.tabId);
   const storageState = loadStorageState(sql, options.sessionId);
   const userAgent = options.userAgent ?? profile.userAgent;
-  const context = engine.createUserContext({
+  const context = await engine.createUserContext({
     storageState,
     ...(userAgent === undefined ? {} : { identity: { userAgent } }),
   });
-  const tab = context.createTab();
-  const owner = tab.owner();
+  const tab = await context.createTab();
+  const owner = tab.owner;
   ownerNetwork.register(owner, options.fetch);
   const captured: FrameEvent[] = [];
-  tab.setEventListener((event) => {
-    captured.push(event);
-  });
+  const eventsIterator = (await tab.events())[Symbol.asyncIterator]();
+  const pumpEvents = (async () => {
+    for (;;) {
+      const next = await eventsIterator.next();
+      if (next.done) break;
+      captured.push(next.value);
+    }
+  })().catch(() => undefined);
   const drainLogs = (): LogEntryInput[] => {
     const events = [...captured];
     captured.length = 0;
@@ -323,7 +328,7 @@ export async function withSessionTab<T>(
   let failure: { readonly error: unknown } | undefined;
 
   try {
-    applyProfile(context, tab, profile);
+    await applyProfile(context, tab, profile);
     if (storedState !== undefined) {
       if (options.restore === true && storedState.url !== "about:blank") {
         const restored = await tab.restoreTabState(
@@ -336,7 +341,7 @@ export async function withSessionTab<T>(
           );
         }
       } else {
-        tab.importTabState(storedState);
+        await tab.importTabState(storedState);
       }
     }
     started = true;
@@ -362,20 +367,22 @@ export async function withSessionTab<T>(
       try {
         saveSessionState(sql, {
           sessionId: options.sessionId,
-          storageState: context.exportStorageState(),
+          storageState: await context.exportStorageState(),
           tab: {
             tabId: options.tabId,
-            state: stableTabState(tab.exportTabState()),
+            state: stableTabState(await tab.exportTabState()),
           },
-          userAgent: context.userAgent(),
+          userAgent: await context.userAgent(),
         });
       } catch (error) {
         if (failure === undefined) failure = { error };
       }
     }
     try {
-      tab.dispose();
-      context.dispose();
+      await eventsIterator.return?.(undefined);
+      await pumpEvents;
+      await tab.close();
+      await context.close();
     } finally {
       ownerNetwork.unregister(owner);
     }
@@ -388,7 +395,7 @@ export async function withSessionTab<T>(
 export interface EphemeralTabOptions<T> {
   readonly fetch: FetchLike;
   readonly profile?: SessionProfile;
-  readonly work: (tab: BrowserTab) => Promise<T> | T;
+  readonly work: (tab: BrowserTabPromise) => Promise<T> | T;
 }
 
 export async function withEphemeralTab<T>(
@@ -396,26 +403,26 @@ export async function withEphemeralTab<T>(
 ): Promise<T> {
   const engine = await getBrowser();
   const profile = options.profile ?? {};
-  const context = engine.createUserContext(
+  const context = await engine.createUserContext(
     profile.userAgent === undefined
       ? {}
       : { identity: { userAgent: profile.userAgent } },
   );
-  const tab = context.createTab();
-  const owner = tab.owner();
+  const tab = await context.createTab();
+  const owner = tab.owner;
   ownerNetwork.register(owner, options.fetch);
 
   let failure: { readonly error: unknown } | undefined;
   let result: T | undefined;
   try {
-    applyProfile(context, tab, profile);
+    await applyProfile(context, tab, profile);
     result = await options.work(tab);
   } catch (error) {
     failure = { error };
   } finally {
     try {
-      tab.dispose();
-      context.dispose();
+      await tab.close();
+      await context.close();
     } finally {
       ownerNetwork.unregister(owner);
     }
@@ -425,6 +432,12 @@ export async function withEphemeralTab<T>(
   return result as T;
 }
 
-export function pageSnapshot(tab: BrowserTab): PageSnapshot {
-  return { url: tab.url(), title: tab.title(), text: tab.text() };
+export async function pageSnapshot(
+  tab: BrowserTabPromise,
+): Promise<PageSnapshot> {
+  return {
+    url: await tab.url(),
+    title: await tab.title(),
+    text: await tab.text(),
+  };
 }

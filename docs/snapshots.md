@@ -8,12 +8,12 @@ tinybrowser supports two persistence mechanisms:
 ## Linear-memory snapshots
 
 ```ts
-const snapshot = browser.prepareSnapshot({
+const snapshot = await browser.prepareSnapshot({
   mode: "live-tabs",
   inFlightIo: "abort-pending",
   dropRenderCaches: false,
 })
-browser.unfreezeSnapshot() // or leave frozen / close
+await browser.unfreezeSnapshot() // or leave frozen / close
 
 const clone = await restoreTinyBrowser({
   ...hostOptions,
@@ -24,8 +24,9 @@ const clone = await restoreTinyBrowser({
   },
 })
 
-const context = clone.bindUserContext(snapshot.manifest.userContexts[0].id)
-const tab = context.bindTab(context.tabIds()[0])
+const context = await clone.bindUserContext(snapshot.manifest.userContexts[0].id)
+const [tabId] = await context.tabIds()
+const tab = await context.bindTab(tabId)
 ```
 
 Run `bun run demo:snapshot` in `packages/wasm` to see [`examples/snapshot-demo.ts`](../packages/wasm/examples/snapshot-demo.ts) save a snapshot to disk in one process and rehydrate five clones in another.
@@ -61,12 +62,12 @@ Run `bun run demo:snapshot` in `packages/wasm` to see [`examples/snapshot-demo.t
 Use `storageState` and `tabState` when state must survive engine rebuilds or live in a database:
 
 ```ts
-const context = browser.createUserContext({ storageState })
-const tab = context.createTab()
+const context = await browser.createUserContext({ storageState })
+const tab = await context.createTab()
 await tab.restoreTabState(tabState)
 
-const nextStorage = context.exportStorageState()
-const nextTab = tab.exportTabState()
+const nextStorage = await context.exportStorageState()
+const nextTab = await tab.exportTabState()
 ```
 
 - `storageState` matches Playwright's shape (`cookies`, `origins`, optional `indexedDB`). Cookies use Unix seconds (`expires: -1` for session cookies); a leading dot in `domain` marks a domain cookie; `hostOnly` and `sameSiteRaw` (`"Default"`) are preserved.

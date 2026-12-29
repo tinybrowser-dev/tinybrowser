@@ -126,17 +126,18 @@ export {
 } from "./state.js";
 
 export {
-  BrowserExtension,
-  BrowserTab,
   DEFAULT_NAVIGATION_BUDGET,
   ExtensionInstallError,
   HOST_INTERFACE,
   TinyBrowser,
   TinyBrowserError,
-  UserContext,
 } from "./driver.js";
 export type {
+  BrowserError,
+  BrowserExtension,
+  BrowserTab,
   CreateUserContextOptions,
+  DomOperationError,
   EvaluateOptions,
   ExtensionGrant,
   ExtensionInfo,
@@ -149,7 +150,10 @@ export type {
   NavigationOptions,
   OpenedTab,
   RestoreTinyBrowserOptions,
+  StreamDeltasOptions,
   TinyBrowserOptions,
+  TinyBrowserService,
+  UserContext,
 } from "./driver.js";
 
 export {

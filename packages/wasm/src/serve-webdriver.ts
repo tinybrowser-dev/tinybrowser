@@ -14,7 +14,7 @@ import * as HttpServer from "effect/http/HttpServer";
 import * as Layer from "effect/Layer";
 import type * as Scope from "effect/Scope";
 
-import type { TinyBrowser } from "./driver.js";
+import type { BrowserError, TinyBrowserService } from "./driver.js";
 import type { WebDriverCoreAdapter } from "./protocol.js";
 import {
   guardedRoute,
@@ -32,7 +32,7 @@ import { stepLoop } from "./step-loop.js";
 
 export type { WebDriverCoreAdapter } from "./protocol.js";
 
-export type WebDriverServeTarget = WebDriverCoreAdapter | TinyBrowser;
+export type WebDriverServeTarget = WebDriverCoreAdapter | TinyBrowserService;
 
 export interface WebDriverRoutesOptions {
   readonly maxBodyBytes?: number;
@@ -247,20 +247,41 @@ function routes(state: WebDriverRouteState): ReadonlyArray<HttpRouter.Route> {
 }
 
 export function layerWebDriverRoutes(
+  target: WebDriverCoreAdapter,
+  options?: WebDriverRoutesOptions,
+): Layer.Layer<
+  WebDriverServing,
+  never,
+  HttpRouter.HttpRouter | HttpServer.HttpServer
+>;
+export function layerWebDriverRoutes(
+  target: WebDriverServeTarget,
+  options?: WebDriverRoutesOptions,
+): Layer.Layer<
+  WebDriverServing,
+  BrowserError,
+  HttpRouter.HttpRouter | HttpServer.HttpServer
+>;
+export function layerWebDriverRoutes(
   target: WebDriverServeTarget,
   options: WebDriverRoutesOptions = {},
-): Layer.Layer<WebDriverServing, never, HttpRouter.HttpRouter | HttpServer.HttpServer> {
+): Layer.Layer<
+  WebDriverServing,
+  BrowserError,
+  HttpRouter.HttpRouter | HttpServer.HttpServer
+> {
   return Layer.effect(
     WebDriverServing,
     Effect.gen(function* () {
       const maxBodyBytes = resolveMaxBodyBytes(options);
-      const core =
-        "handleHttp" in target
-          ? target
-          : target.createWebDriverAdapter(
-              `ws://${serverAddress((yield* HttpServer.HttpServer).address).authority}`,
-            );
-      yield* Effect.addFinalizer(() => Effect.sync(() => core.dispose?.()));
+      let core: WebDriverCoreAdapter;
+      if ("handleHttp" in target) {
+        core = target;
+        yield* Effect.addFinalizer(() => Effect.sync(() => core.dispose?.()));
+      } else {
+        const wsBaseUrl = `ws://${serverAddress((yield* HttpServer.HttpServer).address).authority}`;
+        core = yield* target.createWebDriverAdapter(wsBaseUrl);
+      }
       const sinks = new Map<string, ServeSink>();
       const pending = new Map<string, Deferred.Deferred<WebDriverReply>>();
       const wakers = yield* Queue.unbounded<void>();
