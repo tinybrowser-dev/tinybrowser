@@ -1,8 +1,5 @@
-import type {
-  BrowserTab,
-  NodeHandle,
-  UploadFile,
-} from "@tinybrowser/wasm";
+import type { NodeHandle, UploadFile } from "@tinybrowser/wasm";
+import type { BrowserTabPromise } from "@tinybrowser/wasm/promise";
 import * as Data from "effect/Data";
 
 import { collectScrollMetrics, resolveSnapshotRef } from "./snapshot.js";
@@ -464,21 +461,22 @@ function staleSnapshot(message: string): ActionError {
   );
 }
 
-function resolveTarget(
-  tab: BrowserTab,
+async function resolveTarget(
+  tab: BrowserTabPromise,
   action: {
     readonly ref?: string;
     readonly selector?: string;
   },
   storedSnapshot: StoredSnapshot | undefined,
-): NodeHandle {
+): Promise<NodeHandle> {
   if (action.ref !== undefined) {
     if (storedSnapshot === undefined) {
       throw staleSnapshot("No snapshot state exists for this tab.");
     }
-    if (storedSnapshot.url !== tab.url()) {
+    const currentUrl = await tab.url();
+    if (storedSnapshot.url !== currentUrl) {
       throw staleSnapshot(
-        `Snapshot URL ${storedSnapshot.url} does not match ${tab.url()}.`,
+        `Snapshot URL ${storedSnapshot.url} does not match ${currentUrl}.`,
       );
     }
     const entry = storedSnapshot.refs.find(
@@ -490,7 +488,7 @@ function resolveTarget(
         `ref ${action.ref} is not in the stored snapshot. Call browse.snapshot to get fresh refs.`,
       );
     }
-    const tree = tab.getFullAXTree({
+    const tree = await tab.getFullAXTree({
       includeIgnored: false,
       includeText: true,
       maxNodes: 2000,
@@ -506,7 +504,7 @@ function resolveTarget(
     return handle;
   }
   if (action.selector !== undefined) {
-    const handle = tab.querySelector(action.selector);
+    const handle = await tab.querySelector(action.selector);
     if (handle === null) {
       throw new ActionError(
         "missing_target",
@@ -518,9 +516,12 @@ function resolveTarget(
   throw new ActionError("invalid_action", "action needs ref or selector");
 }
 
-function boxCenter(tab: BrowserTab, handle: NodeHandle): { x: number; y: number } {
-  tab.scrollIntoView(handle);
-  const box = tab.nodeBox(handle);
+async function boxCenter(
+  tab: BrowserTabPromise,
+  handle: NodeHandle,
+): Promise<{ x: number; y: number }> {
+  await tab.scrollIntoView(handle);
+  const box = await tab.nodeBox(handle);
   if (box === null) {
     throw new ActionError(
       "missing_target",
@@ -530,8 +531,8 @@ function boxCenter(tab: BrowserTab, handle: NodeHandle): { x: number; y: number 
   return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
 }
 
-function pointFor(
-  tab: BrowserTab,
+async function pointFor(
+  tab: BrowserTabPromise,
   action: {
     readonly ref?: string;
     readonly selector?: string;
@@ -539,12 +540,9 @@ function pointFor(
     readonly y?: number;
   },
   storedSnapshot: StoredSnapshot | undefined,
-): { x: number; y: number } {
-  if (
-    action.ref !== undefined ||
-    action.selector !== undefined
-  ) {
-    return boxCenter(tab, resolveTarget(tab, action, storedSnapshot));
+): Promise<{ x: number; y: number }> {
+  if (action.ref !== undefined || action.selector !== undefined) {
+    return boxCenter(tab, await resolveTarget(tab, action, storedSnapshot));
   }
   if (action.x === undefined || action.y === undefined) {
     throw new ActionError(
@@ -555,35 +553,35 @@ function pointFor(
   return { x: action.x, y: action.y };
 }
 
-function pointerClick(
-  tab: BrowserTab,
+async function pointerClick(
+  tab: BrowserTabPromise,
   point: { x: number; y: number },
   button: number,
   doubleClick: boolean,
   modifiers: number,
-): void {
-  tab.dispatchInput({
+): Promise<void> {
+  await tab.dispatchInput({
     tag: "pointer-move",
     val: { x: point.x, y: point.y, button, modifiers },
   });
   if (doubleClick) {
-    tab.dispatchInput({
+    await tab.dispatchInput({
       tag: "double-click",
       val: { x: point.x, y: point.y, button, modifiers },
     });
     return;
   }
-  tab.dispatchInput({
+  await tab.dispatchInput({
     tag: "pointer-down",
     val: { x: point.x, y: point.y, button, modifiers },
   });
-  tab.dispatchInput({
+  await tab.dispatchInput({
     tag: "pointer-up",
     val: { x: point.x, y: point.y, button, modifiers },
   });
 }
 
-async function settle(tab: BrowserTab): Promise<void> {
+async function settle(tab: BrowserTabPromise): Promise<void> {
   await tab.waitForIdle({
     waitUntil: "quiet",
     timeoutMs: SETTLE_TIMEOUT_MS,
@@ -671,37 +669,43 @@ function uploadFiles(files: readonly UploadFileInput[]): UploadFile[] {
   }));
 }
 
-function setUpload(
-  tab: BrowserTab,
+async function setUpload(
+  tab: BrowserTabPromise,
   action: UploadAction,
   storedSnapshot: StoredSnapshot | undefined,
-): void {
+): Promise<void> {
   const files = uploadFiles(action.files);
   if (action.selector !== undefined) {
-    tab.setFileInputFiles(action.selector, files, false);
+    await tab.setFileInputFiles(action.selector, files, false);
     return;
   }
-  const handle = resolveTarget(tab, action, storedSnapshot);
-  tab.focusNode(handle);
+  const handle = await resolveTarget(tab, action, storedSnapshot);
+  await tab.focusNode(handle);
   const token = crypto.randomUUID();
   const attribute = `data-tb-upload-${token}`;
-  tab.evaluate(`(function () {
+  await tab.evaluate(
+    `(function () {
   const element = document.activeElement;
   if (!element) throw new Error("no focused element");
   element.setAttribute(${JSON.stringify(attribute)}, "");
-})()`, { frame: handle.frame, timeoutMs: 1_000 });
+})()`,
+    { frame: handle.frame, timeoutMs: 1_000 },
+  );
   try {
-    tab.setFileInputFiles(`[${attribute}]`, files, false);
+    await tab.setFileInputFiles(`[${attribute}]`, files, false);
   } finally {
-    tab.evaluate(`(function () {
+    await tab.evaluate(
+      `(function () {
   const element = document.querySelector(${JSON.stringify(`[${attribute}]`)});
   if (element) element.removeAttribute(${JSON.stringify(attribute)});
-})()`, { frame: handle.frame, timeoutMs: 1_000 });
+})()`,
+      { frame: handle.frame, timeoutMs: 1_000 },
+    );
   }
 }
 
 async function waitFor(
-  tab: BrowserTab,
+  tab: BrowserTabPromise,
   action: WaitForAction,
 ): Promise<void> {
   const timeoutMs = action.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
@@ -715,13 +719,13 @@ async function waitFor(
   for (;;) {
     if (
       action.text !== undefined &&
-      tab.text().toLowerCase().includes(action.text.toLowerCase())
+      (await tab.text()).toLowerCase().includes(action.text.toLowerCase())
     ) {
       return;
     }
     if (
       action.selector !== undefined &&
-      tab.querySelector(action.selector) !== null
+      (await tab.querySelector(action.selector)) !== null
     ) {
       return;
     }
@@ -732,23 +736,24 @@ async function waitFor(
         `waitFor timed out after ${timeoutMs}ms`,
       );
     }
-    const step = tab.step();
-    const wait = step.delayMs === null
-      ? Math.min(50, remaining)
-      : Math.min(Number(step.delayMs), remaining, 250);
+    const step = await tab.step();
+    const wait =
+      step.delayMs === null
+        ? Math.min(50, remaining)
+        : Math.min(Number(step.delayMs), remaining, 250);
     await tab.waitForWake(Math.max(1, wait));
   }
 }
 
 async function executeAction(
-  tab: BrowserTab,
+  tab: BrowserTabPromise,
   action: Action,
   storedSnapshot: StoredSnapshot | undefined,
 ): Promise<void> {
   switch (action.op) {
     case "click": {
-      const point = pointFor(tab, action, storedSnapshot);
-      pointerClick(
+      const point = await pointFor(tab, action, storedSnapshot);
+      await pointerClick(
         tab,
         point,
         buttonCode(action.button),
@@ -759,50 +764,56 @@ async function executeAction(
       return;
     }
     case "fill": {
-      const handle = resolveTarget(tab, action, storedSnapshot);
-      tab.scrollIntoView(handle);
-      tab.focusNode(handle);
-      tab.evaluate(fillScript(action.value), { frame: handle.frame, timeoutMs: 2_000 });
-      await settle(tab);
-      return;
-    }
-    case "select": {
-      const handle = resolveTarget(tab, action, storedSnapshot);
-      tab.scrollIntoView(handle);
-      tab.focusNode(handle);
-      tab.evaluate(selectScript(action.value, action.label, action.index), {
+      const handle = await resolveTarget(tab, action, storedSnapshot);
+      await tab.scrollIntoView(handle);
+      await tab.focusNode(handle);
+      await tab.evaluate(fillScript(action.value), {
         frame: handle.frame,
         timeoutMs: 2_000,
       });
       await settle(tab);
       return;
     }
+    case "select": {
+      const handle = await resolveTarget(tab, action, storedSnapshot);
+      await tab.scrollIntoView(handle);
+      await tab.focusNode(handle);
+      await tab.evaluate(
+        selectScript(action.value, action.label, action.index),
+        {
+          frame: handle.frame,
+          timeoutMs: 2_000,
+        },
+      );
+      await settle(tab);
+      return;
+    }
     case "check":
     case "uncheck": {
-      const handle = resolveTarget(tab, action, storedSnapshot);
-      const checked = tab.nodeState(handle).checked === true;
+      const handle = await resolveTarget(tab, action, storedSnapshot);
+      const checked = (await tab.nodeState(handle)).checked === true;
       const desired = action.op === "check";
       if (checked === desired) return;
-      const point = boxCenter(tab, handle);
-      pointerClick(tab, point, 0, false, 0);
+      const point = await boxCenter(tab, handle);
+      await pointerClick(tab, point, 0, false, 0);
       await settle(tab);
       return;
     }
     case "press": {
       if (action.ref !== undefined || action.selector !== undefined) {
-        const handle = resolveTarget(tab, action, storedSnapshot);
-        tab.focusNode(handle);
+        const handle = await resolveTarget(tab, action, storedSnapshot);
+        await tab.focusNode(handle);
       }
       const key = mapKey(action.key);
       const modifiers = modifierMask(action.modifiers);
-      tab.dispatchInput({ tag: "key-down", val: { key, modifiers } });
-      tab.dispatchInput({ tag: "key-up", val: { key, modifiers } });
+      await tab.dispatchInput({ tag: "key-down", val: { key, modifiers } });
+      await tab.dispatchInput({ tag: "key-up", val: { key, modifiers } });
       await settle(tab);
       return;
     }
     case "hover": {
-      const point = pointFor(tab, action, storedSnapshot);
-      tab.dispatchInput({
+      const point = await pointFor(tab, action, storedSnapshot);
+      await tab.dispatchInput({
         tag: "pointer-move",
         val: { x: point.x, y: point.y, button: 0 },
       });
@@ -811,8 +822,8 @@ async function executeAction(
     }
     case "scroll": {
       if (action.ref !== undefined || action.selector !== undefined) {
-        const handle = resolveTarget(tab, action, storedSnapshot);
-        tab.scrollIntoView(handle);
+        const handle = await resolveTarget(tab, action, storedSnapshot);
+        await tab.scrollIntoView(handle);
         await settle(tab);
         return;
       }
@@ -825,14 +836,14 @@ async function executeAction(
         );
       }
       const delta = amount * SCROLL_NOTCH_PX;
-      const metrics = collectScrollMetrics(tab);
+      const metrics = await collectScrollMetrics(tab);
       const x = metrics.viewportWidth / 2;
       const y = metrics.viewportHeight / 2;
       const deltaX =
         direction === "left" ? -delta : direction === "right" ? delta : 0;
       const deltaY =
         direction === "up" ? -delta : direction === "down" ? delta : 0;
-      tab.dispatchInput({
+      await tab.dispatchInput({
         tag: "wheel",
         val: { x, y, deltaX, deltaY },
       });
@@ -840,7 +851,7 @@ async function executeAction(
       return;
     }
     case "upload":
-      setUpload(tab, action, storedSnapshot);
+      await setUpload(tab, action, storedSnapshot);
       await settle(tab);
       return;
     case "waitFor":
@@ -858,11 +869,11 @@ function errorMessage(error: unknown): string {
 }
 
 export async function runActions(
-  tab: BrowserTab,
+  tab: BrowserTabPromise,
   actions: readonly Action[],
   options: RunActionsOptions = {},
 ): Promise<ActionRunResult> {
-  const startUrl = tab.url();
+  const startUrl = await tab.url();
   const needsRef = actions.some(usesRef);
   if (needsRef) {
     const problem =
@@ -883,8 +894,8 @@ export async function runActions(
         ok: false,
         changed: false,
         navigated: false,
-        url: tab.url(),
-        title: tab.title(),
+        url: await tab.url(),
+        title: await tab.title(),
         executed: 0,
         haltedAt: 0,
         error: problem.message,
@@ -899,12 +910,13 @@ export async function runActions(
       await executeAction(tab, action, options.storedSnapshot);
       executed += 1;
     } catch (error) {
+      const currentUrl = await tab.url();
       return {
         ok: false,
         changed: executed > 0,
-        navigated: tab.url() !== startUrl,
-        url: tab.url(),
-        title: tab.title(),
+        navigated: currentUrl !== startUrl,
+        url: currentUrl,
+        title: await tab.title(),
         executed,
         haltedAt: index,
         error: errorMessage(error),
@@ -913,12 +925,13 @@ export async function runActions(
     }
   }
 
+  const endUrl = await tab.url();
   return {
     ok: true,
     changed: executed > 0,
-    navigated: tab.url() !== startUrl,
-    url: tab.url(),
-    title: tab.title(),
+    navigated: endUrl !== startUrl,
+    url: endUrl,
+    title: await tab.title(),
     executed,
   };
 }

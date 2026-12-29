@@ -81,8 +81,8 @@ await bidi.close()
 Pass the engine's in-process Effect `Socket` directly to `Cdp` or `Bidi` with no TCP port:
 
 ```ts
-const cdp = await Cdp.connect(browser.cdpSocket(tab.raw.owner()))
-const bidi = await Bidi.connect(browser.bidiSocket())
+const cdp = await Cdp.connect(await browser.cdpSocket(tab.owner))
+const bidi = await Bidi.connect(await browser.bidiSocket())
 ```
 
 ### Effect API & error handling

@@ -13,7 +13,8 @@ import {
 } from "apps";
 import type { JsonValue } from "apps";
 import { parseStorageState, parseTabState } from "@tinybrowser/wasm";
-import type { BrowserTab, FetchLike, NavigationResult, TabState } from "@tinybrowser/wasm";
+import type { FetchLike, NavigationResult, TabState } from "@tinybrowser/wasm";
+import type { BrowserTabPromise } from "@tinybrowser/wasm/promise";
 
 import { parseActions, runActions } from "./act.js";
 import type { Action } from "./act.js";
@@ -529,7 +530,7 @@ async function withStatelessPageTab<T>(
   ctx: PageTabContext,
   input: PageTabInput,
   name: "read" | "snapshot" | "extract" | "screenshot",
-  work: (tab: BrowserTab, statusCode: number | undefined) => Promise<T> | T,
+  work: (tab: BrowserTabPromise, statusCode: number | undefined) => Promise<T> | T,
 ): Promise<T> {
   if (input.url === undefined) {
     throw new Error(`${name} needs url when sessionId is omitted`);
@@ -551,7 +552,7 @@ async function withSessionPageTab<T>(
   ctx: PageTabContext,
   sessionId: string,
   input: PageTabInput,
-  work: (tab: BrowserTab, statusCode: number | undefined) => Promise<T> | T,
+  work: (tab: BrowserTabPromise, statusCode: number | undefined) => Promise<T> | T,
 ): Promise<T> {
   return withSessionTab(
     ctx.sql,
@@ -565,7 +566,7 @@ async function withSessionPageTab<T>(
     async (session) => {
       const statusCode =
         input.url === undefined
-          ? session.tab.lastResponse()?.status
+          ? (await session.tab.lastResponse())?.status
           : ensureNavigation(
               await session.tab.navigate(
                 input.url,
@@ -699,7 +700,7 @@ const navigate = mutation(
         const logs = session.drainLogs();
         const snapshot =
           input.includeSnapshot === true
-            ? captureSnapshot(session.tab, {
+            ? await captureSnapshot(session.tab, {
                 sql: ctx.sql,
                 sessionId: input.sessionId,
                 tabId: input.tabId,
@@ -712,7 +713,7 @@ const navigate = mutation(
           ...pageOutput(
             input.sessionId,
             input.tabId,
-            pageSnapshot(session.tab),
+            await pageSnapshot(session.tab),
             result,
           ),
           ...(result.status === undefined ? {} : { statusCode: result.status }),
@@ -752,11 +753,11 @@ const read = mutation(
       ...(input.maxChars === undefined ? {} : { maxChars: input.maxChars }),
     };
     if (input.sessionId === undefined) {
-      return withStatelessPageTab(ctx, input, "read", (tab, statusCode) => {
-        const content = extractMarkdown(tab, options);
+      return withStatelessPageTab(ctx, input, "read", async (tab, statusCode) => {
+        const content = await extractMarkdown(tab, options);
         return {
-          url: tab.url(),
-          title: tab.title(),
+          url: await tab.url(),
+          title: await tab.title(),
           ...(statusCode === undefined ? {} : { statusCode }),
           markdown: content.markdown,
           truncated: content.truncated,
@@ -765,8 +766,8 @@ const read = mutation(
       });
     }
     const sessionId = input.sessionId;
-    return withSessionPageTab(ctx, sessionId, input, (tab, statusCode) => {
-      const content = extractMarkdown(tab, options);
+    return withSessionPageTab(ctx, sessionId, input, async (tab, statusCode) => {
+      const content = await extractMarkdown(tab, options);
       const handle = content.truncated
         ? saveArtifact(ctx.sql, {
             sessionId,
@@ -775,8 +776,8 @@ const read = mutation(
           }).handle
         : undefined;
       return {
-        url: tab.url(),
-        title: tab.title(),
+        url: await tab.url(),
+        title: await tab.title(),
         ...(statusCode === undefined ? {} : { statusCode }),
         markdown: content.markdown,
         truncated: content.truncated,
@@ -820,31 +821,40 @@ const snapshot = mutation(
       ...(input.maxChars === undefined ? {} : { maxChars: input.maxChars }),
     };
     if (input.sessionId === undefined) {
-      return withStatelessPageTab(ctx, input, "snapshot", (tab, statusCode) =>
-        snapshotOutputOf(captureSnapshot(tab, options), statusCode),
+      return withStatelessPageTab(
+        ctx,
+        input,
+        "snapshot",
+        async (tab, statusCode) =>
+          snapshotOutputOf(await captureSnapshot(tab, options), statusCode),
       );
     }
     const sessionId = input.sessionId;
-    return withSessionPageTab(ctx, sessionId, input, (tab, statusCode) => {
-      const captured = captureSnapshot(tab, {
-        ...options,
-        sql: ctx.sql,
-        sessionId,
-        tabId: input.tabId,
-      });
-      return snapshotOutputOf(captured, statusCode);
-    });
+    return withSessionPageTab(
+      ctx,
+      sessionId,
+      input,
+      async (tab, statusCode) => {
+        const captured = await captureSnapshot(tab, {
+          ...options,
+          sql: ctx.sql,
+          sessionId,
+          tabId: input.tabId,
+        });
+        return snapshotOutputOf(captured, statusCode);
+      },
+    );
   },
 );
 
-function runExtract(
+async function runExtract(
   tab: Parameters<typeof extractStructured>[0],
   statusCode: number | undefined,
 ) {
-  const structured = extractStructured(tab);
+  const structured = await extractStructured(tab);
   return {
-    url: tab.url(),
-    title: tab.title(),
+    url: await tab.url(),
+    title: await tab.title(),
     ...(statusCode === undefined ? {} : { statusCode }),
     jsonLd: structured.jsonLd.map((entry) => structuredClone(entry) as JsonValue),
     meta: structured.meta,
@@ -938,7 +948,7 @@ const screenshot = mutation(
       let height = input.height ?? viewport.height;
       let outputWidth = width;
       if (input.fullPage === true) {
-        const content = tab.contentSize(0n);
+        const content = await tab.contentSize(0n);
         outputWidth = input.width ?? Math.max(content.width, width);
         height = input.height ?? Math.max(content.height, viewport.height);
       }
@@ -958,7 +968,7 @@ const screenshot = mutation(
         omitBackground: input.omitBackground === true,
       });
       return screenshotResult({
-        url: tab.url(),
+        url: await tab.url(),
         mimeType: type === "jpeg" ? "image/jpeg" : "image/png",
         width: outputWidth,
         height,
@@ -1020,7 +1030,7 @@ const act = mutation(
           ...(storedSnapshot === undefined ? {} : { storedSnapshot }),
         });
         const logs = session.drainLogs();
-        const captured = captureSnapshot(session.tab, {
+        const captured = await captureSnapshot(session.tab, {
           sql: ctx.sql,
           sessionId: input.sessionId,
           tabId: input.tabId,
@@ -1029,7 +1039,7 @@ const act = mutation(
             ? {}
             : { interactiveOnly: input.interactiveOnly }),
         });
-        const statusCode = session.tab.lastResponse()?.status;
+        const statusCode = (await session.tab.lastResponse())?.status;
         return {
           sessionId: input.sessionId,
           tabId: input.tabId,
@@ -1095,12 +1105,12 @@ const evaluate = mutation(
                 input.url,
                 evalNavigationOptions(input, ctx.signal),
               );
-        const page = evalPage(session.tab, input, navigation);
+        const page = await evalPage(session.tab, input, navigation);
         const logs = session.drainLogs();
         return {
           sessionId: input.sessionId,
           tabId: input.tabId,
-          url: session.tab.url(),
+          url: await session.tab.url(),
           ...page,
           recentErrors: keepErrors(logs),
         };
@@ -1142,7 +1152,7 @@ function historyMutation(direction: "back" | "forward") {
             ...pageOutput(
               input.sessionId,
               input.tabId,
-              pageSnapshot(session.tab),
+              await pageSnapshot(session.tab),
               result,
             ),
             ...(result.status === undefined ? {} : { statusCode: result.status }),

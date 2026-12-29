@@ -14,6 +14,13 @@ import {
   layerWebDriverRoutes,
   WebDriverServing,
 } from "../serve-webdriver.js";
+import { INTERNAL_BROWSER } from "./facade.js";
+import type { TinyBrowserPromise } from "./facade.js";
+
+export type CdpPromiseServeTarget = CdpServeTarget | TinyBrowserPromise;
+export type WebDriverPromiseServeTarget =
+  | WebDriverServeTarget
+  | TinyBrowserPromise;
 
 export interface ServeOptions {
   readonly host?: string;
@@ -97,15 +104,26 @@ function closeOnce(runtime: { dispose(): Promise<void> }): () => Promise<void> {
   return () => (closing ??= runtime.dispose());
 }
 
+function unwrapCdpTarget(target: CdpPromiseServeTarget): CdpServeTarget {
+  return INTERNAL_BROWSER in target ? target[INTERNAL_BROWSER] : target;
+}
+
+function unwrapWebDriverTarget(
+  target: WebDriverPromiseServeTarget,
+): WebDriverServeTarget {
+  return INTERNAL_BROWSER in target ? target[INTERNAL_BROWSER] : target;
+}
+
 export async function serveCdp(
-  target: CdpServeTarget,
+  target: CdpPromiseServeTarget,
   options: ServeOptions = {},
 ): Promise<CdpServerHandle> {
   const platform = await loadNodePlatform();
   const runtime = ManagedRuntime.make(
-    HttpRouter.serve(layerCdpRoutes(target), ROUTER_OPTIONS).pipe(
-      Layer.provideMerge(platformLayer(platform, options)),
-    ),
+    HttpRouter.serve(
+      layerCdpRoutes(unwrapCdpTarget(target)),
+      ROUTER_OPTIONS,
+    ).pipe(Layer.provideMerge(platformLayer(platform, options))),
   );
   try {
     const { authority, port } = serverAddress(
@@ -126,14 +144,14 @@ export async function serveCdp(
 }
 
 export async function serveWebDriver(
-  target: WebDriverServeTarget,
+  target: WebDriverPromiseServeTarget,
   options: WebDriverServeOptions = {},
 ): Promise<WebDriverServerHandle> {
   const platform = await loadNodePlatform();
   const runtime = ManagedRuntime.make(
     HttpRouter.serve(
       layerWebDriverRoutes(
-        target,
+        unwrapWebDriverTarget(target),
         options.maxBodyBytes === undefined
           ? {}
           : { maxBodyBytes: options.maxBodyBytes },

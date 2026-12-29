@@ -84,9 +84,10 @@ await using browser = await createTinyBrowser({
   files: {},
 })
 
-const tab = browser.createUserContext().createTab()
+const context = await browser.createUserContext()
+const tab = await context.createTab()
 const result = await tab.navigate("https://example.com/", { waitUntil: "networkidle" })
-console.log(result.ok, result.reason, tab.title())
+console.log(result.ok, result.reason, await tab.title())
 ```
 
 ### Native daemon & Playwright

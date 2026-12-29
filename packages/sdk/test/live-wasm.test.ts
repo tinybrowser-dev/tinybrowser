@@ -57,7 +57,9 @@ describe("live wasm CDP socket", () => {
   test("Effect client navigates, evaluates, and observes load events", async () => {
     const browser = await launchBrowser()
     try {
-      const tab = browser.createUserContext().createTab()
+      const context = await browser.createUserContext()
+      const tab = await context.createTab()
+      const socket = await browser.cdpSocket(tab.owner)
       const value = await Effect.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
@@ -74,7 +76,7 @@ describe("live wasm CDP socket", () => {
               returnByValue: true,
             })
             return evaluated.result.value
-          }).pipe(Effect.provideService(Socket.Socket, browser.cdpSocket(tab.raw.owner()))),
+          }).pipe(Effect.provideService(Socket.Socket, socket)),
         ),
       )
       expect(value).toBe("sdk title")
@@ -86,8 +88,9 @@ describe("live wasm CDP socket", () => {
   test("Promise client connects through the same socket", async () => {
     const browser = await launchBrowser()
     try {
-      const tab = browser.createUserContext().createTab()
-      const client = await PromiseCdp.connect(browser.cdpSocket(tab.raw.owner()))
+      const context = await browser.createUserContext()
+      const tab = await context.createTab()
+      const client = await PromiseCdp.connect(await browser.cdpSocket(tab.owner))
       try {
         await client.Page.enable()
         await client.Page.navigate({ url: DATA_URL })
@@ -128,7 +131,9 @@ describe("live wasm BiDi socket", () => {
   test("Effect client creates a session, evaluates, and observes load events", async () => {
     const browser = await launchBrowser()
     try {
-      browser.createUserContext().createTab()
+      const userContext = await browser.createUserContext()
+      await userContext.createTab()
+      const socket = await browser.bidiSocket()
       const value = await Effect.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
@@ -158,7 +163,7 @@ describe("live wasm BiDi socket", () => {
               awaitPromise: false,
             })
             return titleOf(evaluated)
-          }).pipe(Effect.provideService(Socket.Socket, browser.bidiSocket())),
+          }).pipe(Effect.provideService(Socket.Socket, socket)),
         ),
       )
       expect(value).toBe("sdk title")
@@ -170,8 +175,9 @@ describe("live wasm BiDi socket", () => {
   test("Promise client connects through the same socket", async () => {
     const browser = await launchBrowser()
     try {
-      browser.createUserContext().createTab()
-      const client = await PromiseBidi.connect(browser.bidiSocket())
+      const userContext = await browser.createUserContext()
+      await userContext.createTab()
+      const client = await PromiseBidi.connect(await browser.bidiSocket())
       try {
         await client.session["new"]({ capabilities: {} })
         const tree = await client.browsingContext.getTree()

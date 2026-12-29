@@ -28,7 +28,7 @@ Live CI tests install and run uBlock Origin Lite (native + Wasm), Dark Reader (n
 Install from `.crx` bytes or an in-memory file map:
 
 ```ts
-const extension = browser.installExtension(
+const extension = await browser.installExtension(
   {
     type: "files",
     files: { "manifest.json": manifest, "popup.html": popup },
@@ -43,8 +43,8 @@ const extension = browser.installExtension(
 )
 
 await tab.navigate(`chrome-extension://${extension.id}/popup.html`)
-const popup = extension.triggerAction(tab) // BrowserTab tied to `tab`, or null
-extension.uninstall()
+const popup = await extension.triggerAction(tab) // BrowserTabPromise tied to `tab`, or null
+await extension.uninstall()
 ```
 
 - `source` is `{ type: "archive", bytes }` or `{ type: "files", files, rootPathForId }`.

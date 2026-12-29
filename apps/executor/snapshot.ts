@@ -2,9 +2,9 @@ import type {
   AxNode,
   AxPropertyValue,
   AxTree,
-  BrowserTab,
   NodeHandle,
 } from "@tinybrowser/wasm";
+import type { BrowserTabPromise } from "@tinybrowser/wasm/promise";
 
 import type { StoredRefEntry, StoredSnapshot } from "./store.js";
 
@@ -527,8 +527,10 @@ export function resolveSnapshotRef(
   return undefined;
 }
 
-export function collectScrollMetrics(tab: BrowserTab): ScrollMetrics {
-  const raw = tab.evaluate(
+export async function collectScrollMetrics(
+  tab: BrowserTabPromise,
+): Promise<ScrollMetrics> {
+  const raw = await tab.evaluate(
     "(() => { const d = document.documentElement; return JSON.stringify({ x: window.scrollX, y: window.scrollY, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, pageWidth: d === null ? window.innerWidth : Math.max(d.scrollWidth, window.innerWidth), pageHeight: d === null ? window.innerHeight : Math.max(d.scrollHeight, window.innerHeight) }); })()",
     { timeoutMs: SCROLL_TIMEOUT_MS },
   );

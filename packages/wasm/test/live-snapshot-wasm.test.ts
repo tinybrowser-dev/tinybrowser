@@ -32,8 +32,13 @@ import type {
   LogLevel,
   PrepareSnapshotOptions,
   RestoreSnapshotOptions,
-  UserContext,
+  TinyBrowserService,
 } from "../dist/index.js";
+import type {
+  BrowserTabPromise,
+  TinyBrowserPromise,
+  UserContextPromise,
+} from "../dist/promise/index.js";
 import { instantiate } from "../dist/wasm/tinybrowser.js";
 import {
   launchLiveBrowser,
@@ -67,17 +72,7 @@ const HOST_RESTORE: RestoreSnapshotOptions = {
 };
 const ONE_HOUR_MS = 3_600_000;
 
-function expectSnapshotError(fn: () => unknown): SnapshotError {
-  try {
-    fn();
-  } catch (error) {
-    expect(error).toBeInstanceOf(SnapshotError);
-    return error as SnapshotError;
-  }
-  throw new Error("expected SnapshotError to be thrown");
-}
-
-async function expectSnapshotErrorAsync(
+async function expectSnapshotError(
   fn: () => Promise<unknown>,
 ): Promise<SnapshotError> {
   try {
@@ -89,43 +84,68 @@ async function expectSnapshotErrorAsync(
   throw new Error("expected SnapshotError to be rejected");
 }
 
-function expectBindError(fn: () => unknown): BindError {
+async function expectBindError(fn: () => Promise<unknown>): Promise<BindError> {
   try {
-    fn();
+    await fn();
   } catch (error) {
     expect(error).toBeInstanceOf(BindError);
     return error as BindError;
   }
-  throw new Error("expected BindError to be thrown");
+  throw new Error("expected BindError to be rejected");
 }
 
-function evaluateJson(tab: BrowserTab, expression: string): unknown {
-  return JSON.parse(tab.evaluate(`JSON.stringify(${expression})`));
+async function evaluateJson(
+  tab: BrowserTabPromise,
+  expression: string,
+): Promise<unknown> {
+  return JSON.parse(await tab.evaluate(`JSON.stringify(${expression})`));
+}
+
+function evaluateJsonEffect(tab: BrowserTab, expression: string) {
+  return Effect.map(tab.evaluate(`JSON.stringify(${expression})`), (raw) =>
+    JSON.parse(raw),
+  );
 }
 
 async function stepUntil(
-  tab: BrowserTab,
+  tab: BrowserTabPromise,
   what: string,
   expression: string,
   timeoutMs = 10_000,
 ): Promise<unknown> {
-  return waitUntil(what, timeoutMs, () => {
-    tab.step();
-    const value = evaluateJson(tab, expression);
+  return waitUntil(what, timeoutMs, async () => {
+    await tab.step();
+    const value = await evaluateJson(tab, expression);
     return value === null || value === false ? undefined : value;
   });
 }
 
-function bindOnlyTab(browser: TinyBrowser): {
-  context: UserContext;
-  tab: BrowserTab;
-} {
-  const [contextId] = browser.userContextIds();
+async function bindOnlyTab(browser: TinyBrowserPromise): Promise<{
+  context: UserContextPromise;
+  tab: BrowserTabPromise;
+}> {
+  const [contextId] = await browser.userContextIds();
   if (contextId === undefined) throw new Error("no user context restored");
-  const context = browser.bindUserContext(contextId);
-  const [tabId] = context.tabIds();
+  const context = await browser.bindUserContext(contextId);
+  const [tabId] = await context.tabIds();
   if (tabId === undefined) throw new Error("no tab restored");
-  return { context, tab: context.bindTab(tabId) };
+  return { context, tab: await context.bindTab(tabId) };
+}
+
+function bindOnlyTabEffect(browser: TinyBrowserService) {
+  return Effect.gen(function* () {
+    const [contextId] = yield* browser.userContextIds;
+    if (contextId === undefined) {
+      return yield* Effect.die("no user context restored");
+    }
+    const context = yield* browser.bindUserContext(contextId);
+    const [tabId] = yield* context.tabIds;
+    if (tabId === undefined) {
+      return yield* Effect.die("no tab restored");
+    }
+    const tab = yield* context.bindTab(tabId);
+    return { context, tab };
+  });
 }
 
 async function snapshotPage(
@@ -135,21 +155,20 @@ async function snapshotPage(
 ): Promise<BrowserSnapshot> {
   const source = await launchLiveBrowser(WASM_DIRECTORY);
   try {
-    const context = source.createUserContext();
-    const tab = context.createTab();
+    const context = await source.createUserContext();
+    const tab = await context.createTab();
     await tab.setContent(html, url, { waitUntil: "load" });
-    return source.prepareSnapshot(prepare);
+    return await source.prepareSnapshot(prepare);
   } finally {
     await source.close();
   }
 }
 
-function readClock(tab: BrowserTab): [number, number, boolean] {
-  return evaluateJson(tab, "[Date.now() - t0, performance.now() - p0, late]") as [
-    number,
-    number,
-    boolean,
-  ];
+function readClockEffect(tab: BrowserTab) {
+  return Effect.map(
+    evaluateJsonEffect(tab, "[Date.now() - t0, performance.now() - p0, late]"),
+    (value) => value as [number, number, boolean],
+  );
 }
 
 function withRng(rng: RestoreSnapshotOptions["rng"]): RestoreSnapshotOptions {
@@ -173,7 +192,9 @@ class ShiftedClock implements Clock.Clock {
   }
 
   currentTimeNanosUnsafe(): bigint {
-    return this.#base.currentTimeNanosUnsafe() + BigInt(this.shiftMs) * 1_000_000n;
+    return (
+      this.#base.currentTimeNanosUnsafe() + BigInt(this.shiftMs) * 1_000_000n
+    );
   }
 
   get currentTimeNanos(): Effect.Effect<bigint> {
@@ -181,7 +202,9 @@ class ShiftedClock implements Clock.Clock {
   }
 
   monotonicTimeNanosUnsafe(): bigint {
-    return this.#base.monotonicTimeNanosUnsafe() + BigInt(this.shiftMs) * 1_000_000n;
+    return (
+      this.#base.monotonicTimeNanosUnsafe() + BigInt(this.shiftMs) * 1_000_000n
+    );
   }
 
   get monotonicTimeNanos(): Effect.Effect<bigint> {
@@ -204,19 +227,17 @@ async function hostEnvironment(wasi: Layer.Layer<Wasi> = Wasi.layer({})) {
   ).pipe(Layer.provide(fetchHttpClientLayer(globalThis.fetch)));
 }
 
-async function withRestoredEffect<A>(
+async function withRestoredEffect<A, E>(
   snapshot: BrowserSnapshot,
   restore: RestoreSnapshotOptions,
   hostClock: Clock.Clock,
-  use: (browser: TinyBrowser) => Promise<A>,
+  use: (browser: TinyBrowserService) => Effect.Effect<A, E>,
   wasi?: Layer.Layer<Wasi>,
 ): Promise<A> {
   const environment = await hostEnvironment(wasi);
   return Effect.runPromise(
     Effect.scoped(
-      Effect.flatMap(TinyBrowser, (browser) =>
-        Effect.promise(() => use(browser)),
-      ).pipe(
+      Effect.flatMap(TinyBrowser, use).pipe(
         Effect.provide(
           TinyBrowser.layerFromSnapshot({ instantiate, snapshot, restore }).pipe(
             Layer.provide(environment),
@@ -247,26 +268,37 @@ describe("live Wasm boot snapshot", () => {
     let snapshot: BrowserSnapshot;
     let installedId: string;
     try {
-      installedId = source.installExtension(
-        { type: "files", rootPathForId: "/snapshot-smoke-ext", files: extensionFiles },
+      const installed = await source.installExtension(
+        {
+          type: "files",
+          rootPathForId: "/snapshot-smoke-ext",
+          files: extensionFiles,
+        },
         { grant: "declared" },
-      ).id;
-      snapshot = source.prepareSnapshot(BOOT_PREPARE);
-      expect(source.isFrozen()).toBe(true);
+      );
+      installedId = installed.id;
+      snapshot = await source.prepareSnapshot(BOOT_PREPARE);
+      expect(await source.isFrozen()).toBe(true);
       expect(snapshot.manifest).toMatchObject({
         formatVersion: SNAPSHOT_FORMAT_VERSION,
         mode: "boot-only",
         extensionCount: 1,
-        fontFamilyCount: source.fontFamilyCount,
+        fontFamilyCount: await source.fontFamilyCount(),
         userContexts: [],
-        abortedIo: { fetches: 0, websockets: 0, fileReads: 0, extensionReads: 0 },
+        abortedIo: {
+          fetches: 0,
+          websockets: 0,
+          fileReads: 0,
+          extensionReads: 0,
+        },
       });
       expect(snapshot.memory.byteLength % WASM_PAGE_BYTES).toBe(0);
       expect(snapshot.memory.byteLength).toBe(snapshot.manifest.memoryBytes);
       expect(snapshot.buildId.byteLength).toBe(32);
-      expect(expectSnapshotError(() => source.createUserContext()).reason._tag).toBe(
-        "BrowserFrozen",
-      );
+      expect(
+        (await expectSnapshotError(() => source.createUserContext())).reason
+          ._tag,
+      ).toBe("BrowserFrozen");
     } finally {
       await source.close();
     }
@@ -277,23 +309,25 @@ describe("live Wasm boot snapshot", () => {
         restore: HOST_RESTORE,
       });
       try {
-        expect(clone.isFrozen()).toBe(false);
-        expect(clone.fontFamilyCount).toBe(snapshot.manifest.fontFamilyCount);
-        expect(clone.getExtensions().map((extension) => extension.id)).toEqual([
+        expect(await clone.isFrozen()).toBe(false);
+        expect(await clone.fontFamilyCount()).toBe(
+          snapshot.manifest.fontFamilyCount,
+        );
+        expect((await clone.getExtensions()).map((extension) => extension.id)).toEqual([
           installedId,
         ]);
-        const context = clone.createUserContext();
-        const tab = context.createTab();
+        const context = await clone.createUserContext();
+        const tab = await context.createTab();
         await tab.setContent(
           `<!doctype html><p id="tag">${label}</p><script>document.getElementById("tag").textContent += ":ok"</script>`,
           `https://${label}.snapshot.test/`,
           { waitUntil: "load" },
         );
-        expect(tab.evaluate('document.getElementById("tag").textContent')).toBe(
-          `${label}:ok`,
-        );
-        tab.close();
-        context.close();
+        expect(
+          await tab.evaluate('document.getElementById("tag").textContent'),
+        ).toBe(`${label}:ok`);
+        await tab.close();
+        await context.close();
       } finally {
         await clone.close();
       }
@@ -307,9 +341,9 @@ describe("live Wasm boot snapshot", () => {
         Effect.gen(function* () {
           const browser = yield* TinyBrowser;
           const captured = yield* TinyBrowser.prepareSnapshot(BOOT_PREPARE);
-          expect(browser.isFrozen()).toBe(true);
+          expect(yield* browser.isFrozen).toBe(true);
           yield* TinyBrowser.unfreezeSnapshot();
-          expect(browser.isFrozen()).toBe(false);
+          expect(yield* browser.isFrozen).toBe(false);
           return captured;
         }).pipe(
           Effect.provide(
@@ -326,16 +360,14 @@ describe("live Wasm boot snapshot", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const browser = yield* TinyBrowser;
-          const context = browser.createUserContext();
-          const tab = context.createTab();
-          yield* Effect.promise(() =>
-            tab.setContent(
-              '<!doctype html><script>console.log("rehydrated-log")</script><p id="r">effect-ok</p>',
-              "https://effect-restore.test/",
-              { waitUntil: "load" },
-            ),
+          const context = yield* browser.createUserContext();
+          const tab = yield* context.createTab;
+          yield* tab.setContent(
+            '<!doctype html><script>console.log("rehydrated-log")</script><p id="r">effect-ok</p>',
+            "https://effect-restore.test/",
+            { waitUntil: "load" },
           );
-          return tab.evaluate('document.getElementById("r").textContent');
+          return yield* tab.evaluate('document.getElementById("r").textContent');
         }).pipe(
           Effect.provide(
             TinyBrowser.layerFromSnapshot({
@@ -358,30 +390,40 @@ describe("live Wasm boot snapshot", () => {
     const source = await launchLiveBrowser(WASM_DIRECTORY);
     let snapshot: BrowserSnapshot;
     try {
-      const context = source.createUserContext();
-      const tab = context.createTab();
-      expect(expectSnapshotError(() => source.prepareSnapshot(BOOT_PREPARE)).reason).toEqual({
+      const context = await source.createUserContext();
+      const tab = await context.createTab();
+      expect(
+        (await expectSnapshotError(() => source.prepareSnapshot(BOOT_PREPARE)))
+          .reason,
+      ).toEqual({
         _tag: "OpenResources",
-        counts: { userContexts: 1, tabs: 1, cdpSessions: 0, webdriverSessions: 0 },
+        counts: {
+          userContexts: 1,
+          tabs: 1,
+          cdpSessions: 0,
+          webdriverSessions: 0,
+        },
       });
-      expect(source.isFrozen()).toBe(false);
-      tab.close();
-      context.close();
+      expect(await source.isFrozen()).toBe(false);
+      await tab.close();
+      await context.close();
 
       expect(
-        expectSnapshotError(() =>
-          source.prepareSnapshot({ ...BOOT_PREPARE, dropRenderCaches: true }),
+        (
+          await expectSnapshotError(() =>
+            source.prepareSnapshot({ ...BOOT_PREPARE, dropRenderCaches: true }),
+          )
         ).reason._tag,
       ).toBe("Unsupported");
 
-      snapshot = source.prepareSnapshot(BOOT_PREPARE);
+      snapshot = await source.prepareSnapshot(BOOT_PREPARE);
     } finally {
       await source.close();
     }
 
     const flipped = new Uint8Array(snapshot.buildId);
     flipped[0] = (flipped[0] ?? 0) ^ 0xff;
-    const buildMismatch = await expectSnapshotErrorAsync(() =>
+    const buildMismatch = await expectSnapshotError(() =>
       restoreLiveBrowser(WASM_DIRECTORY, {
         snapshot: { ...snapshot, buildId: flipped },
         restore: HOST_RESTORE,
@@ -389,7 +431,7 @@ describe("live Wasm boot snapshot", () => {
     );
     expect(buildMismatch.reason._tag).toBe("BuildMismatch");
 
-    const versionMismatch = await expectSnapshotErrorAsync(() =>
+    const versionMismatch = await expectSnapshotError(() =>
       restoreLiveBrowser(WASM_DIRECTORY, {
         snapshot: {
           ...snapshot,
@@ -407,7 +449,7 @@ describe("live Wasm boot snapshot", () => {
       actual: SNAPSHOT_FORMAT_VERSION,
     });
 
-    const unaligned = await expectSnapshotErrorAsync(() =>
+    const unaligned = await expectSnapshotError(() =>
       restoreLiveBrowser(WASM_DIRECTORY, {
         snapshot: { ...snapshot, memory: new Uint8Array(100) },
         restore: HOST_RESTORE,
@@ -415,10 +457,13 @@ describe("live Wasm boot snapshot", () => {
     );
     expect(unaligned.reason._tag).toBe("MemoryUnaligned");
 
-    const badSeed = await expectSnapshotErrorAsync(() =>
+    const badSeed = await expectSnapshotError(() =>
       restoreLiveBrowser(WASM_DIRECTORY, {
         snapshot,
-        restore: { clock: { kind: "keep-frozen" }, rng: { kind: "set-seed", seed: -1n } },
+        restore: {
+          clock: { kind: "keep-frozen" },
+          rng: { kind: "set-seed", seed: -1n },
+        },
       }),
     );
     expect(badSeed.reason._tag).toBe("InvalidOption");
@@ -433,11 +478,13 @@ describe("live Wasm live-tab snapshot", () => {
     let contextId: string;
     let tabId: bigint;
     try {
-      const context = source.createUserContext();
-      const tab = context.createTab();
+      const context = await source.createUserContext();
+      const tab = await context.createTab();
       contextId = context.id;
       tabId = tab.id;
-      expect(context.setCookie(`${origin}/`, "session=abc; Path=/")).toBe(true);
+      expect(await context.setCookie(`${origin}/`, "session=abc; Path=/")).toBe(
+        true,
+      );
       await tab.setContent(
         `<!doctype html><p id="v">source</p><script>
           globalThis.counter = 41;
@@ -448,11 +495,17 @@ describe("live Wasm live-tab snapshot", () => {
         `${origin}/`,
         { waitUntil: "load" },
       );
-      expect(evaluateJson(tab, 'document.getElementById("v").textContent')).toBe("source");
-      snapshot = source.prepareSnapshot(LIVE_PREPARE);
+      expect(
+        await evaluateJson(tab, 'document.getElementById("v").textContent'),
+      ).toBe("source");
+      snapshot = await source.prepareSnapshot(LIVE_PREPARE);
       expect(snapshot.manifest.mode).toBe("live-tabs");
-      expect(snapshot.manifest.userContexts).toEqual([{ id: contextId, tabs: [tabId] }]);
-      expect(expectSnapshotError(() => tab.url()).reason._tag).toBe("BrowserFrozen");
+      expect(snapshot.manifest.userContexts).toEqual([
+        { id: contextId, tabs: [tabId] },
+      ]);
+      expect((await expectSnapshotError(() => tab.url())).reason._tag).toBe(
+        "BrowserFrozen",
+      );
     } finally {
       await source.close();
     }
@@ -463,26 +516,36 @@ describe("live Wasm live-tab snapshot", () => {
       ),
     );
     try {
-      const bound = clones.map((clone) => {
-        expect(clone.userContextIds()).toEqual([contextId]);
-        const context = clone.bindUserContext(contextId);
-        expect(clone.bindUserContext(contextId)).toBe(context);
-        expect(context.tabIds()).toEqual([tabId]);
-        const tab = context.bindTab(tabId);
-        expect(context.bindTab(tabId)).toBe(tab);
-        return { context, tab };
-      });
+      const bound = await Promise.all(
+        clones.map(async (clone) => {
+          expect(await clone.userContextIds()).toEqual([contextId]);
+          const context = await clone.bindUserContext(contextId);
+          expect(await clone.bindUserContext(contextId)).toBe(context);
+          expect(await context.tabIds()).toEqual([tabId]);
+          const tab = await context.bindTab(tabId);
+          expect(await context.bindTab(tabId)).toBe(tab);
+          return { context, tab };
+        }),
+      );
 
       for (const [index, { context, tab }] of bound.entries()) {
-        expect(tab.url()).toBe(`${origin}/`);
-        expect(evaluateJson(tab, "globalThis.counter")).toBe(41);
-        expect(context.localStorage(origin)).toContainEqual({ key: "k", value: "persisted" });
-        expect(tab.sessionStorage(origin)).toContainEqual({ key: "s", value: "tab-scoped" });
-        expect(context.getCookies().map((cookie) => cookie.name)).toContain("session");
-        tab.evaluate(`globalThis.counter += ${index + 1}`);
+        expect(await tab.url()).toBe(`${origin}/`);
+        expect(await evaluateJson(tab, "globalThis.counter")).toBe(41);
+        expect(await context.localStorage(origin)).toContainEqual({
+          key: "k",
+          value: "persisted",
+        });
+        expect(await tab.sessionStorage(origin)).toContainEqual({
+          key: "s",
+          value: "tab-scoped",
+        });
+        expect((await context.getCookies()).map((cookie) => cookie.name)).toContain(
+          "session",
+        );
+        await tab.evaluate(`globalThis.counter += ${index + 1}`);
       }
       for (const [index, { tab }] of bound.entries()) {
-        expect(evaluateJson(tab, "globalThis.counter")).toBe(42 + index);
+        expect(await evaluateJson(tab, "globalThis.counter")).toBe(42 + index);
         expect(
           await stepUntil(
             tab,
@@ -512,12 +575,15 @@ describe("live Wasm live-tab snapshot", () => {
         snapshot,
         { clock, rng: { kind: "keep-frozen" } },
         hourAhead,
-        async (browser) => {
-          const { tab } = bindOnlyTab(browser);
-          for (let step = 0; step < 5; step += 1) tab.step();
-          const [wallDelta, monotonicDelta, late] = readClock(tab);
-          return { wallDelta, monotonicDelta, late, now: evaluateJson(tab, "Date.now()") };
-        },
+        (browser) =>
+          Effect.gen(function* () {
+            const { tab } = yield* bindOnlyTabEffect(browser);
+            for (let step = 0; step < 5; step += 1) yield* tab.step;
+            const [wallDelta, monotonicDelta, late] =
+              yield* readClockEffect(tab);
+            const now = (yield* evaluateJsonEffect(tab, "Date.now()")) as number;
+            return { wallDelta, monotonicDelta, late, now };
+          }),
       );
 
     const frozen = await restoreWith({ kind: "keep-frozen" });
@@ -527,7 +593,9 @@ describe("live Wasm live-tab snapshot", () => {
 
     const advanced = await restoreWith({ kind: "advance-to-host" });
     expect(advanced.wallDelta).toBeGreaterThanOrEqual(ONE_HOUR_MS);
-    expect(advanced.monotonicDelta).toBeGreaterThanOrEqual(ONE_HOUR_MS - 60_000);
+    expect(advanced.monotonicDelta).toBeGreaterThanOrEqual(
+      ONE_HOUR_MS - 60_000,
+    );
     expect(advanced.late).toBe(true);
 
     const epochMillis = 1_700_000_000_000;
@@ -545,12 +613,12 @@ describe("live Wasm live-tab snapshot", () => {
     const brokenWasi = Layer.succeed(Wasi, {
       makeImports: () => createMinimalWasi({ monotonicNs: () => 1n }),
     });
-    const error = await expectSnapshotErrorAsync(() =>
+    const error = await expectSnapshotError(() =>
       withRestoredEffect(
         snapshot,
         FROZEN_RESTORE,
         Clock.Clock.defaultValue(),
-        async () => undefined,
+        () => Effect.void,
         brokenWasi,
       ),
     );
@@ -563,15 +631,21 @@ describe("live Wasm live-tab snapshot", () => {
       "https://rng.snapshot.test/",
     );
     const sample = async (restore: RestoreSnapshotOptions) => {
-      const clone = await restoreLiveBrowser(WASM_DIRECTORY, { snapshot, restore });
+      const clone = await restoreLiveBrowser(WASM_DIRECTORY, {
+        snapshot,
+        restore,
+      });
       try {
-        const { tab } = bindOnlyTab(clone);
+        const { tab } = await bindOnlyTab(clone);
         return {
-          math: evaluateJson(tab, "Array.from({ length: 4 }, Math.random)") as number[],
-          crypto: evaluateJson(
+          math: (await evaluateJson(
+            tab,
+            "Array.from({ length: 4 }, Math.random)",
+          )) as number[],
+          crypto: (await evaluateJson(
             tab,
             "Array.from(crypto.getRandomValues(new Uint32Array(4)))",
-          ) as number[],
+          )) as number[],
         };
       } finally {
         await clone.close();
@@ -611,7 +685,9 @@ describe("live Wasm live-tab snapshot", () => {
         sockets.add(socket);
         const key = request.headers["sec-websocket-key"];
         // https://www.rfc-editor.org/rfc/rfc6455#section-4.2.2
-        const accept = createHash("sha1").update(`${key}${WS_GUID}`).digest("base64");
+        const accept = createHash("sha1")
+          .update(`${key}${WS_GUID}`)
+          .digest("base64");
         socket.write(
           "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
             `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
@@ -624,7 +700,9 @@ describe("live Wasm live-tab snapshot", () => {
         server.listen(0, "127.0.0.1", resolve);
       });
       const address = server.address();
-      if (address === null || typeof address === "string") throw new Error("no port");
+      if (address === null || typeof address === "string") {
+        throw new Error("no port");
+      }
       base = `http://127.0.0.1:${address.port}`;
     });
 
@@ -638,8 +716,8 @@ describe("live Wasm live-tab snapshot", () => {
     test("fail-if-pending refuses, abort-pending fails the fetch and the WebSocket before freezing", async () => {
       const source = await launchLiveBrowser(WASM_DIRECTORY);
       try {
-        const context = source.createUserContext();
-        const tab = context.createTab();
+        const context = await source.createUserContext();
+        const tab = await context.createTab();
         await tab.setContent(
           `<!doctype html><script>
             globalThis.fetchResult = "pending";
@@ -655,14 +733,24 @@ describe("live Wasm live-tab snapshot", () => {
         );
         await stepUntil(tab, "the WebSocket to open", 'socketState === "open"');
 
-        const refused = expectSnapshotError(() => source.prepareSnapshot(LIVE_PREPARE));
+        const refused = await expectSnapshotError(() =>
+          source.prepareSnapshot(LIVE_PREPARE),
+        );
         expect(refused.reason).toEqual({
           _tag: "InFlightIo",
-          counts: { fetches: 1, websockets: 1, fileReads: 0, extensionReads: 0 },
+          counts: {
+            fetches: 1,
+            websockets: 1,
+            fileReads: 0,
+            extensionReads: 0,
+          },
         });
-        expect(source.isFrozen()).toBe(false);
+        expect(await source.isFrozen()).toBe(false);
 
-        const snapshot = source.prepareSnapshot({ ...LIVE_PREPARE, inFlightIo: "abort-pending" });
+        const snapshot = await source.prepareSnapshot({
+          ...LIVE_PREPARE,
+          inFlightIo: "abort-pending",
+        });
         expect(snapshot.manifest.abortedIo).toEqual({
           fetches: 1,
           websockets: 1,
@@ -670,22 +758,41 @@ describe("live Wasm live-tab snapshot", () => {
           extensionReads: 0,
         });
 
-        const clone = await restoreLiveBrowser(WASM_DIRECTORY, { snapshot, restore: HOST_RESTORE });
+        const clone = await restoreLiveBrowser(WASM_DIRECTORY, {
+          snapshot,
+          restore: HOST_RESTORE,
+        });
         try {
-          const restored = bindOnlyTab(clone).tab;
+          const restored = (await bindOnlyTab(clone)).tab;
           expect(
-            await stepUntil(restored, "the aborted fetch to reject", 'fetchResult !== "pending" && fetchResult'),
+            await stepUntil(
+              restored,
+              "the aborted fetch to reject",
+              'fetchResult !== "pending" && fetchResult',
+            ),
           ).toBe("TypeError");
-          expect(await stepUntil(restored, "the aborted WebSocket to close", "closeCode")).toBe(1006);
+          expect(
+            await stepUntil(
+              restored,
+              "the aborted WebSocket to close",
+              "closeCode",
+            ),
+          ).toBe(1006);
         } finally {
           await clone.close();
         }
 
-        source.unfreezeSnapshot();
+        await source.unfreezeSnapshot();
         expect(
-          await stepUntil(tab, "the source fetch to reject", 'fetchResult !== "pending" && fetchResult'),
+          await stepUntil(
+            tab,
+            "the source fetch to reject",
+            'fetchResult !== "pending" && fetchResult',
+          ),
         ).toBe("TypeError");
-        expect(await stepUntil(tab, "the source WebSocket to close", "closeCode")).toBe(1006);
+        expect(
+          await stepUntil(tab, "the source WebSocket to close", "closeCode"),
+        ).toBe(1006);
       } finally {
         await source.close();
       }
@@ -695,44 +802,58 @@ describe("live Wasm live-tab snapshot", () => {
   test("bindings never close on release; close() does; unknown ids and frozen browsers are refused", async () => {
     const browser = await launchLiveBrowser(WASM_DIRECTORY);
     try {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
-      expect(browser.bindUserContext(context.id)).toBe(context);
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
+      expect(await browser.bindUserContext(context.id)).toBe(context);
 
       browser.raw.bindUserContext(context.id)[Symbol.dispose]?.();
       context.raw.bindTab(tab.id)[Symbol.dispose]?.();
-      expect(browser.userContextIds()).toEqual([context.id]);
-      expect(context.tabIds()).toEqual([tab.id]);
+      expect(await browser.userContextIds()).toEqual([context.id]);
+      expect(await context.tabIds()).toEqual([tab.id]);
 
-      expect(expectBindError(() => browser.bindUserContext("missing")).reason).toEqual({
+      expect(
+        (await expectBindError(() => browser.bindUserContext("missing")))
+          .reason,
+      ).toEqual({
         _tag: "NoSuchUserContext",
         id: "missing",
       });
-      expect(expectBindError(() => context.bindTab(999_999n)).reason).toEqual({
+      expect(
+        (await expectBindError(() => context.bindTab(999_999n))).reason,
+      ).toEqual({
         _tag: "NoSuchTab",
         id: 999_999n,
       });
 
-      const cdp = browser.createCdpSession();
-      expect(expectSnapshotError(() => browser.prepareSnapshot(LIVE_PREPARE)).reason).toEqual({
+      const cdp = await browser.createCdpSession();
+      expect(
+        (await expectSnapshotError(() => browser.prepareSnapshot(LIVE_PREPARE)))
+          .reason,
+      ).toEqual({
         _tag: "OpenResources",
-        counts: { userContexts: 1, tabs: 1, cdpSessions: 1, webdriverSessions: 0 },
+        counts: {
+          userContexts: 1,
+          tabs: 1,
+          cdpSessions: 1,
+          webdriverSessions: 0,
+        },
       });
       cdp.dispose();
 
-      browser.prepareSnapshot(LIVE_PREPARE);
+      await browser.prepareSnapshot(LIVE_PREPARE);
       expect(() => browser.raw.bindUserContext(context.id)).toThrow();
-      expect(expectSnapshotError(() => browser.bindUserContext(context.id)).reason._tag).toBe(
-        "BrowserFrozen",
-      );
-      browser.unfreezeSnapshot();
+      expect(
+        (await expectSnapshotError(() => browser.bindUserContext(context.id)))
+          .reason._tag,
+      ).toBe("BrowserFrozen");
+      await browser.unfreezeSnapshot();
 
-      tab.close();
-      expect(tab.isDisposed()).toBe(true);
-      expect(context.tabIds()).toEqual([]);
-      context.close();
-      expect(context.isDisposed()).toBe(true);
-      expect(browser.userContextIds()).toEqual([]);
+      await tab.close();
+      expect(await tab.isDisposed()).toBe(true);
+      expect(await context.tabIds()).toEqual([]);
+      await context.close();
+      expect(await context.isDisposed()).toBe(true);
+      expect(await browser.userContextIds()).toEqual([]);
     } finally {
       await browser.close();
     }

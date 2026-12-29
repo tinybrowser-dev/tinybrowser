@@ -1,22 +1,22 @@
 import { describe, test, expect } from "vitest";
 
-import type { BrowserTab } from "@tinybrowser/wasm";
+import type { BrowserTabPromise } from "@tinybrowser/wasm/promise";
 
 import { extractMarkdown, extractStructured, renderContentBlocks } from "../content.js";
 import type { ContentBlock, StructuredExtract } from "../content.js";
 
 function fakeTab(payload: unknown): {
-  readonly tab: BrowserTab;
+  readonly tab: BrowserTabPromise;
   readonly calls: Array<{ source: string; timeoutMs: number }>;
 } {
   const calls: Array<{ source: string; timeoutMs: number }> = [];
   const tab = {
-    evaluate(source: string, options?: { timeoutMs?: number }): string {
+    async evaluate(source: string, options?: { timeoutMs?: number }): Promise<string> {
       const timeoutMs = options?.timeoutMs ?? 0;
       calls.push({ source, timeoutMs });
       return typeof payload === "string" ? payload : JSON.stringify(payload);
     },
-  } as unknown as BrowserTab;
+  } as unknown as BrowserTabPromise;
   return { tab, calls };
 }
 
@@ -38,7 +38,7 @@ function emptyStructured(
 }
 
 describe("markdown extraction", () => {
-  test("renders blocks as deterministic markdown with one bounded evaluation", () => {
+  test("renders blocks as deterministic markdown with one bounded evaluation", async () => {
     const blocks: ContentBlock[] = [
       {
         type: "heading",
@@ -72,7 +72,7 @@ describe("markdown extraction", () => {
     ];
     const { tab, calls } = fakeTab({ blocks });
 
-    const result = extractMarkdown(tab);
+    const result = await extractMarkdown(tab);
 
     expect(calls).toHaveLength(1);
     expect(calls[0]?.timeoutMs).toBe(2000);
@@ -95,13 +95,13 @@ describe("markdown extraction", () => {
     expect(result.totalChars).toBe(result.fullMarkdown.length);
   });
 
-  test("can skip main-content preference", () => {
+  test("can skip main-content preference", async () => {
     const { tab, calls } = fakeTab({ blocks: [] });
-    extractMarkdown(tab, { onlyMainContent: false });
+    await extractMarkdown(tab, { onlyMainContent: false });
     expect(calls[0]?.source).toContain("const onlyMain = false;");
   });
 
-  test("caps long markdown with explicit truncation metadata", () => {
+  test("caps long markdown with explicit truncation metadata", async () => {
     const { tab } = fakeTab({
       blocks: [
         {
@@ -111,7 +111,7 @@ describe("markdown extraction", () => {
       ],
     });
 
-    const result = extractMarkdown(tab, { maxChars: 400 });
+    const result = await extractMarkdown(tab, { maxChars: 400 });
 
     expect(result.truncated).toBe(true);
     expect(result.markdown.length).toBeLessThanOrEqual(400);
@@ -120,12 +120,12 @@ describe("markdown extraction", () => {
     expect(result.totalChars).toBe(5000);
   });
 
-  test("rejects malformed extraction payloads", () => {
+  test("rejects malformed extraction payloads", async () => {
     const broken = fakeTab("not json").tab;
-    expect(() => extractMarkdown(broken)).toThrow(/invalid JSON/);
+    await expect(extractMarkdown(broken)).rejects.toThrow(/invalid JSON/);
 
     const malformed = fakeTab({ blocks: "nope" }).tab;
-    expect(() => extractMarkdown(malformed)).toThrow(/invalid payload/);
+    await expect(extractMarkdown(malformed)).rejects.toThrow(/invalid payload/);
   });
 
   test("renders escaping and fenced code length safely", () => {
@@ -142,7 +142,7 @@ describe("markdown extraction", () => {
 });
 
 describe("structured extraction", () => {
-  test("parses metadata, headings, links, forms, and tables", () => {
+  test("parses metadata, headings, links, forms, and tables", async () => {
     const payload = {
       jsonLd: [{ "@type": "Article", headline: "Hi" }],
       meta: { description: "Desc", author: "Me" },
@@ -179,7 +179,7 @@ describe("structured extraction", () => {
     };
     const { tab, calls } = fakeTab(payload);
 
-    const result = extractStructured(tab);
+    const result = await extractStructured(tab);
 
     expect(calls).toHaveLength(1);
     expect(calls[0]?.timeoutMs).toBe(2000);
@@ -219,7 +219,7 @@ describe("structured extraction", () => {
     expect(result.tables).toEqual([{ headers: ["A"], rows: [["1"]] }]);
   });
 
-  test("caps jsonLd, links, and tables deterministically", () => {
+  test("caps jsonLd, links, and tables deterministically", async () => {
     const payload = {
       jsonLd: Array.from({ length: 60 }, (_unused, index) => ({
         id: index,
@@ -243,7 +243,7 @@ describe("structured extraction", () => {
     };
     const { tab } = fakeTab(payload);
 
-    const result = extractStructured(tab);
+    const result = await extractStructured(tab);
 
     expect(result.jsonLd).toHaveLength(50);
     expect(result.links).toHaveLength(200);
@@ -256,23 +256,23 @@ describe("structured extraction", () => {
     expect(result.tables[19]?.headers).toEqual(["H19"]);
   });
 
-  test("honors the script truncation flag and drops canonical when empty", () => {
+  test("honors the script truncation flag and drops canonical when empty", async () => {
     const { tab } = fakeTab({
       ...emptyStructured(),
       canonical: "",
       links: [],
       linksTruncated: true,
     });
-    const result = extractStructured(tab);
+    const result = await extractStructured(tab);
     expect(result.linksTruncated).toBe(true);
     expect("canonical" in result).toBe(false);
   });
 
-  test("rejects malformed structured payloads", () => {
+  test("rejects malformed structured payloads", async () => {
     const broken = fakeTab("not json").tab;
-    expect(() => extractStructured(broken)).toThrow(/invalid JSON/);
+    await expect(extractStructured(broken)).rejects.toThrow(/invalid JSON/);
 
     const malformed = fakeTab("[]").tab;
-    expect(() => extractStructured(malformed)).toThrow(/invalid payload/);
+    await expect(extractStructured(malformed)).rejects.toThrow(/invalid payload/);
   });
 });

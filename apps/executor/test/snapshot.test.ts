@@ -4,9 +4,9 @@ import type {
   AxNode,
   AxProperty,
   AxTree,
-  BrowserTab,
   NodeHandle,
 } from "@tinybrowser/wasm";
+import type { BrowserTabPromise } from "@tinybrowser/wasm/promise";
 
 import { collectScrollMetrics, formatSnapshot } from "../snapshot.js";
 import type { ScrollMetrics, SnapshotResult } from "../snapshot.js";
@@ -304,10 +304,10 @@ describe("snapshot", () => {
     expect(result.text.trimEnd().endsWith('[e1] button "Cancel"')).toBe(true);
   });
 
-  test("collects scroll metrics with one bounded evaluation", () => {
+  test("collects scroll metrics with one bounded evaluation", async () => {
     const calls: Array<{ source: string; timeoutMs: number }> = [];
     const tab = {
-      evaluate(source: string, options?: { timeoutMs?: number }): string {
+      async evaluate(source: string, options?: { timeoutMs?: number }): Promise<string> {
         const timeoutMs = options?.timeoutMs ?? 0;
         calls.push({ source, timeoutMs });
         return JSON.stringify({
@@ -319,9 +319,9 @@ describe("snapshot", () => {
           pageHeight: 2000,
         });
       },
-    } as unknown as BrowserTab;
+    } as unknown as BrowserTabPromise;
 
-    expect(collectScrollMetrics(tab)).toEqual({
+    expect(await collectScrollMetrics(tab)).toEqual({
       x: 0,
       y: 120,
       viewportWidth: 800,
@@ -334,9 +334,9 @@ describe("snapshot", () => {
     expect(calls[0]?.source).toContain("documentElement");
   });
 
-  test("rejects invalid scroll metric payloads", () => {
+  test("rejects invalid scroll metric payloads", async () => {
     const tab = {
-      evaluate(): string {
+      async evaluate(): Promise<string> {
         return JSON.stringify({
           x: 0,
           y: "nope",
@@ -346,15 +346,15 @@ describe("snapshot", () => {
           pageHeight: 2000,
         });
       },
-    } as unknown as BrowserTab;
-    expect(() => collectScrollMetrics(tab)).toThrow(/invalid y/);
+    } as unknown as BrowserTabPromise;
+    await expect(collectScrollMetrics(tab)).rejects.toThrow(/invalid y/);
 
     const broken = {
-      evaluate(): string {
+      async evaluate(): Promise<string> {
         return "not json";
       },
-    } as unknown as BrowserTab;
-    expect(() => collectScrollMetrics(broken)).toThrow(/invalid JSON/);
+    } as unknown as BrowserTabPromise;
+    await expect(collectScrollMetrics(broken)).rejects.toThrow(/invalid JSON/);
   });
 
   test("produces a stable snapshot id for the same document", () => {

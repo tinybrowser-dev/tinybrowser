@@ -1,14 +1,20 @@
 import type { Socket as EffectSocket } from "effect/socket/Socket";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as FiberMap from "effect/FiberMap";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 import {
   cookieFromWit,
@@ -21,14 +27,18 @@ import {
 import { CdpAdapter, CdpSession } from "./cdp.js";
 import { createCdpSocket } from "./cdp-socket.js";
 import { createBidiSocket } from "./bidi-socket.js";
-import { BrowserDisposedError, DomNodeError, resourceDispose } from "./types.js";
+import {
+  BrowserDisposedError,
+  DomNodeError,
+  StateConversionError,
+  resourceDispose,
+} from "./types.js";
 import { Network } from "./network.js";
 import { readExtensionDirectory, readFiles } from "./file-reads.js";
 import { WasmModule } from "./wasm-module.js";
 import { Wasi } from "./wasi.js";
 import { GuestClock } from "./guest-clock.js";
 import {
-  BindError,
   bindErrorFromRaw,
   checkBuildId,
   makeSnapshotError,
@@ -42,6 +52,7 @@ import {
   writeSnapshotMemory,
 } from "./snapshot.js";
 import type {
+  BindError,
   BrowserSnapshot,
   PrepareSnapshotOptions,
   SnapshotError,
@@ -81,7 +92,6 @@ import type {
   RawUserContext,
   RawBrowser,
   RawBrowserOptions,
-  RawEngine,
   RawExtensionAction,
   RawExtensionGrant,
   RawExtensionInstallError,
@@ -123,6 +133,7 @@ const POST_MOUNT_SETTLE_MS = 350;
 const PUMP_SLICE_MS = 250;
 const MIN_LOAD_TICK_MS = 50;
 const NETWORK_IDLE_MS = 500;
+const DEFAULT_DELTA_POLL_MS = 16;
 
 // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
 function hostTimeZone(): string {
@@ -146,23 +157,27 @@ function extensionSourceToWit(source: ExtensionInstallSource): RawExtensionSourc
   };
 }
 
-function extensionGrantToWit(grant: ExtensionGrant): RawExtensionGrant {
-  if (grant === "declared") return { tag: "declared" };
-  if (
-    !Array.isArray(grant.permissions) ||
-    !Array.isArray(grant.hostPermissions)
-  ) {
-    throw new TypeError(
-      "a listed extension grant requires permissions and hostPermissions arrays",
+function extensionGrantToWit(
+  grant: ExtensionGrant,
+): Effect.Effect<RawExtensionGrant, TinyBrowserError> {
+  if (grant === "declared") return Effect.succeed({ tag: "declared" });
+  const permissions = grant.permissions;
+  const hostPermissions = grant.hostPermissions;
+  if (!isStringArray(permissions) || !isStringArray(hostPermissions)) {
+    return Effect.fail(
+      new TinyBrowserError({
+        message:
+          "a listed extension grant requires permissions and hostPermissions arrays",
+      }),
     );
   }
-  return {
+  return Effect.succeed({
     tag: "listed",
     val: {
-      permissions: [...grant.permissions],
-      hostPermissions: [...grant.hostPermissions],
+      permissions: [...permissions],
+      hostPermissions: [...hostPermissions],
     },
-  };
+  });
 }
 
 function extensionInstallErrorPayload(
@@ -184,7 +199,7 @@ function extensionInstallErrorPayload(
     case "persist": {
       const reason: unknown = Reflect.get(payload, "val");
       if (typeof reason !== "string") return undefined;
-      return { tag: Reflect.get(payload, "tag"), val: reason };
+      return { tag: Reflect.get(payload, "tag") as "invalid-package" | "persist", val: reason };
     }
     default:
       return undefined;
@@ -195,51 +210,68 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
-export class TinyBrowserError extends Schema.TaggedError<TinyBrowserError>()(
-  "TinyBrowserError",
-  {
-    message: Schema.String,
-  },
-) {}
+export class TinyBrowserError extends Schema.TaggedError<
+  TinyBrowserError,
+  { readonly brand: unique symbol }
+>()("TinyBrowserError", {
+  message: Schema.String,
+}) {}
+
+export type BrowserError =
+  | BrowserDisposedError
+  | SnapshotError
+  | TinyBrowserError;
+
+export type DomOperationError = DomNodeError | BrowserError;
 
 export interface TinyBrowserOptions {
-  instantiate: Instantiate;
-  fonts?: readonly Uint8Array[];
-  loadFonts?: () => Promise<readonly Uint8Array[]>;
-  onWake?: (owner: bigint) => void;
-  onError?: (error: unknown) => void;
-  onLog?: LogHandler;
-  onUserPrompt?: PromptHandler;
-  profile?: string;
-  identity?: Identity;
-  userAgent?: string;
-  proxy?: string;
-  resolve?: readonly string[];
-  tlsCa?: readonly string[];
-  logLevel?: string;
-  rendererRequestTimeoutMs?: number;
-  serviceWorkerIdleTimeoutMs?: number;
-  jsHeapLimitMib?: number;
-  extensionTestApi?: boolean;
-  allowUserScripts?: boolean;
+  readonly instantiate: Instantiate;
+  readonly fonts?: ReadonlyArray<Uint8Array>;
+  readonly loadFonts?: Effect.Effect<
+    ReadonlyArray<Uint8Array>,
+    TinyBrowserError
+  >;
+  readonly onWake?: (owner: bigint) => void;
+  readonly onError?: (error: unknown) => void;
+  readonly onLog?: LogHandler;
+  readonly onUserPrompt?: PromptHandler;
+  readonly profile?: string;
+  readonly identity?: Identity;
+  readonly userAgent?: string;
+  readonly proxy?: string;
+  readonly resolve?: ReadonlyArray<string>;
+  readonly tlsCa?: ReadonlyArray<string>;
+  readonly logLevel?: string;
+  readonly rendererRequestTimeoutMs?: number;
+  readonly serviceWorkerIdleTimeoutMs?: number;
+  readonly jsHeapLimitMib?: number;
+  readonly extensionTestApi?: boolean;
+  readonly allowUserScripts?: boolean;
 }
 
 export interface RestoreTinyBrowserOptions {
   readonly instantiate: Instantiate;
   readonly snapshot: BrowserSnapshot;
   readonly restore: RestoreSnapshotOptions;
-  readonly loadFonts?: () => Promise<readonly Uint8Array[]>;
+  readonly loadFonts?: Effect.Effect<
+    ReadonlyArray<Uint8Array>,
+    TinyBrowserError
+  >;
   readonly onWake?: (owner: bigint) => void;
   readonly onError?: (error: unknown) => void;
   readonly onLog?: LogHandler;
   readonly onUserPrompt?: PromptHandler;
 }
 
-type EngineOptions = Omit<TinyBrowserOptions, "instantiate">;
-
-function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
+function browserOptionsFrom(
+  options: TinyBrowserOptions,
+): Effect.Effect<RawBrowserOptions, TinyBrowserError> {
   if (options.identity !== undefined && options.userAgent !== undefined) {
-    throw new Error("identity and userAgent cannot be used together");
+    return Effect.fail(
+      new TinyBrowserError({
+        message: "identity and userAgent cannot be used together",
+      }),
+    );
   }
   const rendererRequestTimeoutMs = options.rendererRequestTimeoutMs;
   if (
@@ -247,8 +279,10 @@ function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
     (!Number.isSafeInteger(rendererRequestTimeoutMs) ||
       rendererRequestTimeoutMs <= 0)
   ) {
-    throw new RangeError(
-      "rendererRequestTimeoutMs must be a positive safe integer",
+    return Effect.fail(
+      new TinyBrowserError({
+        message: "rendererRequestTimeoutMs must be a positive safe integer",
+      }),
     );
   }
   const serviceWorkerIdleTimeoutMs = options.serviceWorkerIdleTimeoutMs;
@@ -257,8 +291,10 @@ function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
     (!Number.isSafeInteger(serviceWorkerIdleTimeoutMs) ||
       serviceWorkerIdleTimeoutMs <= 0)
   ) {
-    throw new RangeError(
-      "serviceWorkerIdleTimeoutMs must be a positive safe integer",
+    return Effect.fail(
+      new TinyBrowserError({
+        message: "serviceWorkerIdleTimeoutMs must be a positive safe integer",
+      }),
     );
   }
   const jsHeapLimitMib = options.jsHeapLimitMib;
@@ -268,9 +304,13 @@ function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
       jsHeapLimitMib < 32 ||
       jsHeapLimitMib > 4095)
   ) {
-    throw new RangeError("jsHeapLimitMib must be an integer from 32 to 4095");
+    return Effect.fail(
+      new TinyBrowserError({
+        message: "jsHeapLimitMib must be an integer from 32 to 4095",
+      }),
+    );
   }
-  return {
+  return Effect.succeed({
     profile: options.profile ?? "default",
     ...(options.identity === undefined
       ? {}
@@ -291,71 +331,85 @@ function browserOptionsFrom(options: TinyBrowserOptions): RawBrowserOptions {
     ...(jsHeapLimitMib === undefined ? {} : { jsHeapLimitMib }),
     extensionTestApi: options.extensionTestApi ?? false,
     allowUserScripts: options.allowUserScripts ?? false,
-  };
+  });
 }
 
 export interface CreateUserContextOptions {
-  identity?: Identity;
-  timeZone?: string;
-  storageState?: StorageState;
-  onUserPrompt?: PromptHandler;
+  readonly identity?: Identity;
+  readonly timeZone?: string;
+  readonly storageState?: StorageState;
+  readonly onUserPrompt?: PromptHandler;
 }
 
 export interface EvaluateOptions {
-  frame?: bigint | number;
-  timeoutMs?: number;
+  readonly frame?: bigint | number;
+  readonly timeout?: Duration.Input;
 }
 
 export interface NavigationOptions extends BudgetOptions {
-  waitUntil?: WaitUntil;
+  readonly waitUntil?: WaitUntil;
 }
 
 export interface IdleOptions extends BudgetOptions {
-  waitUntil?: "networkidle" | "quiet";
+  readonly waitUntil?: "networkidle" | "quiet";
+}
+
+export interface StreamDeltasOptions {
+  readonly interval?: Duration.Input;
+  readonly skipEmpty?: boolean;
 }
 
 export interface OpenedTab {
-  id: bigint;
-  opener?: bigint;
-  tab: BrowserTab;
+  readonly id: bigint;
+  readonly opener?: bigint;
+  readonly tab: BrowserTab;
 }
 
 export type ExtensionLifetime = "persistent" | "session";
 
 export type ExtensionSourceKind = "unpacked" | "archive" | "webStore";
 
-function extensionSourceKind(source: string): ExtensionSourceKind {
+function extensionSourceKind(
+  source: string,
+): Effect.Effect<ExtensionSourceKind, TinyBrowserError> {
   switch (source) {
     case "unpacked":
-      return source;
     case "archive":
-      return source;
     case "webStore":
-      return source;
+      return Effect.succeed(source);
     default:
-      throw new Error(`unknown extension source ${source}`);
+      return Effect.fail(
+        new TinyBrowserError({ message: `unknown extension source ${source}` }),
+      );
   }
 }
 
 export interface ExtensionInfo {
-  id: string;
-  name: string;
-  version: string;
-  lifetime: ExtensionLifetime;
-  source: ExtensionSourceKind;
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly lifetime: ExtensionLifetime;
+  readonly source: ExtensionSourceKind;
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
 export type ExtensionInstallSource =
-  | { type: "archive"; bytes: Uint8Array }
-  | { type: "files"; files: Record<string, Uint8Array>; rootPathForId: string };
+  | { readonly type: "archive"; readonly bytes: Uint8Array }
+  | {
+      readonly type: "files";
+      readonly files: Readonly<Record<string, Uint8Array>>;
+      readonly rootPathForId: string;
+    };
 
 export type ExtensionGrant =
   | "declared"
-  | { permissions: readonly string[]; hostPermissions: readonly string[] };
+  | {
+      readonly permissions: ReadonlyArray<string>;
+      readonly hostPermissions: ReadonlyArray<string>;
+    };
 
 export interface InstallExtensionOptions {
-  grant: ExtensionGrant;
+  readonly grant: ExtensionGrant;
 }
 
 export type ExtensionInstallErrorCode =
@@ -385,65 +439,280 @@ function extensionInstallErrorMessage(payload: RawExtensionInstallError): string
   }
 }
 
-export class ExtensionInstallError extends Error {
+export class ExtensionInstallError extends Data.TaggedError(
+  "ExtensionInstallError",
+)<{
   readonly code: ExtensionInstallErrorCode;
-  readonly missingPermissions: readonly string[];
-  readonly missingHostPermissions: readonly string[];
-
+  readonly missingPermissions: ReadonlyArray<string>;
+  readonly missingHostPermissions: ReadonlyArray<string>;
+}> {
   constructor(payload: RawExtensionInstallError) {
-    super(extensionInstallErrorMessage(payload));
-    this.name = "ExtensionInstallError";
-    this.code = payload.tag;
-    this.missingPermissions =
-      payload.tag === "missing-permissions" ? payload.val.permissions : [];
-    this.missingHostPermissions =
-      payload.tag === "missing-permissions" ? payload.val.hosts : [];
+    super({
+      code: payload.tag,
+      missingPermissions:
+        payload.tag === "missing-permissions" ? payload.val.permissions : [],
+      missingHostPermissions:
+        payload.tag === "missing-permissions" ? payload.val.hosts : [],
+    });
+    this.message = extensionInstallErrorMessage(payload);
   }
 }
 
-interface UserContextInit {
-  raw: RawUserContext;
-  bridge: HostBridge;
-  wakeups: OwnerWakeups;
-  router: PromptRouter;
-  ensureFonts: () => Promise<void>;
-  isFrozen: () => boolean;
-  onRelease: () => void;
+export interface BrowserExtension {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly lifetime: ExtensionLifetime;
+  readonly source: ExtensionSourceKind;
+  triggerAction(tab: BrowserTab): Effect.Effect<BrowserTab | null, BrowserError>;
+  actionView(
+    tab?: BrowserTab,
+  ): Effect.Effect<RawExtensionAction, BrowserError>;
+  readonly uninstall: Effect.Effect<void, BrowserError>;
+  readonly isUninstalled: Effect.Effect<boolean>;
 }
 
-interface BrowserTabInit {
-  raw: RawTab;
-  context: UserContext;
-  bridge: HostBridge;
-  wakeups: OwnerWakeups;
-  router: PromptRouter;
-  ensureFonts: () => Promise<void>;
-  isFrozen: () => boolean;
-  onRelease: () => void;
+export interface BrowserTab {
+  readonly id: bigint;
+  readonly owner: bigint;
+  readonly raw: RawTab;
+  readonly events: Stream.Stream<FrameEvent>;
+  readonly subscribeEvents: Effect.Effect<
+    Stream.Stream<FrameEvent>,
+    BrowserError,
+    Scope.Scope
+  >;
+  readonly promptHandler: Effect.Effect<PromptHandler | undefined>;
+  setPromptHandler(
+    handler: PromptHandler | null,
+  ): Effect.Effect<void, BrowserError>;
+  readonly url: Effect.Effect<string, BrowserError>;
+  readonly title: Effect.Effect<string, BrowserError>;
+  readonly text: Effect.Effect<string, BrowserError>;
+  readonly userAgent: Effect.Effect<string, BrowserError>;
+  setUserAgentOverride(value?: Identity): Effect.Effect<void, BrowserError>;
+  readonly canGoBack: Effect.Effect<boolean, BrowserError>;
+  readonly canGoForward: Effect.Effect<boolean, BrowserError>;
+  navigate(
+    url: string,
+    options?: NavigationOptions,
+  ): Effect.Effect<NavigationResult, BrowserError>;
+  setContent(
+    html: string,
+    url?: string,
+    options?: NavigationOptions,
+  ): Effect.Effect<NavigationResult, BrowserError>;
+  traverseHistory(
+    delta: number,
+    options?: NavigationOptions,
+  ): Effect.Effect<NavigationResult, BrowserError>;
+  waitForIdle(
+    options?: IdleOptions,
+  ): Effect.Effect<NavigationResult, BrowserError>;
+  readonly step: Effect.Effect<StepResult, BrowserError>;
+  evaluate(
+    expression: string,
+    options?: EvaluateOptions,
+  ): Effect.Effect<string, BrowserError>;
+  readonly frames: Effect.Effect<ReadonlyArray<FrameInfo>, BrowserError>;
+  contentSize(frame?: bigint | number): Effect.Effect<ContentSize, BrowserError>;
+  documentGeneration(
+    frame?: bigint | number,
+  ): Effect.Effect<bigint, BrowserError>;
+  getFullAXTree(
+    options?: Partial<AxTreeOptions>,
+  ): Effect.Effect<AxTree, BrowserError>;
+  getPartialAXTree(node: NodeHandle): Effect.Effect<AxNode, DomOperationError>;
+  nodeBox(node: NodeHandle): Effect.Effect<DomRect | null, DomOperationError>;
+  nodeQuads(
+    node: NodeHandle,
+  ): Effect.Effect<ReadonlyArray<DomRect>, DomOperationError>;
+  nodeState(node: NodeHandle): Effect.Effect<NodeState, DomOperationError>;
+  nodeAttributes(
+    node: NodeHandle,
+  ): Effect.Effect<ReadonlyArray<readonly [string, string]>, DomOperationError>;
+  scrollIntoView(node: NodeHandle): Effect.Effect<void, DomOperationError>;
+  focusNode(
+    node: NodeHandle,
+  ): Effect.Effect<NodeHandle | null, DomOperationError>;
+  hitTest(x: number, y: number): Effect.Effect<NodeHandle | null, BrowserError>;
+  querySelector(
+    selector: string,
+    root?: NodeHandle,
+  ): Effect.Effect<NodeHandle | null, DomOperationError>;
+  querySelectorAll(
+    selector: string,
+    root?: NodeHandle,
+  ): Effect.Effect<ReadonlyArray<NodeHandle>, DomOperationError>;
+  setFileInputFiles(
+    selector: string,
+    files: ReadonlyArray<UploadFile>,
+    append?: boolean,
+  ): Effect.Effect<void, BrowserError>;
+  setExtraHTTPHeaders(
+    headers: ReadonlyArray<FetchHeader>,
+  ): Effect.Effect<void, BrowserError>;
+  setBlockedURLs(
+    patterns: ReadonlyArray<string>,
+  ): Effect.Effect<void, BrowserError>;
+  readonly stopLoading: Effect.Effect<void, BrowserError>;
+  captureScreenshot(
+    request: ScreenshotRequest,
+  ): Effect.Effect<Uint8Array, BrowserError>;
+  dispatchInput(event: InputEvent): Effect.Effect<void, BrowserError>;
+  readonly windowId: Effect.Effect<bigint | null, BrowserError>;
+  readonly windowOpener: Effect.Effect<bigint | null, BrowserError>;
+  readonly isClosed: Effect.Effect<boolean>;
+  setViewport(width: number, height: number): Effect.Effect<void, BrowserError>;
+  setDeviceScaleFactor(value: number): Effect.Effect<void, BrowserError>;
+  readonly deviceScaleFactor: Effect.Effect<number, BrowserError>;
+  render(
+    width: number,
+    height: number,
+  ): Effect.Effect<RenderedFrame, BrowserError>;
+  renderDelta(
+    width: number,
+    height: number,
+  ): Effect.Effect<RenderedDelta, BrowserError>;
+  streamDeltas(
+    width: number,
+    height: number,
+    options?: StreamDeltasOptions,
+  ): Stream.Stream<RenderedDelta, BrowserError>;
+  sessionStorage(
+    origin: string,
+  ): Effect.Effect<ReadonlyArray<StorageEntry>, BrowserError>;
+  readonly exportTabState: Effect.Effect<TabState, BrowserError>;
+  importTabState(
+    state: TabState,
+  ): Effect.Effect<void, BrowserError | StateConversionError>;
+  readonly lastResponse: Effect.Effect<NavigationResponse | null, BrowserError>;
+  addPreloadScript(script: string): Effect.Effect<bigint, BrowserError>;
+  removePreloadScript(id: bigint): Effect.Effect<void, BrowserError>;
+  addBinding(name: string): Effect.Effect<void, BrowserError>;
+  waitForWake(duration: Duration.Input): Effect.Effect<void, BrowserError>;
+  reload(
+    options?: NavigationOptions,
+  ): Effect.Effect<NavigationResult, BrowserError>;
+  restoreTabState(
+    state: TabState,
+    options?: NavigationOptions,
+  ): Effect.Effect<NavigationResult, BrowserError | StateConversionError>;
+  readonly close: Effect.Effect<void, BrowserError>;
+  readonly isDisposed: Effect.Effect<boolean>;
 }
 
-interface CapturedCore {
-  readonly module: WebAssembly.Module;
-  readonly memory: WebAssembly.Memory;
+export interface UserContext {
+  readonly id: string;
+  readonly raw: RawUserContext;
+  readonly tabIds: Effect.Effect<ReadonlyArray<bigint>, BrowserError>;
+  bindTab(id: bigint): Effect.Effect<BrowserTab, BindError | BrowserError>;
+  readonly close: Effect.Effect<void, BrowserError>;
+  readonly promptHandler: Effect.Effect<PromptHandler | undefined>;
+  setPromptHandler(
+    handler: PromptHandler | null,
+  ): Effect.Effect<void, BrowserError>;
+  readonly userAgent: Effect.Effect<string, BrowserError>;
+  readonly createTab: Effect.Effect<BrowserTab, BrowserError, Scope.Scope>;
+  readonly takeOpenedTabs: Effect.Effect<
+    ReadonlyArray<OpenedTab>,
+    BrowserError
+  >;
+  readonly takeClosedTabs: Effect.Effect<ReadonlyArray<bigint>, BrowserError>;
+  readonly getCookies: Effect.Effect<ReadonlyArray<StorageCookie>, BrowserError>;
+  setCookie(url: string, header: string): Effect.Effect<boolean, BrowserError>;
+  readonly deleteCookies: Effect.Effect<void, BrowserError>;
+  localStorage(
+    origin: string,
+  ): Effect.Effect<ReadonlyArray<StorageEntry>, BrowserError>;
+  clearLocalStorage(origin: string): Effect.Effect<void, BrowserError>;
+  readonly exportStorageState: Effect.Effect<StorageState, BrowserError>;
+  importStorageState(
+    state: StorageState,
+  ): Effect.Effect<void, BrowserError | StateConversionError>;
+  addPreloadScript(script: string): Effect.Effect<bigint, BrowserError>;
+  removePreloadScript(id: bigint): Effect.Effect<void, BrowserError>;
+  readonly clearCache: Effect.Effect<void, BrowserError>;
+  setCacheDisabled(disabled: boolean): Effect.Effect<void, BrowserError>;
+  readonly isDisposed: Effect.Effect<boolean>;
 }
 
-interface EngineHostInit {
-  readonly root: EngineExports;
+export interface TinyBrowserService {
   readonly raw: RawBrowser;
   readonly bridge: HostBridge;
-  readonly wakeups: OwnerWakeups;
-  readonly router: PromptRouter;
-  readonly wake: WakeBus;
-  readonly options: EngineOptions;
-  readonly retain: () => () => void;
-  readonly core: CapturedCore | undefined;
-  readonly clock: GuestClock;
-  readonly initialFontFamilyCount: number;
+  readonly fontFamilyCount: Effect.Effect<number>;
+  readonly wakes: Stream.Stream<void>;
+  createUserContext(
+    options?: CreateUserContextOptions,
+  ): Effect.Effect<
+    UserContext,
+    BrowserError | StateConversionError,
+    Scope.Scope
+  >;
+  readonly userContextIds: Effect.Effect<ReadonlyArray<string>, BrowserError>;
+  bindUserContext(
+    id: string,
+  ): Effect.Effect<UserContext, BindError | BrowserError>;
+  registerFont(data: Uint8Array): Effect.Effect<number, BrowserError>;
+  readonly step: Effect.Effect<bigint | null, BrowserError>;
+  cdpJsonVersion(webSocketHost: string): Effect.Effect<string, BrowserError>;
+  cdpJsonList(webSocketHost: string): Effect.Effect<string, BrowserError>;
+  readonly cdpJsonProtocol: Effect.Effect<string, BrowserError>;
+  createCdpSession(
+    targetTab?: bigint,
+  ): Effect.Effect<CdpSession, BrowserError, Scope.Scope>;
+  cdpSocket(
+    targetTab?: bigint,
+  ): Effect.Effect<EffectSocket, BrowserError, Scope.Scope>;
+  readonly bidiSocket: Effect.Effect<EffectSocket, BrowserError, Scope.Scope>;
+  createWebDriverSession(
+    wsBaseUrl?: string,
+  ): Effect.Effect<WebDriverCore, BrowserError, Scope.Scope>;
+  readonly createCdpAdapter: Effect.Effect<
+    CdpAdapter,
+    BrowserError,
+    Scope.Scope
+  >;
+  createWebDriverAdapter(
+    wsBaseUrl?: string,
+  ): Effect.Effect<WebDriverAdapter, BrowserError, Scope.Scope>;
+  installExtension(
+    source: ExtensionInstallSource,
+    options: InstallExtensionOptions,
+  ): Effect.Effect<
+    BrowserExtension,
+    ExtensionInstallError | BrowserError,
+    Scope.Scope
+  >;
+  uninstallExtension(
+    extension: BrowserExtension | string,
+  ): Effect.Effect<void, BrowserError>;
+  readonly getExtensions: Effect.Effect<
+    ReadonlyArray<BrowserExtension>,
+    BrowserError
+  >;
+  prepareSnapshot(
+    options: PrepareSnapshotOptions,
+  ): Effect.Effect<BrowserSnapshot, SnapshotError | BrowserDisposedError>;
+  readonly unfreezeSnapshot: Effect.Effect<
+    void,
+    SnapshotError | BrowserDisposedError
+  >;
+  readonly isFrozen: Effect.Effect<boolean>;
+  readonly isDisposed: Effect.Effect<boolean>;
+  /** @internal */
+  onWake(listener: () => void): () => void;
+  /** @internal */
+  retainStepLoop(): () => void;
+}
+
+interface PromptTarget {
+  getPromptHandler(): PromptHandler | undefined;
 }
 
 interface PromptScope {
-  tab?: BrowserTab;
-  context?: UserContext;
+  readonly tab?: PromptTarget;
+  readonly context?: PromptTarget;
 }
 
 class PromptRouter {
@@ -472,8 +741,8 @@ class PromptRouter {
   ): PromptOutcome {
     const scope = this.#active;
     const handler =
-      scope?.tab?.promptHandler ??
-      scope?.context?.promptHandler ??
+      scope?.tab?.getPromptHandler() ??
+      scope?.context?.getPromptHandler() ??
       this.#global;
     if (handler === undefined) return { tag: "dismissed" };
     const prompt: PromptRequest = {
@@ -486,26 +755,42 @@ class PromptRouter {
   }
 }
 
-function frameId(frame: bigint | number | undefined): bigint {
-  if (frame === undefined) return 0n;
+function frameId(
+  frame: bigint | number | undefined,
+): Effect.Effect<bigint, TinyBrowserError> {
+  if (frame === undefined) return Effect.succeed(0n);
   if (typeof frame === "bigint") {
     if (frame < 0n || frame > 18_446_744_073_709_551_615n) {
-      throw new RangeError("frame must be an unsigned 64-bit integer");
+      return Effect.fail(
+        new TinyBrowserError({
+          message: "frame must be an unsigned 64-bit integer",
+        }),
+      );
     }
-    return frame;
+    return Effect.succeed(frame);
   }
   if (!Number.isSafeInteger(frame) || frame < 0) {
-    throw new RangeError("frame must be a non-negative safe integer");
+    return Effect.fail(
+      new TinyBrowserError({
+        message: "frame must be a non-negative safe integer",
+      }),
+    );
   }
-  return BigInt(frame);
+  return Effect.succeed(BigInt(frame));
 }
 
-function modifiers(value: number | undefined): number {
+function modifiers(
+  value: number | undefined,
+): Effect.Effect<number, TinyBrowserError> {
   const resolved = value ?? 0;
   if (!Number.isInteger(resolved) || resolved < 0 || resolved > 255) {
-    throw new RangeError("modifiers must be an unsigned 8-bit integer");
+    return Effect.fail(
+      new TinyBrowserError({
+        message: "modifiers must be an unsigned 8-bit integer",
+      }),
+    );
   }
-  return resolved;
+  return Effect.succeed(resolved);
 }
 
 function rawPointerEvent(payload: {
@@ -513,60 +798,67 @@ function rawPointerEvent(payload: {
   y: number;
   button: number;
   modifiers?: number;
-}): RawPointerEvent {
-  return {
+}): Effect.Effect<RawPointerEvent, TinyBrowserError> {
+  return Effect.map(modifiers(payload.modifiers), (resolved) => ({
     x: payload.x,
     y: payload.y,
     button: payload.button,
-    modifiers: modifiers(payload.modifiers),
-  };
+    modifiers: resolved,
+  }));
 }
 
-function rawInputEvent(event: InputEvent): RawInputEvent {
+function rawKeyEvent(
+  value: KeyInput,
+): Effect.Effect<{ key: string; modifiers: number }, TinyBrowserError> {
+  if (typeof value === "string") {
+    return Effect.succeed({ key: value, modifiers: 0 });
+  }
+  return Effect.map(modifiers(value.modifiers), (resolved) => ({
+    key: value.key,
+    modifiers: resolved,
+  }));
+}
+
+function rawInputEvent(
+  event: InputEvent,
+): Effect.Effect<RawInputEvent, TinyBrowserError> {
   switch (event.tag) {
     case "pointer-move":
-      return { tag: "pointer-move", val: rawPointerEvent(event.val) };
     case "pointer-down":
-      return { tag: "pointer-down", val: rawPointerEvent(event.val) };
     case "pointer-up":
-      return { tag: "pointer-up", val: rawPointerEvent(event.val) };
     case "double-click":
-      return { tag: "double-click", val: rawPointerEvent(event.val) };
     case "touch-start":
-      return { tag: "touch-start", val: rawPointerEvent(event.val) };
     case "touch-move":
-      return { tag: "touch-move", val: rawPointerEvent(event.val) };
     case "touch-end":
-      return { tag: "touch-end", val: rawPointerEvent(event.val) };
     case "touch-cancel":
-      return { tag: "touch-cancel", val: rawPointerEvent(event.val) };
+      return Effect.map(rawPointerEvent(event.val), (val) => ({
+        tag: event.tag,
+        val,
+      }));
     case "wheel":
-      return {
+      return Effect.map(modifiers(event.val.modifiers), (resolved) => ({
         tag: "wheel",
         val: {
           x: event.val.x,
           y: event.val.y,
           deltaX: event.val.deltaX,
           deltaY: event.val.deltaY,
-          modifiers: modifiers(event.val.modifiers),
+          modifiers: resolved,
         },
-      };
+      }));
     case "key-down":
-      return { tag: "key-down", val: rawKeyEvent(event.val) };
     case "key-up":
-      return { tag: "key-up", val: rawKeyEvent(event.val) };
+      return Effect.map(rawKeyEvent(event.val), (val) => ({
+        tag: event.tag,
+        val,
+      }));
     case "insert-text":
-      return { tag: "insert-text", val: event.val };
+      return Effect.succeed({ tag: "insert-text", val: event.val });
     default: {
       const exhaustive: never = event;
       return exhaustive;
     }
   }
-}
-
-function rawKeyEvent(value: KeyInput): { key: string; modifiers: number } {
-  if (typeof value === "string") return { key: value, modifiers: 0 };
-  return { key: value.key, modifiers: modifiers(value.modifiers) };
 }
 
 function domErrorPayload(error: unknown): DomError | undefined {
@@ -580,21 +872,48 @@ function domErrorPayload(error: unknown): DomError | undefined {
       return { tag: "missing" };
     case "failed": {
       const reason: unknown = Reflect.get(payload, "val");
-      return typeof reason === "string" ? { tag: "failed", val: reason } : undefined;
+      return typeof reason === "string"
+        ? { tag: "failed", val: reason }
+        : undefined;
     }
     default:
       return undefined;
   }
 }
 
-function withDomErrors<T>(operation: () => T): T {
-  try {
-    return operation();
-  } catch (error) {
-    const payload = domErrorPayload(error);
-    if (payload === undefined) throw error;
-    throw new DomNodeError(payload);
+function formatError(error: unknown): string {
+  if (error instanceof Error) {
+    const payload: unknown = Reflect.get(error, "payload");
+    return payload === undefined
+      ? error.message
+      : `${error.message}: ${String(payload)}`;
   }
+  return typeof error === "string" ? error : String(error);
+}
+
+function tryRaw<A>(operation: () => A): Effect.Effect<A, TinyBrowserError> {
+  return Effect.try({
+    try: operation,
+    catch: (cause) =>
+      cause instanceof TinyBrowserError
+        ? cause
+        : new TinyBrowserError({ message: formatError(cause) }),
+  });
+}
+
+function tryDom<A>(
+  operation: () => A,
+): Effect.Effect<A, DomNodeError | TinyBrowserError> {
+  return Effect.try({
+    try: operation,
+    catch: (cause) => {
+      const payload = domErrorPayload(cause);
+      if (payload !== undefined) return new DomNodeError(payload);
+      return cause instanceof TinyBrowserError
+        ? cause
+        : new TinyBrowserError({ message: formatError(cause) });
+    },
+  });
 }
 
 function rawAxTreeOptions(
@@ -610,93 +929,180 @@ function rawAxTreeOptions(
   };
 }
 
+function dimension(
+  value: number,
+  name: string,
+): Effect.Effect<number, TinyBrowserError> {
+  if (!Number.isSafeInteger(value) || value <= 0 || value > 4_294_967_295) {
+    return Effect.fail(
+      new TinyBrowserError({
+        message: `${name} must be a positive 32-bit integer`,
+      }),
+    );
+  }
+  return Effect.succeed(value);
+}
+
+function deviceScaleFactor(
+  value: number,
+  name: string,
+): Effect.Effect<number, TinyBrowserError> {
+  if (!Number.isFinite(value) || value <= 0) {
+    return Effect.fail(
+      new TinyBrowserError({
+        message: `${name} must be a positive finite number`,
+      }),
+    );
+  }
+  return Effect.succeed(value);
+}
+
+function budgetValue(
+  value: number | undefined,
+  fallback: number,
+  name: string,
+): Effect.Effect<number, TinyBrowserError> {
+  if (value === undefined) return Effect.succeed(fallback);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    return Effect.fail(
+      new TinyBrowserError({
+        message: `${name} must be a positive safe integer`,
+      }),
+    );
+  }
+  return Effect.succeed(value);
+}
+
+function positiveDurationMillis(
+  value: Duration.Input,
+  name: string,
+): Effect.Effect<number, TinyBrowserError> {
+  return Effect.gen(function* () {
+    const duration = yield* Effect.try({
+      try: () => Duration.fromInputUnsafe(value),
+      catch: () =>
+        new TinyBrowserError({
+          message: `${name} must be a valid positive duration`,
+        }),
+    });
+    const millis = Duration.toMillis(duration);
+    if (!Number.isFinite(millis) || millis <= 0) {
+      return yield* new TinyBrowserError({
+        message: `${name} must be a positive finite duration`,
+      });
+    }
+    return millis;
+  });
+}
+
 function rawScreenshotRequest(
   request: ScreenshotRequest,
-): RawScreenshotRequest {
-  const format = request.format ?? { tag: "png" };
-  let rawFormat: RawScreenshotRequest["format"];
-  if (format.tag === "png") {
-    rawFormat = { tag: "png" };
-  } else {
-    const quality = format.quality ?? 90;
-    if (!Number.isInteger(quality) || quality < 0 || quality > 100) {
-      throw new RangeError("screenshot jpeg quality must be an integer 0-100");
+): Effect.Effect<RawScreenshotRequest, TinyBrowserError> {
+  return Effect.gen(function* () {
+    const format = request.format ?? { tag: "png" };
+    let rawFormat: RawScreenshotRequest["format"];
+    if (format.tag === "png") {
+      rawFormat = { tag: "png" };
+    } else {
+      const quality = format.quality ?? 90;
+      if (!Number.isInteger(quality) || quality < 0 || quality > 100) {
+        return yield* new TinyBrowserError({
+          message: "screenshot jpeg quality must be an integer 0-100",
+        });
+      }
+      rawFormat = { tag: "jpeg", val: quality };
     }
-    rawFormat = { tag: "jpeg", val: quality };
-  }
-  return {
-    frame: frameId(request.frame),
-    width: dimension(request.width, "screenshot width"),
-    height: dimension(request.height, "screenshot height"),
-    ...(request.clip === undefined ? {} : { clip: request.clip }),
-    format: rawFormat,
-    omitBackground: request.omitBackground ?? false,
-  };
+    const frame = yield* frameId(request.frame);
+    const width = yield* dimension(request.width, "screenshot width");
+    const height = yield* dimension(request.height, "screenshot height");
+    return {
+      frame,
+      width,
+      height,
+      ...(request.clip === undefined ? {} : { clip: request.clip }),
+      format: rawFormat,
+      omitBackground: request.omitBackground ?? false,
+    };
+  });
 }
 
 class OwnerWakeups {
-  readonly #waiters = new Map<bigint, Set<() => void>>();
+  readonly #waiters = new Map<bigint, Set<Deferred.Deferred<void>>>();
 
   wake(owner: bigint): void {
     const waiters = this.#waiters.get(owner);
     if (waiters === undefined) return;
     this.#waiters.delete(owner);
-    for (const resolve of waiters) resolve();
+    for (const deferred of waiters) {
+      Deferred.doneUnsafe(deferred, Effect.void);
+    }
   }
 
-  wait(
-    owner: bigint,
-    milliseconds: number,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    if (signal?.aborted === true) return Promise.resolve();
-    return new Promise((resolve) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let settled = false;
-      const finish = (): void => {
-        if (settled) return;
-        settled = true;
-        if (timer !== undefined) clearTimeout(timer);
-        if (signal !== undefined) signal.removeEventListener("abort", finish);
-        const waiters = this.#waiters.get(owner);
-        if (waiters !== undefined) {
-          waiters.delete(finish);
-          if (waiters.size === 0) this.#waiters.delete(owner);
+  wait(owner: bigint, duration: Duration.Input): Effect.Effect<void> {
+    return Effect.acquireUseRelease(
+      Effect.gen(function* (this: OwnerWakeups) {
+        const deferred = yield* Deferred.make<void>();
+        let waiters = this.#waiters.get(owner);
+        if (waiters === undefined) {
+          waiters = new Set();
+          this.#waiters.set(owner, waiters);
         }
-        resolve();
-      };
-
-      timer = setTimeout(finish, milliseconds);
-      let waiters = this.#waiters.get(owner);
-      if (waiters === undefined) {
-        waiters = new Set();
-        this.#waiters.set(owner, waiters);
-      }
-      waiters.add(finish);
-      if (signal !== undefined) {
-        signal.addEventListener("abort", finish, { once: true });
-        if (signal.aborted) finish();
-      }
-    });
+        waiters.add(deferred);
+        return deferred;
+      }.bind(this)),
+      (deferred) =>
+        Deferred.await(deferred).pipe(
+          Effect.timeoutOrElse({
+            duration,
+            orElse: () => Effect.void,
+          }),
+        ),
+      (deferred) =>
+        Effect.sync(() => {
+          const waiters = this.#waiters.get(owner);
+          if (waiters !== undefined) {
+            waiters.delete(deferred);
+            if (waiters.size === 0) this.#waiters.delete(owner);
+          }
+        }),
+    );
   }
 }
 
-class WakeBus {
-  readonly #listeners = new Set<() => void>();
+interface WakeBus {
+  readonly stream: Stream.Stream<void>;
+  listen(listener: () => void): () => void;
+  emit(): void;
+  readonly shutdown: Effect.Effect<void>;
+}
 
-  listen(listener: () => void): () => void {
-    this.#listeners.add(listener);
-    return () => {
-      this.#listeners.delete(listener);
+const makeWakeBus: Effect.Effect<WakeBus> = Effect.map(
+  PubSub.unbounded<void>(),
+  (pubsub) => {
+    const listeners = new Set<() => void>();
+    return {
+      stream: Stream.fromPubSub(pubsub),
+      listen(listener: () => void): () => void {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      emit(): void {
+        PubSub.publishUnsafe(pubsub, undefined);
+        for (const listener of [...listeners]) listener();
+      },
+      shutdown: Effect.suspend(() => {
+        listeners.clear();
+        return PubSub.shutdown(pubsub);
+      }),
     };
-  }
+  },
+);
 
-  emit(): void {
-    for (const listener of [...this.#listeners]) listener();
-  }
-}
-
-function requireEngineProtocol(raw: RawBrowser): EngineProtocol {
+function requireEngineProtocol(
+  raw: RawBrowser,
+): Effect.Effect<EngineProtocol, TinyBrowserError> {
   const missing = [
     "createCdpSession",
     "step",
@@ -705,25 +1111,13 @@ function requireEngineProtocol(raw: RawBrowser): EngineProtocol {
     "cdpJsonProtocol",
   ].find((name) => typeof Reflect.get(raw, name) !== "function");
   if (missing !== undefined) {
-    throw new Error(
-      `the WebAssembly engine does not expose ${missing} on its browser resource`,
+    return Effect.fail(
+      new TinyBrowserError({
+        message: `the WebAssembly engine does not expose ${missing} on its browser resource`,
+      }),
     );
   }
-  return raw;
-}
-
-function nowMs(): number {
-  return typeof performance === "undefined" ? Date.now() : performance.now();
-}
-
-function formatError(error: unknown): string {
-  if (error instanceof Error) {
-    const payload: unknown = Reflect.get(error, "payload");
-    return payload === undefined
-      ? error.message
-      : `${error.message}: ${String(payload)}`;
-  }
-  return typeof error === "string" ? error : String(error);
+  return Effect.succeed(raw);
 }
 
 function safeTabUrl(tab: RawTab): string {
@@ -742,1441 +1136,1149 @@ function tabHasContent(tab: RawTab): boolean {
   }
 }
 
-function budgetValue(
-  value: number | undefined,
-  fallback: number,
-  name: string,
-): number {
-  if (value === undefined) return fallback;
-  if (!Number.isSafeInteger(value) || value <= 0) {
-    throw new RangeError(`${name} must be a positive safe integer`);
-  }
-  return value;
+function hasDeltaChanges(delta: RenderedDelta): boolean {
+  return (
+    delta.fullFrame ||
+    delta.scrollDx !== 0 ||
+    delta.scrollDy !== 0 ||
+    delta.patches.length > 0
+  );
 }
 
-function dimension(value: number, name: string): number {
-  if (!Number.isSafeInteger(value) || value <= 0 || value > 4_294_967_295) {
-    throw new RangeError(`${name} must be a positive 32-bit integer`);
-  }
-  return value;
+interface CapturedCore {
+  readonly module: WebAssembly.Module;
+  readonly memory: WebAssembly.Memory;
 }
 
-function deviceScaleFactor(value: number, name: string): number {
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new RangeError(`${name} must be a positive finite number`);
-  }
-  return value;
+interface InternalTab extends BrowserTab {
+  readonly context: InternalUserContext;
+  readonly release: Effect.Effect<void>;
+  readonly closeOnScopeExit: Effect.Effect<void>;
 }
 
-export interface TinyBrowser {
-  readonly raw: RawBrowser;
-  readonly bridge: HostBridge;
-  readonly fontFamilyCount: number;
-  createUserContext(options?: CreateUserContextOptions): UserContext;
-  userContextIds(): string[];
-  bindUserContext(id: string): UserContext;
-  registerFont(data: Uint8Array): number;
-  onWake(listener: () => void): () => void;
-  step(): bigint | null;
-  cdpJsonVersion(webSocketHost: string): string;
-  cdpJsonList(webSocketHost: string): string;
-  cdpJsonProtocol(): string;
-  createCdpSession(targetTab?: bigint): CdpSession;
-  cdpSocket(targetTab?: bigint): EffectSocket;
-  bidiSocket(): EffectSocket;
-  createWebDriverSession(wsBaseUrl?: string): WebDriverCore;
-  createCdpAdapter(): CdpAdapter;
-  installExtension(
-    source: ExtensionInstallSource,
-    options: InstallExtensionOptions,
-  ): BrowserExtension;
-  uninstallExtension(extension: BrowserExtension | string): void;
-  getExtensions(): BrowserExtension[];
-  createWebDriverAdapter(wsBaseUrl?: string): WebDriverAdapter;
-  prepareSnapshot(options: PrepareSnapshotOptions): BrowserSnapshot;
-  unfreezeSnapshot(): void;
-  isFrozen(): boolean;
-  isDisposed(): boolean;
-  dispose(): void;
-  readonly [Symbol.dispose]: () => void;
-  /** @internal */
-  retainStepLoop(): () => void;
+interface InternalUserContext extends UserContext {
+  readonly release: Effect.Effect<void>;
+  readonly closeOnScopeExit: Effect.Effect<void>;
+  triggerExtensionAction(
+    extension: string,
+    tab: BrowserTab,
+  ): Effect.Effect<BrowserTab | null, BrowserError>;
 }
 
-class EngineHost implements TinyBrowser {
-  readonly raw: RawBrowser;
-  readonly bridge: HostBridge;
-  readonly #root: EngineExports;
-  readonly #wakeups: OwnerWakeups;
-  readonly #router: PromptRouter;
-  readonly #wake: WakeBus;
-  readonly #contexts = new Map<string, UserContext>();
-  readonly #adapters = new Set<{ dispose(): void }>();
-  readonly #loadFonts: (() => Promise<readonly Uint8Array[]>) | undefined;
-  readonly #retain: () => () => void;
-  readonly #core: CapturedCore | undefined;
-  readonly #clock: GuestClock;
-  #fontsLoading: Promise<void> | undefined;
-  #fontsLoaded = false;
-  #fontFamilyCount = 0;
-  #protocol: EngineProtocol | undefined;
-  #frozen = false;
-  #disposed = false;
-
-  constructor(init: EngineHostInit) {
-    this.#root = init.root;
-    this.raw = init.raw;
-    this.bridge = init.bridge;
-    this.#wakeups = init.wakeups;
-    this.#router = init.router;
-    this.#wake = init.wake;
-    this.#retain = init.retain;
-    this.#core = init.core;
-    this.#clock = init.clock;
-    this.#fontFamilyCount = init.initialFontFamilyCount;
-    this.#loadFonts = init.options.loadFonts;
-    for (const font of init.options.fonts ?? []) {
-      this.#fontFamilyCount += this.raw.registerFont(font);
-    }
-  }
-
-  retainStepLoop(): () => void {
-    return this.#retain();
-  }
-
-  get fontFamilyCount(): number {
-    return this.#fontFamilyCount;
-  }
-
-  createUserContext(options: CreateUserContextOptions = {}): UserContext {
-    this.#assertLive();
-    const witState =
-      options.storageState === undefined
-        ? undefined
-        : storageStateToWit(options.storageState);
-    const rawContext = this.raw.createUserContext({
-      ...(options.identity === undefined
-        ? {}
-        : { identity: identityToWit(options.identity) }),
-      timeZone: options.timeZone ?? hostTimeZone(),
-    });
-    const context = this.#wrapUserContext(rawContext);
-    if (options.onUserPrompt !== undefined) {
-      context.setPromptHandler(options.onUserPrompt);
-    }
-    if (witState !== undefined) rawContext.importStorageState(witState);
-    return context;
-  }
-
-  userContextIds(): string[] {
-    this.#assertLive();
-    return this.raw.userContextIds();
-  }
-
-  bindUserContext(id: string): UserContext {
-    this.#assertLive();
-    const bound = this.#contexts.get(id);
-    if (bound !== undefined) return bound;
-    let rawContext: RawUserContext;
-    try {
-      rawContext = this.raw.bindUserContext(id);
-    } catch (error) {
-      throw bindErrorFromRaw(error);
-    }
-    return this.#wrapUserContext(rawContext);
-  }
-
-  #wrapUserContext(rawContext: RawUserContext): UserContext {
-    const id = rawContext.id();
-    const context = new UserContext({
-      raw: rawContext,
-      bridge: this.bridge,
-      wakeups: this.#wakeups,
-      router: this.#router,
-      ensureFonts: () => this.#ensureLazyFonts(),
-      isFrozen: () => this.#frozen,
-      onRelease: () => {
-        this.#contexts.delete(id);
-      },
-    });
-    this.#contexts.set(id, context);
-    return context;
-  }
-
-  registerFont(data: Uint8Array): number {
-    this.#assertLive();
-    const families = this.raw.registerFont(data);
-    this.#fontFamilyCount += families;
-    return families;
-  }
-
-  onWake(listener: () => void): () => void {
-    this.#assertLive();
-    return this.#wake.listen(listener);
-  }
-
-  step(): bigint | null {
-    this.#assertLive();
-    return this.#protocolSurface().step() ?? null;
-  }
-
-  cdpJsonVersion(webSocketHost: string): string {
-    this.#assertLive();
-    return this.#protocolSurface().cdpJsonVersion(webSocketHost);
-  }
-
-  cdpJsonList(webSocketHost: string): string {
-    this.#assertLive();
-    return this.#protocolSurface().cdpJsonList(webSocketHost);
-  }
-
-  cdpJsonProtocol(): string {
-    this.#assertLive();
-    return this.#protocolSurface().cdpJsonProtocol();
-  }
-
-  createCdpSession(targetTab?: bigint): CdpSession {
-    this.#assertLive();
-    return new CdpSession(this.#protocolSurface().createCdpSession(targetTab));
-  }
-
-  cdpSocket(targetTab?: bigint): EffectSocket {
-    this.#assertLive();
-    return createCdpSocket(this, targetTab);
-  }
-
-  bidiSocket(): EffectSocket {
-    this.#assertLive();
-    return createBidiSocket(this);
-  }
-
-  createWebDriverSession(wsBaseUrl?: string): WebDriverCore {
-    this.#assertLive();
-    return new WebDriverCore(this.raw.createWebdriverCore(wsBaseUrl));
-  }
-
-  createCdpAdapter(): CdpAdapter {
-    this.#assertLive();
-    const adapter = new CdpAdapter({
-      engine: this.#protocolSurface(),
-      onWake: (listener) => this.onWake(listener),
-    });
-    this.#adapters.add(adapter);
-    return adapter;
-  }
-
-  // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
-  installExtension(
-    source: ExtensionInstallSource,
-    options: InstallExtensionOptions,
-  ): BrowserExtension {
-    this.#assertLive();
-    let id: string;
-    try {
-      id = this.raw.installExtension(
-        extensionSourceToWit(source),
-        extensionGrantToWit(options.grant),
-      );
-    } catch (error) {
-      const payload = extensionInstallErrorPayload(error);
-      if (payload === undefined) throw error;
-      throw new ExtensionInstallError(payload);
-    }
-    const info = this.raw.extensions().find((extension) => extension.id === id);
-    if (info === undefined) {
-      throw new Error(`installed extension ${id} is missing from the extension list`);
-    }
-    return new BrowserExtension(this, info);
-  }
-
-  // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
-  uninstallExtension(extension: BrowserExtension | string): void {
-    this.#assertLive();
-    const id = typeof extension === "string" ? extension : extension.id;
-    this.raw.uninstallExtension(id);
-    if (typeof extension !== "string") extension.markUninstalled();
-  }
-
-  getExtensions(): BrowserExtension[] {
-    this.#assertLive();
-    return this.raw.extensions().map((info) => new BrowserExtension(this, info));
-  }
-
-  createWebDriverAdapter(wsBaseUrl?: string): WebDriverAdapter {
-    this.#assertLive();
-    const adapter = new WebDriverAdapter(
-      this.raw.createWebdriverCore(wsBaseUrl),
-      { onWake: (listener) => this.onWake(listener) },
-    );
-    this.#adapters.add(adapter);
-    return adapter;
-  }
-
-  prepareSnapshot(options: PrepareSnapshotOptions): BrowserSnapshot {
-    if (this.#disposed) throw new BrowserDisposedError("TinyBrowser");
-    if (this.#frozen) {
-      throw makeSnapshotError({ _tag: "AlreadyFrozen" });
-    }
-    if (this.#core === undefined) {
-      throw makeSnapshotError({
-        _tag: "MemoryUnavailable",
-        detail: "no linear memory was captured during instantiation",
-      });
-    }
-    const buildId = readBuildId(this.#core.module);
-    if (buildId instanceof Error) throw buildId;
-    if (this.raw.prepareSnapshot === undefined) {
-      throw makeSnapshotError({
-        _tag: "Unsupported",
-        detail: "engine does not implement prepareSnapshot",
-      });
-    }
-    let rawManifest;
-    try {
-      rawManifest = this.raw.prepareSnapshot(prepareOptionsToWit(options));
-    } catch (error) {
-      throw snapshotErrorFromRaw(error);
-    }
-    const clock = this.#clock.read();
-    const memory = new Uint8Array(this.#core.memory.buffer.slice(0));
-    this.#frozen = true;
-    return {
-      manifest: manifestFromWit(rawManifest, memory.byteLength),
-      memory,
-      buildId,
-      clock,
-    };
-  }
-
-  unfreezeSnapshot(): void {
-    if (this.#disposed) throw new BrowserDisposedError("TinyBrowser");
-    if (!this.#frozen) {
-      throw makeSnapshotError({ _tag: "NotFrozen" });
-    }
-    if (this.raw.unfreezeSnapshot === undefined) {
-      throw makeSnapshotError({
-        _tag: "Unsupported",
-        detail: "engine does not implement unfreezeSnapshot",
-      });
-    }
-    try {
-      this.raw.unfreezeSnapshot();
-    } catch (error) {
-      throw snapshotErrorFromRaw(error);
-    }
-    this.#frozen = false;
-  }
-
-  isFrozen(): boolean {
-    return this.#frozen;
-  }
-
-  isDisposed(): boolean {
-    return this.#disposed;
-  }
-
-  dispose(): void {
-    if (this.#disposed) return;
-    this.#disposed = true;
-    for (const adapter of [...this.#adapters]) adapter.dispose();
-    this.#adapters.clear();
-    this.bridge.cancelAll();
-    for (const context of [...this.#contexts.values()]) context.release();
-    this.#contexts.clear();
-    this.#root._util?.stop?.();
-  }
-
-  [Symbol.dispose](): void {
-    this.dispose();
-  }
-
-  async #ensureLazyFonts(): Promise<void> {
-    if (this.#fontsLoaded) return;
-    if (this.#fontsLoading === undefined) {
-      this.#fontsLoading = (async () => {
-        if (this.#loadFonts !== undefined) {
-          for (const font of await this.#loadFonts()) {
-            this.registerFont(font);
-          }
-        }
-        this.#fontsLoaded = true;
-      })();
-    }
-    await this.#fontsLoading;
-  }
-
-  #assertLive(): void {
-    if (this.#disposed) throw new BrowserDisposedError("TinyBrowser");
-    if (this.#frozen) throw makeSnapshotError({ _tag: "BrowserFrozen" });
-  }
-
-  #protocolSurface(): EngineProtocol {
-    this.#protocol ??= requireEngineProtocol(this.raw);
-    return this.#protocol;
-  }
+interface InternalExtension extends BrowserExtension {
+  markUninstalled(): void;
+  readonly uninstallOnScopeExit: Effect.Effect<void>;
 }
 
-export class UserContext {
-  readonly raw: RawUserContext;
-  readonly #bridge: HostBridge;
-  readonly #wakeups: OwnerWakeups;
-  readonly #router: PromptRouter;
-  readonly id: string;
-  readonly #ensureFonts: () => Promise<void>;
-  readonly #isFrozen: () => boolean;
-  readonly #onRelease: () => void;
-  readonly #tabs = new Map<bigint, BrowserTab>();
-  #promptHandler: PromptHandler | undefined;
-  #disposed = false;
+const TAB_INTERNALS = new WeakMap<BrowserTab, InternalTab>();
+const EXTENSION_INTERNALS = new WeakMap<BrowserExtension, InternalExtension>();
 
-  constructor(init: UserContextInit) {
-    this.raw = init.raw;
-    this.id = init.raw.id();
-    this.#bridge = init.bridge;
-    this.#wakeups = init.wakeups;
-    this.#router = init.router;
-    this.#ensureFonts = init.ensureFonts;
-    this.#isFrozen = init.isFrozen;
-    this.#onRelease = init.onRelease;
-  }
-
-  tabIds(): bigint[] {
-    this.#assertLive();
-    return Array.from(this.raw.tabIds());
-  }
-
-  bindTab(id: bigint): BrowserTab {
-    this.#assertLive();
-    const bound = this.#tabs.get(id);
-    if (bound !== undefined) return bound;
-    let rawTab: RawTab;
-    try {
-      rawTab = this.raw.bindTab(id);
-    } catch (error) {
-      throw bindErrorFromRaw(error);
-    }
-    return this.#wrapTab(rawTab);
-  }
-
-  // https://w3c.github.io/webdriver-bidi/#command-browser-removeUserContext
-  close(): void {
-    this.#assertLive();
-    this.raw.close();
-    this.release();
-  }
-
-  get promptHandler(): PromptHandler | undefined {
-    return this.#promptHandler;
-  }
-
-  setPromptHandler(handler: PromptHandler | null): void {
-    this.#assertLive();
-    this.#promptHandler = handler ?? undefined;
-  }
-
-  userAgent(): string {
-    this.#assertLive();
-    return this.raw.userAgent();
-  }
-
-  createTab(): BrowserTab {
-    this.#assertLive();
-    const rawTab = this.#router.run({ context: this }, () =>
-      this.raw.createTab(),
-    );
-    return this.#wrapTab(rawTab);
-  }
-
-  takeOpenedTabs(): OpenedTab[] {
-    this.#assertLive();
-    return this.raw.takeOpenedTabs().map((entry) => this.#wrapOpenedTab(entry));
-  }
-
-  takeClosedTabs(): bigint[] {
-    this.#assertLive();
-    return Array.from(this.raw.takeClosedTabs());
-  }
-
-  getCookies(): StorageCookie[] {
-    this.#assertLive();
-    return this.raw.getCookies().map(cookieFromWit);
-  }
-
-  setCookie(url: string, header: string): boolean {
-    this.#assertLive();
-    return this.raw.setCookie(url, header);
-  }
-
-  deleteCookies(): void {
-    this.#assertLive();
-    this.raw.deleteCookies();
-  }
-
-  localStorage(origin: string): StorageEntry[] {
-    this.#assertLive();
-    return this.raw.localStorage(origin).map(({ key, value }) => ({
-      key: decodeDomString(key),
-      value: decodeDomString(value),
-    }));
-  }
-
-  clearLocalStorage(origin: string): void {
-    this.#assertLive();
-    this.raw.clearLocalStorage(origin);
-  }
-
-  exportStorageState(): StorageState {
-    this.#assertLive();
-    return storageStateFromWit(this.raw.exportStorageState());
-  }
-
-  importStorageState(state: StorageState): void {
-    this.#assertLive();
-    this.raw.importStorageState(storageStateToWit(state));
-  }
-
-  addPreloadScript(script: string): bigint {
-    this.#assertLive();
-    return this.raw.addPreloadScript(script);
-  }
-
-  removePreloadScript(id: bigint): void {
-    this.#assertLive();
-    this.raw.removePreloadScript(id);
-  }
-
-  clearCache(): void {
-    this.#assertLive();
-    this.raw.clearCache();
-  }
-
-  setCacheDisabled(disabled: boolean): void {
-    this.#assertLive();
-    this.raw.setCacheDisabled(disabled);
-  }
-
-  isDisposed(): boolean {
-    return this.#disposed;
-  }
-
-  dispose(): void {
-    if (this.#disposed) return;
-    this.close();
-  }
-
-  /** @internal */
-  release(): void {
-    if (this.#disposed) return;
-    this.#disposed = true;
-    for (const tab of [...this.#tabs.values()]) tab.release();
-    this.#tabs.clear();
-    this.raw[resourceDispose]?.();
-    this.#onRelease();
-  }
-
-  [Symbol.dispose](): void {
-    this.dispose();
-  }
-
-  /** @internal */
-  triggerExtensionAction(extension: string, tab: BrowserTab): BrowserTab | null {
-    this.#assertLive();
-    const raw = this.raw.triggerExtensionAction(extension, tab.owner());
-    return raw === undefined ? null : this.#wrapTab(raw);
-  }
-
-  #wrapTab(rawTab: RawTab): BrowserTab {
-    const id = rawTab.owner();
-    const bound = this.#tabs.get(id);
-    if (bound !== undefined) {
-      rawTab[resourceDispose]?.();
-      return bound;
-    }
-    const tab = new BrowserTab({
-      raw: rawTab,
-      context: this,
-      bridge: this.#bridge,
-      wakeups: this.#wakeups,
-      router: this.#router,
-      ensureFonts: this.#ensureFonts,
-      isFrozen: this.#isFrozen,
-      onRelease: () => {
-        this.#tabs.delete(id);
-      },
-    });
-    this.#tabs.set(id, tab);
-    return tab;
-  }
-
-  #wrapOpenedTab(entry: RawOpenedTab): OpenedTab {
-    return {
-      id: entry.id,
-      ...(entry.opener === undefined ? {} : { opener: entry.opener }),
-      tab: this.#wrapTab(entry.tab),
-    };
-  }
-
-  #assertLive(): void {
-    if (this.#disposed) throw new BrowserDisposedError("UserContext");
-    if (this.#isFrozen()) throw makeSnapshotError({ _tag: "BrowserFrozen" });
-  }
-}
-
-export class BrowserTab {
+function makeTab(init: {
   readonly raw: RawTab;
-  readonly #context: UserContext;
-  readonly #bridge: HostBridge;
-  readonly #wakeups: OwnerWakeups;
-  readonly #router: PromptRouter;
-  readonly id: bigint;
-  readonly #ensureFonts: () => Promise<void>;
-  readonly #isFrozen: () => boolean;
-  readonly #onRelease: () => void;
-  readonly #owner: bigint;
-  #promptHandler: PromptHandler | undefined;
-  #eventListener: ((event: FrameEvent) => void) | undefined;
-  #disposed = false;
+  readonly context: InternalUserContext;
+  readonly contextPrompt: PromptTarget;
+  readonly bridge: HostBridge;
+  readonly wakeups: OwnerWakeups;
+  readonly router: PromptRouter;
+  readonly ensureFonts: Effect.Effect<void, BrowserError>;
+  readonly isFrozen: () => boolean;
+  readonly onRelease: () => void;
+}): Effect.Effect<InternalTab> {
+  return Effect.map(PubSub.unbounded<FrameEvent>(), (eventsPubSub) => {
+    const owner = init.raw.owner();
+    let promptHandler: PromptHandler | undefined;
+    let disposed = false;
 
-  constructor(init: BrowserTabInit) {
-    this.raw = init.raw;
-    this.#context = init.context;
-    this.#bridge = init.bridge;
-    this.#wakeups = init.wakeups;
-    this.#router = init.router;
-    this.#ensureFonts = init.ensureFonts;
-    this.#isFrozen = init.isFrozen;
-    this.#onRelease = init.onRelease;
-    this.#owner = init.raw.owner();
-    this.id = this.#owner;
-  }
-
-  get promptHandler(): PromptHandler | undefined {
-    return this.#promptHandler;
-  }
-
-  setPromptHandler(handler: PromptHandler | null): void {
-    this.#assertLive();
-    this.#promptHandler = handler ?? undefined;
-  }
-
-  setEventListener(listener: ((event: FrameEvent) => void) | null): void {
-    this.#assertLive();
-    this.#eventListener = listener ?? undefined;
-  }
-
-  owner(): bigint {
-    this.#assertLive();
-    return this.#owner;
-  }
-
-  /** @internal */
-  get context(): UserContext {
-    return this.#context;
-  }
-
-  url(): string {
-    this.#assertLive();
-    return this.raw.url();
-  }
-
-  title(): string {
-    this.#assertLive();
-    return this.raw.title();
-  }
-
-  text(): string {
-    this.#assertLive();
-    return this.raw.text();
-  }
-
-  userAgent(): string {
-    this.#assertLive();
-    return this.raw.userAgent();
-  }
-
-  setUserAgentOverride(value?: Identity): void {
-    this.#assertLive();
-    this.raw.setUserAgentOverride(
-      value === undefined ? undefined : identityToWit(value),
-    );
-  }
-
-  canGoBack(): boolean {
-    this.#assertLive();
-    return this.raw.canGoBack();
-  }
-
-  canGoForward(): boolean {
-    this.#assertLive();
-    return this.raw.canGoForward();
-  }
-
-  navigate(
-    url: string,
-    options: NavigationOptions = {},
-  ): Promise<NavigationResult> {
-    this.#assertLive();
-    const startedAt = nowMs();
-    let outcome: RawGotoOutcome;
-    try {
-      outcome = this.#run(() => {
-        this.#deliverEvents(this.raw.events());
-        return this.raw.navigate(url);
-      });
-    } catch (error) {
-      return Promise.resolve(
-        this.#failureResult(startedAt, "navigation-failed", formatError(error)),
-      );
-    }
-    if (outcome === "fragment") {
-      return Promise.resolve(this.#settleFragment(options, startedAt));
-    }
-    return this.#pump(true, options, "load", startedAt);
-  }
-
-  setContent(
-    html: string,
-    url = "about:blank",
-    options: NavigationOptions = {},
-  ): Promise<NavigationResult> {
-    this.#assertLive();
-    const startedAt = nowMs();
-    try {
-      this.#run(() => {
-        this.#deliverEvents(this.raw.events());
-        this.raw.setContent(html, url);
-      });
-    } catch (error) {
-      return Promise.resolve(
-        this.#failureResult(startedAt, "navigation-failed", formatError(error)),
-      );
-    }
-    return this.#pump(true, options, "load", startedAt);
-  }
-
-  traverseHistory(
-    delta: number,
-    options: NavigationOptions = {},
-  ): Promise<NavigationResult> {
-    this.#assertLive();
-    if (!Number.isSafeInteger(delta)) {
-      throw new RangeError("traverseHistory delta must be a safe integer");
-    }
-    const startedAt = nowMs();
-    let moved: boolean;
-    try {
-      moved = this.#run(() => {
-        this.#deliverEvents(this.raw.events());
-        return this.raw.traverseHistory(delta);
-      });
-    } catch (error) {
-      return Promise.resolve(
-        this.#failureResult(startedAt, "navigation-failed", formatError(error)),
-      );
-    }
-    if (!moved) {
-      return Promise.resolve(
-        this.#failureResult(
-          startedAt,
-          "navigation-failed",
-          delta < 0 ? "no previous history entry" : "no next history entry",
-        ),
-      );
-    }
-    return this.#pump(true, options, "load", startedAt);
-  }
-
-  waitForIdle(options: IdleOptions = {}): Promise<NavigationResult> {
-    this.#assertLive();
-    const startedAt = nowMs();
-    return this.#pump(
-      false,
-      { ...options, waitUntil: options.waitUntil ?? "quiet" },
-      "quiet",
-      startedAt,
-    );
-  }
-
-  step(): StepResult {
-    this.#assertLive();
-    const delay = this.#run(() => this.raw.step());
-    const events = this.raw.events();
-    this.#deliverEvents(events);
-    const inFlight = this.#bridge.inFlightFor(this.#owner);
-    const delayMs = delay === undefined ? null : Number(delay);
-    return {
-      delayMs,
-      events,
-      inFlight,
-      url: safeTabUrl(this.raw),
-      settled: delayMs === null && inFlight === 0,
+    const tabPrompt: PromptTarget = {
+      getPromptHandler: () => promptHandler,
     };
-  }
 
-  evaluate(expression: string, options: EvaluateOptions = {}): string {
-    this.#assertLive();
-    const frame =
-      options.frame === undefined ? undefined : frameId(options.frame);
-    const timeout =
-      options.timeoutMs === undefined
-        ? undefined
-        : BigInt(budgetValue(options.timeoutMs, 1, "evaluate timeoutMs"));
-    return this.#run(() => this.raw.evaluate(expression, frame, timeout));
-  }
-
-  frames(): FrameInfo[] {
-    this.#assertLive();
-    return this.raw.frames();
-  }
-
-  contentSize(frame: bigint | number = 0n): ContentSize {
-    this.#assertLive();
-    return this.raw.contentSize(frameId(frame));
-  }
-
-  documentGeneration(frame: bigint | number = 0n): bigint {
-    this.#assertLive();
-    return this.raw.documentGeneration(frameId(frame));
-  }
-
-  getFullAXTree(options?: Partial<AxTreeOptions>): AxTree {
-    this.#assertLive();
-    return this.raw.getFullAxTree(rawAxTreeOptions(options));
-  }
-
-  getPartialAXTree(node: NodeHandle): AxNode {
-    this.#assertLive();
-    return withDomErrors(() => this.raw.getPartialAxTree(node));
-  }
-
-  nodeBox(node: NodeHandle): DomRect | null {
-    this.#assertLive();
-    return withDomErrors(() => this.raw.nodeBox(node)) ?? null;
-  }
-
-  nodeQuads(node: NodeHandle): DomRect[] {
-    this.#assertLive();
-    return withDomErrors(() => this.raw.nodeQuads(node));
-  }
-
-  nodeState(node: NodeHandle): NodeState {
-    this.#assertLive();
-    return withDomErrors(() => this.raw.nodeState(node));
-  }
-
-  nodeAttributes(node: NodeHandle): Array<[string, string]> {
-    this.#assertLive();
-    return withDomErrors(() => this.raw.nodeAttributes(node));
-  }
-
-  scrollIntoView(node: NodeHandle): void {
-    this.#assertLive();
-    withDomErrors(() => this.#run(() => this.raw.scrollIntoView(node)));
-  }
-
-  focusNode(node: NodeHandle): NodeHandle | null {
-    this.#assertLive();
-    return withDomErrors(() => this.#run(() => this.raw.focusNode(node))) ?? null;
-  }
-
-  hitTest(x: number, y: number): NodeHandle | null {
-    this.#assertLive();
-    return this.raw.hitTest(x, y) ?? null;
-  }
-
-  querySelector(selector: string, root?: NodeHandle): NodeHandle | null {
-    this.#assertLive();
-    return withDomErrors(() => this.raw.querySelector(root, selector)) ?? null;
-  }
-
-  querySelectorAll(selector: string, root?: NodeHandle): NodeHandle[] {
-    this.#assertLive();
-    return withDomErrors(() => this.raw.querySelectorAll(root, selector));
-  }
-
-  setFileInputFiles(
-    selector: string,
-    files: UploadFile[],
-    append = false,
-  ): void {
-    this.#assertLive();
-    this.#run(() => this.raw.setFileInputFiles(selector, files, append));
-  }
-
-  setExtraHTTPHeaders(headers: FetchHeader[]): void {
-    this.#assertLive();
-    this.raw.setExtraHttpHeaders(headers);
-  }
-
-  setBlockedURLs(patterns: string[]): void {
-    this.#assertLive();
-    this.raw.setBlockedUrls(patterns);
-  }
-
-  stopLoading(): void {
-    this.#assertLive();
-    this.#run(() => this.raw.stopLoading());
-  }
-
-  async captureScreenshot(request: ScreenshotRequest): Promise<Uint8Array> {
-    this.#assertLive();
-    const raw = rawScreenshotRequest(request);
-    await this.#ensureFonts();
-    this.#assertLive();
-    return this.raw.captureScreenshot(raw);
-  }
-
-  dispatchInput(event: InputEvent): void {
-    this.#assertLive();
-    this.#run(() => this.raw.dispatchInput(rawInputEvent(event)));
-  }
-
-  windowId(): bigint | null {
-    this.#assertLive();
-    return this.raw.windowId() ?? null;
-  }
-
-  windowOpener(): bigint | null {
-    this.#assertLive();
-    return this.raw.windowOpener() ?? null;
-  }
-
-  isClosed(): boolean {
-    if (this.#disposed) return true;
-    return this.raw.isClosed();
-  }
-
-  setViewport(width: number, height: number): void {
-    this.#assertLive();
-    this.raw.setViewport(
-      dimension(width, "setViewport width"),
-      dimension(height, "setViewport height"),
-    );
-  }
-
-  setDeviceScaleFactor(value: number): void {
-    this.#assertLive();
-    this.raw.setDeviceScaleFactor(
-      deviceScaleFactor(value, "setDeviceScaleFactor value"),
-    );
-  }
-
-  deviceScaleFactor(): number {
-    this.#assertLive();
-    return this.raw.deviceScaleFactor();
-  }
-
-  async render(width: number, height: number): Promise<RenderedFrame> {
-    this.#assertLive();
-    const renderWidth = dimension(width, "render width");
-    const renderHeight = dimension(height, "render height");
-    await this.#ensureFonts();
-    this.#assertLive();
-    return this.raw.render(renderWidth, renderHeight);
-  }
-
-  async renderDelta(width: number, height: number): Promise<RenderedDelta> {
-    this.#assertLive();
-    const renderWidth = dimension(width, "render width");
-    const renderHeight = dimension(height, "render height");
-    await this.#ensureFonts();
-    this.#assertLive();
-    return this.raw.renderDelta(renderWidth, renderHeight);
-  }
-
-  sessionStorage(origin: string): StorageEntry[] {
-    this.#assertLive();
-    return this.raw.sessionStorage(origin).map(({ key, value }) => ({
-      key: decodeDomString(key),
-      value: decodeDomString(value),
-    }));
-  }
-
-  exportTabState(): TabState {
-    this.#assertLive();
-    return tabStateFromWit(this.raw.exportTabState());
-  }
-
-  importTabState(state: TabState): void {
-    this.#assertLive();
-    this.raw.importTabState(tabStateToWit(state));
-  }
-
-  lastResponse(): NavigationResponse | null {
-    this.#assertLive();
-    const response = this.raw.lastResponse();
-    if (response === undefined) return null;
-    return {
-      url: response.url,
-      status: response.status,
-      headers: response.headers.map((header) => ({ ...header })),
-    };
-  }
-
-  addPreloadScript(script: string): bigint {
-    this.#assertLive();
-    return this.raw.addPreloadScript(script);
-  }
-
-  removePreloadScript(id: bigint): void {
-    this.#assertLive();
-    this.raw.removePreloadScript(id);
-  }
-
-  addBinding(name: string): void {
-    this.#assertLive();
-    this.raw.addBinding(name);
-  }
-
-  waitForWake(delayMs: number, signal?: AbortSignal): Promise<void> {
-    this.#assertLive();
-    return this.#wakeups.wait(this.#owner, delayMs, signal);
-  }
-
-  reload(options: NavigationOptions = {}): Promise<NavigationResult> {
-    this.#assertLive();
-    return this.#reload(options, "load");
-  }
-
-  restoreTabState(
-    state: TabState,
-    options: NavigationOptions = {},
-  ): Promise<NavigationResult> {
-    this.#assertLive();
-    this.importTabState(state);
-    return this.#reload(options, "quiet");
-  }
-
-  #reload(
-    options: NavigationOptions,
-    defaultWaitUntil: WaitUntil,
-  ): Promise<NavigationResult> {
-    const startedAt = nowMs();
-    try {
-      this.#run(() => {
-        this.#deliverEvents(this.raw.events());
-        this.raw.reload();
+    const assertLive: Effect.Effect<void, BrowserDisposedError | SnapshotError> =
+      Effect.suspend<void, BrowserDisposedError | SnapshotError, never>(() => {
+        if (disposed) return Effect.fail(new BrowserDisposedError("BrowserTab"));
+        if (init.isFrozen()) {
+          return Effect.fail(makeSnapshotError({ _tag: "BrowserFrozen" }));
+        }
+        return Effect.void;
       });
-    } catch (error) {
-      return Promise.resolve(
-        this.#failureResult(startedAt, "navigation-failed", formatError(error)),
-      );
-    }
-    return this.#pump(true, options, defaultWaitUntil, startedAt);
-  }
 
-  // https://w3c.github.io/webdriver-bidi/#command-browsingContext-close
-  close(): void {
-    this.#assertLive();
-    this.raw.close();
-    this.release();
-  }
+    const runInScope = <A>(operation: () => A): A =>
+      init.router.run({ tab: tabPrompt, context: init.contextPrompt }, operation);
 
-  dispose(): void {
-    if (this.#disposed) return;
-    if (this.raw.isClosed()) {
-      this.release();
-      return;
-    }
-    this.close();
-  }
+    const deliverEvents = (events: ReadonlyArray<FrameEvent>): void => {
+      for (const event of events) {
+        PubSub.publishUnsafe(eventsPubSub, event);
+      }
+    };
 
-  /** @internal */
-  release(): void {
-    if (this.#disposed) return;
-    this.#disposed = true;
-    this.#bridge.cancelOwner(this.#owner);
-    this.raw[resourceDispose]?.();
-    this.#onRelease();
-  }
+    const liveRaw = <A>(
+      operation: () => A,
+    ): Effect.Effect<A, BrowserError> =>
+      Effect.flatMap(assertLive, () => tryRaw(operation));
 
-  isDisposed(): boolean {
-    return this.#disposed;
-  }
+    const liveScopedRaw = <A>(
+      operation: () => A,
+    ): Effect.Effect<A, BrowserError> =>
+      Effect.flatMap(assertLive, () => tryRaw(() => runInScope(operation)));
 
-  [Symbol.dispose](): void {
-    this.dispose();
-  }
+    const liveDom = <A>(
+      operation: () => A,
+    ): Effect.Effect<A, DomOperationError> =>
+      Effect.flatMap(assertLive, () => tryDom(operation));
 
-  #failureResult(
-    startedAt: number,
-    reason: NavigationReason,
-    error: string,
-  ): NavigationResult {
-    return {
+    const liveScopedDom = <A>(
+      operation: () => A,
+    ): Effect.Effect<A, DomOperationError> =>
+      Effect.flatMap(assertLive, () => tryDom(() => runInScope(operation)));
+
+    const failureResult = (
+      startedAt: number,
+      now: number,
+      reason: NavigationReason,
+      error: string,
+    ): NavigationResult => ({
       ok: false,
       reason,
-      url: safeTabUrl(this.raw),
+      url: safeTabUrl(init.raw),
       steps: 0,
       idleSteps: 0,
-      elapsedMs: Math.round(nowMs() - startedAt),
+      elapsedMs: Math.round(now - startedAt),
       error,
-    };
-  }
+    });
 
-  #settleFragment(
-    options: NavigationOptions,
-    startedAt: number,
-  ): NavigationResult {
-    const maxSteps = budgetValue(
-      options.maxSteps,
-      DEFAULT_NAVIGATION_BUDGET.maxSteps,
-      "maxSteps",
+    const step: Effect.Effect<StepResult, BrowserError> = Effect.gen(
+      function* () {
+        yield* assertLive;
+        const delay = yield* tryRaw(() => runInScope(() => init.raw.step()));
+        const events = yield* tryRaw(() => init.raw.events());
+        deliverEvents(events);
+        const inFlight = init.bridge.inFlightFor(owner);
+        const delayMs = delay === undefined ? null : Number(delay);
+        return {
+          delayMs,
+          events,
+          inFlight,
+          url: safeTabUrl(init.raw),
+          settled: delayMs === null && inFlight === 0,
+        };
+      },
     );
-    let steps = 0;
-    for (;;) {
-      // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
-      const { delayMs } = this.step();
-      steps += 1;
-      if (delayMs !== 0 || steps >= maxSteps) break;
-    }
-    return { ...this.#fragmentResult(startedAt), steps };
-  }
 
-  #fragmentResult(startedAt: number): NavigationResult {
-    return {
-      ok: true,
-      reason: "fragment",
-      url: safeTabUrl(this.raw),
-      steps: 0,
-      idleSteps: 0,
-      elapsedMs: Math.round(nowMs() - startedAt),
-    };
-  }
-
-  async #pump(
-    freshNavigation: boolean,
-    options: NavigationOptions,
-    defaultWaitUntil: WaitUntil,
-    startedAt: number,
-  ): Promise<NavigationResult> {
-    const timeoutMs = budgetValue(
-      options.timeoutMs,
-      DEFAULT_NAVIGATION_BUDGET.timeoutMs,
-      "timeoutMs",
-    );
-    const maxSteps = budgetValue(
-      options.maxSteps,
-      DEFAULT_NAVIGATION_BUDGET.maxSteps,
-      "maxSteps",
-    );
-    const maxIdleSteps = budgetValue(
-      options.maxIdleSteps,
-      DEFAULT_NAVIGATION_BUDGET.maxIdleSteps,
-      "maxIdleSteps",
-    );
-    const waitUntil = options.waitUntil ?? defaultWaitUntil;
-    const signal = options.signal;
-    const owner = this.#owner;
-    const tab = this.raw;
-
-    let steps = 0;
-    let idleSteps = 0;
-    let lastInFlight = 0;
-    let contentCommitted = !freshNavigation;
-    let contentAt: number | null = freshNavigation ? null : startedAt;
-    let navigatedSeen = false;
-    let loadFired = false;
-    let domContentLoaded = false;
-    let networkIdleSince: number | null = null;
-    let steppedAt = startedAt;
-
-    const finish = (
-      ok: boolean,
-      reason: NavigationReason,
-      error?: string,
-    ): NavigationResult => {
-      const response = ok ? tab.lastResponse?.() : undefined;
-      return {
-        ok,
-        reason,
-        url: safeTabUrl(tab),
-        steps,
-        idleSteps,
-        elapsedMs: Math.round(nowMs() - startedAt),
-        ...(error === undefined ? {} : { error }),
-        ...(response === undefined
-          ? {}
-          : {
-              status: response.status,
-              headers: response.headers.map((header) => ({ ...header })),
-            }),
-      };
-    };
-
-    const remainingBudgetMs = (): number =>
-      Math.max(0, timeoutMs - (nowMs() - startedAt));
-
-    const idleWaitMs = (): number => {
-      const budget = remainingBudgetMs();
-      switch (waitUntil) {
-        case "networkidle":
-          if (!contentCommitted) return Math.min(budget, 1);
-          return Math.min(
-            budget,
-            PUMP_SLICE_MS,
-            Math.max(
-              0,
-              NETWORK_IDLE_MS - (nowMs() - (networkIdleSince ?? steppedAt)),
-            ),
-          );
-        case "quiet":
-          if (!contentCommitted) return Math.min(budget, 1);
-          return Math.min(
-            budget,
-            PUMP_SLICE_MS,
-            Math.max(
-              0,
-              POST_MOUNT_SETTLE_MS - (nowMs() - (contentAt ?? startedAt)),
-            ),
-          );
-        case "load":
-        case "domcontentloaded":
-          return Math.min(budget, 1);
-        default: {
-          const exhaustive: never = waitUntil;
-          return exhaustive;
+    const settleFragment = (
+      options: NavigationOptions,
+      startedAt: number,
+    ): Effect.Effect<NavigationResult, BrowserError> =>
+      Effect.gen(function* () {
+        const maxSteps = yield* budgetValue(
+          options.maxSteps,
+          DEFAULT_NAVIGATION_BUDGET.maxSteps,
+          "maxSteps",
+        );
+        let steps = 0;
+        for (;;) {
+          // https://html.spec.whatwg.org/multipage/browsing-the-web.html#fire-a-hashchange-event
+          const { delayMs } = yield* step;
+          steps += 1;
+          if (delayMs !== 0 || steps >= maxSteps) break;
         }
-      }
-    };
+        const endedAt = yield* Clock.currentTimeMillis;
+        return {
+          ok: true,
+          reason: "fragment",
+          url: safeTabUrl(init.raw),
+          steps,
+          idleSteps: 0,
+          elapsedMs: Math.round(endedAt - startedAt),
+        };
+      });
 
-    const waitBudgeted = async (waitMs: number): Promise<void> => {
-      const budget = remainingBudgetMs();
-      if (budget === 0) return;
-      await this.#wakeups.wait(
-        owner,
-        Math.max(1, Math.min(waitMs, budget)),
-        signal,
-      );
-    };
+    const pump = (
+      freshNavigation: boolean,
+      options: NavigationOptions,
+      defaultWaitUntil: WaitUntil,
+      startedAt: number,
+    ): Effect.Effect<NavigationResult, BrowserError> =>
+      Effect.gen(function* () {
+        const timeoutMs =
+          options.timeout === undefined
+            ? DEFAULT_NAVIGATION_BUDGET.timeoutMs
+            : yield* positiveDurationMillis(options.timeout, "timeout");
+        const maxSteps = yield* budgetValue(
+          options.maxSteps,
+          DEFAULT_NAVIGATION_BUDGET.maxSteps,
+          "maxSteps",
+        );
+        const maxIdleSteps = yield* budgetValue(
+          options.maxIdleSteps,
+          DEFAULT_NAVIGATION_BUDGET.maxIdleSteps,
+          "maxIdleSteps",
+        );
+        const waitUntil = options.waitUntil ?? defaultWaitUntil;
+        const rawTab = init.raw;
 
-    for (;;) {
-      if (signal?.aborted === true) {
-        return finish(false, "aborted");
-      }
+        let steps = 0;
+        let idleSteps = 0;
+        let lastInFlight = 0;
+        let contentCommitted = !freshNavigation;
+        let contentAt: number | null = freshNavigation ? null : startedAt;
+        let navigatedSeen = false;
+        let loadFired = false;
+        let domContentLoaded = false;
+        let networkIdleSince: number | null = null;
+        let steppedAt = startedAt;
 
-      const loopStartedAt = nowMs();
-      if (loopStartedAt - startedAt >= timeoutMs) {
-        return finish(false, "timeout");
-      }
-      if (steps >= maxSteps) {
-        return finish(false, "step-cap");
-      }
+        const finish = (
+          now: number,
+          ok: boolean,
+          reason: NavigationReason,
+          error?: string,
+        ): NavigationResult => {
+          const response = ok ? rawTab.lastResponse?.() : undefined;
+          return {
+            ok,
+            reason,
+            url: safeTabUrl(rawTab),
+            steps,
+            idleSteps,
+            elapsedMs: Math.round(now - startedAt),
+            ...(error === undefined ? {} : { error }),
+            ...(response === undefined
+              ? {}
+              : {
+                  status: response.status,
+                  headers: response.headers.map((header) => ({ ...header })),
+                }),
+          };
+        };
 
-      const delay = this.#run(() => tab.step());
-      steps += 1;
-      steppedAt = nowMs();
-      const events = tab.events();
-      this.#deliverEvents(events);
+        const remainingBudgetMs = (now: number): number =>
+          Math.max(0, timeoutMs - (now - startedAt));
 
-      let navigationFailed: string | undefined;
-      let lifecycleEvent = false;
-      for (const entry of events) {
-        if (entry.frame !== 0n) continue;
-        const event = entry.event;
-        switch (event.tag) {
-          case "navigation-failed":
-            navigationFailed = event.val;
-            break;
-          case "navigated":
-            if (contentCommitted) {
-              contentCommitted = false;
-              contentAt = null;
-              loadFired = false;
-              domContentLoaded = false;
+        const idleWaitMs = (now: number): number => {
+          const budget = remainingBudgetMs(now);
+          switch (waitUntil) {
+            case "networkidle":
+              if (!contentCommitted) return Math.min(budget, 1);
+              return Math.min(
+                budget,
+                PUMP_SLICE_MS,
+                Math.max(
+                  0,
+                  NETWORK_IDLE_MS - (now - (networkIdleSince ?? steppedAt)),
+                ),
+              );
+            case "quiet":
+              if (!contentCommitted) return Math.min(budget, 1);
+              return Math.min(
+                budget,
+                PUMP_SLICE_MS,
+                Math.max(
+                  0,
+                  POST_MOUNT_SETTLE_MS - (now - (contentAt ?? startedAt)),
+                ),
+              );
+            case "load":
+            case "domcontentloaded":
+              return Math.min(budget, 1);
+            default: {
+              const exhaustive: never = waitUntil;
+              return exhaustive;
             }
-            navigatedSeen = true;
-            break;
-          case "dom-content-loaded":
-            domContentLoaded = true;
-            lifecycleEvent = true;
-            break;
-          case "load":
-            loadFired = true;
-            lifecycleEvent = true;
-            break;
-          case "history-updated":
-          case "history-traversal":
-          case "timer":
-          case "fetch":
-          case "fetch-failed":
-          case "script-failed":
-            break;
-        }
-      }
+          }
+        };
 
-      if (navigationFailed !== undefined) {
-        return finish(false, "navigation-failed", navigationFailed);
-      }
+        const waitBudgeted = (waitMs: number): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const now = yield* Clock.currentTimeMillis;
+            const budget = remainingBudgetMs(now);
+            if (budget === 0) return;
+            yield* init.wakeups.wait(
+              owner,
+              Duration.millis(Math.max(1, Math.min(waitMs, budget))),
+            );
+          });
 
-      const inFlight = this.#bridge.inFlightFor(owner);
-      if (
-        !contentCommitted &&
-        (lifecycleEvent ||
-          (navigatedSeen && inFlight === 0 && tabHasContent(tab)))
-      ) {
-        contentCommitted = true;
-        idleSteps = 0;
-        if (contentAt === null) contentAt = steppedAt;
-      }
+        for (;;) {
+          yield* assertLive;
+          const loopStartedAt = yield* Clock.currentTimeMillis;
+          if (loopStartedAt - startedAt >= timeoutMs) {
+            return finish(loopStartedAt, false, "timeout");
+          }
+          if (steps >= maxSteps) {
+            return finish(loopStartedAt, false, "step-cap");
+          }
 
-      if (inFlight > 0) {
-        idleSteps = 0;
-        networkIdleSince = null;
-      } else {
-        if (inFlight < lastInFlight) idleSteps = 0;
-        networkIdleSince ??= steppedAt;
-        idleSteps += 1;
-      }
-      lastInFlight = inFlight;
+          const delay = yield* tryRaw(() => runInScope(() => rawTab.step()));
+          steps += 1;
+          steppedAt = yield* Clock.currentTimeMillis;
+          const events = yield* tryRaw(() => rawTab.events());
+          deliverEvents(events);
 
-      const sinceContent =
-        contentAt === null ? steppedAt - startedAt : steppedAt - contentAt;
-
-      if (contentCommitted) {
-        switch (waitUntil) {
-          case "domcontentloaded":
-            if (domContentLoaded) return finish(true, "domcontentloaded");
-            break;
-          case "load":
-            if (loadFired) return finish(true, "load");
-            break;
-          case "networkidle":
-            if (
-              inFlight === 0 &&
-              networkIdleSince !== null &&
-              steppedAt - networkIdleSince >= NETWORK_IDLE_MS
-            ) {
-              return finish(true, "networkidle");
+          let navigationFailed: string | undefined;
+          let lifecycleEvent = false;
+          for (const entry of events) {
+            if (entry.frame !== 0n) continue;
+            const event = entry.event;
+            switch (event.tag) {
+              case "navigation-failed":
+                navigationFailed = event.val;
+                break;
+              case "navigated":
+                if (contentCommitted) {
+                  contentCommitted = false;
+                  contentAt = null;
+                  loadFired = false;
+                  domContentLoaded = false;
+                }
+                navigatedSeen = true;
+                break;
+              case "dom-content-loaded":
+                domContentLoaded = true;
+                lifecycleEvent = true;
+                break;
+              case "load":
+                loadFired = true;
+                lifecycleEvent = true;
+                break;
+              case "navigation-began":
+              case "navigation-started":
+              case "history-updated":
+              case "history-traversal":
+              case "frame-added":
+              case "frame-removed":
+              case "document-opened":
+              case "timer":
+              case "fetch":
+              case "fetch-failed":
+              case "script-failed":
+              case "load-stopped":
+              case "console":
+              case "exception-thrown":
+              case "binding":
+              case "window-opened":
+                break;
             }
-            break;
-          case "quiet":
-            if (
-              inFlight === 0 &&
-              (loadFired || sinceContent >= POST_MOUNT_SETTLE_MS)
-            ) {
-              return finish(true, loadFired ? "load" : "quiet");
+          }
+
+          if (navigationFailed !== undefined) {
+            return finish(
+              steppedAt,
+              false,
+              "navigation-failed",
+              navigationFailed,
+            );
+          }
+
+          const inFlight = init.bridge.inFlightFor(owner);
+          if (
+            !contentCommitted &&
+            (lifecycleEvent ||
+              (navigatedSeen && inFlight === 0 && tabHasContent(rawTab)))
+          ) {
+            contentCommitted = true;
+            idleSteps = 0;
+            if (contentAt === null) contentAt = steppedAt;
+          }
+
+          if (inFlight > 0) {
+            idleSteps = 0;
+            networkIdleSince = null;
+          } else {
+            if (inFlight < lastInFlight) idleSteps = 0;
+            networkIdleSince ??= steppedAt;
+            idleSteps += 1;
+          }
+          lastInFlight = inFlight;
+
+          const sinceContent =
+            contentAt === null ? steppedAt - startedAt : steppedAt - contentAt;
+
+          if (contentCommitted) {
+            switch (waitUntil) {
+              case "domcontentloaded":
+                if (domContentLoaded) {
+                  return finish(steppedAt, true, "domcontentloaded");
+                }
+                break;
+              case "load":
+                if (loadFired) return finish(steppedAt, true, "load");
+                break;
+              case "networkidle":
+                if (
+                  inFlight === 0 &&
+                  networkIdleSince !== null &&
+                  steppedAt - networkIdleSince >= NETWORK_IDLE_MS
+                ) {
+                  return finish(steppedAt, true, "networkidle");
+                }
+                break;
+              case "quiet":
+                if (
+                  inFlight === 0 &&
+                  (loadFired || sinceContent >= POST_MOUNT_SETTLE_MS)
+                ) {
+                  return finish(steppedAt, true, loadFired ? "load" : "quiet");
+                }
+                break;
+              default: {
+                const exhaustive: never = waitUntil;
+                return exhaustive;
+              }
             }
-            break;
-          default: {
-            const exhaustive: never = waitUntil;
-            return exhaustive;
+          }
+
+          if (idleSteps > maxIdleSteps) {
+            return finish(steppedAt, false, "step-cap");
+          }
+
+          if (delay === undefined) {
+            const waitMs =
+              inFlight > 0
+                ? Math.min(PUMP_SLICE_MS, remainingBudgetMs(steppedAt))
+                : idleWaitMs(steppedAt);
+            yield* waitBudgeted(waitMs);
+            continue;
+          }
+
+          const delayMs = Number(delay);
+          if (inFlight > 0) {
+            yield* waitBudgeted(
+              Math.max(MIN_LOAD_TICK_MS, Math.min(delayMs, PUMP_SLICE_MS)),
+            );
+          } else if (delayMs > 0) {
+            yield* waitBudgeted(Math.min(delayMs, PUMP_SLICE_MS));
+          } else if (
+            contentCommitted &&
+            (waitUntil === "networkidle" || waitUntil === "quiet")
+          ) {
+            yield* waitBudgeted(Math.max(1, idleWaitMs(steppedAt)));
+          } else {
+            yield* Effect.yieldNow;
           }
         }
-      }
+      });
 
-      if (idleSteps > maxIdleSteps) {
-        return finish(false, "step-cap");
-      }
-
-      if (delay === undefined) {
-        const waitMs =
-          inFlight > 0
-            ? Math.min(PUMP_SLICE_MS, remainingBudgetMs())
-            : idleWaitMs();
-        await waitBudgeted(waitMs);
-        continue;
-      }
-
-      const delayMs = Number(delay);
-      if (inFlight > 0) {
-        await waitBudgeted(
-          Math.max(MIN_LOAD_TICK_MS, Math.min(delayMs, PUMP_SLICE_MS)),
+    const reloadWith = (
+      options: NavigationOptions,
+      defaultWaitUntil: WaitUntil,
+    ): Effect.Effect<NavigationResult, BrowserError> =>
+      Effect.gen(function* () {
+        yield* assertLive;
+        const startedAt = yield* Clock.currentTimeMillis;
+        const failed = yield* tryRaw(() =>
+          runInScope(() => {
+            deliverEvents(init.raw.events());
+            init.raw.reload();
+          }),
+        ).pipe(
+          Effect.as<string | undefined>(undefined),
+          Effect.catchTag("TinyBrowserError", (error) =>
+            Effect.succeed(error.message),
+          ),
         );
-      } else if (delayMs > 0) {
-        await waitBudgeted(Math.min(delayMs, PUMP_SLICE_MS));
-      } else if (
-        contentCommitted &&
-        (waitUntil === "networkidle" || waitUntil === "quiet")
-      ) {
-        await waitBudgeted(Math.max(1, idleWaitMs()));
+        if (failed !== undefined) {
+          const now = yield* Clock.currentTimeMillis;
+          return failureResult(startedAt, now, "navigation-failed", failed);
+        }
+        return yield* pump(true, options, defaultWaitUntil, startedAt);
+      });
+
+    const renderDelta = (
+      width: number,
+      height: number,
+    ): Effect.Effect<RenderedDelta, BrowserError> =>
+      Effect.gen(function* () {
+        yield* assertLive;
+        const renderWidth = yield* dimension(width, "render width");
+        const renderHeight = yield* dimension(height, "render height");
+        yield* init.ensureFonts;
+        yield* assertLive;
+        return yield* tryRaw(() => init.raw.renderDelta(renderWidth, renderHeight));
+      });
+
+    const streamDeltas = (
+      width: number,
+      height: number,
+      options: StreamDeltasOptions = {},
+    ): Stream.Stream<RenderedDelta, BrowserError> =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const renderWidth = yield* dimension(width, "render width");
+          const renderHeight = yield* dimension(height, "render height");
+          const intervalMs =
+            options.interval === undefined
+              ? undefined
+              : yield* positiveDurationMillis(options.interval, "interval");
+          const skipEmpty = options.skipEmpty === true;
+          const pollWait = Duration.millis(intervalMs ?? DEFAULT_DELTA_POLL_MS);
+
+          const pullDelta = (
+            first: boolean,
+          ): Effect.Effect<RenderedDelta, BrowserError> =>
+            Effect.gen(function* () {
+              if (!first && intervalMs !== undefined) {
+                yield* Effect.sleep(Duration.millis(intervalMs));
+              }
+              if (!skipEmpty) {
+                return yield* renderDelta(renderWidth, renderHeight);
+              }
+              for (;;) {
+                const delta = yield* renderDelta(renderWidth, renderHeight);
+                if (hasDeltaChanges(delta)) return delta;
+                yield* init.wakeups.wait(owner, pollWait);
+              }
+            });
+
+          return Stream.unfold(true, (first) =>
+            Effect.map(
+              pullDelta(first),
+              (delta): readonly [RenderedDelta, boolean] => [delta, false],
+            ),
+          );
+        }),
+      );
+
+    const release: Effect.Effect<void> = Effect.suspend(() => {
+      if (disposed) return Effect.void;
+      disposed = true;
+      init.bridge.cancelOwner(owner);
+      init.raw[resourceDispose]?.();
+      init.onRelease();
+      return PubSub.shutdown(eventsPubSub);
+    });
+
+    const close: Effect.Effect<void, BrowserError> = Effect.gen(function* () {
+      yield* assertLive;
+      yield* tryRaw(() => init.raw.close());
+      yield* release;
+    });
+
+    const closeOnScopeExit: Effect.Effect<void> = Effect.suspend(() => {
+      if (disposed) return Effect.void;
+      if (!init.isFrozen()) {
+        try {
+          if (!init.raw.isClosed()) init.raw.close();
+        } catch {
+          return release;
+        }
       }
-    }
-  }
+      return release;
+    });
 
-  #run<T>(operation: () => T): T {
-    return this.#router.run({ tab: this, context: this.#context }, operation);
-  }
+    const importTabState = (
+      state: TabState,
+    ): Effect.Effect<void, BrowserError | StateConversionError> =>
+      Effect.gen(function* () {
+        yield* assertLive;
+        const witState = yield* Effect.try({
+          try: () => tabStateToWit(state),
+          catch: (cause) =>
+            cause instanceof StateConversionError
+              ? cause
+              : new TinyBrowserError({ message: formatError(cause) }),
+        });
+        yield* tryRaw(() => init.raw.importTabState(witState));
+      });
 
-  #deliverEvents(events: readonly FrameEvent[]): void {
-    const listener = this.#eventListener;
-    if (listener === undefined) return;
-    for (const event of events) listener(event);
-  }
+    const tab: InternalTab = {
+      id: owner,
+      owner,
+      raw: init.raw,
+      context: init.context,
+      events: Stream.fromPubSub(eventsPubSub),
+      subscribeEvents: Effect.gen(function* () {
+        yield* assertLive;
+        const subscription = yield* PubSub.subscribe(eventsPubSub);
+        return Stream.fromSubscription(subscription);
+      }),
+      promptHandler: Effect.sync(() => promptHandler),
+      setPromptHandler: (handler) =>
+        Effect.flatMap(assertLive, () =>
+          Effect.sync(() => {
+            promptHandler = handler ?? undefined;
+          }),
+        ),
+      url: liveRaw(() => init.raw.url()),
+      title: liveRaw(() => init.raw.title()),
+      text: liveRaw(() => init.raw.text()),
+      userAgent: liveRaw(() => init.raw.userAgent()),
+      setUserAgentOverride: (value) =>
+        liveRaw(() =>
+          init.raw.setUserAgentOverride(
+            value === undefined ? undefined : identityToWit(value),
+          ),
+        ),
+      canGoBack: liveRaw(() => init.raw.canGoBack()),
+      canGoForward: liveRaw(() => init.raw.canGoForward()),
+      navigate: (url, options = {}) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const startedAt = yield* Clock.currentTimeMillis;
+          const outcome = yield* tryRaw(() =>
+            runInScope(() => {
+              deliverEvents(init.raw.events());
+              return init.raw.navigate(url);
+            }),
+          ).pipe(
+            Effect.map(
+              (
+                value,
+              ):
+                | { readonly ok: true; readonly value: RawGotoOutcome }
+                | { readonly ok: false; readonly message: string } => ({
+                ok: true,
+                value,
+              }),
+            ),
+            Effect.catchTag("TinyBrowserError", (error) =>
+              Effect.succeed({ ok: false as const, message: error.message }),
+            ),
+          );
+          if (!outcome.ok) {
+            const now = yield* Clock.currentTimeMillis;
+            return failureResult(
+              startedAt,
+              now,
+              "navigation-failed",
+              outcome.message,
+            );
+          }
+          if (outcome.value === "fragment") {
+            return yield* settleFragment(options, startedAt);
+          }
+          return yield* pump(true, options, "load", startedAt);
+        }),
+      setContent: (html, url = "about:blank", options = {}) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const startedAt = yield* Clock.currentTimeMillis;
+          const failed = yield* tryRaw(() =>
+            runInScope(() => {
+              deliverEvents(init.raw.events());
+              init.raw.setContent(html, url);
+            }),
+          ).pipe(
+            Effect.as<string | undefined>(undefined),
+            Effect.catchTag("TinyBrowserError", (error) =>
+              Effect.succeed(error.message),
+            ),
+          );
+          if (failed !== undefined) {
+            const now = yield* Clock.currentTimeMillis;
+            return failureResult(startedAt, now, "navigation-failed", failed);
+          }
+          return yield* pump(true, options, "load", startedAt);
+        }),
+      traverseHistory: (delta, options = {}) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          if (!Number.isSafeInteger(delta)) {
+            return yield* new TinyBrowserError({
+              message: "traverseHistory delta must be a safe integer",
+            });
+          }
+          const startedAt = yield* Clock.currentTimeMillis;
+          const outcome = yield* tryRaw(() =>
+            runInScope(() => {
+              deliverEvents(init.raw.events());
+              return init.raw.traverseHistory(delta);
+            }),
+          ).pipe(
+            Effect.map(
+              (
+                moved,
+              ):
+                | { readonly ok: true; readonly moved: boolean }
+                | { readonly ok: false; readonly message: string } => ({
+                ok: true,
+                moved,
+              }),
+            ),
+            Effect.catchTag("TinyBrowserError", (error) =>
+              Effect.succeed({ ok: false as const, message: error.message }),
+            ),
+          );
+          if (!outcome.ok) {
+            const now = yield* Clock.currentTimeMillis;
+            return failureResult(
+              startedAt,
+              now,
+              "navigation-failed",
+              outcome.message,
+            );
+          }
+          if (!outcome.moved) {
+            const now = yield* Clock.currentTimeMillis;
+            return failureResult(
+              startedAt,
+              now,
+              "navigation-failed",
+              delta < 0 ? "no previous history entry" : "no next history entry",
+            );
+          }
+          return yield* pump(true, options, "load", startedAt);
+        }),
+      waitForIdle: (options = {}) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const startedAt = yield* Clock.currentTimeMillis;
+          return yield* pump(
+            false,
+            { ...options, waitUntil: options.waitUntil ?? "quiet" },
+            "quiet",
+            startedAt,
+          );
+        }),
+      step,
+      evaluate: (expression, options = {}) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const frame =
+            options.frame === undefined
+              ? undefined
+              : yield* frameId(options.frame);
+          const timeout =
+            options.timeout === undefined
+              ? undefined
+              : BigInt(
+                  Math.ceil(
+                    yield* positiveDurationMillis(
+                      options.timeout,
+                      "evaluate timeout",
+                    ),
+                  ),
+                );
+          return yield* tryRaw(() =>
+            runInScope(() => init.raw.evaluate(expression, frame, timeout)),
+          );
+        }),
+      frames: liveRaw(() => init.raw.frames()),
+      contentSize: (frame = 0n) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const id = yield* frameId(frame);
+          return yield* tryRaw(() => init.raw.contentSize(id));
+        }),
+      documentGeneration: (frame = 0n) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const id = yield* frameId(frame);
+          return yield* tryRaw(() => init.raw.documentGeneration(id));
+        }),
+      getFullAXTree: (options) =>
+        liveRaw(() => init.raw.getFullAxTree(rawAxTreeOptions(options))),
+      getPartialAXTree: (node) => liveDom(() => init.raw.getPartialAxTree(node)),
+      nodeBox: (node) => liveDom(() => init.raw.nodeBox(node) ?? null),
+      nodeQuads: (node) => liveDom(() => init.raw.nodeQuads(node)),
+      nodeState: (node) => liveDom(() => init.raw.nodeState(node)),
+      nodeAttributes: (node) => liveDom(() => init.raw.nodeAttributes(node)),
+      scrollIntoView: (node) =>
+        liveScopedDom(() => init.raw.scrollIntoView(node)),
+      focusNode: (node) =>
+        liveScopedDom(() => init.raw.focusNode(node) ?? null),
+      hitTest: (x, y) => liveRaw(() => init.raw.hitTest(x, y) ?? null),
+      querySelector: (selector, root) =>
+        liveDom(() => init.raw.querySelector(root, selector) ?? null),
+      querySelectorAll: (selector, root) =>
+        liveDom(() => init.raw.querySelectorAll(root, selector)),
+      setFileInputFiles: (selector, files, append = false) =>
+        liveScopedRaw(() =>
+          init.raw.setFileInputFiles(selector, [...files], append),
+        ),
+      setExtraHTTPHeaders: (headers) =>
+        liveRaw(() => init.raw.setExtraHttpHeaders([...headers])),
+      setBlockedURLs: (patterns) =>
+        liveRaw(() => init.raw.setBlockedUrls([...patterns])),
+      stopLoading: liveScopedRaw(() => init.raw.stopLoading()),
+      captureScreenshot: (request) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const raw = yield* rawScreenshotRequest(request);
+          yield* init.ensureFonts;
+          yield* assertLive;
+          return yield* tryRaw(() => init.raw.captureScreenshot(raw));
+        }),
+      dispatchInput: (event) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const raw = yield* rawInputEvent(event);
+          yield* tryRaw(() => runInScope(() => init.raw.dispatchInput(raw)));
+        }),
+      windowId: liveRaw(() => init.raw.windowId() ?? null),
+      windowOpener: liveRaw(() => init.raw.windowOpener() ?? null),
+      isClosed: Effect.sync(() => (disposed ? true : init.raw.isClosed())),
+      setViewport: (width, height) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const w = yield* dimension(width, "setViewport width");
+          const h = yield* dimension(height, "setViewport height");
+          yield* tryRaw(() => init.raw.setViewport(w, h));
+        }),
+      setDeviceScaleFactor: (value) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const factor = yield* deviceScaleFactor(
+            value,
+            "setDeviceScaleFactor value",
+          );
+          yield* tryRaw(() => init.raw.setDeviceScaleFactor(factor));
+        }),
+      deviceScaleFactor: liveRaw(() => init.raw.deviceScaleFactor()),
+      render: (width, height) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const renderWidth = yield* dimension(width, "render width");
+          const renderHeight = yield* dimension(height, "render height");
+          yield* init.ensureFonts;
+          yield* assertLive;
+          return yield* tryRaw(() => init.raw.render(renderWidth, renderHeight));
+        }),
+      renderDelta,
+      streamDeltas,
+      sessionStorage: (origin) =>
+        liveRaw(() =>
+          init.raw.sessionStorage(origin).map(({ key, value }) => ({
+            key: decodeDomString(key),
+            value: decodeDomString(value),
+          })),
+        ),
+      exportTabState: liveRaw(() => tabStateFromWit(init.raw.exportTabState())),
+      importTabState,
+      lastResponse: liveRaw(() => {
+        const response = init.raw.lastResponse();
+        if (response === undefined) return null;
+        return {
+          url: response.url,
+          status: response.status,
+          headers: response.headers.map((header) => ({ ...header })),
+        };
+      }),
+      addPreloadScript: (script) =>
+        liveRaw(() => init.raw.addPreloadScript(script)),
+      removePreloadScript: (id) =>
+        liveRaw(() => init.raw.removePreloadScript(id)),
+      addBinding: (name) => liveRaw(() => init.raw.addBinding(name)),
+      waitForWake: (duration) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const ms = yield* positiveDurationMillis(duration, "waitForWake");
+          yield* init.wakeups.wait(owner, Duration.millis(ms));
+        }),
+      reload: (options = {}) => reloadWith(options, "load"),
+      restoreTabState: (state, options = {}) =>
+        Effect.gen(function* () {
+          yield* importTabState(state);
+          return yield* reloadWith(options, "quiet");
+        }),
+      close,
+      isDisposed: Effect.sync(() => disposed),
+      release,
+      closeOnScopeExit,
+    };
 
-  #assertLive(): void {
-    if (this.#disposed) throw new BrowserDisposedError("BrowserTab");
-    if (this.#isFrozen()) throw makeSnapshotError({ _tag: "BrowserFrozen" });
-  }
+    TAB_INTERNALS.set(tab, tab);
+    return tab;
+  });
 }
 
-export class BrowserExtension {
-  readonly id: string;
-  readonly name: string;
-  readonly version: string;
-  readonly lifetime: ExtensionLifetime;
-  readonly source: ExtensionSourceKind;
-  readonly #browser: TinyBrowser;
-  #uninstalled = false;
+function makeUserContext(init: {
+  readonly raw: RawUserContext;
+  readonly bridge: HostBridge;
+  readonly wakeups: OwnerWakeups;
+  readonly router: PromptRouter;
+  readonly ensureFonts: Effect.Effect<void, BrowserError>;
+  readonly isFrozen: () => boolean;
+  readonly onRelease: () => void;
+}): InternalUserContext {
+  const id = init.raw.id();
+  const tabs = new Map<bigint, InternalTab>();
+  let promptHandler: PromptHandler | undefined;
+  let disposed = false;
 
-  constructor(browser: TinyBrowser, info: RawInstalledExtension) {
-    this.#browser = browser;
-    this.id = info.id;
-    this.name = info.name;
-    this.version = info.version;
-    this.lifetime = info.lifetime;
-    this.source = extensionSourceKind(info.source);
-  }
+  const contextPrompt: PromptTarget = {
+    getPromptHandler: () => promptHandler,
+  };
 
-  // https://developer.chrome.com/docs/extensions/reference/api/action
-  triggerAction(tab: BrowserTab): BrowserTab | null {
-    this.#assertLive();
-    return tab.context.triggerExtensionAction(this.id, tab);
-  }
+  const assertLive: Effect.Effect<void, BrowserDisposedError | SnapshotError> =
+    Effect.suspend<void, BrowserDisposedError | SnapshotError, never>(() => {
+      if (disposed) {
+        return Effect.fail(new BrowserDisposedError("UserContext"));
+      }
+      if (init.isFrozen()) {
+        return Effect.fail(makeSnapshotError({ _tag: "BrowserFrozen" }));
+      }
+      return Effect.void;
+    });
 
-  // https://developer.chrome.com/docs/extensions/reference/api/action — the effective badge, title, popup and enabled state for a tab (or globally).
-  actionView(tab?: BrowserTab): RawExtensionAction {
-    this.#assertLive();
-    return this.#browser.raw.extensionActionView(
-      this.id,
-      tab === undefined ? undefined : tab.owner(),
-    );
-  }
+  const liveRaw = <A>(operation: () => A): Effect.Effect<A, BrowserError> =>
+    Effect.flatMap(assertLive, () => tryRaw(operation));
 
-  // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
-  uninstall(): void {
-    if (this.#uninstalled) return;
-    this.#browser.uninstallExtension(this.id);
-    this.#uninstalled = true;
-  }
+  const wrapTab = (rawTab: RawTab): Effect.Effect<InternalTab> =>
+    Effect.suspend(() => {
+      const tabId = rawTab.owner();
+      const bound = tabs.get(tabId);
+      if (bound !== undefined) {
+        rawTab[resourceDispose]?.();
+        return Effect.succeed(bound);
+      }
+      return Effect.map(
+        makeTab({
+          raw: rawTab,
+          context,
+          contextPrompt,
+          bridge: init.bridge,
+          wakeups: init.wakeups,
+          router: init.router,
+          ensureFonts: init.ensureFonts,
+          isFrozen: init.isFrozen,
+          onRelease: () => {
+            tabs.delete(tabId);
+          },
+        }),
+        (tab) => {
+          tabs.set(tabId, tab);
+          return tab;
+        },
+      );
+    });
 
-  isUninstalled(): boolean {
-    return this.#uninstalled;
-  }
+  const wrapOpenedTab = (entry: RawOpenedTab): Effect.Effect<OpenedTab> =>
+    Effect.map(wrapTab(entry.tab), (tab) => ({
+      id: entry.id,
+      ...(entry.opener === undefined ? {} : { opener: entry.opener }),
+      tab,
+    }));
 
-  /** @internal */
-  markUninstalled(): void {
-    this.#uninstalled = true;
-  }
-
-  #assertLive(): void {
-    if (this.#uninstalled) {
-      throw new BrowserDisposedError("BrowserExtension");
+  const release: Effect.Effect<void> = Effect.gen(function* () {
+    if (disposed) return;
+    disposed = true;
+    const openTabs = [...tabs.values()];
+    tabs.clear();
+    for (const tab of openTabs) {
+      yield* tab.release;
     }
-  }
+    init.raw[resourceDispose]?.();
+    init.onRelease();
+  });
+
+  // https://w3c.github.io/webdriver-bidi/#command-browser-removeUserContext
+  const close: Effect.Effect<void, BrowserError> = Effect.gen(function* () {
+    yield* assertLive;
+    yield* tryRaw(() => init.raw.close());
+    yield* release;
+  });
+
+  const closeOnScopeExit: Effect.Effect<void> = Effect.suspend(() => {
+    if (disposed) return Effect.void;
+    if (!init.isFrozen()) {
+      try {
+        init.raw.close();
+      } catch {
+        return release;
+      }
+    }
+    return release;
+  });
+
+  const context: InternalUserContext = {
+    id,
+    raw: init.raw,
+    tabIds: liveRaw(() => Array.from(init.raw.tabIds())),
+    bindTab: (tabId) =>
+      Effect.gen(function* () {
+        yield* assertLive;
+        const bound = tabs.get(tabId);
+        if (bound !== undefined) return bound;
+        const rawTab = yield* Effect.try({
+          try: () => init.raw.bindTab(tabId),
+          catch: (cause) => {
+            try {
+              return bindErrorFromRaw(cause);
+            } catch {
+              return new TinyBrowserError({ message: formatError(cause) });
+            }
+          },
+        });
+        return yield* wrapTab(rawTab);
+      }),
+    close,
+    promptHandler: Effect.sync(() => promptHandler),
+    setPromptHandler: (handler) =>
+      Effect.flatMap(assertLive, () =>
+        Effect.sync(() => {
+          promptHandler = handler ?? undefined;
+        }),
+      ),
+    userAgent: liveRaw(() => init.raw.userAgent()),
+    createTab: Effect.acquireRelease(
+      Effect.gen(function* () {
+        yield* assertLive;
+        const rawTab = yield* tryRaw(() =>
+          init.router.run({ context: contextPrompt }, () =>
+            init.raw.createTab(),
+          ),
+        );
+        return yield* wrapTab(rawTab);
+      }),
+      (tab) => tab.closeOnScopeExit,
+    ),
+    takeOpenedTabs: Effect.gen(function* () {
+      yield* assertLive;
+      const opened = yield* tryRaw(() => init.raw.takeOpenedTabs());
+      return yield* Effect.forEach(opened, wrapOpenedTab);
+    }),
+    takeClosedTabs: liveRaw(() => Array.from(init.raw.takeClosedTabs())),
+    getCookies: liveRaw(() => init.raw.getCookies().map(cookieFromWit)),
+    setCookie: (url, header) => liveRaw(() => init.raw.setCookie(url, header)),
+    deleteCookies: liveRaw(() => init.raw.deleteCookies()),
+    localStorage: (origin) =>
+      liveRaw(() =>
+        init.raw.localStorage(origin).map(({ key, value }) => ({
+          key: decodeDomString(key),
+          value: decodeDomString(value),
+        })),
+      ),
+    clearLocalStorage: (origin) =>
+      liveRaw(() => init.raw.clearLocalStorage(origin)),
+    exportStorageState: liveRaw(() =>
+      storageStateFromWit(init.raw.exportStorageState()),
+    ),
+    importStorageState: (state) =>
+      Effect.gen(function* () {
+        yield* assertLive;
+        const witState = yield* Effect.try({
+          try: () => storageStateToWit(state),
+          catch: (cause) =>
+            cause instanceof StateConversionError
+              ? cause
+              : new TinyBrowserError({ message: formatError(cause) }),
+        });
+        yield* tryRaw(() => init.raw.importStorageState(witState));
+      }),
+    addPreloadScript: (script) =>
+      liveRaw(() => init.raw.addPreloadScript(script)),
+    removePreloadScript: (scriptId) =>
+      liveRaw(() => init.raw.removePreloadScript(scriptId)),
+    clearCache: liveRaw(() => init.raw.clearCache()),
+    setCacheDisabled: (disabled) =>
+      liveRaw(() => init.raw.setCacheDisabled(disabled)),
+    isDisposed: Effect.sync(() => disposed),
+    release,
+    closeOnScopeExit,
+    triggerExtensionAction: (extension, tab) =>
+      Effect.gen(function* () {
+        yield* assertLive;
+        const raw = yield* tryRaw(() =>
+          init.raw.triggerExtensionAction(extension, tab.owner),
+        );
+        if (raw === undefined) return null;
+        return yield* wrapTab(raw);
+      }),
+  };
+
+  return context;
+}
+
+function makeExtension(init: {
+  readonly browser: {
+    readonly raw: RawBrowser;
+    readonly uninstallById: (id: string) => Effect.Effect<void, BrowserError>;
+    readonly isDisposed: () => boolean;
+    readonly isFrozen: () => boolean;
+  };
+  readonly info: RawInstalledExtension;
+}): Effect.Effect<InternalExtension, TinyBrowserError> {
+  return Effect.map(extensionSourceKind(init.info.source), (source) => {
+    let uninstalled = false;
+
+    const assertLive: Effect.Effect<void, BrowserDisposedError> =
+      Effect.suspend(() =>
+        uninstalled
+          ? Effect.fail(new BrowserDisposedError("BrowserExtension"))
+          : Effect.void,
+      );
+
+    const extension: InternalExtension = {
+      id: init.info.id,
+      name: init.info.name,
+      version: init.info.version,
+      lifetime: init.info.lifetime,
+      source,
+      // https://developer.chrome.com/docs/extensions/reference/api/action
+      triggerAction: (tab) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const internalTab = TAB_INTERNALS.get(tab);
+          if (internalTab === undefined) {
+            return yield* new TinyBrowserError({
+              message: "tab does not belong to this browser",
+            });
+          }
+          return yield* internalTab.context.triggerExtensionAction(
+            init.info.id,
+            tab,
+          );
+        }),
+      // https://developer.chrome.com/docs/extensions/reference/api/action — the effective badge, title, popup and enabled state for a tab (or globally).
+      actionView: (tab) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          if (init.browser.isDisposed()) {
+            return yield* new BrowserDisposedError("TinyBrowser");
+          }
+          if (init.browser.isFrozen()) {
+            return yield* makeSnapshotError({ _tag: "BrowserFrozen" });
+          }
+          return yield* tryRaw(() =>
+            init.browser.raw.extensionActionView(
+              init.info.id,
+              tab === undefined ? undefined : tab.owner,
+            ),
+          );
+        }),
+      // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
+      uninstall: Effect.gen(function* () {
+        if (uninstalled) return;
+        yield* init.browser.uninstallById(init.info.id);
+        uninstalled = true;
+      }),
+      isUninstalled: Effect.sync(() => uninstalled),
+      markUninstalled(): void {
+        uninstalled = true;
+      },
+      uninstallOnScopeExit: Effect.suspend(() => {
+        if (uninstalled || init.browser.isDisposed() || init.browser.isFrozen()) {
+          return Effect.void;
+        }
+        uninstalled = true;
+        try {
+          init.browser.raw.uninstallExtension(init.info.id);
+        } catch {
+          return Effect.void;
+        }
+        return Effect.void;
+      }),
+    };
+
+    EXTENSION_INTERNALS.set(extension, extension);
+    return extension;
+  });
 }
 
 interface HostWiringOptions {
   readonly instantiate: Instantiate;
-  readonly fonts?: readonly Uint8Array[];
-  readonly loadFonts?: () => Promise<readonly Uint8Array[]>;
+  readonly fonts?: ReadonlyArray<Uint8Array>;
+  readonly loadFonts?: Effect.Effect<
+    ReadonlyArray<Uint8Array>,
+    TinyBrowserError
+  >;
   readonly onWake?: (owner: bigint) => void;
   readonly onError?: (error: unknown) => void;
   readonly onLog?: LogHandler;
   readonly onUserPrompt?: PromptHandler;
 }
 
-function makeHostLayer<P, E>(
+function makeHost<P, E>(
   options: HostWiringOptions,
   prepare: () => Effect.Effect<P, E>,
   createBrowser: (
@@ -2184,235 +2286,605 @@ function makeHostLayer<P, E>(
     root: EngineExports,
     core: CapturedCore | undefined,
     clock: GuestClock,
-  ) => Effect.Effect<{ readonly raw: RawBrowser; readonly initialFontFamilyCount: number }, E>,
-): Layer.Layer<
+  ) => Effect.Effect<
+    { readonly raw: RawBrowser; readonly initialFontFamilyCount: number },
+    E
+  >,
+): Effect.Effect<
   TinyBrowserService,
   TinyBrowserError | E,
-  WasmModule | Network | Wasi | WebSocketFactory | FileSystem.FileSystem
+  | Scope.Scope
+  | WasmModule
+  | Network
+  | Wasi
+  | WebSocketFactory
+  | FileSystem.FileSystem
 > {
-  return Layer.effect(
-    TinyBrowserService,
-    Effect.gen(function* () {
-      const prepared = yield* prepare();
-      const moduleService = yield* WasmModule;
-      const networkService = yield* Network;
-      const webSocket = yield* WebSocketFactory;
-      const wasiService = yield* Wasi;
-      const clock = new GuestClock(yield* Clock.Clock);
-      yield* FileSystem.FileSystem;
-      const moduleContext = yield* Effect.context<WasmModule>();
+  return Effect.gen(function* () {
+    const prepared = yield* prepare();
+    const moduleService = yield* WasmModule;
+    const networkService = yield* Network;
+    const webSocket = yield* WebSocketFactory;
+    const wasiService = yield* Wasi;
+    const clock = new GuestClock(yield* Clock.Clock);
+    yield* FileSystem.FileSystem;
+    const moduleContext = yield* Effect.context<WasmModule>();
 
-      const loadModule = (name: string): Promise<WebAssembly.Module> =>
-        Effect.runPromiseWith(moduleContext)(moduleService.load(name));
+    const loadModule = (name: string): Promise<WebAssembly.Module> =>
+      Effect.runPromiseWith(moduleContext)(moduleService.load(name));
 
-      const wakeups = new OwnerWakeups();
-      const wake = new WakeBus();
-      const loopWake = yield* Queue.unbounded<void>();
-      const active = { count: 0 };
-      let engine: RawBrowser | undefined;
-      let lastDeadline: bigint | null = null;
+    const wakeups = new OwnerWakeups();
+    const wake = yield* makeWakeBus;
+    const loopWake = yield* Queue.unbounded<void>();
+    const active = { count: 0 };
 
-      yield* Effect.forkScoped(
-        stepLoop({
-          source: {
-            step: () => {
-              lastDeadline = engine?.step() ?? null;
-              return lastDeadline;
-            },
-            nextDeadline: () => {
-              if (engine === undefined) return null;
-              const next = engine.nextDeadline?.();
-              return next === undefined ? lastDeadline : (next ?? null);
-            },
-          },
-          wake: loopWake,
-          active: Effect.sync(() => active.count > 0),
-          ready: () => wake.emit(),
-        }),
-      );
+    const fetches = yield* FiberMap.make<bigint, FetchOutcome>();
+    const runFetch = yield* FiberMap.runtimePromise(fetches)<Network>();
+    const fileReads = yield* FiberMap.make<bigint, FileReadOutcome>();
+    const runFileRead =
+      yield* FiberMap.runtimePromise(fileReads)<FileSystem.FileSystem>();
+    const directoryReads = yield* FiberMap.make<bigint, ExtensionReadOutcome>();
+    const runDirectoryRead =
+      yield* FiberMap.runtimePromise(directoryReads)<FileSystem.FileSystem>();
+    const bridgeErrors = yield* FiberSet.make<void>();
+    const runBridgeError = yield* FiberSet.runtime(bridgeErrors)();
+    const logMessages = yield* FiberSet.make<void>();
+    const runLog = yield* FiberSet.runtime(logMessages)();
 
-      const fetches = yield* FiberMap.make<bigint, FetchOutcome>();
-      const runFetch = yield* FiberMap.runtimePromise(fetches)<Network>();
-      const fileReads = yield* FiberMap.make<bigint, FileReadOutcome>();
-      const runFileRead =
-        yield* FiberMap.runtimePromise(fileReads)<FileSystem.FileSystem>();
-      const directoryReads = yield* FiberMap.make<bigint, ExtensionReadOutcome>();
-      const runDirectoryRead =
-        yield* FiberMap.runtimePromise(directoryReads)<FileSystem.FileSystem>();
-      const bridgeErrors = yield* FiberSet.make<void>();
-      const runBridgeError = yield* FiberSet.runtime(bridgeErrors)();
-      const logMessages = yield* FiberSet.make<void>();
-      const runLog = yield* FiberSet.runtime(logMessages)();
-
-      const bridge = new HostBridge({
-        exchange: (request) =>
-          runFetch(request.id, networkService.exchange(request)),
-        cancelExchange: (requestId) => {
-          const fiber = FiberMap.getUnsafe(fetches, requestId);
-          if (Option.isSome(fiber)) fiber.value.interruptUnsafe();
-        },
-        webSocket,
-        readFiles: (id, paths) => runFileRead(id, readFiles(paths)),
-        readExtension: (id, path) =>
-          runDirectoryRead(id, readExtensionDirectory(path)),
-        onLoopWake: () => {
-          Queue.offerUnsafe(loopWake, undefined);
-        },
-        onWake: (owner) => {
-          wakeups.wake(owner);
-          options.onWake?.(owner);
-        },
-        onError:
-          options.onError ??
-          ((error) => {
-            runBridgeError(Effect.logError(error));
-          }),
-      });
-      const router = new PromptRouter(options.onUserPrompt);
-      const imports = {
-        ...wasiService.makeImports(clock),
-        [HOST_INTERFACE]: {
-          log: (level: LogLevel, message: string): void => {
-            if (options.onLog !== undefined) {
-              options.onLog(level, message);
-              return;
-            }
-            switch (level) {
-              case "error":
-                runLog(Effect.logError(message));
-                break;
-              case "warn":
-                runLog(Effect.logWarning(message));
-                break;
-              case "info":
-                runLog(Effect.logInfo(message));
-                break;
-              case "debug":
-                runLog(Effect.logDebug(message));
-                break;
-              case "trace":
-                runLog(Effect.logTrace(message));
-                break;
-            }
-          },
-          startFetch: bridge.startFetch,
-          cancelFetch: bridge.cancelFetch,
-          startWebsocket: bridge.startWebsocket,
-          sendWebsocket: bridge.sendWebsocket,
-          closeWebsocket: bridge.closeWebsocket,
-          readFiles: bridge.readFiles,
-          readExtensionDirectory: bridge.readExtensionDirectory,
-          userPrompt: (
-            frame: bigint,
-            kind: PromptKind,
-            message: string,
-            defaultValue: string | undefined,
-          ): PromptOutcome =>
-            router.handle(frame, kind, message, defaultValue),
-        },
-      };
-
-      let capturedCore: CapturedCore | undefined;
-      const captureCore: InstantiateCore = async (core, coreImports) => {
-        const instance =
-          coreImports === undefined
-            ? await WebAssembly.instantiate(core)
-            : await WebAssembly.instantiate(core, coreImports);
-        const exported = instance.exports.memory;
-        if (exported instanceof WebAssembly.Memory) {
-          if (capturedCore !== undefined) {
-            throw new Error("expected a single exported linear memory");
-          }
-          capturedCore = { module: core, memory: exported };
-        }
-        return instance;
-      };
-
-      const root = yield* Effect.tryPromise({
-        try: () =>
-          Promise.resolve(options.instantiate(loadModule, imports, captureCore)),
-        catch: (cause) =>
-          new TinyBrowserError({
-            message: `failed to instantiate the engine: ${String(cause)}`,
-          }),
-      });
-
-      const { raw, initialFontFamilyCount } = yield* createBrowser(
-        prepared,
-        root,
-        capturedCore,
-        clock,
-      );
-      engine = raw;
-      bridge.bind(raw);
-
-      const retain = (): (() => void) => {
-        active.count += 1;
+    const bridge = new HostBridge({
+      exchange: (request) =>
+        runFetch(request.id, networkService.exchange(request)),
+      cancelExchange: (requestId) => {
+        const fiber = FiberMap.getUnsafe(fetches, requestId);
+        if (Option.isSome(fiber)) fiber.value.interruptUnsafe();
+      },
+      webSocket,
+      readFiles: (id, paths) => runFileRead(id, readFiles(paths)),
+      readExtension: (id, path) =>
+        runDirectoryRead(id, readExtensionDirectory(path)),
+      onLoopWake: () => {
         Queue.offerUnsafe(loopWake, undefined);
-        let released = false;
-        return () => {
-          if (released) return;
-          released = true;
-          active.count = Math.max(0, active.count - 1);
-        };
-      };
+      },
+      onWake: (owner) => {
+        wakeups.wake(owner);
+        options.onWake?.(owner);
+      },
+      onError:
+        options.onError ??
+        ((error) => {
+          runBridgeError(Effect.logError(error));
+        }),
+    });
+    const router = new PromptRouter(options.onUserPrompt);
+    const imports = {
+      ...wasiService.makeImports(clock),
+      [HOST_INTERFACE]: {
+        log: (level: LogLevel, message: string): void => {
+          if (options.onLog !== undefined) {
+            options.onLog(level, message);
+            return;
+          }
+          switch (level) {
+            case "error":
+              runLog(Effect.logError(message));
+              break;
+            case "warn":
+              runLog(Effect.logWarning(message));
+              break;
+            case "info":
+              runLog(Effect.logInfo(message));
+              break;
+            case "debug":
+              runLog(Effect.logDebug(message));
+              break;
+            case "trace":
+              runLog(Effect.logTrace(message));
+              break;
+          }
+        },
+        startFetch: bridge.startFetch,
+        cancelFetch: bridge.cancelFetch,
+        startWebsocket: bridge.startWebsocket,
+        sendWebsocket: bridge.sendWebsocket,
+        closeWebsocket: bridge.closeWebsocket,
+        readFiles: bridge.readFiles,
+        readExtensionDirectory: bridge.readExtensionDirectory,
+        userPrompt: (
+          frame: bigint,
+          kind: PromptKind,
+          message: string,
+          defaultValue: string | undefined,
+        ): PromptOutcome => router.handle(frame, kind, message, defaultValue),
+      },
+    };
 
-      const host = new EngineHost({
-        root,
-        raw,
+    let capturedCore: CapturedCore | undefined;
+    const captureCore: InstantiateCore = async (core, coreImports) => {
+      const instance =
+        coreImports === undefined
+          ? await WebAssembly.instantiate(core)
+          : await WebAssembly.instantiate(core, coreImports);
+      const exported = instance.exports.memory;
+      if (exported instanceof WebAssembly.Memory) {
+        if (capturedCore !== undefined) {
+          throw new Error("expected a single exported linear memory");
+        }
+        capturedCore = { module: core, memory: exported };
+      }
+      return instance;
+    };
+
+    const root = yield* Effect.tryPromise({
+      try: () =>
+        Promise.resolve(options.instantiate(loadModule, imports, captureCore)),
+      catch: (cause) =>
+        new TinyBrowserError({
+          message: `failed to instantiate the engine: ${String(cause)}`,
+        }),
+    });
+
+    const { raw, initialFontFamilyCount } = yield* createBrowser(
+      prepared,
+      root,
+      capturedCore,
+      clock,
+    );
+    bridge.bind(raw);
+
+    let lastDeadline: bigint | null = null;
+    yield* Effect.forkScoped(
+      stepLoop({
+        source: {
+          step: () => {
+            lastDeadline = raw.step() ?? null;
+            return lastDeadline;
+          },
+          nextDeadline: () => {
+            const next = raw.nextDeadline?.();
+            return next === undefined ? lastDeadline : (next ?? null);
+          },
+        },
+        wake: loopWake,
+        active: Effect.sync(() => active.count > 0),
+        ready: () => wake.emit(),
+      }),
+    );
+
+    const retainStepLoop = (): (() => void) => {
+      active.count += 1;
+      Queue.offerUnsafe(loopWake, undefined);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        active.count = Math.max(0, active.count - 1);
+      };
+    };
+
+    const contexts = new Map<string, InternalUserContext>();
+    const adapters = new Set<{ dispose(): void }>();
+    let fontFamilyCount = initialFontFamilyCount;
+    let protocol: EngineProtocol | undefined;
+    let frozen = false;
+    let disposed = false;
+
+    for (const font of options.fonts ?? []) {
+      fontFamilyCount += yield* tryRaw(() => raw.registerFont(font));
+    }
+
+    const assertLive: Effect.Effect<void, BrowserDisposedError | SnapshotError> =
+      Effect.suspend<void, BrowserDisposedError | SnapshotError, never>(() => {
+        if (disposed) {
+          return Effect.fail(new BrowserDisposedError("TinyBrowser"));
+        }
+        if (frozen) {
+          return Effect.fail(makeSnapshotError({ _tag: "BrowserFrozen" }));
+        }
+        return Effect.void;
+      });
+
+    const registerFont = (
+      data: Uint8Array,
+    ): Effect.Effect<number, BrowserError> =>
+      Effect.gen(function* () {
+        yield* assertLive;
+        const families = yield* tryRaw(() => raw.registerFont(data));
+        fontFamilyCount += families;
+        return families;
+      });
+
+    const loadFontsEffect = options.loadFonts;
+    const ensureFonts: Effect.Effect<void, BrowserError> =
+      loadFontsEffect === undefined
+        ? Effect.void
+        : yield* Effect.cached(
+            Effect.gen(function* () {
+              const fonts = yield* loadFontsEffect;
+              for (const font of fonts) {
+                yield* registerFont(font);
+              }
+            }),
+          );
+
+    const protocolSurface: Effect.Effect<EngineProtocol, TinyBrowserError> =
+      Effect.suspend(() => {
+        if (protocol !== undefined) return Effect.succeed(protocol);
+        return Effect.map(requireEngineProtocol(raw), (resolved) => {
+          protocol = resolved;
+          return resolved;
+        });
+      });
+
+    const wrapUserContext = (rawContext: RawUserContext): InternalUserContext => {
+      const id = rawContext.id();
+      const context = makeUserContext({
+        raw: rawContext,
         bridge,
         wakeups,
         router,
-        wake,
-        options,
-        retain,
-        core: capturedCore,
-        clock,
-        initialFontFamilyCount,
+        ensureFonts,
+        isFrozen: () => frozen,
+        onRelease: () => {
+          contexts.delete(id);
+        },
       });
-      yield* Effect.addFinalizer(() => Effect.sync(() => host.dispose()));
-      return host;
-    }),
-  );
+      contexts.set(id, context);
+      return context;
+    };
+
+    const uninstallById = (id: string): Effect.Effect<void, BrowserError> =>
+      Effect.gen(function* () {
+        yield* assertLive;
+        yield* tryRaw(() => raw.uninstallExtension(id));
+      });
+
+    const extensionHost = {
+      raw,
+      uninstallById,
+      isDisposed: () => disposed,
+      isFrozen: () => frozen,
+    };
+
+    const createCdpSession = (
+      targetTab?: bigint,
+    ): Effect.Effect<CdpSession, BrowserError, Scope.Scope> =>
+      Effect.acquireRelease(
+        Effect.gen(function* () {
+          yield* assertLive;
+          const surface = yield* protocolSurface;
+          const rawSession = yield* tryRaw(() =>
+            surface.createCdpSession(targetTab),
+          );
+          return new CdpSession(rawSession);
+        }),
+        (session) => Effect.sync(() => session.dispose()),
+      );
+
+    const createWebDriverSession = (
+      wsBaseUrl?: string,
+    ): Effect.Effect<WebDriverCore, BrowserError, Scope.Scope> =>
+      Effect.acquireRelease(
+        Effect.gen(function* () {
+          yield* assertLive;
+          const rawCore = yield* tryRaw(() =>
+            raw.createWebdriverCore(wsBaseUrl),
+          );
+          return new WebDriverCore(rawCore);
+        }),
+        (session) => Effect.sync(() => session.dispose()),
+      );
+
+    const onWake = (listener: () => void): (() => void) => wake.listen(listener);
+
+    const disposeBrowser: Effect.Effect<void> = Effect.gen(function* () {
+      if (disposed) return;
+      disposed = true;
+      for (const adapter of [...adapters]) adapter.dispose();
+      adapters.clear();
+      bridge.cancelAll();
+      const openContexts = [...contexts.values()];
+      contexts.clear();
+      for (const context of openContexts) {
+        yield* context.release;
+      }
+      yield* wake.shutdown;
+      root._util?.stop?.();
+    });
+
+    yield* Effect.addFinalizer(() => disposeBrowser);
+
+    const browser: TinyBrowserService = {
+      raw,
+      bridge,
+      fontFamilyCount: Effect.sync(() => fontFamilyCount),
+      wakes: wake.stream,
+      createUserContext: (contextOptions = {}) =>
+        Effect.acquireRelease(
+          Effect.gen(function* () {
+            yield* assertLive;
+            const initialStorageState = contextOptions.storageState;
+            const witState =
+              initialStorageState === undefined
+                ? undefined
+                : yield* Effect.try({
+                    try: () => storageStateToWit(initialStorageState),
+                    catch: (cause) =>
+                      cause instanceof StateConversionError
+                        ? cause
+                        : new TinyBrowserError({ message: formatError(cause) }),
+                  });
+            const rawContext = yield* tryRaw(() =>
+              raw.createUserContext({
+                ...(contextOptions.identity === undefined
+                  ? {}
+                  : { identity: identityToWit(contextOptions.identity) }),
+                timeZone: contextOptions.timeZone ?? hostTimeZone(),
+              }),
+            );
+            const context = wrapUserContext(rawContext);
+            if (contextOptions.onUserPrompt !== undefined) {
+              yield* context.setPromptHandler(contextOptions.onUserPrompt);
+            }
+            if (witState !== undefined) {
+              yield* tryRaw(() => rawContext.importStorageState(witState));
+            }
+            return context;
+          }),
+          (context) => context.closeOnScopeExit,
+        ),
+      userContextIds: Effect.flatMap(assertLive, () =>
+        tryRaw(() => raw.userContextIds()),
+      ),
+      bindUserContext: (id) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const bound = contexts.get(id);
+          if (bound !== undefined) return bound;
+          const rawContext = yield* Effect.try({
+            try: () => raw.bindUserContext(id),
+            catch: (cause) => {
+              try {
+                return bindErrorFromRaw(cause);
+              } catch {
+                return new TinyBrowserError({ message: formatError(cause) });
+              }
+            },
+          });
+          return wrapUserContext(rawContext);
+        }),
+      registerFont,
+      step: Effect.gen(function* () {
+        yield* assertLive;
+        const surface = yield* protocolSurface;
+        return yield* tryRaw(() => surface.step() ?? null);
+      }),
+      cdpJsonVersion: (webSocketHost) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const surface = yield* protocolSurface;
+          return yield* tryRaw(() => surface.cdpJsonVersion(webSocketHost));
+        }),
+      cdpJsonList: (webSocketHost) =>
+        Effect.gen(function* () {
+          yield* assertLive;
+          const surface = yield* protocolSurface;
+          return yield* tryRaw(() => surface.cdpJsonList(webSocketHost));
+        }),
+      cdpJsonProtocol: Effect.gen(function* () {
+        yield* assertLive;
+        const surface = yield* protocolSurface;
+        return yield* tryRaw(() => surface.cdpJsonProtocol());
+      }),
+      createCdpSession,
+      cdpSocket: (targetTab) =>
+        Effect.flatMap(assertLive, () =>
+          createCdpSocket(
+            {
+              createCdpSession,
+              onWake,
+              retainStepLoop,
+            },
+            targetTab,
+          ),
+        ),
+      bidiSocket: Effect.flatMap(assertLive, () =>
+        createBidiSocket({
+          createWebDriverSession,
+          onWake,
+          retainStepLoop,
+        }),
+      ),
+      createWebDriverSession,
+      createCdpAdapter: Effect.acquireRelease(
+        Effect.gen(function* () {
+          yield* assertLive;
+          const surface = yield* protocolSurface;
+          const adapter = new CdpAdapter({
+            engine: surface,
+            onWake,
+          });
+          adapters.add(adapter);
+          return adapter;
+        }),
+        (adapter) =>
+          Effect.sync(() => {
+            adapters.delete(adapter);
+            adapter.dispose();
+          }),
+      ),
+      createWebDriverAdapter: (wsBaseUrl) =>
+        Effect.acquireRelease(
+          Effect.gen(function* () {
+            yield* assertLive;
+            const rawCore = yield* tryRaw(() =>
+              raw.createWebdriverCore(wsBaseUrl),
+            );
+            const adapter = new WebDriverAdapter(rawCore, { onWake });
+            adapters.add(adapter);
+            return adapter;
+          }),
+          (adapter) =>
+            Effect.sync(() => {
+              adapters.delete(adapter);
+              adapter.dispose();
+            }),
+        ),
+      // https://w3c.github.io/webdriver-bidi/#command-webExtension-install
+      installExtension: (source, installOptions) =>
+        Effect.acquireRelease(
+          Effect.gen(function* () {
+            yield* assertLive;
+            const grant = yield* extensionGrantToWit(installOptions.grant);
+            const id = yield* Effect.try({
+              try: () =>
+                raw.installExtension(extensionSourceToWit(source), grant),
+              catch: (cause) => {
+                const payload = extensionInstallErrorPayload(cause);
+                if (payload !== undefined) {
+                  return new ExtensionInstallError(payload);
+                }
+                return new TinyBrowserError({ message: formatError(cause) });
+              },
+            });
+            const info = yield* tryRaw(() =>
+              raw.extensions().find((extension) => extension.id === id),
+            );
+            if (info === undefined) {
+              return yield* new TinyBrowserError({
+                message: `installed extension ${id} is missing from the extension list`,
+              });
+            }
+            return yield* makeExtension({ browser: extensionHost, info });
+          }),
+          (extension) => extension.uninstallOnScopeExit,
+        ),
+      // https://w3c.github.io/webdriver-bidi/#command-webExtension-uninstall
+      uninstallExtension: (extension) =>
+        Effect.gen(function* () {
+          const id = typeof extension === "string" ? extension : extension.id;
+          yield* uninstallById(id);
+          if (typeof extension !== "string") {
+            EXTENSION_INTERNALS.get(extension)?.markUninstalled();
+          }
+        }),
+      getExtensions: Effect.gen(function* () {
+        yield* assertLive;
+        const list = yield* tryRaw(() => raw.extensions());
+        return yield* Effect.forEach(list, (info) =>
+          makeExtension({ browser: extensionHost, info }),
+        );
+      }),
+      prepareSnapshot: (snapshotOptions) =>
+        Effect.gen(function* () {
+          if (disposed) {
+            return yield* new BrowserDisposedError("TinyBrowser");
+          }
+          if (frozen) {
+            return yield* makeSnapshotError({ _tag: "AlreadyFrozen" });
+          }
+          if (capturedCore === undefined) {
+            return yield* makeSnapshotError({
+              _tag: "MemoryUnavailable",
+              detail: "no linear memory was captured during instantiation",
+            });
+          }
+          const buildId = readBuildId(capturedCore.module);
+          if (buildId instanceof Error) return yield* buildId;
+          if (raw.prepareSnapshot === undefined) {
+            return yield* makeSnapshotError({
+              _tag: "Unsupported",
+              detail: "engine does not implement prepareSnapshot",
+            });
+          }
+          const prepareFn = raw.prepareSnapshot.bind(raw);
+          const rawManifest = yield* Effect.try({
+            try: () => prepareFn(prepareOptionsToWit(snapshotOptions)),
+            catch: snapshotErrorFromRaw,
+          });
+          const snapshotClock = clock.read();
+          const memory = new Uint8Array(capturedCore.memory.buffer.slice(0));
+          frozen = true;
+          return {
+            manifest: manifestFromWit(rawManifest, memory.byteLength),
+            memory,
+            buildId,
+            clock: snapshotClock,
+          };
+        }),
+      unfreezeSnapshot: Effect.gen(function* () {
+        if (disposed) {
+          return yield* new BrowserDisposedError("TinyBrowser");
+        }
+        if (!frozen) {
+          return yield* makeSnapshotError({ _tag: "NotFrozen" });
+        }
+        if (raw.unfreezeSnapshot === undefined) {
+          return yield* makeSnapshotError({
+            _tag: "Unsupported",
+            detail: "engine does not implement unfreezeSnapshot",
+          });
+        }
+        const unfreezeFn = raw.unfreezeSnapshot.bind(raw);
+        yield* Effect.try({
+          try: () => unfreezeFn(),
+          catch: snapshotErrorFromRaw,
+        });
+        frozen = false;
+      }),
+      isFrozen: Effect.sync(() => frozen),
+      isDisposed: Effect.sync(() => disposed),
+      onWake,
+      retainStepLoop,
+    };
+
+    return browser;
+  });
 }
 
-export class TinyBrowserService extends Context.Service<
-  TinyBrowserService,
-  TinyBrowser
+export class TinyBrowser extends Context.Service<
+  TinyBrowser,
+  TinyBrowserService
 >()("@tinybrowser/wasm/TinyBrowser") {
-  static layer(
+  static make(
     options: TinyBrowserOptions,
-  ): Layer.Layer<
+  ): Effect.Effect<
     TinyBrowserService,
     TinyBrowserError,
-    WasmModule | Network | Wasi | WebSocketFactory | FileSystem.FileSystem
+    | Scope.Scope
+    | WasmModule
+    | Network
+    | Wasi
+    | WebSocketFactory
+    | FileSystem.FileSystem
   > {
-    return makeHostLayer(
+    return makeHost(
       options,
-      () =>
-        Effect.try({
-          try: () => browserOptionsFrom(options),
-          catch: (cause) => new TinyBrowserError({ message: String(cause) }),
-        }),
+      () => browserOptionsFrom(options),
       (rawOptions, root) =>
         Effect.try({
           try: () => ({
             raw: new root.engine.Browser(rawOptions),
             initialFontFamilyCount: 0,
           }),
-          catch: (cause) => new TinyBrowserError({ message: String(cause) }),
+          catch: (cause) =>
+            new TinyBrowserError({ message: formatError(cause) }),
         }),
     );
   }
 
-  static layerFromSnapshot(
+  static fromSnapshot(
     options: RestoreTinyBrowserOptions,
-  ): Layer.Layer<
+  ): Effect.Effect<
     TinyBrowserService,
     TinyBrowserError | SnapshotError,
-    WasmModule | Network | Wasi | WebSocketFactory | FileSystem.FileSystem
+    | Scope.Scope
+    | WasmModule
+    | Network
+    | Wasi
+    | WebSocketFactory
+    | FileSystem.FileSystem
   > {
-    return makeHostLayer(
+    return makeHost(
       options,
       () => {
         const memoryValidation = validateSnapshotMemory(options.snapshot);
@@ -2460,16 +2932,9 @@ export class TinyBrowserService extends Context.Service<
             return yield* writeError;
           }
           clock.rebaseForRestore(options.snapshot.clock, options.restore.clock);
+          const restoreFn = root.engine.restoreSnapshot.bind(root.engine);
           const raw = yield* Effect.try({
-            try: () => {
-              if (root.engine.restoreSnapshot === undefined) {
-                throw makeSnapshotError({
-                  _tag: "Unsupported",
-                  detail: "engine does not implement restoreSnapshot",
-                });
-              }
-              return root.engine.restoreSnapshot(rawRestore);
-            },
+            try: () => restoreFn(rawRestore),
             catch: snapshotErrorFromRaw,
           });
           return {
@@ -2480,41 +2945,63 @@ export class TinyBrowserService extends Context.Service<
     );
   }
 
+  static layer(
+    options: TinyBrowserOptions,
+  ): Layer.Layer<
+    TinyBrowser,
+    TinyBrowserError,
+    WasmModule | Network | Wasi | WebSocketFactory | FileSystem.FileSystem
+  > {
+    return Layer.effect(TinyBrowser, TinyBrowser.make(options));
+  }
+
+  static layerFromSnapshot(
+    options: RestoreTinyBrowserOptions,
+  ): Layer.Layer<
+    TinyBrowser,
+    TinyBrowserError | SnapshotError,
+    WasmModule | Network | Wasi | WebSocketFactory | FileSystem.FileSystem
+  > {
+    return Layer.effect(TinyBrowser, TinyBrowser.fromSnapshot(options));
+  }
+
+  static createUserContext(
+    options?: CreateUserContextOptions,
+  ): Effect.Effect<
+    UserContext,
+    BrowserError | StateConversionError,
+    TinyBrowser | Scope.Scope
+  > {
+    return Effect.flatMap(TinyBrowser, (browser) =>
+      browser.createUserContext(options),
+    );
+  }
+
   static prepareSnapshot(
     options: PrepareSnapshotOptions,
-  ): Effect.Effect<BrowserSnapshot, SnapshotError, TinyBrowserService> {
-    return Effect.flatMap(TinyBrowserService, (browser) =>
-      Effect.try({
-        try: () => browser.prepareSnapshot(options),
-        catch: snapshotErrorFromRaw,
-      }),
+  ): Effect.Effect<
+    BrowserSnapshot,
+    SnapshotError | BrowserDisposedError,
+    TinyBrowser
+  > {
+    return Effect.flatMap(TinyBrowser, (browser) =>
+      browser.prepareSnapshot(options),
     );
   }
 
   static bindUserContext(
     id: string,
-  ): Effect.Effect<UserContext, BindError | SnapshotError, TinyBrowserService> {
-    return Effect.flatMap(TinyBrowserService, (browser) =>
-      Effect.try({
-        try: () => browser.bindUserContext(id),
-        catch: (cause) =>
-          cause instanceof BindError ? cause : snapshotErrorFromRaw(cause),
-      }),
+  ): Effect.Effect<UserContext, BindError | BrowserError, TinyBrowser> {
+    return Effect.flatMap(TinyBrowser, (browser) =>
+      browser.bindUserContext(id),
     );
   }
 
   static unfreezeSnapshot(): Effect.Effect<
     void,
-    SnapshotError,
-    TinyBrowserService
+    SnapshotError | BrowserDisposedError,
+    TinyBrowser
   > {
-    return Effect.flatMap(TinyBrowserService, (browser) =>
-      Effect.try({
-        try: () => browser.unfreezeSnapshot(),
-        catch: snapshotErrorFromRaw,
-      }),
-    );
+    return Effect.flatMap(TinyBrowser, (browser) => browser.unfreezeSnapshot);
   }
 }
-
-export const TinyBrowser = TinyBrowserService;

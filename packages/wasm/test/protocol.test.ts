@@ -7,8 +7,8 @@ import type {
   RawWebDriverClassicResult,
   RawWebDriverCore,
   RawWebDriverOutbound,
-  TinyBrowser,
 } from "../src/index";
+import type { TinyBrowserPromise } from "../src/promise/index";
 import { launchBrowser } from "./browser-harness";
 import { createMockState, MockBrowser } from "./mock-engine";
 import { resourceDispose } from "../src/types";
@@ -197,7 +197,7 @@ function createProtocolEngine(state: ProtocolState): RawEngine {
 }
 
 async function createProtocolBrowser(): Promise<{
-  browser: TinyBrowser;
+  browser: TinyBrowserPromise;
   state: ProtocolState;
 }> {
   const state = createProtocolState();
@@ -210,23 +210,27 @@ describe("transport-free CDP adapter", () => {
   test("maps browser commands to the engine protocol surface", async () => {
     const { browser } = await createProtocolBrowser();
     try {
-      expect(browser.step()).toBe(7n);
-      expect(JSON.parse(browser.cdpJsonVersion("127.0.0.1:1"))).toMatchObject({
+      expect(await browser.step()).toBe(7n);
+      expect(
+        JSON.parse(await browser.cdpJsonVersion("127.0.0.1:1")),
+      ).toMatchObject({
         webSocketDebuggerUrl: "ws://127.0.0.1:1/devtools/browser",
       });
-      expect(JSON.parse(browser.cdpJsonList("127.0.0.1:1"))).toHaveLength(1);
-      expect(JSON.parse(browser.cdpJsonProtocol())).toEqual({
+      expect(JSON.parse(await browser.cdpJsonList("127.0.0.1:1"))).toHaveLength(
+        1,
+      );
+      expect(JSON.parse(await browser.cdpJsonProtocol())).toEqual({
         version: { major: "1", minor: "3" },
       });
     } finally {
-      browser.dispose();
+      await browser.close();
     }
   });
 
   test("opens one session per target and rejects unknown targets", async () => {
     const { browser, state } = await createProtocolBrowser();
     try {
-      const adapter = browser.createCdpAdapter();
+      const adapter = await browser.createCdpAdapter();
       const browserSession = adapter.openSession();
       const pageSession = adapter.openSession("1");
       expect(browserSession).toBe("cdp-1");
@@ -238,14 +242,14 @@ describe("transport-free CDP adapter", () => {
       expect(adapter.openSession("nope")).toBeNull();
       expect(adapter.openSession("18446744073709551616")).toBeNull();
     } finally {
-      browser.dispose();
+      await browser.close();
     }
   });
 
   test("routes messages, outbound text, deadlines, and engine steps", async () => {
     const { browser, state } = await createProtocolBrowser();
     try {
-      const adapter = browser.createCdpAdapter();
+      const adapter = await browser.createCdpAdapter();
       const browserSession = adapter.openSession();
       const pageSession = adapter.openSession("1");
       expect(browserSession).not.toBeNull();
@@ -271,13 +275,13 @@ describe("transport-free CDP adapter", () => {
       adapter.step();
       expect(state.steps).toBe(1);
     } finally {
-      browser.dispose();
+      await browser.close();
     }
   });
 
   test("drops a session the core closed and disposes the rest", async () => {
     const { browser, state } = await createProtocolBrowser();
-    const adapter = browser.createCdpAdapter();
+    const adapter = await browser.createCdpAdapter();
     const sessionId = adapter.openSession();
     adapter.handleMessage(sessionId ?? "", "fail");
     expect(state.cdpSessions[0]?.disposed).toBe(true);
@@ -286,19 +290,23 @@ describe("transport-free CDP adapter", () => {
     adapter.dispose();
     expect(state.cdpDisposed).toBe(2);
     expect(adapter.nextDeadline()).toBeNull();
-    browser.dispose();
+    await browser.close();
   });
 
   test("serves JSON text through the adapter", async () => {
     const { browser, state } = await createProtocolBrowser();
     try {
-      const adapter = browser.createCdpAdapter();
-      expect(adapter.httpVersion("h")).toMatchObject({ "Protocol-Version": "1.3" });
+      const adapter = await browser.createCdpAdapter();
+      expect(adapter.httpVersion("h")).toMatchObject({
+        "Protocol-Version": "1.3",
+      });
       expect(adapter.httpList("h")).toHaveLength(1);
-      expect(adapter.httpProtocol()).toEqual({ version: { major: "1", minor: "3" } });
+      expect(adapter.httpProtocol()).toEqual({
+        version: { major: "1", minor: "3" },
+      });
       expect(state.cdpSessions).toHaveLength(0);
     } finally {
-      browser.dispose();
+      await browser.close();
     }
   });
 });
@@ -307,7 +315,7 @@ describe("transport-free WebDriver adapter", () => {
   test("creates the core with the advertised base URL", async () => {
     const { browser, state } = await createProtocolBrowser();
     try {
-      const adapter = browser.createWebDriverAdapter("ws://127.0.0.1:9");
+      const adapter = await browser.createWebDriverAdapter("ws://127.0.0.1:9");
       expect(state.webDriverBaseUrls).toEqual(["ws://127.0.0.1:9"]);
       expect(adapter.hasSession("s1")).toBe(true);
       expect(adapter.hasSession("s2")).toBe(false);
@@ -320,13 +328,13 @@ describe("transport-free WebDriver adapter", () => {
       adapter.closeBidi("2");
       expect(state.webDriverCores[0]?.closed).toEqual([2n]);
     } finally {
-      browser.dispose();
+      await browser.close();
     }
   });
 
   test("maps immediate, pending, and outbound messages", async () => {
     const { browser, state } = await createProtocolBrowser();
-    const adapter = browser.createWebDriverAdapter();
+    const adapter = await browser.createWebDriverAdapter();
     const core = state.webDriverCores[0];
     try {
       expect(adapter.handleHttp("POST", "/session", "{}")).toEqual({
@@ -364,16 +372,16 @@ describe("transport-free WebDriver adapter", () => {
       core!.shutdown = true;
       expect(adapter.shutdownRequested()).toBe(true);
     } finally {
-      browser.dispose();
+      await browser.close();
     }
   });
 
   test("disposing the adapter disposes the core once", async () => {
     const { browser, state } = await createProtocolBrowser();
-    const adapter = browser.createWebDriverAdapter();
+    const adapter = await browser.createWebDriverAdapter();
     adapter.dispose();
     adapter.dispose();
-    browser.dispose();
+    await browser.close();
     expect(state.webDriverDisposed).toBe(1);
   });
 });
@@ -387,33 +395,33 @@ describe("protocol surface guard", () => {
     };
     const browser = await launchBrowser(async () => ({ engine: incomplete }));
     try {
-      expect(() => browser.step()).toThrow(
+      await expect(browser.step()).rejects.toThrow(
         "does not expose createCdpSession on its browser resource",
       );
-      expect(() => browser.createCdpSession()).toThrow(
+      await expect(browser.createCdpSession()).rejects.toThrow(
         "does not expose createCdpSession on its browser resource",
       );
-      expect(() => browser.cdpJsonVersion("h")).toThrow(
+      await expect(browser.cdpJsonVersion("h")).rejects.toThrow(
         "does not expose createCdpSession on its browser resource",
       );
     } finally {
-      browser.dispose();
+      await browser.close();
     }
   });
 
   test("public session and core wrappers reject use after dispose", async () => {
     const { browser } = await createProtocolBrowser();
-    const session = browser.createCdpSession(3n);
+    const session = await browser.createCdpSession(3n);
     expect(session.step()).toBeNull();
     session.dispose();
     expect(session.isDisposed()).toBe(true);
     expect(() => session.takeOutbound()).toThrow("CdpSession is disposed");
 
-    const core = browser.createWebDriverSession("ws://h");
+    const core = await browser.createWebDriverSession("ws://h");
     expect(core.hasSession("s1")).toBe(true);
     core.dispose();
     expect(core.isDisposed()).toBe(true);
     expect(() => core.shutdownRequested()).toThrow("WebDriverCore is disposed");
-    browser.dispose();
+    await browser.close();
   });
 });

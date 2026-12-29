@@ -29,6 +29,7 @@ import type {
   BrowserSnapshot,
   BrowserTab,
   RestoreSnapshotOptions,
+  TinyBrowserService,
 } from "@tinybrowser/wasm";
 import { instantiate } from "@tinybrowser/wasm/instantiate";
 
@@ -122,24 +123,33 @@ function mib(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
 }
 
-function restoredTab(browser: TinyBrowser): BrowserTab {
-  const [contextId] = browser.userContextIds();
-  if (contextId === undefined) throw new Error("no user context in the snapshot");
-  const context = browser.bindUserContext(contextId);
-  const [tabId] = context.tabIds();
-  if (tabId === undefined) throw new Error("no tab in the snapshot");
-  return context.bindTab(tabId);
+function restoredTab(browser: TinyBrowserService) {
+  return Effect.gen(function* () {
+    const [contextId] = yield* browser.userContextIds;
+    if (contextId === undefined) {
+      return yield* Effect.die("no user context in the snapshot");
+    }
+    const context = yield* browser.bindUserContext(contextId);
+    const [tabId] = yield* context.tabIds;
+    if (tabId === undefined) {
+      return yield* Effect.die("no tab in the snapshot");
+    }
+    return yield* context.bindTab(tabId);
+  });
 }
 
-function readView(tab: BrowserTab): Effect.Effect<PageView, Schema.SchemaError> {
-  for (let step = 0; step < 3; step += 1) tab.step();
-  return Schema.decodeUnknownEffect(Schema.fromJsonString(PageView))(
-    tab.evaluate("JSON.stringify(app.view())"),
+function readView(tab: BrowserTab) {
+  return Effect.gen(function* () {
+    for (let step = 0; step < 3; step += 1) yield* tab.step;
+    const raw = yield* tab.evaluate("JSON.stringify(app.view())");
+    return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(PageView))(raw);
+  });
+}
+
+function guestNow(tab: BrowserTab) {
+  return Effect.map(tab.evaluate("Date.now()"), (raw) =>
+    DateTime.formatIso(DateTime.makeUnsafe(Number(raw))),
   );
-}
-
-function guestNow(tab: BrowserTab): string {
-  return DateTime.formatIso(DateTime.makeUnsafe(Number(tab.evaluate("Date.now()"))));
 }
 
 const save = Effect.fn("save")(function* (directory: string, snapshot: BrowserSnapshot) {
@@ -178,15 +188,15 @@ const source = Effect.fn("source")(function* (directory: string) {
   const browser = Context.get(services, TinyBrowser);
   yield* Console.log(`cold boot                ${millis(boot)}`);
 
-  const context = browser.createUserContext();
-  const tab = context.createTab();
+  const context = yield* browser.createUserContext();
+  const tab = yield* context.createTab;
   const [pageLoad] = yield* Effect.timed(
-    Effect.promise(() => tab.setContent(PAGE, PAGE_URL, { waitUntil: "load" })),
+    tab.setContent(PAGE, PAGE_URL, { waitUntil: "load" }),
   );
   yield* Console.log(`first page load          ${millis(pageLoad)}`);
-  for (let click = 0; click < 3; click += 1) tab.evaluate("app.click()");
-  tab.evaluate('app.add("buy milk")');
-  tab.evaluate('app.add("ship snapshots")');
+  for (let click = 0; click < 3; click += 1) yield* tab.evaluate("app.click()");
+  yield* tab.evaluate('app.add("buy milk")');
+  yield* tab.evaluate('app.add("ship snapshots")');
   yield* Console.log("page state before freeze", yield* readView(tab));
 
   const [prepare, snapshot] = yield* Effect.timed(
@@ -206,7 +216,7 @@ const source = Effect.fn("source")(function* (directory: string) {
   yield* Console.log(`saved to                 ${directory}`);
 
   yield* TinyBrowser.unfreezeSnapshot().pipe(Effect.provide(services));
-  tab.evaluate('app.add("only in process A")');
+  yield* tab.evaluate('app.add("only in process A")');
   yield* Console.log("source keeps running     ", (yield* readView(tab)).notes);
 }, Effect.scoped);
 
@@ -222,7 +232,8 @@ const restoreClone = Effect.fn("restoreClone")(function* (
       ),
     ),
   );
-  return { elapsed, tab: restoredTab(Context.get(services, TinyBrowser)) };
+  const tab = yield* restoredTab(Context.get(services, TinyBrowser));
+  return { elapsed, tab };
 });
 
 const rehydrate = Effect.fn("rehydrate")(function* (directory: string) {
@@ -253,14 +264,14 @@ const rehydrate = Effect.fn("rehydrate")(function* (directory: string) {
   if (first === undefined || second === undefined || third === undefined) {
     return yield* Effect.die("expected three clones");
   }
-  first.tab.evaluate('app.add("only in clone 1")');
-  second.tab.evaluate("app.click()");
+  yield* first.tab.evaluate('app.add("only in clone 1")');
+  yield* second.tab.evaluate("app.click()");
   yield* Console.log("after diverging:");
   yield* Console.log("  clone 1 notes ", (yield* readView(first.tab)).notes);
   yield* Console.log("  clone 2 clicks", (yield* readView(second.tab)).clicks);
   yield* Console.log("  clone 3 notes ", (yield* readView(third.tab)).notes);
   yield* Console.log(
-    `  clone 3 clock  ${guestNow(third.tab)} (keep-frozen: the moment process A froze), reminder ${String(views[2]?.reminder)}`,
+    `  clone 3 clock  ${yield* guestNow(third.tab)} (keep-frozen: the moment process A froze), reminder ${String(views[2]?.reminder)}`,
   );
 
   const host = yield* restoreClone(snapshot, {
@@ -268,7 +279,7 @@ const rehydrate = Effect.fn("rehydrate")(function* (directory: string) {
     rng: { kind: "reseed-from-host" },
   });
   yield* Console.log(
-    `advance-to-host + reseed-from-host: clock ${guestNow(host.tab)}, random ${(yield* readView(host.tab)).random}`,
+    `advance-to-host + reseed-from-host: clock ${yield* guestNow(host.tab)}, random ${(yield* readView(host.tab)).random}`,
   );
 
   for (const run of [1, 2]) {

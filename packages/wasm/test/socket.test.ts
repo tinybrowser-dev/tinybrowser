@@ -32,14 +32,18 @@ test("the BiDi socket steps its session until the reply arrives", async () => {
       return 1n;
     },
   };
-  const socket = createBidiSocket({
-    createWebDriverSession: () => new WebDriverCore(core),
-    onWake: () => () => undefined,
-  });
 
   const messages = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
+        const socket = yield* createBidiSocket({
+          createWebDriverSession: () =>
+            Effect.acquireRelease(
+              Effect.sync(() => new WebDriverCore(core)),
+              (session) => Effect.sync(() => session.dispose()),
+            ),
+          onWake: () => () => undefined,
+        });
         const pull = yield* Socket.readerString(socket);
         return yield* pull;
       }),
@@ -63,14 +67,18 @@ test("the CDP socket steps its session until the reply arrives", async () => {
       return 1n;
     },
   };
-  const socket = createCdpSocket({
-    createCdpSession: () => new CdpSession(raw),
-    onWake: () => () => undefined,
-  });
 
   const messages = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
+        const socket = yield* createCdpSocket({
+          createCdpSession: () =>
+            Effect.acquireRelease(
+              Effect.sync(() => new CdpSession(raw)),
+              (session) => Effect.sync(() => session.dispose()),
+            ),
+          onWake: () => () => undefined,
+        });
         const pull = yield* Socket.readerString(socket);
         return yield* pull;
       }),

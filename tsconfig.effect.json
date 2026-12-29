@@ -54,19 +54,6 @@
         },
         "overrides": [
           {
-            "include": ["**/src/driver.ts"],
-            "options": {
-              "diagnosticSeverity": {
-                // removed in step 4 of #583: the direct-call driver is replaced
-                "extendsNativeError": "off",
-                "newPromise": "off",
-                "globalTimers": "off",
-                "globalDate": "off",
-                "schemaClassMissingBrand": "off"
-              }
-            }
-          },
-          {
             "include": ["apps/executor/**/*.ts"],
             "options": {
               "diagnosticSeverity": {

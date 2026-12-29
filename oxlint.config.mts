@@ -8,10 +8,6 @@ const testFiles = [
 
 const testSources = ["**/test/**/*.{ts,tsx,mts,cts,mjs,cjs}"];
 
-const replacedInStep4 = [
-  "packages/wasm/src/driver.ts",
-];
-
 export default defineConfig({
   extends: [cloudflare],
   env: cloudflare.env,
@@ -98,33 +94,6 @@ export default defineConfig({
         "effecttsgo/global-fetch": "off",
         "effecttsgo/global-timers": "off",
         "effecttsgo/new-promise": "off",
-      },
-    },
-    {
-      // removed in step 4 of #583: the driver is replaced, so fixing these
-      // hits would rewrite code that is about to go away
-      files: replacedInStep4,
-      rules: {
-        "effecttsgo/extends-native-error": "off",
-        "effecttsgo/global-date": "off",
-        "effecttsgo/global-timers": "off",
-        "effecttsgo/new-promise": "off",
-        "eslint/no-empty": "off",
-        "eslint/no-promise-executor-return": "off",
-        "eslint/no-unused-vars": "off",
-        "eslint/no-useless-assignment": "off",
-        "eslint/prefer-const": "off",
-        "typescript/no-unnecessary-type-assertion": "off",
-        "typescript/no-unsafe-assignment": "off",
-        "typescript/switch-exhaustiveness-check": "off",
-        "unicorn/prefer-string-replace-all": "off",
-        "unicorn/prefer-string-raw": "off",
-      },
-    },
-    {
-      files: ["packages/wasm/src/driver.ts"],
-      rules: {
-        "effecttsgo/schema-class-missing-brand": "off",
       },
     },
     {

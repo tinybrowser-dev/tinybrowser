@@ -45,17 +45,18 @@ await using browser = await createTinyBrowser({
   files: {},
 })
 
-const tab = browser.createUserContext().createTab()
+const context = await browser.createUserContext()
+const tab = await context.createTab()
 const result = await tab.navigate("https://example.com/", { waitUntil: "networkidle" })
-console.log(result.ok, result.reason, tab.title())
+console.log(result.ok, result.reason, await tab.title())
 ```
 
 ## Exports
 
 | Entry | Contents |
 | --- | --- |
-| `@tinybrowser/wasm` | Effect API: `TinyBrowser`, `WasmModule`, `Network`, `ProxyHttpClient`, `ProxyWebSocket`, `Wasi`, `MemoryFileSystem`, state & snapshot schemas |
-| `@tinybrowser/wasm/promise` | Promise API (`createTinyBrowser`, `restoreTinyBrowser`, `serveCdp`, `serveWebDriver`) |
+| `@tinybrowser/wasm` | Effect-native API: `TinyBrowser`, `WasmModule`, `Network`, `ProxyHttpClient`, `ProxyWebSocket`, `Wasi`, `MemoryFileSystem`, scoped contexts/tabs/extensions, `Stream` events & pixel deltas, state & snapshot schemas |
+| `@tinybrowser/wasm/promise` | Promise facade (`createTinyBrowser`, `restoreTinyBrowser`, `createTinyBrowserFromLayer`, `serveCdp`, `serveWebDriver`) |
 | `@tinybrowser/wasm/wasi` | WASI shim and asset URLs |
 | `@tinybrowser/wasm/instantiate` | Generated component `instantiate` function |
 | `@tinybrowser/wasm/core.wasm` | Main core Wasm module (`core2.wasm`, `core3.wasm` are companion modules) |

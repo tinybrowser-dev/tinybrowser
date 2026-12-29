@@ -17,20 +17,29 @@ import {
   ExtensionInstallError,
 } from "../dist/index.js";
 import type {
-  BrowserTab,
   DomRect,
   FetchLike,
+  FrameEvent,
   LogLevel,
   PromptHandler,
   PromptRequest,
+  StepResult,
   StorageState,
   TabState,
 } from "../dist/index.js";
-import type { TinyBrowserPromise } from "../dist/promise/index.js";
+import {
+  createTinyBrowser,
+  headerWebSocket,
+} from "../dist/promise/index.js";
+import type {
+  BrowserTabPromise,
+  TinyBrowserPromise,
+} from "../dist/promise/index.js";
 import { instantiate } from "../dist/wasm/tinybrowser.js";
 import {
   browseEnvironment,
   launchLiveBrowser,
+  loadCoreModuleBytes,
   tcpReachable,
   waitForListening,
 } from "./live-harness.js";
@@ -542,39 +551,59 @@ async function withBrowser<T>(
 }
 
 async function stepUntil(
-  tab: BrowserTab,
+  tab: BrowserTabPromise,
   expression: string,
   done: (value: string) => boolean,
   timeoutMs = 2_000,
 ): Promise<string> {
-  return waitUntil(`the tab to reach ${expression}`, timeoutMs, () => {
-    let value = tab.evaluate(expression);
+  return waitUntil(`the tab to reach ${expression}`, timeoutMs, async () => {
+    let value = await tab.evaluate(expression);
     if (done(value)) return value;
-    tab.step();
-    value = tab.evaluate(expression);
+    await tab.step();
+    value = await tab.evaluate(expression);
     return done(value) ? value : undefined;
   });
 }
 
-function settle(tab: BrowserTab, attempts = 200): void {
+async function settle(tab: BrowserTabPromise, attempts = 200): Promise<void> {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    if (tab.step().settled) return;
+    if ((await tab.step()).settled) return;
   }
 }
 
 async function collectEvents(
-  tab: BrowserTab,
+  tab: BrowserTabPromise,
   attempts = 20,
-): Promise<ReturnType<BrowserTab["step"]>["events"]> {
-  const events: ReturnType<BrowserTab["step"]>["events"] = [];
-  return waitUntil("the tab to settle", 2_000, () => {
+): Promise<StepResult["events"]> {
+  const events: StepResult["events"] = [];
+  return waitUntil("the tab to settle", 2_000, async () => {
     for (let attempt = 0; attempt < attempts; attempt += 1) {
-      const step = tab.step();
+      const step = await tab.step();
       events.push(...step.events);
       if (step.settled && step.delayMs === null) return events;
     }
     return undefined;
   });
+}
+
+async function observeEvents(
+  tab: BrowserTabPromise,
+  onEvent: (event: FrameEvent) => void,
+): Promise<() => Promise<void>> {
+  const iterator = (await tab.events())[Symbol.asyncIterator]();
+  let stopped = false;
+  const loop = (async () => {
+    while (!stopped) {
+      const next = await iterator.next();
+      if (next.done) break;
+      onEvent(next.value);
+    }
+  })();
+  return async () => {
+    stopped = true;
+    await iterator.return?.(undefined);
+    await loop.catch(() => undefined);
+  };
 }
 
 async function downloadUbolCrx(): Promise<Uint8Array | null> {
@@ -591,10 +620,10 @@ async function downloadUbolCrx(): Promise<Uint8Array | null> {
 }
 
 async function ubolPopupMessage(
-  popup: BrowserTab,
+  popup: BrowserTabPromise,
   request: Record<string, string>,
 ): Promise<string> {
-  popup.evaluate(`(() => {
+  await popup.evaluate(`(() => {
     globalThis.__tbUbolReply = 'pending';
     chrome.runtime.sendMessage(${JSON.stringify(request)}).then(
       (value) => { globalThis.__tbUbolReply = JSON.stringify(value) ?? 'undefined'; },
@@ -611,7 +640,7 @@ async function ubolPopupMessage(
   );
 }
 
-async function waitForUbolMode(popup: BrowserTab, expected: string): Promise<void> {
+async function waitForUbolMode(popup: BrowserTabPromise, expected: string): Promise<void> {
   await waitUntil(
     `uBlock Origin Lite to store filtering mode ${expected}`,
     120_000,
@@ -629,7 +658,7 @@ async function waitForUbolMode(popup: BrowserTab, expected: string): Promise<voi
 }
 
 async function waitForUbolCosmeticScript(
-  popup: BrowserTab,
+  popup: BrowserTabPromise,
   present: boolean,
 ): Promise<void> {
   await waitUntil(
@@ -651,9 +680,9 @@ async function waitForUbolCosmeticScript(
   );
 }
 
-async function clickUbolLevel(popup: BrowserTab, level: number): Promise<void> {
+async function clickUbolLevel(popup: BrowserTabPromise, level: number): Promise<void> {
   const rect = JSON.parse(
-    popup.evaluate(`(() => {
+    await popup.evaluate(`(() => {
       const el = document.querySelector('.filteringModeSlider span[data-level="${level}"]');
       if (el === null) return 'null';
       const r = el.getBoundingClientRect();
@@ -663,12 +692,12 @@ async function clickUbolLevel(popup: BrowserTab, level: number): Promise<void> {
   expect(rect).not.toBeNull();
   if (rect === null) return;
   for (const tag of ["pointer-move", "pointer-down", "pointer-up"] as const) {
-    popup.dispatchInput({
+    await popup.dispatchInput({
       tag,
       val: { x: rect.x, y: rect.y, button: 0 },
     });
   }
-  popup.step();
+  await popup.step();
 }
 
 beforeAll(async () => {
@@ -705,14 +734,14 @@ describe("live Wasm integration", () => {
       const loginUrl = `${live.baseUrl}${LOGIN_PATH}`;
       const checkUrl = `${live.baseUrl}${CHECK_PATH}`;
 
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
 
       try {
         const navigation = await tab.navigate(loginUrl, { waitUntil: "load" });
         expect(navigation.ok).toBe(true);
         expect(navigation.reason).toBe("load");
-        expect(tab.url()).toBe(`${live.baseUrl}${APP_PATH}`);
+        expect(await tab.url()).toBe(`${live.baseUrl}${APP_PATH}`);
 
         const idbDone = await stepUntil(
           tab,
@@ -721,8 +750,8 @@ describe("live Wasm integration", () => {
         );
         expect(idbDone).toBe("ok");
 
-        const savedStorage = context.exportStorageState();
-        const savedTab = tab.exportTabState();
+        const savedStorage = await context.exportStorageState();
+        const savedTab = await tab.exportTabState();
 
         const auth = savedStorage.cookies.find((cookie) => cookie.name === "auth");
         expect(auth).toBeDefined();
@@ -789,15 +818,15 @@ describe("live Wasm integration", () => {
         expect(JSON.stringify(savedTab)).toContain('"value":"2"');
         expect(JSON.stringify(savedTab)).not.toContain(String.raw`\"2\"`);
 
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
 
-        const nextContext = browser.createUserContext({
+        const nextContext = await browser.createUserContext({
           storageState: roundTrippedStorage,
         });
-        const nextTab = nextContext.createTab();
+        const nextTab = await nextContext.createTab();
         try {
-          nextTab.importTabState(roundTrippedTab);
+          await nextTab.importTabState(roundTrippedTab);
           const checkNavigation = await nextTab.navigate(checkUrl, {
             waitUntil: "load",
           });
@@ -808,16 +837,16 @@ describe("live Wasm integration", () => {
           expect(receivedCookies).toContain("auth=persist-1");
           expect(receivedCookies).toContain("sid=sess-2");
           expect(
-            nextTab.evaluate("document.getElementById('cookies').textContent"),
+            await nextTab.evaluate("document.getElementById('cookies').textContent"),
           ).toBe(receivedCookies);
 
-          expect(nextTab.evaluate("localStorage.getItem('token')")).toBe("secret-123");
+          expect(await nextTab.evaluate("localStorage.getItem('token')")).toBe("secret-123");
           expect(
-            nextTab.evaluate(String.raw`localStorage.getItem('surrogate') === 'a\uD800b'`),
+            await nextTab.evaluate(String.raw`localStorage.getItem('surrogate') === 'a\uD800b'`),
           ).toBe("true");
-          expect(nextTab.evaluate("sessionStorage.getItem('step')")).toBe("2");
+          expect(await nextTab.evaluate("sessionStorage.getItem('step')")).toBe("2");
 
-          nextTab.evaluate(`(function () {
+          await nextTab.evaluate(`(function () {
             window.__idbValue = "pending";
             const open = indexedDB.open("tb_test", 1);
             open.onerror = () => {
@@ -844,12 +873,12 @@ describe("live Wasm integration", () => {
           );
           expect(idbValue).toBe("hello-idb");
         } finally {
-          nextTab.dispose();
-          nextContext.dispose();
+          await nextTab.close();
+          await nextContext.close();
         }
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
@@ -857,42 +886,42 @@ describe("live Wasm integration", () => {
   test("restoreTabState loads the saved entry without growing history", async () => {
     await withBrowser(async (browser) => {
       const restoreUrl = `${live.baseUrl}${RESTORE_PATH}`;
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       let saved: TabState;
       try {
         const navigation = await tab.navigate(restoreUrl, { waitUntil: "load" });
         expect(navigation.ok).toBe(true);
-        expect(tab.title()).toBe("Restored title");
-        saved = tab.exportTabState();
+        expect(await tab.title()).toBe("Restored title");
+        saved = await tab.exportTabState();
         expect(saved.url).toBe(restoreUrl);
         expect(saved.historyIndex).toBe(saved.history.length - 1);
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
 
-      const restoredContext = browser.createUserContext();
-      const restored = restoredContext.createTab();
+      const restoredContext = await browser.createUserContext();
+      const restored = await restoredContext.createTab();
       try {
         const result = await restored.restoreTabState(saved, {
           waitUntil: "load",
         });
         expect(result.ok).toBe(true);
         expect(result.reason).toBe("load");
-        expect(restored.url()).toBe(restoreUrl);
-        expect(restored.title()).toBe("Restored title");
+        expect(await restored.url()).toBe(restoreUrl);
+        expect(await restored.title()).toBe("Restored title");
         expect(
-          restored.evaluate("document.getElementById('mark').textContent"),
+          await restored.evaluate("document.getElementById('mark').textContent"),
         ).toBe("restored page");
 
-        const after = restored.exportTabState();
+        const after = await restored.exportTabState();
         expect(after.history).toEqual(saved.history);
         expect(after.historyIndex).toBe(saved.historyIndex);
         expect(after.history.length).toBe(saved.history.length);
       } finally {
-        restored.dispose();
-        restoredContext.dispose();
+        await restored.close();
+        await restoredContext.close();
       }
     });
   });
@@ -900,29 +929,29 @@ describe("live Wasm integration", () => {
   test("restoreTabState settles a boot XHR started after load", async () => {
     await withBrowser(async (browser) => {
       const bootUrl = `${live.baseUrl}${BOOT_PATH}`;
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       let saved: TabState;
       try {
         const navigation = await tab.navigate(bootUrl, { waitUntil: "load" });
         expect(navigation.ok).toBe(true);
-        saved = tab.exportTabState();
+        saved = await tab.exportTabState();
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
 
-      const restoredContext = browser.createUserContext();
-      const restored = restoredContext.createTab();
+      const restoredContext = await browser.createUserContext();
+      const restored = await restoredContext.createTab();
       try {
         const result = await restored.restoreTabState(saved);
         expect(result.ok).toBe(true);
         expect(
-          restored.evaluate("document.getElementById('mark').textContent"),
+          await restored.evaluate("document.getElementById('mark').textContent"),
         ).toBe("booted:200");
       } finally {
-        restored.dispose();
-        restoredContext.dispose();
+        await restored.close();
+        await restoredContext.close();
       }
     });
   });
@@ -930,29 +959,29 @@ describe("live Wasm integration", () => {
   test("restoreTabState pumps a boot XHR until its timeout fires", async () => {
     await withBrowser(async (browser) => {
       const bootUrl = `${live.baseUrl}${BOOT_TIMEOUT_PATH}`;
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       let saved: TabState;
       try {
         const navigation = await tab.navigate(bootUrl, { waitUntil: "load" });
         expect(navigation.ok).toBe(true);
-        saved = tab.exportTabState();
+        saved = await tab.exportTabState();
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
 
-      const restoredContext = browser.createUserContext();
-      const restored = restoredContext.createTab();
+      const restoredContext = await browser.createUserContext();
+      const restored = await restoredContext.createTab();
       try {
         const result = await restored.restoreTabState(saved);
         expect(result.ok).toBe(true);
         expect(
-          restored.evaluate("document.getElementById('mark').textContent"),
+          await restored.evaluate("document.getElementById('mark').textContent"),
         ).toBe("timed-out");
       } finally {
-        restored.dispose();
-        restoredContext.dispose();
+        await restored.close();
+        await restoredContext.close();
       }
     });
   });
@@ -961,8 +990,8 @@ describe("live Wasm integration", () => {
     let fontCalls = 0;
     await withBrowser(
       async (browser) => {
-        const context = browser.createUserContext();
-        const tab = context.createTab();
+        const context = await browser.createUserContext();
+        const tab = await context.createTab();
         await tab.setContent(
           "<!doctype html><p>before fonts</p>",
           "http://tinybrowser.invalid/",
@@ -976,8 +1005,8 @@ describe("live Wasm integration", () => {
           );
           expect(mounted.ok).toBe(true);
           expect(fontCalls).toBe(0);
-          expect(tab.evaluate("6 * 7")).toBe("42");
-          expect(tab.text()).toBe("mounted before fonts");
+          expect(await tab.evaluate("6 * 7")).toBe("42");
+          expect(await tab.text()).toBe("mounted before fonts");
           expect(fontCalls).toBe(0);
 
           const first = await tab.render(160, 80);
@@ -990,8 +1019,8 @@ describe("live Wasm integration", () => {
           expect(fontCalls).toBe(1);
           expect(second.rgba.length).toBe(160 * 80 * 4);
         } finally {
-          tab.dispose();
-          context.dispose();
+          await tab.close();
+          await context.close();
         }
       },
       {
@@ -1005,8 +1034,8 @@ describe("live Wasm integration", () => {
 
   test("evaluate interrupts an infinite loop and survives a huge timeout", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       await tab.setContent(
         "<!doctype html><p>bounded",
         "http://tb.test/",
@@ -1015,7 +1044,7 @@ describe("live Wasm integration", () => {
         const started = performance.now();
         let interrupted: unknown;
         try {
-          tab.evaluate("while (true) {}", { timeoutMs: Number(50) });
+          await tab.evaluate("while (true) {}", { timeoutMs: Number(50) });
         } catch (error) {
           interrupted = error;
         }
@@ -1024,11 +1053,11 @@ describe("live Wasm integration", () => {
         expect(interrupted).toBeInstanceOf(Error);
         expect(String(interrupted)).toContain("interrupted");
         expect(elapsedMs).toBeLessThan(500);
-        expect(tab.evaluate("1 + 1")).toBe("2");
-        expect(tab.evaluate("21 + 21", { timeoutMs: Number(Number.MAX_SAFE_INTEGER) })).toBe("42");
+        expect(await tab.evaluate("1 + 1")).toBe("2");
+        expect(await tab.evaluate("21 + 21", { timeoutMs: Number(Number.MAX_SAFE_INTEGER) })).toBe("42");
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
@@ -1047,20 +1076,20 @@ describe("live Wasm integration", () => {
       "new Proxy({}, { get: f }).x",
     ];
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       await tab.setContent("<!doctype html><p>deep", "http://tb.test/");
       try {
         for (const shape of shapes) {
-          const result = tab.evaluate(
+          const result = await tab.evaluate(
             `(() => { function f() { return ${shape} } try { f(); return "returned" } catch (error) { return error.name } })()`,
           );
           expect({ shape, result }).toEqual({ shape, result: "RangeError" });
         }
-        expect(tab.evaluate("1 + 1")).toBe("2");
+        expect(await tab.evaluate("1 + 1")).toBe("2");
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
@@ -1068,34 +1097,34 @@ describe("live Wasm integration", () => {
   // https://drafts.csswg.org/css-transitions-1/#starting — the wasm build is the 32-bit one, and the two dropped nodes make the engine reuse their slots for the ones that transition.
   test("a transition on an element in a reused node slot reaches its end value", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       await tab.setContent(
         "<!doctype html><style>p{color:rgb(72,72,72);transition:color .1s}.done p{color:rgb(148,148,148)}</style><body><div></div><ul></ul>",
         "http://transition.test/",
       );
       try {
-        tab.evaluate(
+        await tab.evaluate(
           "const scratch = document.querySelector('div'); scratch.innerHTML = '<i></i><i></i>'; scratch.innerHTML = ''",
         );
-        tab.evaluate(
+        await tab.evaluate(
           "document.querySelector('ul').innerHTML = '<li><p>todo</p></li>'; window.ended = []; document.querySelector('p').addEventListener('transitionend', (event) => ended.push(event.propertyName))",
         );
-        expect(tab.evaluate("getComputedStyle(document.querySelector('p')).color")).toBe("rgb(72, 72, 72)");
-        tab.evaluate("document.querySelector('li').className = 'done'");
+        expect(await tab.evaluate("getComputedStyle(document.querySelector('p')).color")).toBe("rgb(72, 72, 72)");
+        await tab.evaluate("document.querySelector('li').className = 'done'");
         await stepUntil(tab, "String(ended)", (value) => value === "color");
-        expect(tab.evaluate("getComputedStyle(document.querySelector('p')).color")).toBe("rgb(148, 148, 148)");
+        expect(await tab.evaluate("getComputedStyle(document.querySelector('p')).color")).toBe("rgb(148, 148, 148)");
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
 
   test("an AbortSignal stops the pump without cancelling the navigation exchange", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         const controller = new AbortController();
         const started = performance.now();
@@ -1104,7 +1133,7 @@ describe("live Wasm integration", () => {
         });
 
         await waitUntil("the hanging navigation", 2_000, () => live.hangStarted() ? true : undefined);
-        expect(browser.bridge.inFlightFor(tab.owner())).toBe(1);
+        expect(browser.bridge.inFlightFor(tab.owner)).toBe(1);
 
         controller.abort();
         const result = await pending;
@@ -1113,14 +1142,14 @@ describe("live Wasm integration", () => {
         expect(result.ok).toBe(false);
         expect(result.reason).toBe("aborted");
         expect(elapsedMs).toBeLessThan(2_000);
-        const owner = tab.owner();
+        const owner = tab.owner;
         expect(browser.bridge.inFlightFor(owner)).toBe(1);
 
-        tab.dispose();
+        await tab.close();
         expect(browser.bridge.inFlightFor(owner)).toBe(0);
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
@@ -1160,17 +1189,17 @@ function findAx(
 describe("live Wasm 0.9.0 surface", () => {
   test("AX tree, DOM handles, frames, and stale handles", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         const mounted = await tab.setContent(AX_HTML, "http://ax.test/", {
           waitUntil: "load",
         });
         expect(mounted.ok).toBe(true);
-        tab.setViewport(800, 600);
-        settle(tab);
+        await tab.setViewport(800, 600);
+        await settle(tab);
 
-        const tree = tab.getFullAXTree();
+        const tree = await tab.getFullAXTree();
         expect(tree.nodes.length).toBeGreaterThan(0);
         expect(tree.mutationEpoch).toBeGreaterThan(0n);
 
@@ -1184,16 +1213,16 @@ describe("live Wasm 0.9.0 surface", () => {
         const shadow = findAx(tree, "button", "Shadow Action");
         expect(shadow.frame).toBe(0n);
 
-        expect(tab.getFullAXTree({ maxNodes: 3 }).truncated).toBe(true);
-        expect(tab.getFullAXTree({ includeText: false }).nodes.length).toBeLessThan(
+        expect((await tab.getFullAXTree({ maxNodes: 3 })).truncated).toBe(true);
+        expect((await tab.getFullAXTree({ includeText: false })).nodes.length).toBeLessThan(
           tree.nodes.length,
         );
 
-        const axNode = tab.getPartialAXTree(button);
+        const axNode = await tab.getPartialAXTree(button);
         expect(axNode.role).toBe("button");
         expect(axNode.handle).toEqual(button);
 
-        const state = tab.nodeState(textbox);
+        const state = await tab.nodeState(textbox);
         expect(state.tagName).toBe("INPUT");
         expect(state.value).toBe("hello");
         expect(state.visible).toBe(true);
@@ -1201,55 +1230,55 @@ describe("live Wasm 0.9.0 surface", () => {
         expect(state.editable).toBe(true);
         expect(state.focused).toBe(false);
 
-        const attributes = tab.nodeAttributes(textbox);
+        const attributes = await tab.nodeAttributes(textbox);
         expect(attributes).toContainEqual(["id", "email"]);
         expect(attributes.some(([name]) => name === "value")).toBe(true);
 
-        const box = tab.nodeBox(textbox);
+        const box = await tab.nodeBox(textbox);
         expect(box).not.toBeNull();
         expect(box?.width).toBeGreaterThan(0);
         expect(box?.height).toBeGreaterThan(0);
-        const quads = tab.nodeQuads(textbox);
+        const quads = await tab.nodeQuads(textbox);
         expect(quads.length).toBeGreaterThan(0);
         const quad: DomRect | undefined = quads[0];
         expect(quad?.width).toBeGreaterThan(0);
 
-        tab.scrollIntoView(button);
-        tab.focusNode(textbox);
-        expect(tab.nodeState(textbox).focused).toBe(true);
+        await tab.scrollIntoView(button);
+        await tab.focusNode(textbox);
+        expect((await tab.nodeState(textbox)).focused).toBe(true);
 
-        const hit = tab.hitTest(5, 5);
+        const hit = await tab.hitTest(5, 5);
         expect(hit).not.toBeNull();
-        expect(tab.querySelector("#email")).toEqual(textbox);
-        const inputs = tab.querySelectorAll("input");
+        expect(await tab.querySelector("#email")).toEqual(textbox);
+        const inputs = await tab.querySelectorAll("input");
         expect(inputs.length).toBe(2);
         expect(
-          tab.querySelectorAll("option", combobox).length,
+          (await tab.querySelectorAll("option", combobox)).length,
         ).toBeGreaterThan(0);
 
-        const frames = tab.frames();
+        const frames = await tab.frames();
         expect(frames[0]).toEqual({ id: 0n, url: "http://ax.test/" });
         const child = frames.find((frame) => frame.id !== 0n);
         expect(child).toBeDefined();
         expect(child?.parent).toBe(0n);
         expect(
-          tab.evaluate("document.body.textContent", { frame: child?.id ?? 0n }),
+          await tab.evaluate("document.body.textContent", { frame: child?.id ?? 0n }),
         ).toBe("Child");
 
-        const size = tab.contentSize();
+        const size = await tab.contentSize();
         expect(size.height).toBeGreaterThanOrEqual(1200);
         expect(size.width).toBeGreaterThan(0);
-        expect(tab.contentSize(child?.id ?? 0n).height).toBeGreaterThan(0);
+        expect((await tab.contentSize(child?.id ?? 0n)).height).toBeGreaterThan(0);
 
-        const generation = tab.documentGeneration();
+        const generation = await tab.documentGeneration();
         await tab.setContent("<button>Next</button>", "http://ax.test/next", {
           waitUntil: "load",
         });
-        expect(tab.documentGeneration()).not.toBe(generation);
+        expect(await tab.documentGeneration()).not.toBe(generation);
 
         let stale: unknown;
         try {
-          tab.nodeBox(textbox);
+          await tab.nodeBox(textbox);
         } catch (error) {
           stale = error;
         }
@@ -1258,10 +1287,10 @@ describe("live Wasm 0.9.0 surface", () => {
 
         let missing: unknown;
         try {
-          tab.nodeState({
+          await tab.nodeState({
             frame: 0n,
             node: 18_446_744_073_709_551_615n,
-            documentGeneration: tab.documentGeneration(),
+            documentGeneration: await tab.documentGeneration(),
           });
         } catch (error) {
           missing = error;
@@ -1269,23 +1298,23 @@ describe("live Wasm 0.9.0 surface", () => {
         expect(missing).toBeInstanceOf(DomNodeError);
         expect((missing as DomNodeError).code).toBe("missing");
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
 
   test("events, bindings, init scripts, and stop-loading", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       await tab.setContent("<p>events</p>", "http://events.test/");
       try {
-        const contextScript = context.addPreloadScript(
+        const contextScript = await context.addPreloadScript(
           "window.__contextInit = (window.__contextInit || 0) + 1;",
         );
         expect(typeof contextScript).toBe("bigint");
-        const tabScript = tab.addPreloadScript(
+        const tabScript = await tab.addPreloadScript(
           "window.__tabInit = (window.__tabInit || 0) + 1;",
         );
         expect(typeof tabScript).toBe("bigint");
@@ -1295,19 +1324,19 @@ describe("live Wasm 0.9.0 surface", () => {
           "http://init.test/",
         );
         expect(mounted.ok).toBe(true);
-        expect(tab.evaluate("window.__contextInit")).toBe("1");
-        expect(tab.evaluate("window.__tabInit")).toBe("1");
+        expect(await tab.evaluate("window.__contextInit")).toBe("1");
+        expect(await tab.evaluate("window.__tabInit")).toBe("1");
 
-        context.removePreloadScript(contextScript);
-        tab.removePreloadScript(tabScript);
+        await context.removePreloadScript(contextScript);
+        await tab.removePreloadScript(tabScript);
         await tab.setContent("<p>second</p>", "http://init.test/second");
-        expect(tab.evaluate("typeof window.__contextInit")).toBe("undefined");
-        expect(tab.evaluate("typeof window.__tabInit")).toBe("undefined");
+        expect(await tab.evaluate("typeof window.__contextInit")).toBe("undefined");
+        expect(await tab.evaluate("typeof window.__tabInit")).toBe("undefined");
 
-        tab.addBinding("probe");
-        tab.evaluate("console.log('hello-live')");
-        tab.evaluate("probe('payload-live')");
-        tab.evaluate(
+        await tab.addBinding("probe");
+        await tab.evaluate("console.log('hello-live')");
+        await tab.evaluate("probe('payload-live')");
+        await tab.evaluate(
           "setTimeout(function () { throw new Error('boom-live') }, 0)",
         );
         const events = await collectEvents(tab);
@@ -1334,14 +1363,14 @@ describe("live Wasm 0.9.0 surface", () => {
           expect(exceptionEvent.event.val.text).toContain("boom-live");
         }
 
-        tab.stopLoading();
-        const stepped = tab.step();
+        await tab.stopLoading();
+        const stepped = await tab.step();
         expect(
           stepped.events.some((event) => event.event.tag === "load-stopped"),
         ).toBe(true);
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
@@ -1349,11 +1378,11 @@ describe("live Wasm 0.9.0 surface", () => {
   // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
   test("navigation-began reports navigations the embedder starts, reloads included", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       const url = `${live.baseUrl}${AX_PATH}`;
       const began: string[] = [];
-      tab.setEventListener((entry) => {
+      const stopEvents = await observeEvents(tab, (entry) => {
         if (entry.frame === 0n && entry.event.tag === "navigation-began") {
           began.push(entry.event.val);
         }
@@ -1361,10 +1390,14 @@ describe("live Wasm 0.9.0 surface", () => {
       try {
         expect((await tab.navigate(url)).ok).toBe(true);
         expect((await tab.reload()).ok).toBe(true);
+        await waitUntil("navigation-began events", 2_000, () =>
+          began.length >= 2 ? true : undefined,
+        );
         expect(began).toEqual([url, url]);
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await stopEvents();
+        await context.close();
       }
     });
   });
@@ -1372,18 +1405,18 @@ describe("live Wasm 0.9.0 surface", () => {
   // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-must-be-a-replace
   test("the first navigation replaces the initial about:blank entry", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         expect((await tab.navigate(`${live.baseUrl}${AX_PATH}`)).ok).toBe(true);
-        expect(tab.evaluate("String(history.length)")).toBe("1");
-        expect(tab.canGoBack()).toBe(false);
+        expect(await tab.evaluate("String(history.length)")).toBe("1");
+        expect(await tab.canGoBack()).toBe(false);
         expect((await tab.navigate(`${live.baseUrl}${APP_PATH}`)).ok).toBe(true);
-        expect(tab.evaluate("String(history.length)")).toBe("2");
-        expect(tab.canGoBack()).toBe(true);
+        expect(await tab.evaluate("String(history.length)")).toBe("2");
+        expect(await tab.canGoBack()).toBe(true);
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
@@ -1391,10 +1424,10 @@ describe("live Wasm 0.9.0 surface", () => {
   // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context
   test("the initial about:blank document reports no load lifecycle", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       const lifecycle: string[] = [];
-      tab.setEventListener((entry) => {
+      const stopEvents = await observeEvents(tab, (entry) => {
         if (entry.frame !== 0n) return;
         const tag = entry.event.tag;
         if (tag === "dom-content-loaded" || tag === "load" || tag === "navigated") {
@@ -1403,22 +1436,28 @@ describe("live Wasm 0.9.0 surface", () => {
       });
       try {
         tab.raw.render(64, 64);
-        settle(tab);
+        await settle(tab);
         expect(lifecycle).toEqual([]);
         expect((await tab.navigate(`${live.baseUrl}${AX_PATH}`)).ok).toBe(true);
+        await waitUntil("navigation lifecycle events", 2_000, () =>
+          lifecycle.includes("navigated") && lifecycle.includes("load")
+            ? true
+            : undefined,
+        );
         expect(lifecycle).toContain("navigated");
         expect(lifecycle).toContain("load");
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await stopEvents();
+        await context.close();
       }
     });
   });
 
   test("screenshot formats and render preserving the live viewport", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       await tab.setContent(
         "<!doctype html><html><body style='margin:0;background:#ff0000'>" +
           "<div style='width:400px;height:300px;background:#00ff00'></div>" +
@@ -1426,8 +1465,8 @@ describe("live Wasm 0.9.0 surface", () => {
         "http://shot.test/",
       );
       try {
-        tab.setViewport(320, 240);
-        settle(tab);
+        await tab.setViewport(320, 240);
+        await settle(tab);
 
         const png = await tab.captureScreenshot({ width: 100, height: 80 });
         expect(Array.from(png.subarray(0, 8))).toEqual(PNG_SIGNATURE);
@@ -1452,23 +1491,23 @@ describe("live Wasm 0.9.0 surface", () => {
           24,
         );
 
-        expect(tab.evaluate("String(window.innerWidth)")).toBe("320");
+        expect(await tab.evaluate("String(window.innerWidth)")).toBe("320");
         const rendered = await tab.render(80, 60);
         expect(rendered.width).toBe(80);
         expect(rendered.height).toBe(60);
         expect(rendered.rgba.length).toBe(80 * 60 * 4);
-        expect(tab.evaluate("String(window.innerWidth)")).toBe("320");
+        expect(await tab.evaluate("String(window.innerWidth)")).toBe("320");
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
 
   test("device scale factor scales the live viewport captures", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       await tab.setContent(
         "<!doctype html><html><body style='margin:0;background:#ff0000'>" +
           "<style>@media (resolution: 2dppx){body{background:#0000ff}}</style>" +
@@ -1476,14 +1515,14 @@ describe("live Wasm 0.9.0 surface", () => {
         "http://dsf.test/",
       );
       try {
-        tab.setViewport(160, 120);
-        tab.setDeviceScaleFactor(2);
-        settle(tab);
+        await tab.setViewport(160, 120);
+        await tab.setDeviceScaleFactor(2);
+        await settle(tab);
 
-        expect(tab.deviceScaleFactor()).toBe(2);
-        expect(tab.evaluate("String(window.devicePixelRatio)")).toBe("2");
+        expect(await tab.deviceScaleFactor()).toBe(2);
+        expect(await tab.evaluate("String(window.devicePixelRatio)")).toBe("2");
         expect(
-          tab.evaluate("String(matchMedia('(resolution: 2dppx)').matches)"),
+          await tab.evaluate("String(matchMedia('(resolution: 2dppx)').matches)"),
         ).toBe("true");
 
         const rendered = await tab.render(160, 120);
@@ -1500,63 +1539,63 @@ describe("live Wasm 0.9.0 surface", () => {
         });
         expect(pngDimensions(clipped)).toEqual({ width: 40, height: 30 });
 
-        tab.setDeviceScaleFactor(1);
-        expect(tab.evaluate("String(window.devicePixelRatio)")).toBe("1");
+        await tab.setDeviceScaleFactor(1);
+        expect(await tab.evaluate("String(window.devicePixelRatio)")).toBe("1");
         expect(pngDimensions(await tab.captureScreenshot({ width: 160, height: 120 }))).toEqual(
           { width: 160, height: 120 },
         );
-        expect(() => tab.setDeviceScaleFactor(0)).toThrow();
+        await expect(tab.setDeviceScaleFactor(0)).rejects.toThrow();
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
 
   test("extra headers, blocked URLs, and cache controls", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
-        tab.setExtraHTTPHeaders([{ name: "x-probe", value: "on" }]);
+        await tab.setExtraHTTPHeaders([{ name: "x-probe", value: "on" }]);
         const echoed = await tab.navigate(`${live.baseUrl}${ECHO_PATH}`, {
           waitUntil: "load",
         });
         expect(echoed.ok).toBe(true);
         expect(
-          tab.evaluate("document.getElementById('mark').textContent"),
+          await tab.evaluate("document.getElementById('mark').textContent"),
         ).toBe("on");
-        tab.setExtraHTTPHeaders([]);
+        await tab.setExtraHTTPHeaders([]);
 
         const before = live.requests.length;
-        tab.setBlockedURLs([`${live.baseUrl}${BLOCKED_SCRIPT_PATH}`]);
+        await tab.setBlockedURLs([`${live.baseUrl}${BLOCKED_SCRIPT_PATH}`]);
         const blockedPage = await tab.navigate(`${live.baseUrl}${BLOCKED_PATH}`, {
           waitUntil: "load",
         });
         expect(blockedPage.ok).toBe(true);
-        settle(tab);
-        expect(tab.evaluate("typeof window.__blockedScript")).toBe("undefined");
+        await settle(tab);
+        expect(await tab.evaluate("typeof window.__blockedScript")).toBe("undefined");
         expect(live.requests.slice(before)).not.toContain(
           BLOCKED_SCRIPT_PATH,
         );
 
-        tab.setBlockedURLs([`${live.baseUrl}${BLOCKED_PATH}`]);
+        await tab.setBlockedURLs([`${live.baseUrl}${BLOCKED_PATH}`]);
         const blockedNavigation = await tab.navigate(
           `${live.baseUrl}${BLOCKED_PATH}`,
         );
         expect(blockedNavigation.ok).toBe(false);
-        tab.setBlockedURLs([]);
+        await tab.setBlockedURLs([]);
 
-        context.clearCache();
-        context.setCacheDisabled(true);
+        await context.clearCache();
+        await context.setCacheDisabled(true);
         const disabled = await tab.navigate(`${live.baseUrl}${ECHO_PATH}`, {
           waitUntil: "load",
         });
         expect(disabled.ok).toBe(true);
-        context.setCacheDisabled(false);
+        await context.setCacheDisabled(false);
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
@@ -1564,8 +1603,8 @@ describe("live Wasm 0.9.0 surface", () => {
   // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
   test("a deferred script runs after a later inline script in a chunked response", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         const navigation = await tab.navigate(`${live.baseUrl}${DEFER_PATH}`, {
           waitUntil: "load",
@@ -1573,23 +1612,23 @@ describe("live Wasm 0.9.0 surface", () => {
         });
         expect(navigation.ok).toBe(true);
         expect(navigation.reason).toBe("load");
-        expect(tab.evaluate("window.__order.join(',')")).toBe("inline,defer");
-        expect(tab.evaluate("window.__deferSaw")).toBe("yes");
-        expect(tab.evaluate("window.__dcl")).toBe("inline,defer");
-        expect(tab.evaluate("document.getElementById('mark').textContent")).toBe(
+        expect(await tab.evaluate("window.__order.join(',')")).toBe("inline,defer");
+        expect(await tab.evaluate("window.__deferSaw")).toBe("yes");
+        expect(await tab.evaluate("window.__dcl")).toBe("inline,defer");
+        expect(await tab.evaluate("document.getElementById('mark').textContent")).toBe(
           "defer page",
         );
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
 
   test("an external module script does not stall navigation", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         const navigation = await tab.navigate(`${live.baseUrl}${MODULE_PATH}`, {
           waitUntil: "load",
@@ -1598,23 +1637,23 @@ describe("live Wasm 0.9.0 surface", () => {
         expect(navigation.ok).toBe(true);
         expect(navigation.reason).toBe("load");
         expect(navigation.elapsedMs).toBeLessThan(5_000);
-        expect(tab.evaluate("document.getElementById('mark').textContent")).toBe(
+        expect(await tab.evaluate("document.getElementById('mark').textContent")).toBe(
           "module page",
         );
         expect(
-          tab.evaluate("document.getElementById('mark').dataset.moduleRan"),
+          await tab.evaluate("document.getElementById('mark').dataset.moduleRan"),
         ).toBe("yes");
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
 
   test("a static module import chain runs every module", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         const navigation = await tab.navigate(
           `${live.baseUrl}${MODULE_CHAIN_PATH}`,
@@ -1622,25 +1661,25 @@ describe("live Wasm 0.9.0 surface", () => {
         );
         expect(navigation.ok).toBe(true);
         expect(navigation.reason).toBe("load");
-        expect(tab.evaluate("window.__chainA")).toBe("a");
-        expect(tab.evaluate("window.__chainB")).toBe("b");
-        expect(tab.evaluate("document.getElementById('mark').dataset.a")).toBe(
+        expect(await tab.evaluate("window.__chainA")).toBe("a");
+        expect(await tab.evaluate("window.__chainB")).toBe("b");
+        expect(await tab.evaluate("document.getElementById('mark').dataset.a")).toBe(
           "yes",
         );
-        expect(tab.evaluate("document.getElementById('mark').dataset.b")).toBe(
+        expect(await tab.evaluate("document.getElementById('mark').dataset.b")).toBe(
           "yes",
         );
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
 
   test("a dynamic import resolves after the module script runs", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         const navigation = await tab.navigate(
           `${live.baseUrl}${MODULE_DYNAMIC_PATH}`,
@@ -1654,16 +1693,16 @@ describe("live Wasm 0.9.0 surface", () => {
         );
         expect(value).toBe("leaf");
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
 
   test("a timer-string dynamic import resolves", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         await tab.navigate(`${live.baseUrl}/timer-probe`, {
           waitUntil: "load",
@@ -1676,8 +1715,8 @@ describe("live Wasm 0.9.0 surface", () => {
         );
         expect(value).toBe("ok");
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
@@ -1686,8 +1725,8 @@ describe("live Wasm 0.9.0 surface", () => {
     const prompts: PromptRequest[] = [];
     await withBrowser(
       async (browser) => {
-        const context = browser.createUserContext();
-        const tab = context.createTab();
+        const context = await browser.createUserContext();
+        const tab = await context.createTab();
         await tab.setContent(
           `<!doctype html><html><body>
            <input id="keys">
@@ -1712,32 +1751,32 @@ describe("live Wasm 0.9.0 surface", () => {
           "http://input.test/",
         );
         try {
-          const keys = tab.querySelector("#keys");
+          const keys = await tab.querySelector("#keys");
           expect(keys).not.toBeNull();
-          if (keys !== null) tab.focusNode(keys);
-          tab.dispatchInput({
+          if (keys !== null) await tab.focusNode(keys);
+          await tab.dispatchInput({
             tag: "key-down",
             val: { key: "A", modifiers: 8 },
           });
-          tab.dispatchInput({
+          await tab.dispatchInput({
             tag: "key-up",
             val: { key: "A", modifiers: 8 },
           });
-          tab.step();
-          expect(tab.evaluate("String(window.__key)")).toBe("A:true:true");
+          await tab.step();
+          expect(await tab.evaluate("String(window.__key)")).toBe("A:true:true");
 
-          tab.dispatchInput({
+          await tab.dispatchInput({
             tag: "touch-start",
             val: { x: 40, y: 80, button: 0 },
           });
-          tab.dispatchInput({
+          await tab.dispatchInput({
             tag: "touch-end",
             val: { x: 40, y: 80, button: 0 },
           });
-          tab.step();
-          expect(tab.evaluate("String(window.__touch)")).toBe("touch:true");
+          await tab.step();
+          expect(await tab.evaluate("String(window.__touch)")).toBe("touch:true");
 
-          tab.setFileInputFiles("#file", [
+          await tab.setFileInputFiles("#file", [
             {
               name: "note.txt",
               data: new TextEncoder().encode("hello"),
@@ -1745,14 +1784,14 @@ describe("live Wasm 0.9.0 surface", () => {
               lastModified: 5n,
             },
           ]);
-          tab.step();
-          expect(tab.evaluate("String(window.__files)")).toBe(
+          await tab.step();
+          expect(await tab.evaluate("String(window.__files)")).toBe(
             "1:note.txt:text/plain",
           );
 
-          expect(tab.evaluate("prompt('Question', 'seed')")).toBe("typed-live");
-          expect(tab.evaluate("confirm('Continue?')")).toBe("true");
-          expect(tab.evaluate("alert('Notice'); 'after'")).toBe("after");
+          expect(await tab.evaluate("prompt('Question', 'seed')")).toBe("typed-live");
+          expect(await tab.evaluate("confirm('Continue?')")).toBe("true");
+          expect(await tab.evaluate("alert('Notice'); 'after'")).toBe("after");
           expect(prompts.map((prompt) => prompt.kind)).toEqual([
             "prompt",
             "confirm",
@@ -1767,11 +1806,11 @@ describe("live Wasm 0.9.0 surface", () => {
           expect(prompts[1]?.defaultValue).toBeUndefined();
           expect(prompts[2]?.message).toBe("Notice");
 
-          tab.setPromptHandler(() => ({ tag: "dismissed" }));
-          expect(tab.evaluate("prompt('Again', 'x')")).toBe("");
+          await tab.setPromptHandler(() => ({ tag: "dismissed" }));
+          expect(await tab.evaluate("prompt('Again', 'x')")).toBe("");
         } finally {
-          tab.dispose();
-          context.dispose();
+          await tab.close();
+          await context.close();
         }
       },
       {
@@ -1796,27 +1835,27 @@ describe("live Wasm 0.9.0 surface", () => {
 
   test("window.open, cross-tab messaging, storage events, and close", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const opener = context.createTab();
+      const context = await browser.createUserContext();
+      const opener = await context.createTab();
       try {
         const opened = await opener.navigate(`${live.baseUrl}${MULTI_PATH}`, {
           waitUntil: "load",
         });
         expect(opened.ok).toBe(true);
 
-        opener.evaluate("window.__child = window.open('/multi', 'child'); 1");
-        const tabs = context.takeOpenedTabs();
+        await opener.evaluate("window.__child = window.open('/multi', 'child'); 1");
+        const tabs = await context.takeOpenedTabs();
         expect(tabs).toHaveLength(1);
         const entry = tabs[0];
         expect(entry).toBeDefined();
         if (entry === undefined) throw new Error("missing opened tab");
         expect(typeof entry.id).toBe("bigint");
-        const openerId = opener.windowId();
+        const openerId = await opener.windowId();
         expect(typeof openerId).toBe("bigint");
         expect(entry.opener).toBe(openerId ?? undefined);
-        expect(entry.tab.windowId()).toBe(entry.id);
-        expect(entry.tab.windowOpener()).toBe(openerId);
-        expect(context.takeOpenedTabs()).toEqual([]);
+        expect(await entry.tab.windowId()).toBe(entry.id);
+        expect(await entry.tab.windowOpener()).toBe(openerId);
+        expect(await context.takeOpenedTabs()).toEqual([]);
 
         const popup = entry.tab;
         const ready = await stepUntil(
@@ -1826,65 +1865,65 @@ describe("live Wasm 0.9.0 surface", () => {
         );
         expect(ready).toBe("true");
 
-        opener.evaluate("window.__child.postMessage('hello-live', '*')");
-        popup.step();
-        expect(popup.evaluate("String(window.__msg)")).toBe("hello-live");
+        await opener.evaluate("window.__child.postMessage('hello-live', '*')");
+        await popup.step();
+        expect(await popup.evaluate("String(window.__msg)")).toBe("hello-live");
 
-        opener.evaluate("window.__bcSend()");
-        popup.step();
-        expect(popup.evaluate("String(window.__bc)")).toBe("broadcast-live");
+        await opener.evaluate("window.__bcSend()");
+        await popup.step();
+        expect(await popup.evaluate("String(window.__bc)")).toBe("broadcast-live");
 
-        opener.evaluate("localStorage.setItem('live-key', 'live-value')");
-        popup.step();
-        expect(popup.evaluate("String(window.__storage)")).toBe(
+        await opener.evaluate("localStorage.setItem('live-key', 'live-value')");
+        await popup.step();
+        expect(await popup.evaluate("String(window.__storage)")).toBe(
           "live-key=live-value",
         );
 
-        popup.evaluate("window.close()");
+        await popup.evaluate("window.close()");
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-close — the close is a queued task, so it can still be waiting when the script returns.
-        await waitUntil("the popup to close", 2_000, () => {
-          if (popup.isClosed()) return true;
-          popup.step();
-          return popup.isClosed() ? true : undefined;
+        await waitUntil("the popup to close", 2_000, async () => {
+          if (await popup.isClosed()) return true;
+          await popup.step();
+          return (await popup.isClosed()) ? true : undefined;
         });
-        expect(context.takeClosedTabs()).toContain(entry.id);
-        expect(context.takeClosedTabs()).toEqual([]);
+        expect(await context.takeClosedTabs()).toContain(entry.id);
+        expect(await context.takeClosedTabs()).toEqual([]);
 
-        opener.evaluate("window.open('/multi', 'detached', 'noopener')");
-        const detachedEntry = context.takeOpenedTabs()[0];
+        await opener.evaluate("window.open('/multi', 'detached', 'noopener')");
+        const detachedEntry = (await context.takeOpenedTabs())[0];
         expect(detachedEntry).toBeDefined();
         expect(detachedEntry?.opener).toBeUndefined();
         if (detachedEntry !== undefined) {
-          expect(detachedEntry.tab.windowOpener()).toBeNull();
+          expect(await detachedEntry.tab.windowOpener()).toBeNull();
           await stepUntil(
             detachedEntry.tab,
             "String(window.__ready)",
             (value) => value === "true",
           );
           expect(
-            detachedEntry.tab.evaluate("String(window.opener === null)"),
+            await detachedEntry.tab.evaluate("String(window.opener === null)"),
           ).toBe("true");
-          detachedEntry.tab.dispose();
+          await detachedEntry.tab.close();
         }
       } finally {
-        opener.dispose();
-        context.dispose();
+        await opener.close();
+        await context.close();
       }
     });
   });
 
   test("a dedicated worker answers messages, fires timers, fetches, and closes", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         const navigation = await tab.navigate(`${live.baseUrl}${WORKER_PATH}`, {
           waitUntil: "load",
         });
         expect(navigation.ok).toBe(true);
-        settle(tab);
+        await settle(tab);
 
-        const sent = tab.evaluate("window.__workerSend('ping'); 'sent'");
+        const sent = await tab.evaluate("window.__workerSend('ping'); 'sent'");
         expect(sent).toBe("sent");
         expect(
           await stepUntil(
@@ -1894,7 +1933,7 @@ describe("live Wasm 0.9.0 surface", () => {
           ),
         ).toBe("pong");
 
-        tab.evaluate("window.__workerSend('timer')");
+        await tab.evaluate("window.__workerSend('timer')");
         expect(
           await stepUntil(
             tab,
@@ -1903,7 +1942,7 @@ describe("live Wasm 0.9.0 surface", () => {
           ),
         ).toBe("pong,tick");
 
-        tab.evaluate("window.__workerSend('fetch')");
+        await tab.evaluate("window.__workerSend('fetch')");
         expect(
           await stepUntil(
             tab,
@@ -1912,13 +1951,13 @@ describe("live Wasm 0.9.0 surface", () => {
           ),
         ).toBe("pong,tick,status:200");
 
-        tab.evaluate("window.__workerSend('close'); window.__workerSend('ping')");
-        settle(tab);
-        expect(tab.evaluate("window.__workerEvents.join(',')")).toBe(
+        await tab.evaluate("window.__workerSend('close'); window.__workerSend('ping')");
+        await settle(tab);
+        expect(await tab.evaluate("window.__workerEvents.join(',')")).toBe(
           "pong,tick,status:200",
         );
 
-        tab.evaluate("window.__sharedSend('ping')");
+        await tab.evaluate("window.__sharedSend('ping')");
         expect(
           await stepUntil(
             tab,
@@ -1927,8 +1966,8 @@ describe("live Wasm 0.9.0 surface", () => {
           ),
         ).toBe("shared:ping");
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
@@ -1936,16 +1975,16 @@ describe("live Wasm 0.9.0 surface", () => {
   // https://github.com/tinybrowser-dev/tinybrowser/issues/610 — the cooperative surface cannot block its one thread on the network, so it names the feature and the tracking issue
   test("a wasm worker rejects blocking network features with the issue link", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         const navigation = await tab.navigate(`${live.baseUrl}${WORKER_PATH}`, {
           waitUntil: "load",
         });
         expect(navigation.ok).toBe(true);
-        settle(tab);
+        await settle(tab);
 
-        tab.evaluate("window.__workerSend('import-http')");
+        await tab.evaluate("window.__workerSend('import-http')");
         expect(
           await stepUntil(
             tab,
@@ -1954,7 +1993,7 @@ describe("live Wasm 0.9.0 surface", () => {
           ),
         ).toBe("import:NetworkError:issue");
 
-        tab.evaluate("window.__workerSend('sync-xhr')");
+        await tab.evaluate("window.__workerSend('sync-xhr')");
         expect(
           await stepUntil(
             tab,
@@ -1963,8 +2002,8 @@ describe("live Wasm 0.9.0 surface", () => {
           ),
         ).toBe("import:NetworkError:issue,sync:NetworkError:issue");
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
@@ -1975,7 +2014,7 @@ describe("live Wasm extensions", () => {
   test("installs an unpacked extension, loads its page, and triggers its popup", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/live-popup",
@@ -1999,37 +2038,37 @@ describe("live Wasm extensions", () => {
       expect(extension.version).toBe("1.0");
       expect(extension.lifetime).toBe("persistent");
       expect(extension.source).toBe("unpacked");
-      expect(browser.getExtensions().map((listed) => listed.id)).toEqual([
+      expect((await browser.getExtensions()).map((listed) => listed.id)).toEqual([
         extension.id,
       ]);
 
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         const navigation = await tab.navigate(
           `chrome-extension://${extension.id}/popup.html`,
           { waitUntil: "load" },
         );
         expect(navigation.ok).toBe(true);
-        expect(tab.title()).toBe("Live Popup");
-        expect(tab.evaluate("document.getElementById('popup').textContent")).toBe(
+        expect(await tab.title()).toBe("Live Popup");
+        expect(await tab.evaluate("document.getElementById('popup').textContent")).toBe(
           "open",
         );
 
-        const popup = extension.triggerAction(tab);
+        const popup = await extension.triggerAction(tab);
         expect(popup).not.toBeNull();
-        expect(popup?.url()).toBe(
+        expect(await popup?.url()).toBe(
           `chrome-extension://${extension.id}/popup.html`,
         );
-        expect(popup?.title()).toBe("Live Popup");
-        expect(context.takeOpenedTabs()).toEqual([]);
-        popup?.dispose();
+        expect(await popup?.title()).toBe("Live Popup");
+        expect(await context.takeOpenedTabs()).toEqual([]);
+        await popup?.close();
 
-        extension.uninstall();
-        expect(browser.getExtensions()).toEqual([]);
+        await extension.uninstall();
+        expect(await browser.getExtensions()).toEqual([]);
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
@@ -2038,7 +2077,7 @@ describe("live Wasm extensions", () => {
   test("an MV3 background service worker answers a popup message", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/live-worker",
@@ -2092,8 +2131,8 @@ describe("live Wasm extensions", () => {
         { grant: "declared" },
       );
 
-      const context = browser.createUserContext();
-      const popup = context.createTab();
+      const context = await browser.createUserContext();
+      const popup = await context.createTab();
       try {
         const navigation = await popup.navigate(
           `chrome-extension://${extension.id}/popup.html`,
@@ -2110,10 +2149,10 @@ describe("live Wasm extensions", () => {
           state: { background: "lib:ran" },
           workerReply: "lib:worker",
         });
-        extension.uninstall();
+        await extension.uninstall();
       } finally {
-        popup.dispose();
-        context.dispose();
+        await popup.close();
+        await context.close();
       }
     });
   });
@@ -2122,7 +2161,7 @@ describe("live Wasm extensions", () => {
   test("runs chrome.tabs.query and the action badge in an extension page", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/live-tabs",
@@ -2158,8 +2197,8 @@ globalThis.probe = undefined;
         },
         { grant: "declared" },
       );
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         const navigation = await tab.navigate(
           `chrome-extension://${extension.id}/page.html`,
@@ -2183,15 +2222,15 @@ globalThis.probe = undefined;
         );
         expect(probe.badge).toBe("7");
 
-        const view = extension.actionView(tab);
+        const view = await extension.actionView(tab);
         expect(view.badgeText).toBe("7");
         expect(view.badgeBackgroundColor).toEqual(
           new Uint8Array([0, 255, 0, 255]),
         );
         expect(view.title).toBe("Live Action");
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
@@ -2200,7 +2239,7 @@ globalThis.probe = undefined;
   test("drives a tab through chrome.debugger and reads chrome.cookies", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/live-debugger",
@@ -2245,8 +2284,8 @@ globalThis.probe = undefined;
         },
         { grant: "declared" },
       );
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         const navigation = await tab.navigate(
           `chrome-extension://${extension.id}/page.html`,
@@ -2268,17 +2307,18 @@ globalThis.probe = undefined;
         expect(probe.cookie).toBe("1");
         expect(probe.removed).toBe(true);
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
 
-  test("refuses a manifest that asks for more than the explicit grant", async () => {    await withBrowser(async (browser) => {
+  test("refuses a manifest that asks for more than the explicit grant", async () => {
+    await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
       let error: unknown;
       try {
-        browser.installExtension(
+        await browser.installExtension(
           {
             type: "files",
             rootPathForId: "/extensions/live-grant",
@@ -2307,14 +2347,14 @@ globalThis.probe = undefined;
           "the grant does not cover what the manifest requires: API permissions [storage]",
         );
       }
-      expect(browser.getExtensions()).toEqual([]);
+      expect(await browser.getExtensions()).toEqual([]);
     });
   });
 
   test("grants exactly what the manifest declares when asked", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/live-declared",
@@ -2334,18 +2374,18 @@ globalThis.probe = undefined;
       );
       expect(extension.name).toBe("Declared Grant");
       expect(extension.lifetime).toBe("persistent");
-      expect(browser.getExtensions().map((listed) => listed.id)).toEqual([
+      expect((await browser.getExtensions()).map((listed) => listed.id)).toEqual([
         extension.id,
       ]);
-      extension.uninstall();
-      expect(browser.getExtensions()).toEqual([]);
+      await extension.uninstall();
+      expect(await browser.getExtensions()).toEqual([]);
     });
   });
 
   test("a dynamic declarativeNetRequest rule blocks a subresource", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/live-dnr",
@@ -2368,9 +2408,9 @@ globalThis.probe = undefined;
         { grant: "declared" },
       );
 
-      const context = browser.createUserContext();
-      const popup = context.createTab();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const popup = await context.createTab();
+      const tab = await context.createTab();
       try {
         const navigation = await popup.navigate(
           `chrome-extension://${extension.id}/popup.html`,
@@ -2382,10 +2422,10 @@ globalThis.probe = undefined;
           waitUntil: "load",
         });
         expect(plain.ok).toBe(true);
-        settle(tab);
-        expect(tab.evaluate("String(window.__blockedScript)")).toBe("true");
+        await settle(tab);
+        expect(await tab.evaluate("String(window.__blockedScript)")).toBe("true");
 
-        popup.evaluate(`(() => {
+        await popup.evaluate(`(() => {
           window.__dnr = "pending";
           const namespace = chrome.declarativeNetRequest;
           const present = typeof namespace === "object" && namespace !== null;
@@ -2432,15 +2472,15 @@ globalThis.probe = undefined;
           waitUntil: "load",
         });
         expect(blocked.ok).toBe(true);
-        settle(tab);
-        expect(tab.evaluate("typeof window.__blockedScript")).toBe("undefined");
+        await settle(tab);
+        expect(await tab.evaluate("typeof window.__blockedScript")).toBe("undefined");
         expect(live.requests.slice(before)).not.toContain(
           BLOCKED_SCRIPT_PATH,
         );
       } finally {
-        tab.dispose();
-        popup.dispose();
-        context.dispose();
+        await tab.close();
+        await popup.close();
+        await context.close();
       }
     });
   });
@@ -2448,7 +2488,7 @@ globalThis.probe = undefined;
   test("an extension page injects a function into a tab through chrome.scripting", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/live-scripting",
@@ -2468,9 +2508,9 @@ globalThis.probe = undefined;
         { grant: "declared" },
       );
 
-      const context = browser.createUserContext();
-      const page = context.createTab();
-      const target = context.createTab();
+      const context = await browser.createUserContext();
+      const page = await context.createTab();
+      const target = await context.createTab();
       try {
         const extensionPage = await page.navigate(
           `chrome-extension://${extension.id}/page.html`,
@@ -2484,7 +2524,7 @@ globalThis.probe = undefined;
         );
         expect(targetPage.ok).toBe(true);
 
-        page.evaluate(`(() => {
+        await page.evaluate(`(() => {
           window.__scripting = "pending";
           (async () => {
             for (let id = 1; id < 32; id++) {
@@ -2515,9 +2555,9 @@ globalThis.probe = undefined;
           result: { href: "http://scripting.test/", title: "Target" },
         });
       } finally {
-        target.dispose();
-        page.dispose();
-        context.dispose();
+        await target.close();
+        await page.close();
+        await context.close();
       }
     });
   });
@@ -2525,7 +2565,7 @@ globalThis.probe = undefined;
   test("user scripts need the embedder toggle", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/live-user-scripts",
@@ -2545,13 +2585,13 @@ globalThis.probe = undefined;
         { grant: "declared" },
       );
 
-      const context = browser.createUserContext();
-      const page = context.createTab();
+      const context = await browser.createUserContext();
+      const page = await context.createTab();
       try {
         await page.navigate(`chrome-extension://${extension.id}/page.html`, {
           waitUntil: "load",
         });
-        page.evaluate(`(() => {
+        await page.evaluate(`(() => {
           window.__userScripts = "pending";
           chrome.userScripts
             .register([{ id: "live", matches: ["http://scripting.test/*"], js: [{ code: "1" }] }])
@@ -2565,8 +2605,8 @@ globalThis.probe = undefined;
         );
         expect(state).toContain("userScripts API is not available");
       } finally {
-        page.dispose();
-        context.dispose();
+        await page.close();
+        await context.close();
       }
     });
   });
@@ -2574,7 +2614,7 @@ globalThis.probe = undefined;
   test("the embedder toggle enables user scripts", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/live-user-scripts-on",
@@ -2594,9 +2634,9 @@ globalThis.probe = undefined;
         { grant: "declared" },
       );
 
-      const context = browser.createUserContext();
-      const page = context.createTab();
-      const target = context.createTab();
+      const context = await browser.createUserContext();
+      const page = await context.createTab();
+      const target = await context.createTab();
       try {
         await page.navigate(`chrome-extension://${extension.id}/page.html`, {
           waitUntil: "load",
@@ -2604,7 +2644,7 @@ globalThis.probe = undefined;
         await target.setContent("<!doctype html><title>Target</title>", "http://scripting.test/", {
           waitUntil: "load",
         });
-        page.evaluate(`(() => {
+        await page.evaluate(`(() => {
           window.__userScripts = "pending";
           (async () => {
             await chrome.userScripts.register([{
@@ -2630,14 +2670,14 @@ globalThis.probe = undefined;
         );
         expect(state).toBe("done");
         expect(
-          target.evaluate(
+          await target.evaluate(
             "document.documentElement.dataset.userExecute",
           ),
         ).toBe("yes");
       } finally {
-        target.dispose();
-        page.dispose();
-        context.dispose();
+        await target.close();
+        await page.close();
+        await context.close();
       }
     }, { allowUserScripts: true });
   });
@@ -2646,7 +2686,7 @@ globalThis.probe = undefined;
   test("a static declarativeNetRequest rule resource blocks a subresource", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/live-static-dnr",
@@ -2693,9 +2733,9 @@ chrome.declarativeNetRequest.getEnabledRulesets().then(
         { grant: "declared" },
       );
 
-      const context = browser.createUserContext();
-      const page = context.createTab();
-      const target = context.createTab();
+      const context = await browser.createUserContext();
+      const page = await context.createTab();
+      const target = await context.createTab();
       try {
         const extensionPage = await page.navigate(
           `chrome-extension://${extension.id}/page.html`,
@@ -2715,13 +2755,13 @@ chrome.declarativeNetRequest.getEnabledRulesets().then(
           { waitUntil: "load" },
         );
         expect(navigation.ok).toBe(true);
-        settle(target);
-        expect(target.evaluate("typeof window.__adsScript")).toBe("undefined");
+        await settle(target);
+        expect(await target.evaluate("typeof window.__adsScript")).toBe("undefined");
         expect(live.requests).not.toContain(ADS_SCRIPT_PATH);
       } finally {
-        target.dispose();
-        page.dispose();
-        context.dispose();
+        await target.close();
+        await page.close();
+        await context.close();
       }
     });
   });
@@ -2730,7 +2770,7 @@ chrome.declarativeNetRequest.getEnabledRulesets().then(
   test("chrome.storage.local and chrome.storage.session round-trip in an extension page", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/live-storage",
@@ -2767,8 +2807,8 @@ globalThis.probe = undefined;
         { grant: "declared" },
       );
 
-      const context = browser.createUserContext();
-      const page = context.createTab();
+      const context = await browser.createUserContext();
+      const page = await context.createTab();
       try {
         const navigation = await page.navigate(
           `chrome-extension://${extension.id}/page.html`,
@@ -2787,8 +2827,8 @@ globalThis.probe = undefined;
           remaining: ["filteringLevel"],
         });
       } finally {
-        page.dispose();
-        context.dispose();
+        await page.close();
+        await context.close();
       }
     });
   });
@@ -2797,7 +2837,7 @@ globalThis.probe = undefined;
   test("a registered content script stylesheet hides a matching element", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/live-cosmetic",
@@ -2839,9 +2879,9 @@ globalThis.probe = 'ready';
         { grant: "declared" },
       );
 
-      const context = browser.createUserContext();
-      const page = context.createTab();
-      const target = context.createTab();
+      const context = await browser.createUserContext();
+      const page = await context.createTab();
+      const target = await context.createTab();
       try {
         const extensionPage = await page.navigate(
           `chrome-extension://${extension.id}/page.html`,
@@ -2856,7 +2896,7 @@ globalThis.probe = 'ready';
           ),
         ).toBe("ready");
 
-        page.evaluate(`(() => {
+        await page.evaluate(`(() => {
           globalThis.__state = 'pending';
           globalThis.register().then(
             () => { globalThis.__state = 'ok'; },
@@ -2884,7 +2924,7 @@ globalThis.probe = 'ready';
           ),
         ).toBe("none");
 
-        page.evaluate(`(() => {
+        await page.evaluate(`(() => {
           globalThis.__state = 'pending';
           globalThis.unregister().then(
             () => { globalThis.__state = 'ok'; },
@@ -2905,14 +2945,14 @@ globalThis.probe = 'ready';
         );
         expect(unfiltered.ok).toBe(true);
         expect(
-          target.evaluate(
+          await target.evaluate(
             "getComputedStyle(document.getElementById('ad-banner-1')).display",
           ),
         ).not.toBe("none");
       } finally {
-        target.dispose();
-        page.dispose();
-        context.dispose();
+        await target.close();
+        await page.close();
+        await context.close();
       }
     });
   });
@@ -2920,7 +2960,7 @@ globalThis.probe = 'ready';
   test("a uBlock Origin Lite shaped extension blocks, hides, and turns off for the site", async () => {
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/live-ubol",
@@ -3040,16 +3080,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         { grant: "declared" },
       );
 
-      const context = browser.createUserContext();
-      const popup = context.createTab();
-      const first = context.createTab();
+      const context = await browser.createUserContext();
+      const popup = await context.createTab();
+      const first = await context.createTab();
       try {
         const beforeFirst = live.requests.length;
         await first.navigate(`${live.baseUrl}${AD_PAGE_PATH}`, {
           waitUntil: "load",
         });
-        settle(first);
-        expect(first.evaluate("String(window.__adsScript)")).toBe("undefined");
+        await settle(first);
+        expect(await first.evaluate("String(window.__adsScript)")).toBe("undefined");
         expect(live.requests.slice(beforeFirst)).not.toContain(ADS_SCRIPT_PATH);
 
         await popup.navigate(`chrome-extension://${extension.id}/popup.html`, {
@@ -3062,7 +3102,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         );
         expect(host).toBe("127.0.0.1");
 
-        popup.evaluate(`(() => {
+        await popup.evaluate(`(() => {
           globalThis.__mode = "pending";
           globalThis.setFilteringMode(3).then(
             (level) => { globalThis.__mode = String(level); },
@@ -3077,13 +3117,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ),
         ).toBe("3");
 
-        const filtered = context.createTab();
+        const filtered = await context.createTab();
         try {
           await filtered.navigate(`${live.baseUrl}${AD_PAGE_PATH}`, {
             waitUntil: "load",
           });
-          settle(filtered);
-          expect(filtered.evaluate("String(window.__adsScript)")).toBe(
+          await settle(filtered);
+          expect(await filtered.evaluate("String(window.__adsScript)")).toBe(
             "undefined",
           );
           expect(
@@ -3094,10 +3134,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             ),
           ).toBe("none");
         } finally {
-          filtered.dispose();
+          await filtered.close();
         }
 
-        popup.evaluate(`(() => {
+        await popup.evaluate(`(() => {
           globalThis.__mode = "pending";
           globalThis.setFilteringMode(0).then(
             (level) => { globalThis.__mode = String(level); },
@@ -3112,31 +3152,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ),
         ).toBe("0");
 
-        const unfiltered = context.createTab();
+        const unfiltered = await context.createTab();
         try {
           const beforeUnfiltered = live.requests.length;
           await unfiltered.navigate(`${live.baseUrl}${AD_PAGE_PATH}`, {
             waitUntil: "load",
           });
-          settle(unfiltered);
-          expect(unfiltered.evaluate("String(window.__adsScript)")).toBe(
+          await settle(unfiltered);
+          expect(await unfiltered.evaluate("String(window.__adsScript)")).toBe(
             "true",
           );
           expect(live.requests.slice(beforeUnfiltered)).toContain(
             ADS_SCRIPT_PATH,
           );
           expect(
-            unfiltered.evaluate(
+            await unfiltered.evaluate(
               "getComputedStyle(document.getElementById('ad-banner-1')).display",
             ),
           ).not.toBe("none");
         } finally {
-          unfiltered.dispose();
+          await unfiltered.close();
         }
       } finally {
-        first.dispose();
-        popup.dispose();
-        context.dispose();
+        await first.close();
+        await popup.close();
+        await context.close();
       }
     });
   });
@@ -3160,7 +3200,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       };
       await withBrowser(
         async (browser) => {
-          const extension = browser.installExtension(
+          const extension = await browser.installExtension(
             { type: "archive", bytes: crx },
             { grant: "declared" },
           );
@@ -3168,8 +3208,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           expect(extension.name).toBe("uBlock Origin Lite");
           expect(extension.source).toBe("archive");
 
-          const context = browser.createUserContext();
-          const tab = context.createTab();
+          const context = await browser.createUserContext();
+          const tab = await context.createTab();
           try {
             const first = await tab.navigate(`${live.baseUrl}${UBOL_PAGE_PATH}`, {
               waitUntil: "load",
@@ -3186,7 +3226,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             ).toBe("blocked");
             expect(adRequests).toEqual([]);
 
-            const popup = extension.triggerAction(tab);
+            const popup = await extension.triggerAction(tab);
             expect(popup).not.toBeNull();
             if (popup === null) return;
             try {
@@ -3199,7 +3239,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               );
               expect(["0", "1", "2", "3"]).toContain(level);
               expect(
-                popup.evaluate("document.querySelector('#hostname').textContent"),
+                await popup.evaluate("document.querySelector('#hostname').textContent"),
               ).toBe("127.0.0.1");
 
               await clickUbolLevel(popup, 3);
@@ -3248,16 +3288,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               ).toBe("loaded");
               expect(adRequests.length).toBeGreaterThan(0);
               expect(
-                tab.evaluate(
+                await tab.evaluate(
                   "getComputedStyle(document.getElementById('ad-banner-1')).display",
                 ),
               ).not.toBe("none");
             } finally {
-              popup.dispose();
+              await popup.close();
             }
           } finally {
-            tab.dispose();
-            context.dispose();
+            await tab.close();
+            await context.close();
           }
         },
         { fetch: fetchAdHost },
@@ -3270,43 +3310,43 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 describe("live Wasm time zone", () => {
   test("Date and Intl use the host zone by default", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         await tab.setContent("<!doctype html><title>zone</title>", "http://zone.test/", {
           waitUntil: "load",
         });
-        expect(tab.evaluate("new Date(0).getTimezoneOffset()")).toBe(
+        expect(await tab.evaluate("new Date(0).getTimezoneOffset()")).toBe(
           String(new Date(0).getTimezoneOffset()),
         );
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
 
   test("an explicit context time zone backs Date and Intl", async () => {
     await withBrowser(async (browser) => {
-      const context = browser.createUserContext({ timeZone: "Asia/Jakarta" });
-      const tab = context.createTab();
+      const context = await browser.createUserContext({ timeZone: "Asia/Jakarta" });
+      const tab = await context.createTab();
       try {
         await tab.setContent("<!doctype html><title>zone</title>", "http://zone.test/", {
           waitUntil: "load",
         });
-        expect(tab.evaluate("new Date(0).getTimezoneOffset()")).toBe("-420");
-        expect(tab.evaluate("new Date(0).toString()")).toBe(
+        expect(await tab.evaluate("new Date(0).getTimezoneOffset()")).toBe("-420");
+        expect(await tab.evaluate("new Date(0).toString()")).toBe(
           "Thu Jan 01 1970 07:00:00 GMT+0700",
         );
-        expect(tab.evaluate("new Date(2026, 11, 5).toISOString()")).toBe(
+        expect(await tab.evaluate("new Date(2026, 11, 5).toISOString()")).toBe(
           "2026-12-04T17:00:00.000Z",
         );
-        expect(tab.evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone")).toBe(
+        expect(await tab.evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone")).toBe(
           "Asia/Jakarta",
         );
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     });
   });
@@ -3332,7 +3372,11 @@ const RENDER_HTML = `<!doctype html>
 describe("live Wasm memory", () => {
   test("rendering in a fresh context and disposing it returns the memory", async () => {
     const memories: WebAssembly.Memory[] = [];
-    const browser = await launchLiveBrowser(WASM_DIRECTORY, {
+    const browser = await createTinyBrowser({
+      module: { bytes: await loadCoreModuleBytes(WASM_DIRECTORY) },
+      fetch: globalThis.fetch,
+      webSocket: headerWebSocket,
+      files: {},
       instantiate: (getCoreModule, imports) =>
         instantiate(getCoreModule, imports, async (core, coreImports) => {
           const instance = await WebAssembly.instantiate(core, coreImports);
@@ -3344,14 +3388,14 @@ describe("live Wasm memory", () => {
     });
     const bytes = () => memories.reduce((total, memory) => total + memory.buffer.byteLength, 0);
     const render = async () => {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
-      tab.setViewport(400, 200);
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
+      await tab.setViewport(400, 200);
       await tab.setContent(RENDER_HTML, "https://card.test/", { waitUntil: "load" });
-      expect(tab.evaluate("document.getElementById('title').textContent")).toBe("module ran");
+      expect(await tab.evaluate("document.getElementById('title').textContent")).toBe("module ran");
       await tab.captureScreenshot({ width: 400, height: 200 });
-      tab.dispose();
-      context.dispose();
+      await tab.close();
+      await context.close();
     };
     try {
       expect(memories.length).toBeGreaterThan(0);
@@ -3428,8 +3472,8 @@ describe("live Wasm logging", () => {
       },
     });
     try {
-      const context = debugBrowser.createUserContext();
-      const tab = context.createTab();
+      const context = await debugBrowser.createUserContext();
+      const tab = await context.createTab();
       try {
         await tab.setContent(
           "<!doctype html><title>log</title><script>console.log(\"hi\")</script>",
@@ -3437,8 +3481,8 @@ describe("live Wasm logging", () => {
           { waitUntil: "load" },
         );
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     } finally {
       await debugBrowser.close();
@@ -3457,15 +3501,15 @@ describe("live Wasm logging", () => {
       },
     });
     try {
-      const context = errorBrowser.createUserContext();
-      const tab = context.createTab();
+      const context = await errorBrowser.createUserContext();
+      const tab = await context.createTab();
       try {
         await tab.setContent("<!doctype html><title>quiet</title>", "https://quiet.test/", {
           waitUntil: "load",
         });
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     } finally {
       await errorBrowser.close();
@@ -3495,7 +3539,11 @@ describe("live Wasm WASI surface", () => {
   test("live session invokes only stateless WASI imports", async () => {
     const calledWasi = new Set<string>();
     const logs: Array<{ level: LogLevel; message: string }> = [];
-    const browser = await launchLiveBrowser(WASM_DIRECTORY, {
+    const browser = await createTinyBrowser({
+      module: { bytes: await loadCoreModuleBytes(WASM_DIRECTORY) },
+      fetch: globalThis.fetch,
+      webSocket: headerWebSocket,
+      files: {},
       logLevel: "debug",
       onLog: (level, message) => {
         logs.push({ level, message });
@@ -3528,10 +3576,10 @@ describe("live Wasm WASI surface", () => {
         }),
     });
     try {
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
-        tab.setViewport(320, 180);
+        await tab.setViewport(320, 180);
         await tab.setContent(
           `<!doctype html>
           <body style="margin:0;width:320px;height:180px;background:#112233">
@@ -3561,8 +3609,8 @@ describe("live Wasm WASI surface", () => {
         const png = await tab.captureScreenshot({ width: 320, height: 180 });
         expect(png.byteLength).toBeGreaterThan(0);
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
     } finally {
       await browser.close();
@@ -3610,7 +3658,7 @@ describe("live Wasm Browser MCP", () => {
     }
     await withBrowser(async (browser) => {
       const encoder = new TextEncoder();
-      const extension = browser.installExtension(
+      const extension = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/browser-mcp",
@@ -3635,7 +3683,7 @@ describe("live Wasm Browser MCP", () => {
       }).toString("base64");
       const dataBase64 = Buffer.from(data).toString("base64");
 
-      const surface = browser.installExtension(
+      const surface = await browser.installExtension(
         {
           type: "files",
           rootPathForId: "/extensions/mcp-surface",
@@ -3689,8 +3737,8 @@ globalThis.probe = undefined;
         { grant: "declared" },
       );
 
-      const context = browser.createUserContext();
-      const tab = context.createTab();
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
       try {
         const navigation = await tab.navigate(
           `chrome-extension://${surface.id}/page.html`,
@@ -3728,19 +3776,19 @@ globalThis.probe = undefined;
         expect(probe.fileAccess).toBe(false);
         expect(probe.incognitoAccess).toBe(false);
       } finally {
-        tab.dispose();
-        context.dispose();
+        await tab.close();
+        await context.close();
       }
 
-      const workerContext = browser.createUserContext();
-      const popup = workerContext.createTab();
+      const workerContext = await browser.createUserContext();
+      const popup = await workerContext.createTab();
       try {
         const navigation = await popup.navigate(
           `chrome-extension://${extension.id}/popup.html`,
           { waitUntil: "load" },
         );
         expect(navigation.ok).toBe(true);
-        popup.evaluate(`
+        await popup.evaluate(`
 globalThis.workerProbe = undefined;
 try {
   chrome.runtime.sendMessage({ browserControl: 'getBrowserControl' }).then(
@@ -3782,8 +3830,8 @@ try {
         expect(probe.reply?.output?.paused).toBe(false);
         expect(probe.reply?.output?.connection?.state?.length).toBeGreaterThan(0);
       } finally {
-        popup.dispose();
-        workerContext.dispose();
+        await popup.close();
+        await workerContext.close();
       }
     });
   }, 120_000);
@@ -4153,7 +4201,7 @@ describe("live Wasm OpenCode Browse", () => {
           loadFonts: async () => [readFileSync(FONT_PATH)],
         });
         browser = live;
-        const extension = live.installExtension(
+        const extension = await live.installExtension(
           { type: "archive", bytes: archive },
           { grant: "declared" },
         );
@@ -4161,8 +4209,8 @@ describe("live Wasm OpenCode Browse", () => {
         expect(extension.version).toMatch(/^\d+\.\d+\.\d+/);
         expect(extension.source).toBe("archive");
 
-        const context = live.createUserContext();
-        const tab = context.createTab();
+        const context = await live.createUserContext();
+        const tab = await context.createTab();
         const onboarding = await tab.navigate(
           `chrome-extension://${extension.id}/onboarding.html#code=${code}&port=${port}`,
           { waitUntil: "load" },
@@ -4179,17 +4227,17 @@ describe("live Wasm OpenCode Browse", () => {
             pairingFailure = error;
           },
         );
-        await waitUntil("the browse relay to pair", 110_000, () => {
+        await waitUntil("the browse relay to pair", 110_000, async () => {
           if (pairingFailure !== undefined) throw pairingFailure;
           if (paired) return true;
-          live.step();
+          await live.step();
           return undefined;
         });
 
         pumping = true;
         pumpTask = (async () => {
           while (pumping) {
-            live.step();
+            await live.step();
             await new Promise((resolve) => { setTimeout(resolve, 5); });
           }
         })();
