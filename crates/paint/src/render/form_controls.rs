@@ -1,6 +1,6 @@
 use super::ElementCx;
 use crate::color::{Color, ToColorColor as _};
-use anyrender::{AntiAliasing, PaintScene};
+use crate::scene::{AntiAliasing, PaintScene};
 use kurbo::{Affine, BezPath, Cap, Circle, Join, Point, Rect, Stroke};
 use layout::CopyStyleGetters;
 use layout::local_name;

@@ -1,5 +1,4 @@
-use anyrender::filters::{Filter, FilterEffect};
-use anyrender::{AntiAliasing, PaintScene};
+use crate::scene::{AntiAliasing, Filter, FilterEffect, Paint, PaintScene};
 use kurbo::{Affine, BezPath, Cap, Circle, Rect, Stroke, Vec2};
 use layout::CopyStyleGetters;
 use layout::{DocRef, NodeId, node::TextBrush, util::ToColorColor};
@@ -242,7 +241,7 @@ struct DecorationPen {
     x: f64,
     width: f64,
     baseline: f32,
-    brush: anyrender::Paint,
+    brush: Paint,
     style: TextDecorationStyle,
 }
 
@@ -452,7 +451,7 @@ pub(crate) fn flush_line_decorations(
         if let Some(clip) = &clip {
             scene.push_clip_layer(Fill::NonZero, transform, clip);
         }
-        let brush = anyrender::Paint::from(brush_override.unwrap_or(deco.color));
+        let brush = Paint::from(brush_override.unwrap_or(deco.color));
 
         let (inset_start, inset_end) = match &deco.inset {
             GenericTextDecorationInset::LengthPercentage { start, end } => {

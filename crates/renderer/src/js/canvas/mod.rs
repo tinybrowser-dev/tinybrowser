@@ -8,9 +8,7 @@ mod text;
 
 pub(crate) use host::{CanvasHost, CanvasId, ElementCanvas, OffscreenCanvasHost};
 pub(crate) use serialization::install as install_serialization;
-pub(crate) use state::{
-    Canvas2D, ColorMatrix, Gradient, JpegQuality, Pattern, Rect, SourceImage, StyleValue,
-};
+pub(crate) use state::{Canvas2D, ColorMatrix, Gradient, Pattern, Rect, SourceImage, StyleValue};
 
 use rquickjs::atom::PredefinedAtom;
 use rquickjs::function::This;
@@ -3121,16 +3119,16 @@ fn svg_raster(
 }
 
 fn render_svg_pixels(svg: &layout::node::SvgImageData, width: u32, height: u32) -> Option<Vec<u8>> {
-    let bytes = crate::js::world::canvas_bytes(width, height)?;
-    let mut painter = anyrender_tiny_skia::TinySkiaScenePainter::new(width, height);
+    let _ = crate::js::world::canvas_bytes(width, height)?;
     #[expect(
         clippy::cast_precision_loss,
         reason = "SVG raster sizes are bounded by the pixmap budget"
     )]
     let viewport = svg.viewport_transform(width as f32, height as f32);
-    anyrender_svg::render_svg_tree(
-        &mut painter,
+    paint::rasterize_svg(
         &svg.tree,
+        width,
+        height,
         kurbo::Affine::new([
             f64::from(viewport.sx),
             f64::from(viewport.ky),
@@ -3139,14 +3137,7 @@ fn render_svg_pixels(svg: &layout::node::SvgImageData, width: u32, height: u32) 
             f64::from(viewport.tx),
             f64::from(viewport.ty),
         ]),
-    );
-    let pixmap = painter.pixmap();
-    let mut pixels = Vec::with_capacity(bytes);
-    for pixel in pixmap.pixels() {
-        let color = pixel.demultiply();
-        pixels.extend_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
-    }
-    Some(pixels)
+    )
 }
 
 fn fit_raster(width: f32, height: f32) -> Option<(u32, u32)> {

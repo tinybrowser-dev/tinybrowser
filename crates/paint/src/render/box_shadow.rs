@@ -1,7 +1,7 @@
 use super::ElementCx;
 use super::background::get_cyclic;
 use crate::color::{Color, ToColorColor as _};
-use anyrender::{BoxShadowKind, NonUniformRoundedRect, PaintScene};
+use crate::scene::{BoxShadowKind, NonUniformRoundedRect, PaintScene};
 use kurbo::Vec2;
 use layout::CopyStyleGetters;
 use servo_style::properties::generated::longhands::background_clip::single_value::computed_value::T as StyloBackgroundClip;

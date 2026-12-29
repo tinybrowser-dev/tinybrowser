@@ -453,6 +453,23 @@ export interface RenderedFrame {
   rgba: Uint8Array;
 }
 
+export interface RenderedPatch {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+}
+
+export interface RenderedDelta {
+  width: number;
+  height: number;
+  fullFrame: boolean;
+  scrollDx: number;
+  scrollDy: number;
+  patches: RenderedPatch[];
+}
+
 export type RawIdentitySpec =
   | { tag: "tinybrowser" }
   | { tag: "chrome" }
@@ -538,6 +555,7 @@ export interface RawTab extends Partial<Disposable> {
   setDeviceScaleFactor(value: number): void;
   deviceScaleFactor(): number;
   render(width: number, height: number): RenderedFrame;
+  renderDelta(width: number, height: number): RenderedDelta;
   step(): bigint | undefined;
   events(): FrameEvent[];
   title(): string;

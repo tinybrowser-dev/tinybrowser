@@ -4,14 +4,20 @@ mod filters;
 mod gradient;
 mod kurbo_css;
 mod layers;
+pub mod raster;
 mod render;
+pub mod scene;
 mod sizing;
+pub mod svg;
 mod text;
 mod text_decorations;
 
-use anyrender::{PaintScene, Scene};
 use layout::{DocRef, NodeId};
 use render::DocumentPainter;
+
+pub use raster::{PixelRect, RasterOutput, Rasterizer, rasterize_svg};
+pub use scene::{PaintScene, Scene};
+pub use svg::render_svg_tree;
 
 const FONT_EMBOLDEN_ENABLED: bool = false;
 

@@ -236,6 +236,13 @@ impl Assignment {
         self.process.request_rgba(self.id, request).await
     }
 
+    pub(crate) async fn request_rgba_delta(
+        &self,
+        request: command::RenderDelta,
+    ) -> Result<renderer::FrameDelta, TabError> {
+        self.process.request_rgba_delta(self.id, request).await
+    }
+
     pub(crate) async fn mount(
         &self,
         frame: FrameId,

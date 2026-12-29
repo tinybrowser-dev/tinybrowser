@@ -1,8 +1,9 @@
 use super::{ALMOST_OPAQUE, ElementCx, to_image_quality, to_peniko_image};
 use crate::color::{Color, ToColorColor};
 use crate::gradient::to_peniko_gradient;
+use crate::kurbo_css::Edge;
 use crate::layers::LayerEffects;
-use anyrender::{AntiAliasing, NonUniformRoundedRect, PaintScene};
+use crate::scene::{AntiAliasing, NonUniformRoundedRect, PaintScene};
 use kurbo::{self, Affine, Point, Rect, Shape, Size, Vec2};
 use layout::CopyStyleGetters;
 use layout::NodeId;
@@ -20,7 +21,7 @@ use servo_style::{
     },
     values::{
         computed::{
-            BackgroundRepeat, Color as StyloColor, Gradient as StyloGradient,
+            BackgroundRepeat, BorderStyle, Color as StyloColor, Gradient as StyloGradient,
             Image as ComputedImage, LengthPercentage, background::BackgroundSize,
         },
         generics::image::GenericImage,
@@ -153,10 +154,17 @@ impl ElementCx<'_, '_> {
 
         let last_clip = *get_cyclic(&bg_styles.background_clip.0, layer_count - 1);
         let background_clip: BoxModelBox = last_clip.into();
-        let background_clip_path = self.box_path(background_clip);
-
-        // https://drafts.csswg.org/css-backgrounds-3/#background-painting-area
         let canvas = self.canvas_background_paint_area.is_some();
+        // https://drafts.csswg.org/css-backgrounds-3/#background-painting-area — shrink solid background-clip: border-box to padding-box under a four-sided opaque solid border so subpixel transforms do not bleed background color outside the border, matching Blink/Gecko bleed avoidance.
+        let solid_clip = if !canvas
+            && background_clip == BoxModelBox::BorderBox
+            && self.has_opaque_solid_border()
+        {
+            BoxModelBox::PaddingBox
+        } else {
+            background_clip
+        };
+        let background_clip_path = self.box_path(solid_clip);
 
         let mask_of = |mask: ClipMask| if canvas { ClipMask::NONE } else { mask };
         let mut mask = mask_of(ClipMask::of(last_clip));
@@ -237,12 +245,57 @@ impl ElementCx<'_, '_> {
         scene.pop_layer();
     }
 
+    fn has_opaque_solid_border(&self) -> bool {
+        if self.frame.has_border_radius() {
+            return false;
+        }
+        let border = self.style.get_border();
+        if !matches!(border.border_image_source, GenericImage::None) {
+            return false;
+        }
+        let current_color = self.style.clone_color();
+        let bg_color = self
+            .style
+            .get_background()
+            .background_color
+            .resolve_to_absolute(&current_color)
+            .as_srgb_color();
+        let opaque_solid = |edge: Edge, style: BorderStyle, color: &StyloColor| {
+            if self.frame.edge_width(edge) <= 0.0 || style != BorderStyle::Solid {
+                return None;
+            }
+            let resolved = color.resolve_to_absolute(&current_color);
+            (resolved.alpha >= 1.0).then(|| resolved.as_srgb_color())
+        };
+        let (Some(top), Some(right), Some(bottom), Some(left)) = (
+            opaque_solid(Edge::Top, border.border_top_style, &border.border_top_color),
+            opaque_solid(
+                Edge::Right,
+                border.border_right_style,
+                &border.border_right_color,
+            ),
+            opaque_solid(
+                Edge::Bottom,
+                border.border_bottom_style,
+                &border.border_bottom_color,
+            ),
+            opaque_solid(
+                Edge::Left,
+                border.border_left_style,
+                &border.border_left_color,
+            ),
+        ) else {
+            return false;
+        };
+        !(top == bg_color && right == bg_color && bottom == bg_color && left == bg_color)
+    }
+
     pub(super) fn box_path(&self, css_box: BoxModelBox) -> NonUniformRoundedRect {
         // https://drafts.csswg.org/css-backgrounds-3/#background-painting-area
         if let Some(area) = self.canvas_background_paint_area {
             return NonUniformRoundedRect::new(
                 area,
-                anyrender::NonUniformRoundedRectRadii::default(),
+                crate::scene::NonUniformRoundedRectRadii::default(),
             );
         }
         match css_box {
@@ -609,22 +662,12 @@ impl ElementCx<'_, '_> {
             return None;
         }
 
-        let mut painter =
-            anyrender_tiny_skia::TinySkiaScenePainter::new(width as u32, height as u32);
-        anyrender_svg::render_svg_tree(
-            &mut painter,
+        let pixels = crate::raster::rasterize_svg(
             &svg.tree,
+            width as u32,
+            height as u32,
             super::svg_viewport_affine(svg, width as f32, height as f32),
-        );
-        let pixels = painter
-            .pixmap()
-            .pixels()
-            .iter()
-            .flat_map(|pixel| {
-                let color = pixel.demultiply();
-                [color.red(), color.green(), color.blue(), color.alpha()]
-            })
-            .collect();
+        )?;
         Some(RasterImageData::new(
             width as u32,
             height as u32,
@@ -772,7 +815,7 @@ impl ElementCx<'_, '_> {
             scene.fill(
                 peniko::Fill::NonZero,
                 transform,
-                anyrender::Paint::Gradient(&*gradient),
+                crate::scene::PaintRef::Gradient(&*gradient),
                 *gradient_transform,
                 &tile_rect,
                 AntiAliasing::Enabled,

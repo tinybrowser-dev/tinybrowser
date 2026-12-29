@@ -1,13 +1,5 @@
-use anyrender::{
-    AntiAliasing, BoxShadowKind, Filter, Glyph, MaskMode, NonUniformRoundedRect, NormalizedCoord,
-    PaintRef, PaintScene, RegisterResourceError, RenderContext, ResourceId,
-};
-use kurbo::{Affine, BezPath, Rect, Shape, Stroke, Vec2};
-use peniko::{BlendMode, Color, Fill, FontData, StyleRef};
-use std::any::Any;
-use std::sync::Arc;
-
-use crate::render::{RenderError, RgbaImage};
+use crate::protocol::FrameId;
+use crate::render::{FrameDelta, RenderError, RgbaImage, RgbaPatch};
 
 pub(crate) const MAX_VIEWPORT_SIDE: u32 = 4096;
 
@@ -43,402 +35,107 @@ pub(crate) fn resolve_until_settled(base: &mut layout::DocMut<'_>, animation_sec
 }
 
 pub(crate) struct ScenePainter {
-    painter: CullingScene<anyrender_tiny_skia::TinySkiaScenePainter>,
+    rasterizer: paint::Rasterizer,
+    last_frame: Option<FrameId>,
+    last_doc_id: Option<u32>,
+    paint_seq: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PaintTarget {
+    pub(crate) frame: FrameId,
+    pub(crate) doc_id: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) scale: f64,
+    pub(crate) omit_background: bool,
 }
 
 impl ScenePainter {
     pub(crate) fn new() -> Self {
         Self {
-            painter: CullingScene::new(anyrender_tiny_skia::TinySkiaScenePainter::new(1, 1)),
+            rasterizer: paint::Rasterizer::new(),
+            last_frame: None,
+            last_doc_id: None,
+            paint_seq: 0,
         }
     }
 
+    pub(crate) fn paint_seq(&self) -> u64 {
+        self.paint_seq
+    }
+
+    pub(crate) fn pixels(&self) -> &[u8] {
+        self.rasterizer.pixels()
+    }
+
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
-    pub(crate) fn paint_with_sub_documents(
+    pub(crate) fn paint_incremental(
         &mut self,
+        target: PaintTarget,
         base: &mut layout::DocMut<'_>,
-        width: u32,
-        height: u32,
-        scale: f64,
-        omit_background: bool,
         sub_documents: Option<&dyn paint::ExternalSubDocumentProvider>,
-    ) -> Result<RgbaImage, RenderError> {
-        check_dims(width, height)?;
-        self.painter.resize(width, height);
-        let visual_zoom = scale / base.viewport().scale_f64();
+    ) -> Result<paint::RasterOutput, RenderError> {
+        check_dims(target.width, target.height)?;
+        if self.last_frame != Some(target.frame) || self.last_doc_id != Some(target.doc_id) {
+            self.rasterizer.invalidate();
+            self.last_frame = Some(target.frame);
+            self.last_doc_id = Some(target.doc_id);
+        }
+        let visual_zoom = target.scale / base.viewport().scale_f64();
+        let mut scene = paint::Scene::new();
         paint::paint_scene_with_sub_documents(
-            &mut self.painter,
+            &mut scene,
             base.as_ref(),
             paint::PaintViewport {
                 visual_zoom,
-                width,
-                height,
+                width: target.width,
+                height: target.height,
                 x_offset: 0,
                 y_offset: 0,
             },
             sub_documents,
         );
-        Ok(convert(
-            self.painter.pixmap(),
-            width,
-            height,
-            omit_background,
+        let scroll = base.as_ref().viewport_scroll();
+        let scroll_px = (scroll.x * target.scale, scroll.y * target.scale);
+        self.paint_seq = self.paint_seq.wrapping_add(1);
+        Ok(self.rasterizer.rasterize(
+            scene,
+            target.width,
+            target.height,
+            target.omit_background,
+            scroll_px,
         ))
     }
-}
 
-// https://docs.rs/anyrender_tiny_skia/0.1.0/src/anyrender_tiny_skia/scene.rs.html — must flatten at its TOLERANCE so a deferred clip rasterizes identically.
-const DEFERRED_SHAPE_TOLERANCE: f64 = 0.1;
-
-enum DeferredShape {
-    Rect(Rect),
-    Path(BezPath),
-}
-
-impl DeferredShape {
-    fn new(shape: &impl Shape) -> Self {
-        match shape.as_rect() {
-            Some(rect) => Self::Rect(rect),
-            None => Self::Path(shape.to_path(DEFERRED_SHAPE_TOLERANCE)),
-        }
-    }
-}
-
-enum DeferredLayer {
-    Group {
-        fill: Fill,
-        blend: BlendMode,
-        alpha: f32,
-        transform: Affine,
-        clip: DeferredShape,
-        filter: Option<Arc<Filter>>,
-        backdrop_filter: Option<Arc<Filter>>,
-    },
-    Clip {
-        fill: Fill,
-        transform: Affine,
-        clip: DeferredShape,
-    },
-}
-
-impl DeferredLayer {
-    fn push_onto<P: PaintScene>(&self, scene: &mut P) {
-        match self {
-            Self::Group {
-                fill,
-                blend,
-                alpha,
-                transform,
-                clip,
-                filter,
-                backdrop_filter,
-            } => match clip {
-                DeferredShape::Rect(rect) => scene.push_layer(
-                    *fill,
-                    *blend,
-                    *alpha,
-                    *transform,
-                    rect,
-                    filter.clone(),
-                    backdrop_filter.clone(),
-                ),
-                DeferredShape::Path(path) => scene.push_layer(
-                    *fill,
-                    *blend,
-                    *alpha,
-                    *transform,
-                    path,
-                    filter.clone(),
-                    backdrop_filter.clone(),
-                ),
-            },
-            Self::Clip {
-                fill,
-                transform,
-                clip,
-            } => match clip {
-                DeferredShape::Rect(rect) => scene.push_clip_layer(*fill, *transform, rect),
-                DeferredShape::Path(path) => scene.push_clip_layer(*fill, *transform, path),
-            },
-        }
-    }
-}
-
-enum Layer {
-    Flushed,
-    Pending(DeferredLayer),
-}
-
-pub(crate) struct CullingScene<P: PaintScene> {
-    inner: P,
-    layers: Vec<Layer>,
-    skipped: u32,
-}
-
-impl<P: PaintScene> CullingScene<P> {
-    pub(crate) fn new(inner: P) -> Self {
-        Self {
-            inner,
-            layers: Vec::new(),
-            skipped: 0,
+    pub(crate) fn copy_image(&self) -> RgbaImage {
+        RgbaImage {
+            width: self.rasterizer.width(),
+            height: self.rasterizer.height(),
+            data: self.rasterizer.pixels().to_vec(),
         }
     }
 
-    fn flush_pending(&mut self) {
-        for layer in &mut self.layers {
-            if let Layer::Pending(deferred) = layer {
-                deferred.push_onto(&mut self.inner);
-                *layer = Layer::Flushed;
-            }
+    pub(crate) fn copy_delta(&self, output: &paint::RasterOutput) -> FrameDelta {
+        let patches = output
+            .dirty_rects
+            .iter()
+            .map(|&rect| RgbaPatch {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                data: self.rasterizer.copy_rect(rect),
+            })
+            .collect();
+        FrameDelta {
+            width: output.width,
+            height: output.height,
+            full_frame: output.full_frame,
+            scroll_dx: output.scroll_dx,
+            scroll_dy: output.scroll_dy,
+            patches,
         }
-    }
-
-    fn ignore_layer(&mut self) -> bool {
-        if self.skipped == 0 {
-            return false;
-        }
-        self.skipped += 1;
-        true
-    }
-
-    fn begin_draw(&mut self) -> bool {
-        if self.skipped > 0 {
-            return false;
-        }
-        self.flush_pending();
-        true
-    }
-}
-
-impl CullingScene<anyrender_tiny_skia::TinySkiaScenePainter> {
-    pub(crate) fn resize(&mut self, width: u32, height: u32) {
-        self.layers.clear();
-        self.skipped = 0;
-        self.inner.resize(width, height);
-    }
-
-    pub(crate) fn pixmap(&self) -> &tiny_skia::Pixmap {
-        self.inner.pixmap()
-    }
-}
-
-impl<P: PaintScene> RenderContext for CullingScene<P> {
-    fn try_register_custom_resource(
-        &mut self,
-        resource: Box<dyn Any>,
-    ) -> Result<ResourceId, RegisterResourceError> {
-        self.inner.try_register_custom_resource(resource)
-    }
-
-    fn unregister_resource(&mut self, resource_id: ResourceId) {
-        self.inner.unregister_resource(resource_id);
-    }
-
-    fn renderer_specific_context(&self) -> Option<Box<dyn Any>> {
-        self.inner.renderer_specific_context()
-    }
-}
-
-impl<P: PaintScene> PaintScene for CullingScene<P> {
-    fn reset(&mut self) {
-        self.layers.clear();
-        self.skipped = 0;
-        self.inner.reset();
-    }
-
-    fn push_layer(
-        &mut self,
-        fill: Fill,
-        blend: impl Into<BlendMode>,
-        alpha: f32,
-        transform: Affine,
-        clip: &impl Shape,
-        filter: Option<Arc<Filter>>,
-        backdrop_filter: Option<Arc<Filter>>,
-    ) {
-        if self.ignore_layer() {
-            return;
-        }
-        if filter.is_some() {
-            self.flush_pending();
-            self.inner
-                .push_layer(fill, blend, alpha, transform, clip, filter, backdrop_filter);
-            self.layers.push(Layer::Flushed);
-            return;
-        }
-        self.layers.push(Layer::Pending(DeferredLayer::Group {
-            fill,
-            blend: blend.into(),
-            alpha,
-            transform,
-            clip: DeferredShape::new(clip),
-            filter,
-            backdrop_filter,
-        }));
-    }
-
-    fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl Shape) {
-        if self.ignore_layer() {
-            return;
-        }
-        self.layers.push(Layer::Pending(DeferredLayer::Clip {
-            fill,
-            transform,
-            clip: DeferredShape::new(clip),
-        }));
-    }
-
-    fn push_mask_layer(
-        &mut self,
-        fill: Fill,
-        mode: MaskMode,
-        transform: Affine,
-        clip: &impl Shape,
-    ) {
-        if self.ignore_layer() {
-            return;
-        }
-        if matches!(self.layers.last(), Some(Layer::Pending(_))) {
-            self.skipped = 1;
-            return;
-        }
-        self.inner.push_mask_layer(fill, mode, transform, clip);
-        self.layers.push(Layer::Flushed);
-    }
-
-    fn pop_layer(&mut self) {
-        if self.skipped > 0 {
-            self.skipped -= 1;
-            return;
-        }
-        match self.layers.pop() {
-            Some(Layer::Flushed) => self.inner.pop_layer(),
-            Some(Layer::Pending(_)) | None => {}
-        }
-    }
-
-    fn stroke<'a>(
-        &mut self,
-        style: &Stroke,
-        transform: Affine,
-        brush: impl Into<PaintRef<'a>>,
-        brush_transform: Option<Affine>,
-        shape: &impl Shape,
-        anti_aliasing: AntiAliasing,
-    ) {
-        if !self.begin_draw() {
-            return;
-        }
-        self.inner.stroke(
-            style,
-            transform,
-            brush,
-            brush_transform,
-            shape,
-            anti_aliasing,
-        );
-    }
-
-    fn fill<'a>(
-        &mut self,
-        style: Fill,
-        transform: Affine,
-        brush: impl Into<PaintRef<'a>>,
-        brush_transform: Option<Affine>,
-        shape: &impl Shape,
-        anti_aliasing: AntiAliasing,
-    ) {
-        if !self.begin_draw() {
-            return;
-        }
-        self.inner.fill(
-            style,
-            transform,
-            brush,
-            brush_transform,
-            shape,
-            anti_aliasing,
-        );
-    }
-
-    fn draw_glyphs<'a, 's: 'a>(
-        &'s mut self,
-        font: &'a FontData,
-        font_size: f32,
-        hint: anyrender::GlyphPixelSnap,
-        normalized_coords: &'a [NormalizedCoord],
-        embolden: Vec2,
-        style: impl Into<StyleRef<'a>>,
-        brush: impl Into<PaintRef<'a>>,
-        brush_alpha: f32,
-        transform: Affine,
-        glyph_transform: Option<Affine>,
-        glyphs: impl Iterator<Item = Glyph> + Clone,
-        anti_aliasing: AntiAliasing,
-    ) {
-        if !self.begin_draw() {
-            return;
-        }
-        self.inner.draw_glyphs(
-            font,
-            font_size,
-            hint,
-            normalized_coords,
-            embolden,
-            style,
-            brush,
-            brush_alpha,
-            transform,
-            glyph_transform,
-            glyphs,
-            anti_aliasing,
-        );
-    }
-
-    fn draw_box_shadow(
-        &mut self,
-        transform: Affine,
-        box_shape: &NonUniformRoundedRect,
-        offset: Vec2,
-        spread: f64,
-        std_dev: f64,
-        color: Color,
-        kind: BoxShadowKind,
-    ) {
-        if !self.begin_draw() {
-            return;
-        }
-        self.inner
-            .draw_box_shadow(transform, box_shape, offset, spread, std_dev, color, kind);
-    }
-}
-
-fn convert(
-    pixmap: &tiny_skia::Pixmap,
-    width: u32,
-    height: u32,
-    omit_background: bool,
-) -> RgbaImage {
-    let pixels = pixmap.data();
-    let mut data = vec![0u8; pixels.len()];
-    for (destination, pixel) in data
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(pixels.as_chunks::<4>().0)
-    {
-        let [red, green, blue, alpha] = *pixel;
-        let rgba = if omit_background {
-            unpremultiply(red, green, blue, alpha)
-        } else {
-            over_white(red, green, blue, alpha)
-        };
-        destination.copy_from_slice(&rgba);
-    }
-    RgbaImage {
-        width,
-        height,
-        data,
     }
 }
 
@@ -450,20 +147,4 @@ fn check_dims(width: u32, height: u32) -> Result<(), RenderError> {
         return Err(RenderError::TooLarge);
     }
     Ok(())
-}
-
-fn over_white(red: u8, green: u8, blue: u8, alpha: u8) -> [u8; 4] {
-    let blend = |component: u8| component.saturating_add(u8::MAX - alpha);
-    [blend(red), blend(green), blend(blue), u8::MAX]
-}
-
-fn unpremultiply(red: u8, green: u8, blue: u8, alpha: u8) -> [u8; 4] {
-    if alpha == 0 || alpha == u8::MAX {
-        return [red, green, blue, alpha];
-    }
-    let scale = |component: u8| -> u8 {
-        let v = (u16::from(component) * 255 + u16::from(alpha) / 2) / u16::from(alpha);
-        u8::try_from(v).unwrap_or(255)
-    };
-    [scale(red), scale(green), scale(blue), alpha]
 }

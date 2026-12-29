@@ -48,6 +48,7 @@ enum Handled {
     Deferred,
     Screenshot(Vec<u8>),
     Render(renderer::RgbaImage),
+    RenderDelta(renderer::FrameDelta),
 }
 
 pub(crate) struct Pump {
@@ -1275,6 +1276,7 @@ impl Session {
             Handled::Deferred => true,
             Handled::Screenshot(png) => stream_screenshot(out, id, assignment, &png),
             Handled::Render(image) => stream_render(out, id, assignment, &image),
+            Handled::RenderDelta(delta) => stream_render_delta(out, id, assignment, &delta),
         }
     }
 
@@ -1587,6 +1589,7 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
         }
         Command::Screenshot(request) => screenshot(engine, &request),
         Command::Render(request) => render(engine, &request),
+        Command::RenderDelta(request) => render_delta(engine, &request),
         Command::InsertContentCss(request) => answer(engine, request),
         Command::RemoveContentCss(request) => answer(engine, request),
         Command::Evaluate(request) => answer(engine, request),
@@ -1892,6 +1895,13 @@ fn render(engine: &mut Engine, request: &command::Render) -> Handled {
     }
 }
 
+fn render_delta(engine: &mut Engine, request: &command::RenderDelta) -> Handled {
+    match engine.render_frame_delta(request.frame, &request.request) {
+        Ok(delta) => Handled::RenderDelta(delta),
+        Err(error) => reply::<command::RenderDelta>(&Err(error)),
+    }
+}
+
 fn stream_screenshot(
     out: &mut impl FnMut(FromRenderer) -> bool,
     id: RequestId,
@@ -1948,6 +1958,55 @@ fn stream_render(
             reply: ReplyPayload::reply::<command::Render>(&Ok(crate::wire::RgbaSize {
                 width: image.width,
                 height: image.height,
+            })),
+        },
+    })
+}
+
+fn stream_render_delta(
+    out: &mut impl FnMut(FromRenderer) -> bool,
+    id: RequestId,
+    assignment: RendererAssignmentId,
+    delta: &renderer::FrameDelta,
+) -> bool {
+    let total_bytes: usize = delta.patches.iter().map(|patch| patch.data.len()).sum();
+    if u32::try_from(total_bytes).is_err() {
+        return out(Frame::Reply {
+            id,
+            body: RendererReply {
+                assignment,
+                reply: ReplyPayload::reply::<command::RenderDelta>(&Err(stream_error(
+                    "rendered delta exceeds the IPC length cap",
+                ))),
+            },
+        });
+    }
+    for patch in &delta.patches {
+        if !patch.data.is_empty() && !stream_payload(out, id, &patch.data) {
+            return false;
+        }
+    }
+    let rects = delta
+        .patches
+        .iter()
+        .map(|patch| crate::wire::PatchRect {
+            x: patch.x,
+            y: patch.y,
+            width: patch.width,
+            height: patch.height,
+        })
+        .collect();
+    out(Frame::Reply {
+        id,
+        body: RendererReply {
+            assignment,
+            reply: ReplyPayload::reply::<command::RenderDelta>(&Ok(crate::wire::DeltaHeader {
+                width: delta.width,
+                height: delta.height,
+                full_frame: delta.full_frame,
+                scroll_dx: delta.scroll_dx,
+                scroll_dy: delta.scroll_dy,
+                rects,
             })),
         },
     })

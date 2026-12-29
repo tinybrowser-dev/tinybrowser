@@ -1,4 +1,4 @@
-use anyrender::{AntiAliasing, PaintScene};
+use crate::scene::{AntiAliasing, PaintScene};
 use kurbo::{BezPath, Cap, Circle, PathEl, Point, Rect, Shape as _, Stroke};
 use layout::CopyStyleGetters;
 use peniko::{Color, Fill};

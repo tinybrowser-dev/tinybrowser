@@ -2148,6 +2148,21 @@ impl Engine {
     ) -> Result<crate::RgbaImage, TabError> {
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
         // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — a requested paint is a rendering opportunity, so it consumes one rendering update and then paints what that update produced.
+        self.prepare_render_opportunity();
+        self.paint_frame(frame, request)
+    }
+
+    pub fn render_frame_delta(
+        &mut self,
+        frame: FrameId,
+        request: &crate::RenderRequest,
+    ) -> Result<crate::FrameDelta, TabError> {
+        self.prepare_render_opportunity();
+        let (output, _) = self.paint_frame_incremental(frame, request)?;
+        Ok(self.scene.copy_delta(&output))
+    }
+
+    fn prepare_render_opportunity(&mut self) {
         self.update_rendering();
         // https://drafts.csswg.org/css-contain-2/#proximity-to-the-viewport — contents that came close to the viewport show one update later, so the paint waits for that update
         if self
@@ -2157,7 +2172,6 @@ impl Engine {
         {
             self.update_rendering();
         }
-        self.paint_frame(frame, request)
     }
 
     pub(crate) fn paint_frame(
@@ -2165,6 +2179,16 @@ impl Engine {
         frame: FrameId,
         request: &crate::RenderRequest,
     ) -> Result<crate::RgbaImage, TabError> {
+        let (_, viewport) = self.paint_frame_incremental(frame, request)?;
+        let image = self.scene.copy_image();
+        crop(image, request, viewport.device_scale_factor.get())
+    }
+
+    pub(crate) fn paint_frame_incremental(
+        &mut self,
+        frame: FrameId,
+        request: &crate::RenderRequest,
+    ) -> Result<(::paint::RasterOutput, Viewport), TabError> {
         let (css_width, css_height) =
             capture_sides(request.viewport_width, request.viewport_height)?;
         let document = self
@@ -2177,8 +2201,9 @@ impl Engine {
         let sub_document_scenes =
             self.sub_document_scenes(frame, viewport.device_scale_factor.get());
         let world = document.world();
-        let (image, passes) = {
+        let (output, passes) = {
             let world = world.borrow();
+            let doc_id = world.main_document_id().unwrap_or(0);
             let Some(mut parsed) = world.main_document_mut() else {
                 return Err(TabError::RendererUnavailable {
                     message: "no document to render".into(),
@@ -2198,12 +2223,16 @@ impl Engine {
             );
             parsed.doc_mut().sync_highlights();
             let provider = sub_document_scenes.provider(frame);
-            let painted = self.scene.paint_with_sub_documents(
+            let painted = self.scene.paint_incremental(
+                crate::render::PaintTarget {
+                    frame,
+                    doc_id,
+                    width,
+                    height,
+                    scale: viewport.device_scale_factor.get(),
+                    omit_background: request.omit_background,
+                },
                 &mut parsed.base_mut(),
-                width,
-                height,
-                viewport.device_scale_factor.get(),
-                request.omit_background,
                 Some(&provider),
             );
             if resized {
@@ -2216,17 +2245,17 @@ impl Engine {
                     world.runtime.animation_seconds(),
                 );
             }
-            let image = painted.map_err(|error| TabError::Render {
+            let output = painted.map_err(|error| TabError::Render {
                 message: error.to_string(),
             })?;
-            (image, passes)
+            (output, passes)
         };
         if passes > 0
             && let Some(document) = self.frames.get_mut(&frame)
         {
             document.bump_layout_epoch();
         }
-        crop(image, request, viewport.device_scale_factor.get())
+        Ok((output, viewport))
     }
 
     pub fn take_events(&mut self) -> Result<Vec<(FrameId, RendererEvent)>, EventOverflow> {
@@ -7127,6 +7156,144 @@ mod messaging_tests {
             .render_frame(FrameId::MAIN, &clipped)
             .expect("clipped render");
         assert_eq!((clipped.width, clipped.height), (40, 30));
+    }
+
+    #[test]
+    fn render_delta_tracks_dirty_patches_scroll_and_jpeg_row_reuse() {
+        let mut engine = engine();
+        engine
+            .set_viewport(
+                FrameId::MAIN,
+                crate::Viewport::new(320, 240, crate::DeviceScaleFactor::default()),
+            )
+            .expect("set viewport");
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/delta",
+                    "<!doctype html><style>\
+                     body { margin: 0; height: 960px; background: #fff }\
+                     #box { position: absolute; left: 16px; top: 16px; width: 48px; height: 48px; background: #e22 }\
+                     #mid { position: absolute; left: 64px; top: 96px; width: 128px; height: 96px; background: #93c }\
+                     #band { position: absolute; left: 0; top: 280px; width: 320px; height: 64px; background: #26c }\
+                     </style><div id=box></div><div id=mid></div><div id=band></div>",
+                ),
+            )
+            .expect("mount");
+        for _ in 0..5 {
+            let _ready = engine.drain_ready();
+        }
+        let request = crate::RenderRequest {
+            viewport_width: 320,
+            viewport_height: 240,
+            clip: None,
+            omit_background: false,
+        };
+
+        let first = engine
+            .render_frame_delta(FrameId::MAIN, &request)
+            .expect("first delta");
+        assert!(first.full_frame, "first render must be a full frame");
+        assert_eq!(first.patches.len(), 1);
+        assert_eq!(
+            (first.patches[0].width, first.patches[0].height),
+            (320, 240)
+        );
+        let mut retained = first.patches[0].data.clone();
+
+        let idle = engine
+            .render_frame_delta(FrameId::MAIN, &request)
+            .expect("idle delta");
+        assert!(!idle.full_frame);
+        assert!(
+            idle.patches.is_empty(),
+            "unchanged frame must emit zero dirty patches"
+        );
+
+        let _ = engine.eval_in(
+            FrameId::MAIN,
+            "document.getElementById('box').style.background = '#1b4';",
+        );
+        let mutated = engine
+            .render_frame_delta(FrameId::MAIN, &request)
+            .expect("mutated delta");
+        assert!(!mutated.full_frame);
+        let dirty_pixels: u32 = mutated.patches.iter().map(|p| p.width * p.height).sum();
+        assert!(
+            dirty_pixels > 0 && dirty_pixels < 320 * 240 / 2,
+            "small box mutation must dirty only local tiles, got {dirty_pixels} px"
+        );
+        for patch in &mutated.patches {
+            let stride = (mutated.width as usize) * 4;
+            let row_bytes = (patch.width as usize) * 4;
+            for row in 0..patch.height as usize {
+                let dst = (patch.y as usize + row) * stride + (patch.x as usize) * 4;
+                let src = row * row_bytes;
+                retained[dst..dst + row_bytes].copy_from_slice(&patch.data[src..src + row_bytes]);
+            }
+        }
+        let full_after_mutate = engine
+            .render_frame(FrameId::MAIN, &request)
+            .expect("full after mutate");
+        assert_eq!(
+            retained, full_after_mutate.data,
+            "applying dirty patches must match a full render pixel-for-pixel"
+        );
+
+        let _ = engine.eval_in(FrameId::MAIN, "window.scrollTo(0, 64);");
+        let scrolled = engine
+            .render_frame_delta(FrameId::MAIN, &request)
+            .expect("scrolled delta");
+        assert!(!scrolled.full_frame);
+        assert_eq!(
+            scrolled.scroll_dy, -64,
+            "scrolling down 64px must report scroll_dy = -64"
+        );
+        let scroll_dirty_pixels: u32 = scrolled.patches.iter().map(|p| p.width * p.height).sum();
+        assert!(
+            scroll_dirty_pixels < 320 * 240,
+            "scroll must reuse shifted tiles, got {scroll_dirty_pixels} dirty px"
+        );
+        assert_screencast_jpeg_row_reuse(&mut engine);
+    }
+
+    fn assert_screencast_jpeg_row_reuse(engine: &mut Engine) {
+        engine
+            .start_screencast(&crate::ScreencastOptions {
+                session_id: 7,
+                format: crate::ScreencastFormat::Jpeg { quality: 80 },
+                max_width: None,
+                max_height: None,
+                every_nth_frame: std::num::NonZeroU32::new(1).expect("nonzero"),
+            })
+            .expect("start jpeg screencast");
+        let frames = engine.take_screencast_frames();
+        assert_eq!(frames.len(), 1);
+        let decoded1 =
+            image::load_from_memory_with_format(&frames[0].data, image::ImageFormat::Jpeg)
+                .expect("decode first screencast jpeg")
+                .into_rgba8();
+        assert_eq!(decoded1.dimensions(), (320, 240));
+        engine.screencast_frame_ack(7);
+
+        let _ = engine.eval_in(
+            FrameId::MAIN,
+            "document.getElementById('band').style.background = '#e82';",
+        );
+        engine.update_rendering();
+        let frames = engine.take_screencast_frames();
+        assert_eq!(frames.len(), 1);
+        let decoded2 =
+            image::load_from_memory_with_format(&frames[0].data, image::ImageFormat::Jpeg)
+                .expect("decode dirty-band spliced screencast jpeg")
+                .into_rgba8();
+        assert_eq!(decoded2.dimensions(), (320, 240));
+        let band_pixel = decoded2.get_pixel(100, 224).0;
+        assert!(
+            band_pixel[0] > 180 && band_pixel[2] < 80,
+            "spliced JPEG band must show updated orange color, got {band_pixel:?}"
+        );
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment

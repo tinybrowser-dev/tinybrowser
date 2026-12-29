@@ -32,31 +32,23 @@ pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, RenderError> {
     Ok(out)
 }
 
-fn encode_jpeg(image: &RgbaImage, quality: u8) -> Result<Vec<u8>, RenderError> {
-    let mut rgb = Vec::with_capacity((image.width * image.height * 3) as usize);
-    for px in image.data.as_chunks::<4>().0 {
-        let a = u16::from(px[3]);
-        let inv = 255 - a;
-        let blend = |c: u8| -> u8 {
-            let v = (u16::from(c) * a + 255 * inv + 127) / 255;
-            u8::try_from(v).unwrap_or(255)
-        };
-        rgb.push(blend(px[0]));
-        rgb.push(blend(px[1]));
-        rgb.push(blend(px[2]));
+// https://source.chromium.org/chromium/chromium/src/+/main:ui/gfx/codec/jpeg_codec.cc — Chromium encodes every screenshot and screencast frame as 4:2:0, at any quality.
+pub(crate) fn screenshot_jpeg_options(quality: u8) -> jpeg::EncodeOptions {
+    jpeg::EncodeOptions {
+        quality: jpeg::Quality::new(quality),
+        chroma_sampling: jpeg::ChromaSampling::HalfWidthHalfHeight,
+        backdrop: jpeg::Backdrop::White,
     }
-    let mut out = Vec::new();
-    let encoder =
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
-    encoder
-        .write_image(
-            &rgb,
-            image.width,
-            image.height,
-            image::ExtendedColorType::Rgb8,
-        )
-        .map_err(|_| RenderError::Encode)?;
-    Ok(out)
+}
+
+fn encode_jpeg(image: &RgbaImage, quality: u8) -> Result<Vec<u8>, RenderError> {
+    jpeg::encode(
+        &image.data,
+        image.width,
+        image.height,
+        screenshot_jpeg_options(quality),
+    )
+    .ok_or(RenderError::Encode)
 }
 
 fn encode_webp(image: &RgbaImage) -> Result<Vec<u8>, RenderError> {

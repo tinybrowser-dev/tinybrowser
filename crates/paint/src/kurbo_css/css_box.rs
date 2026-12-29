@@ -1,4 +1,4 @@
-use anyrender::NonUniformRoundedRect;
+use crate::scene::NonUniformRoundedRect;
 use kurbo::{Arc, BezPath, Insets, PathEl, Point, Rect, Shape as _, Vec2};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
@@ -238,7 +238,7 @@ impl CssBox {
         };
         NonUniformRoundedRect::new(
             rect,
-            anyrender::NonUniformRoundedRectRadii {
+            crate::scene::NonUniformRoundedRectRadii {
                 top_left: radii(TopLeft),
                 top_right: radii(TopRight),
                 bottom_right: radii(BottomRight),

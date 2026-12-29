@@ -2938,6 +2938,7 @@ def baseline_main(options: Options, argv: list[str]) -> int:
             "third_party/rquickjs",
             "third_party/html5ever",
             "third_party/stylo",
+            "third_party/vello",
         ):
             pinned = git(["rev-parse", f"{rev}:{sub}"])
             if pinned is None:

@@ -111,14 +111,15 @@ pub use renderer::{
     AxTreeOptions, ConsoleLevel, ContextName, DEFAULT_VIEWPORT, DeviceScaleFactor, DomBoxModel,
     DomNode, DomNodeState, DomRect, DomRemoteNode, DomReply, DomRequest, DomStyleSheet,
     DriverScript, EventOverflow, ExecutionTarget, FiniteF64, FontConfig, ForcedColorsTheme,
-    FrameId, GeolocationCoordinates, GeolocationEmulation, InitScript, InitScriptId, InputEvent,
-    InvalidJsHeapLimit, JsHeapLimit, MediaFeature, MediaFeatureValue, MediaKeyword, MediaMatch,
-    Modifiers, NodeFlag, NodeFlags, OrientationType, Override, PageState, PointerActionProps,
-    PromptKind, PromptOutcome, RemoteValue, RenderRequest, RequestInitiator, ResolvedActionOrigin,
-    ResourceLimit, ScreenOrientation, ScreencastFormat, ScreencastFrame, ScreencastMetadata,
-    ScreencastOptions, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure,
-    ScriptInstallTiming, ScriptSource, SerializedOrigin, StackFrame, TabError, TimeZone, Viewport,
-    WorkerId, WorkerOwner, WorkerStart, is_structurally_valid_language_tag,
+    FrameDelta, FrameId, GeolocationCoordinates, GeolocationEmulation, InitScript, InitScriptId,
+    InputEvent, InvalidJsHeapLimit, JsHeapLimit, MediaFeature, MediaFeatureValue, MediaKeyword,
+    MediaMatch, Modifiers, NodeFlag, NodeFlags, OrientationType, Override, PageState,
+    PointerActionProps, PromptKind, PromptOutcome, RemoteValue, RenderRequest, RequestInitiator,
+    ResolvedActionOrigin, ResourceLimit, RgbaPatch, ScreenOrientation, ScreencastFormat,
+    ScreencastFrame, ScreencastMetadata, ScreencastOptions, ScreenshotClip, ScreenshotFormat,
+    ScreenshotRequest, ScriptFailure, ScriptInstallTiming, ScriptSource, SerializedOrigin,
+    StackFrame, TabError, TimeZone, Viewport, WorkerId, WorkerOwner, WorkerStart,
+    is_structurally_valid_language_tag,
 };
 pub use sandbox::RendererSandbox;
 pub use service_workers::{

@@ -5,7 +5,7 @@ cargo-features = [
 ]
 
 [workspace]
-exclude = ["third_party/rquickjs", "third_party/weedle4", "third_party/fontconfig-parser", "third_party/html5ever", "third_party/stylo"]
+exclude = ["third_party/rquickjs", "third_party/weedle4", "third_party/fontconfig-parser", "third_party/html5ever", "third_party/stylo", "third_party/vello"]
 members = [
     "crates/browser",
     "crates/cdp",
@@ -17,6 +17,7 @@ members = [
     "crates/dom",
     "crates/enumerated",
     "crates/extensions",
+    "crates/jpeg",
     "crates/layout",
     "crates/logging",
     "crates/net",
@@ -57,6 +58,7 @@ dnr = { path = "crates/dnr" }
 dom = { path = "crates/dom" }
 enumerated = { path = "crates/enumerated" }
 extensions = { path = "crates/extensions" }
+jpeg = { path = "crates/jpeg" }
 layout = { path = "crates/layout", default-features = false }
 logging = { path = "crates/logging" }
 # The fetch core. `native` adds the hyper/native-tls socket transport; only a
@@ -115,6 +117,13 @@ rquickjs = { path = "third_party/rquickjs" }
 rquickjs-core = { path = "third_party/rquickjs/core" }
 rquickjs-macro = { path = "third_party/rquickjs/macro" }
 rquickjs-sys = { path = "third_party/rquickjs/sys" }
+# Forked vello (sparse-strips-0.5) with Cloudflare Kitesurf's Apache-2.0
+# patches for backdrop-filter, ColorMatrix filters, shared gradient LUTs,
+# blurred rounded rect polynomial p-norm, glyph mask cache, and fine kernels.
+# `glifo` shares types with `vello_cpu`, so it comes from the same workspace.
+glifo = { path = "third_party/vello/glifo" }
+vello_common = { path = "third_party/vello/vello_common" }
+vello_cpu = { path = "third_party/vello/vello_cpu" }
 
 [package]
 name = "tinybrowser"
@@ -254,13 +263,21 @@ rustflags = ["-C", "force-unwind-tables=no"]
 # 48084509420, 1200x630 cards rendered by the wasm build). Every other crate
 # stays at "z".
 #
-# Canvas and text rasterization run through `tiny-skia`'s pipelines. At "z"
-# the cards rendered 8-108% slower than at 3; at 2 they matched 3 and the
-# release binary was 19,264 B smaller. Cost of 2 over "z": +86,304 B.
+# Canvas 2D rasterization runs through `tiny-skia`'s pipelines.
 [profile.release.package.tiny-skia]
 opt-level = 2
 [profile.release.package.tiny-skia-path]
 opt-level = 2
+
+# Page rasterization runs through `vello_cpu` and `vello_common`'s SIMD strip
+# and fine-rasterizer pipelines; optimize them for speed so 720p60 stays
+# within budget.
+[profile.release.package.vello_cpu]
+opt-level = 3
+[profile.release.package.vello_common]
+opt-level = 3
+[profile.release.package.fearless_simd]
+opt-level = 3
 
 # Screenshot PNG encoding runs once per pixel. At "s" every card rendered
 # 2-11% faster than at "z", for -672 B native and +851 B gzipped wasm; 3 was
@@ -272,12 +289,16 @@ opt-level = "s"
 [profile.release.package.simd-adler32]
 opt-level = "s"
 
-# JPEG encoding (screencast, screenshot) runs zune-jpeg's transform and
-# entropy coder over every pixel. On a 1280x720 text frame the median
-# damage-to-frame time fell from 56.5 ms at "z" to 49.3 ms at 2 (5 rounds of
-# 20 runs, alternating), for +71,872 B native and +18,996 B gzipped wasm. 3
-# matched 2 within noise but cost 5,056 B more native; "s" was only ~3% faster
-# than "z".
+# JPEG encoding (screencast, screenshot) runs once per pixel. `jpeg` is a crate
+# of its own because `jpeg-encoder` is generic over its output, so that code
+# takes the level of the crate that calls it. On 1280x720 frames 3 took 6.8 ms
+# and 2 took 7.2 ms, for +5,056 B native.
+[profile.release.package.jpeg]
+opt-level = 3
+[profile.release.package.jpeg-encoder]
+opt-level = 3
+
+# Page images decode through these.
 [profile.release.package.image]
 opt-level = 2
 [profile.release.package.zune-jpeg]

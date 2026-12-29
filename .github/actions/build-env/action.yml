@@ -58,7 +58,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        list=(third_party/rquickjs third_party/html5ever third_party/stylo)
+        list=(third_party/rquickjs third_party/html5ever third_party/stylo third_party/vello)
         case "${{ inputs.submodules }}" in
           build) ;;
           wpt) list+=(third_party/wpt) ;;

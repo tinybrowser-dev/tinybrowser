@@ -451,6 +451,10 @@ enum Command {
         frame: FrameId,
         reply: ReplySender<crate::wire::RgbaFrame>,
     },
+    RenderDelta {
+        frame: FrameId,
+        reply: ReplySender<renderer::FrameDelta>,
+    },
     DocumentGeneration {
         frame: FrameId,
         reply: ReplySender<u64>,
@@ -1369,6 +1373,11 @@ impl TabHandle {
 
     pub async fn render(&self, frame: FrameId) -> Result<crate::wire::RgbaFrame, TabError> {
         self.ask(|reply| Command::Render { frame, reply }).await
+    }
+
+    pub async fn render_delta(&self, frame: FrameId) -> Result<renderer::FrameDelta, TabError> {
+        self.ask(|reply| Command::RenderDelta { frame, reply })
+            .await
     }
 
     pub async fn document_generation(&self, frame: FrameId) -> Result<u64, TabError> {
@@ -2945,6 +2954,15 @@ impl Tab {
     ) -> Result<crate::wire::RgbaFrame, TabError> {
         let renderer = self.attached_renderer().await?;
         let result = renderer.request_rgba(request).await;
+        self.renderer_outcome(result).await
+    }
+
+    async fn renderer_request_rgba_delta(
+        &mut self,
+        request: command::RenderDelta,
+    ) -> Result<renderer::FrameDelta, TabError> {
+        let renderer = self.attached_renderer().await?;
+        let result = renderer.request_rgba_delta(request).await;
         self.renderer_outcome(result).await
     }
 
@@ -5233,7 +5251,7 @@ impl Command {
             Execute, AddInitScript, InstallContextScript,
             ReleaseHeldBindings, AddBinding, RemoveInitScript, SetViewport, Identity,
             SetExtraHeaders, Viewport, ContentSize, ScheduleState, ReseedRandom,
-            Screenshot, Render,
+            Screenshot, Render, RenderDelta,
             DocumentGeneration, RunUntilLoadTimeout, RunUntilJsValue, AdoptRenderer
         )
     }
@@ -5312,6 +5330,9 @@ impl Command {
             } => answer(reply, screenshot_frame(tab, frame, request).await),
             Command::Screencast(screencast) => screencast.serve(tab).await,
             Command::Render { frame, reply } => answer(reply, render_frame(tab, frame).await),
+            Command::RenderDelta { frame, reply } => {
+                answer(reply, render_frame_delta(tab, frame).await);
+            }
             Command::DocumentGeneration { frame, reply } => {
                 serve_document_generation(tab, frame, reply).await;
             }
@@ -5706,6 +5727,20 @@ async fn render_frame(tab: &mut Tab, frame: FrameId) -> Result<crate::wire::Rgba
         omit_background: false,
     };
     tab.renderer_request_rgba(command::Render { frame, request })
+        .await
+}
+
+async fn render_frame_delta(
+    tab: &mut Tab,
+    frame: FrameId,
+) -> Result<renderer::FrameDelta, TabError> {
+    let request = renderer::RenderRequest {
+        viewport_width: tab.viewport.width,
+        viewport_height: tab.viewport.height,
+        clip: None,
+        omit_background: false,
+    };
+    tab.renderer_request_rgba_delta(command::RenderDelta { frame, request })
         .await
 }
 

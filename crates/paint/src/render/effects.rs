@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
-use anyrender::PaintScene;
+use crate::scene::PaintScene;
 use kurbo::{Affine, Rect, Shape, Size, Vec2};
 use layout::node::{Node, TextLayout};
 use layout::{FragmentId, InlineFragment, NodeId, StyledNodeExt};
 use peniko::BlendMode;
 use servo_style::computed_values::isolation::T as Isolation;
 use servo_style::properties::ComputedValues;
-use servo_style::values::computed::OutlineStyle;
+use servo_style::values::computed::{OutlineStyle, ViewTransitionName};
+use servo_style::values::specified::box_::WillChangeBits;
 use taffy::Layout;
 
 use super::{DocumentPainter, ElementCx, UNCUT};
@@ -134,11 +135,15 @@ impl DocumentPainter<'_, '_> {
     fn ink_in_parent(&self, frag_id: FragmentId, parent: Affine) -> Rect {
         let frag = self.dom.fragment_tree().get(frag_id);
         let mut ink = self.ink_overflow(frag_id);
-        if let Some(filter) = frag
-            .style
-            .as_deref()
-            .and_then(|style| convert_filters(&style.get_effects().filter.0, ink))
-        {
+        if let Some(filter) = frag.style.as_deref().and_then(|style| {
+            convert_filters(
+                self.dom,
+                &style.get_effects().filter.0,
+                ink,
+                self.scale,
+                false,
+            )
+        }) {
             ink = expanded(ink, filter.expansion_rect());
         }
         self.fragment_transform(frag, parent)
@@ -153,6 +158,18 @@ fn expanded(rect: Rect, by: Rect) -> Rect {
         rect.x1 + by.x1,
         rect.y1 + by.y1,
     )
+}
+
+// https://drafts.fxtf.org/filter-effects-2/#BackdropRoot
+// https://drafts.csswg.org/css-view-transitions-1/#view-transition-name-prop
+fn establishes_backdrop_root(style: &ComputedValues) -> bool {
+    let wc = style.get_box().will_change.bits;
+    let will_change_backdrop_root = wc.contains(WillChangeBits::BACKDROP_ROOT)
+        || (wc.contains(WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL)
+            && !wc.contains(WillChangeBits::POSITION));
+    style.get_box().isolation == Isolation::Isolate
+        || will_change_backdrop_root
+        || style.get_ui().view_transition_name != ViewTransitionName::none()
 }
 
 impl<'dom, 'a> ElementCx<'dom, 'a> {
@@ -170,8 +187,10 @@ impl<'dom, 'a> ElementCx<'dom, 'a> {
         let effects = style.get_effects();
         let transform = self.transform;
 
+        let is_root = context.root_element_id == Some(self.node.id);
+        let has_backdrop_filter = !is_root && !effects.backdrop_filter.0.is_empty();
         let blend = convert_blend_mode(effects.mix_blend_mode);
-        let isolate = style.get_box().isolation == Isolation::Isolate;
+        let isolate = establishes_backdrop_root(&style);
         let blend_layer_pushed = layers.maybe_push_layer(
             scene,
             isolate || blend != BlendMode::default(),
@@ -189,39 +208,22 @@ impl<'dom, 'a> ElementCx<'dom, 'a> {
         let clip_path_pushed = layers.maybe_push_layer(
             scene,
             clip_path.is_some(),
-            LayerEffects::clip_only(),
+            LayerEffects::opacity(super::ALMOST_OPAQUE),
             transform,
             &clip_path.unwrap_or_default(),
         );
         let mask_pushed = self.maybe_push_css_mask_layer(scene);
 
-        let has_filter = !effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty();
-        let effects_pushed = if effects.opacity < 1.0 || has_filter {
-            let ink = ink(self).expand();
-            let filter = convert_filters(&effects.filter.0, ink).map(Arc::new);
-            let backdrop_filter = convert_filters(&effects.backdrop_filter.0, ink).map(Arc::new);
-            let region = filter
-                .as_ref()
-                .map_or(ink, |filter| expanded(ink, filter.expansion_rect()));
-            layers.maybe_push_layer(
-                scene,
-                effects.opacity < 1.0 || filter.is_some() || backdrop_filter.is_some(),
-                LayerEffects {
-                    blend_mode: BlendMode::default(),
-                    opacity: effects.opacity,
-                    filter,
-                    backdrop_filter,
-                },
-                transform,
-                &region,
-            )
-        } else {
-            false
-        };
+        // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty — backdrop-filter has no effect on the root element and otherwise clips the backdrop root image to the element's border box.
+        let (effects_pushed, backdrop_pushed) =
+            self.push_filter_and_backdrop_layers(scene, has_backdrop_filter, ink);
 
         paint(self, scene);
         self.transform = transform;
 
+        if backdrop_pushed {
+            scene.pop_layer();
+        }
         if effects_pushed {
             scene.pop_layer();
         }
@@ -232,6 +234,74 @@ impl<'dom, 'a> ElementCx<'dom, 'a> {
         if blend_layer_pushed {
             scene.pop_layer();
         }
+    }
+
+    fn push_filter_and_backdrop_layers<S: PaintScene>(
+        &self,
+        scene: &mut S,
+        has_backdrop_filter: bool,
+        ink: impl FnOnce(&Self) -> Rect,
+    ) -> (bool, bool) {
+        let context = self.context;
+        let layers = &context.layer_manager;
+        let effects = self.style.get_effects();
+        let has_filter = !effects.filter.0.is_empty() || has_backdrop_filter;
+        if effects.opacity >= 1.0 && !has_filter {
+            return (false, false);
+        }
+        let ink = ink(self).expand();
+        let filter = convert_filters(context.dom, &effects.filter.0, ink, context.scale, false)
+            .map(Arc::new);
+        let backdrop_filter = if has_backdrop_filter {
+            convert_filters(
+                context.dom,
+                &effects.backdrop_filter.0,
+                self.frame.border_box,
+                context.scale,
+                true,
+            )
+            .map(Arc::new)
+        } else {
+            None
+        };
+        let region = filter
+            .as_ref()
+            .map_or(ink, |filter| expanded(ink, filter.expansion_rect()));
+        let effects_pushed = layers.maybe_push_layer(
+            scene,
+            effects.opacity < 1.0 || filter.is_some(),
+            LayerEffects {
+                blend_mode: BlendMode::default(),
+                opacity: effects.opacity,
+                filter,
+                backdrop_filter: None,
+            },
+            self.transform,
+            &region,
+        );
+        let backdrop_pushed = if backdrop_filter.is_some() {
+            layers.maybe_push_layer(
+                scene,
+                true,
+                LayerEffects {
+                    blend_mode: BlendMode::default(),
+                    opacity: super::ALMOST_OPAQUE,
+                    filter: None,
+                    backdrop_filter,
+                },
+                self.transform,
+                &self.frame.border_box_shape(),
+            )
+        } else {
+            layers.maybe_push_layer(
+                scene,
+                has_backdrop_filter,
+                LayerEffects::opacity(super::ALMOST_OPAQUE),
+                Affine::IDENTITY,
+                &context.viewport_rect(),
+            )
+        };
+        (effects_pushed, backdrop_pushed)
     }
 
     // https://drafts.csswg.org/css2/#propdef-z-index

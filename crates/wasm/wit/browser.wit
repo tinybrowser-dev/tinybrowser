@@ -457,6 +457,23 @@ interface engine {
         rgba: list<u8>,
     }
 
+    record rendered-patch {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgba: list<u8>,
+    }
+
+    record rendered-delta {
+        width: u32,
+        height: u32,
+        full-frame: bool,
+        scroll-dx: s32,
+        scroll-dy: s32,
+        patches: list<rendered-patch>,
+    }
+
     enum history-handling {
         push,
         replace,
@@ -609,6 +626,7 @@ interface engine {
         set-device-scale-factor: func(value: f64) -> result<_, string>;
         device-scale-factor: func() -> f64;
         render: func(width: u32, height: u32) -> result<rendered-frame, string>;
+        render-delta: func(width: u32, height: u32) -> result<rendered-delta, string>;
         step: func() -> option<u64>;
         events: func() -> result<list<frame-event>, string>;
         title: func() -> result<string, string>;

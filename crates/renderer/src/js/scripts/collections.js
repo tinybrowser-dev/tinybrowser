@@ -21,8 +21,7 @@ import { Array, Object, Proxy, Reflect, Symbol, TypeError, __tbApply } from './p
       static {
         Object.defineProperty(native, 'length', {
           get: function() {
-            if (#length in this) return this.#length;
-            return __tbApply(nativeLength, this, []);
+            try { return this.#length; } catch { return __tbApply(nativeLength, this, []); }
           },
           enumerable: lengthDesc.enumerable,
           configurable: lengthDesc.configurable,

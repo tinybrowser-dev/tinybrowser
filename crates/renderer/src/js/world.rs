@@ -368,11 +368,7 @@ impl RealmRegistry {
         self.canvases.get(&id)?.canvas.as_ref()?.to_png()
     }
 
-    pub(crate) fn canvas_jpeg(
-        &self,
-        id: CanvasId,
-        quality: crate::js::canvas::JpegQuality,
-    ) -> Option<Vec<u8>> {
+    pub(crate) fn canvas_jpeg(&self, id: CanvasId, quality: jpeg::Quality) -> Option<Vec<u8>> {
         self.canvases.get(&id)?.canvas.as_ref()?.to_jpeg(quality)
     }
 

@@ -328,7 +328,7 @@ describe.runIf(HAS_WASM_DIST)("live act actions", () => {
     const { tab, context } = await openApp();
     try {
       const snapshot = snapshotStored(tab);
-      const checkbox = refFor(snapshot, "checkbox", "on");
+      const checkbox = refFor(snapshot, "checkbox", "");
       const checked = await runActions(
         tab,
         [
