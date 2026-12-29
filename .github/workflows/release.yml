@@ -368,6 +368,13 @@ jobs:
       - name: Executor tests
         working-directory: apps/executor
         run: bun run test
+      - name: Executor deploy bundle
+        working-directory: apps/executor
+        run: |
+          set -euo pipefail
+          outdir="$(mktemp -d)"
+          trap 'rm -rf "$outdir"' EXIT
+          bun run stage -- --out "$outdir"
       - name: Verify the build output
         working-directory: packages/wasm
         run: |

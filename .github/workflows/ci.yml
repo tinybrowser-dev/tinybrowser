@@ -167,7 +167,19 @@ jobs:
           set -euo pipefail
           outdir="$(mktemp -d)"
           trap 'rm -rf "$outdir"' EXIT
-          bun run stage -- --out "$outdir"
+          output="$(bun build index.ts \
+            --target=browser \
+            --minify \
+            --external=apps \
+            --external=apps/* \
+            --external=@tinybrowser/wasm/dist/wasm/*.wasm \
+            --external=@tinybrowser/wasm/instantiate \
+            --outfile="$outdir/index.ts" 2>&1)"
+          printf '%s\n' "$output"
+          if grep -q "Browser polyfill for module" <<<"$output"; then
+            echo "::error::apps/executor browser bundle pulled in a Node builtin polyfill"
+            exit 1
+          fi
       - name: Website check
         working-directory: apps/website
         run: bun run check:ci
