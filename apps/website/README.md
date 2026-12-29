@@ -1,7 +1,7 @@
 # Website
 
-The public site has the home page (`/`), one page per demo (`/demos/*`, listed in
-`src/demo/labs.ts`), the WPT dashboard (`/wpt`), and the
+The public site has the home page (`/`), the demos page (`/demos`, with every demo
+from `src/demo/labs.ts` stacked on one page), the WPT dashboard (`/wpt`), and the
 Cloudflare Worker (`/api/hop`, `/api/demo/*`). The home page opens with the
 embedded Wasm demo (`src/demo/DemoApp.tsx`), a Solid island hydrated through
 `@astrojs/solid-js`. The demo runs the published `@tinybrowser/wasm` release

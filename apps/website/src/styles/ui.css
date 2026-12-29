@@ -662,8 +662,6 @@ body:has(.demo) astro-dev-toolbar {
 
   .demo-workspace[data-forks="true"] .demo-devtools {
     height: clamp(26rem, 62svh, 40rem);
-    position: sticky;
-    top: var(--space-4);
   }
 }
 

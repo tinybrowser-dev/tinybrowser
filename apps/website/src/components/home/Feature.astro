@@ -9,8 +9,8 @@ const { id, title, links } = Astro.props
 ---
 
 <section class="feature" id={id}>
+  <h2>{title}</h2>
   <div class="feature-copy">
-    <h2>{title}</h2>
     <slot />
     <p class="links">{links.map((link) => <a href={link.href}>{link.label}</a>)}</p>
   </div>

@@ -1,15 +1,23 @@
 ---
+import { DemoApp } from "@/demo/DemoApp"
 import { LABS } from "@/demo/labs"
+import { CORE_WASM_URL } from "@/demo/wasm-assets"
 import Base from "@/layouts/Base.astro"
 
 export const prerender = true
 ---
 
 <Base title="Demos - tinybrowser">
+  <Fragment slot="head">
+    <link rel="preload" as="fetch" type="application/wasm" href={CORE_WASM_URL} crossorigin />
+  </Fragment>
   <h1>Demos</h1>
-  <ul class="demo-list">
-    {LABS.map((demo) => <li>
-      <a href={`/demos/${demo.id}`}>{demo.title}</a>
-    </li>)}
-  </ul>
+  <div class="demos">
+    {LABS.map((demo) => <section class="demo-section" id={demo.id}>
+      <header class="demo-hero">
+        <h2 class="demo-hero-title">{demo.title}</h2>
+      </header>
+      <DemoApp client:visible lab={demo.id} />
+    </section>)}
+  </div>
 </Base>

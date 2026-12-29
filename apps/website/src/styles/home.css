@@ -1,17 +1,24 @@
 .feature {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-6);
+  grid-template-areas:
+    "title"
+    "copy"
+    "show";
+  row-gap: 0;
   margin-top: calc(var(--space-12) * 2);
 }
 
 .feature h2 {
+  grid-area: title;
+  margin-bottom: var(--space-4);
   font-size: var(--text-display);
   line-height: 1.05;
   letter-spacing: -0.03em;
 }
 
 .feature-copy {
+  grid-area: copy;
   display: grid;
   gap: var(--space-4);
   align-content: start;
@@ -22,16 +29,25 @@
 }
 
 .feature-show {
+  grid-area: show;
   display: grid;
   gap: var(--space-4);
   align-content: start;
   min-width: 0;
+  margin-top: var(--space-6);
 }
 
 @media (min-width: 68.75rem) {
   .feature {
     grid-template-columns: minmax(0, 5fr) minmax(0, 8fr);
-    gap: var(--space-12);
+    grid-template-areas:
+      "title ."
+      "copy show";
+    column-gap: var(--space-12);
+  }
+
+  .feature-show {
+    margin-top: 0;
   }
 }
 
@@ -59,12 +75,14 @@
   }
 }
 
-.demo-list {
+.demos {
   display: grid;
-  gap: var(--space-3);
-  margin: var(--space-6) 0 0;
-  padding: 0;
-  list-style: none;
+  gap: var(--space-12);
+  margin-top: var(--space-6);
+}
+
+.demos > .demo-section {
+  scroll-margin-top: var(--space-6);
 }
 
 .feature-start {
