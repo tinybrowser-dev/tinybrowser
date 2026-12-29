@@ -42,7 +42,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.29"
+version = "0.0.30"
 edition = "2024"
 license = "MIT"
 authors = ["Erick Christian <erickchristian48@gmail.com>"]
