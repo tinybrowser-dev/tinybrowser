@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use net::{NetError, SocketLimit, TransportError, WireRequest, WireResponse};
+use net::{ConnectionKey, NetError, SocketLimit, TransportError, WireRequest, WireResponse};
 use url::Url;
 
 use crate::manual_clock::ManualClock;
@@ -486,7 +486,7 @@ fn connect(reason: &str) -> NetError {
 pub(crate) struct FrameTransport {
     origin: Arc<Origin>,
     sidecar: Option<Sidecar>,
-    sockets: SocketLimit,
+    sockets: SocketLimit<ConnectionKey>,
     clock: Option<Arc<ManualClock>>,
 }
 
@@ -528,7 +528,10 @@ impl net::Transport for FrameTransport {
                     let slot = if request.url.port() == Some(sidecar::H2_PORT) {
                         None
                     } else {
-                        let key = request.url.origin().ascii_serialization();
+                        let key = ConnectionKey {
+                            scope: request.connection.clone(),
+                            origin: request.url.origin().ascii_serialization(),
+                        };
                         Some(self.sockets.acquire(&key).await)
                     };
                     let served = sidecar.exchange(request, body, slot).await?;

@@ -27,6 +27,10 @@ fn blank_server() -> TestServer {
         vec![
             ("/", ok("text/html", b"<!doctype html><body></body>")),
             ("/child", ok("text/html", CHILD)),
+            (
+                "/form",
+                ok("text/html", b"<!doctype html><form action=/child>"),
+            ),
             ("/busy", ok("text/html", BUSY_CHILD)),
             ("/posting", ok("text/html", POSTING_CHILD)),
         ],
@@ -155,6 +159,167 @@ fn removing_an_iframe_runs_the_unload_listeners_of_the_page_that_removes_it() {
              return [seen, document.body.textContent];"
         ),
         json!([["pagehide", "unload"], "changed"])
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:html-element-removing-steps
+// https://dom.spec.whatwg.org/#concept-node-adopt
+// https://dom.spec.whatwg.org/#dom-parentnode-movebefore
+#[test]
+fn a_moved_iframe_gets_a_new_window_unless_move_before_moves_it() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-frame-move");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const parent = document.body;
+             const other = parent.appendChild(document.createElement('div'));
+             const outer = document.createElement('div');
+             parent.append(outer);
+             const moves = {
+                 append: () => parent.append(frame),
+                 appendChild: () => parent.appendChild(frame),
+                 insertBefore: () => parent.insertBefore(frame, other),
+                 before: () => other.before(frame),
+                 several: () => parent.append(frame, 'text'),
+                 otherParent: () => other.appendChild(frame),
+                 ancestor: () => { outer.append(frame); parent.append(outer); },
+                 replaceChild: () => parent.replaceChild(frame, parent.appendChild(document.createElement('p'))),
+                 replaceItself: () => parent.replaceChild(frame, frame),
+                 replaceWith: () => { const p = parent.appendChild(document.createElement('p')); p.replaceWith(frame); },
+                 replaceChildren: () => other.replaceChildren(frame),
+                 range: () => { const range = new Range(); range.setStart(parent, 0); range.insertNode(frame); },
+                 moveBefore: () => parent.moveBefore(frame, null),
+             };
+             const kept = [];
+             for (const [name, move] of Object.entries(moves)) {
+                 parent.append(frame);
+                 const before = frame.contentWindow;
+                 let hidden = 0;
+                 before.addEventListener('pagehide', () => hidden++);
+                 move();
+                 if (frame.contentWindow === null) kept.push(name + ' lost the window');
+                 if (frame.contentWindow === before || hidden !== 1) kept.push(name);
+             }
+             return kept;"
+        ),
+        json!(["moveBefore"])
+    );
+}
+
+// https://url.spec.whatwg.org/#concept-url-blob-entry
+// https://w3c.github.io/FileAPI/#dfn-revokeObjectURL
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
+#[test]
+fn a_navigation_keeps_the_blob_its_url_named_when_the_url_is_revoked() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-blob-revoke");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const channel = new BroadcastChannel('blob');
+             const starts = {
+                 src: url => { frame.src = url; },
+                 inserted: url => {
+                     const inserted = document.createElement('iframe');
+                     inserted.src = url;
+                     document.body.append(inserted);
+                 },
+                 location: url => { frame.contentWindow.location = url; },
+                 open: url => { open(url); },
+                 disowned: url => {
+                     const popup = open();
+                     popup.opener = null;
+                     if (popup.opener !== null) throw new Error('the popup keeps its opener');
+                     popup.location = url;
+                 },
+                 link: url => {
+                     const link = document.createElement('a');
+                     link.href = url;
+                     link.target = '_blank';
+                     document.body.append(link);
+                     link.click();
+                 },
+             };
+             const shown = [];
+             for (const [name, start] of Object.entries(starts)) {
+                 const message = new Promise(resolve => {
+                     channel.onmessage = event => resolve(event.data);
+                     setTimeout(resolve, 3000, name + ' showed nothing');
+                 });
+                 const page = `<script>new BroadcastChannel('blob').postMessage('${name}')</script>`;
+                 const url = URL.createObjectURL(new Blob([page], { type: 'text/html' }));
+                 start(url);
+                 URL.revokeObjectURL(url);
+                 shown.push(await message);
+             }
+             return shown;"
+        ),
+        json!(["src", "inserted", "location", "open", "disowned", "link"])
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#potentially-delays-the-load-event
+// https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks
+#[test]
+fn a_page_loads_after_its_iframes_also_when_one_opens_its_stream_in_its_load_event() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-load-order");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const pages = {
+                 src: '<iframe src=/child onload=parent.order.push(1)></iframe>',
+                 srcdoc: '<iframe srcdoc=x onload=parent.order.push(1)></iframe>',
+                 opened: '<iframe srcdoc=\"<body onload=document.open()>\" onload=parent.order.push(1)></iframe>',
+             };
+             const orders = {};
+             for (const [name, page] of Object.entries(pages)) {
+                 window.order = [];
+                 frame.srcdoc = `<body onload='parent.order.push(2)'>${page}`;
+                 await Promise.race([loaded(), new Promise(resolve => setTimeout(resolve, 3000))]);
+                 orders[name] = order;
+             }
+             return orders;"
+        ),
+        json!({ "src": [1, 2], "srcdoc": [1, 2], "opened": [1, 2] })
+    );
+}
+
+// https://github.com/whatwg/html/issues/11562
+#[test]
+fn the_later_of_a_reload_and_a_navigation_wins() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-reload-order");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const show = async () => {
+                 frame.src = '/form';
+                 await loaded();
+                 return frame.contentWindow;
+             };
+             const orders = {
+                 submitLast: page => { page.location.reload(); page.document.forms[0].submit(); },
+                 reloadLast: page => { page.document.forms[0].submit(); page.location.reload(); },
+                 locationLast: page => { page.history.go(0); page.location = '/child'; },
+                 srcThenReload: page => { frame.src = '/child'; page.location.reload(); },
+             };
+             const ended = {};
+             for (const [name, order] of Object.entries(orders)) {
+                 order(await show());
+                 await loaded();
+                 await new Promise(resolve => setTimeout(resolve, 100));
+                 ended[name] = frame.contentWindow.location.pathname;
+             }
+             return ended;"
+        ),
+        json!({
+            "submitLast": "/child",
+            "reloadLast": "/form",
+            "locationLast": "/child",
+            "srcThenReload": "/form"
+        })
     );
 }
 
@@ -714,5 +879,189 @@ fn an_event_at_an_adopted_element_is_created_in_the_realm_the_element_came_from(
              })"
         ),
         json!([true, false])
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-loading-attributes
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
+#[test]
+fn a_lazy_iframe_loads_when_it_comes_near_the_viewport_or_becomes_eager() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-lazy-iframe");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const resumptions = {
+                 scrolled: iframe => iframe.scrollIntoView(),
+                 eager: iframe => { iframe.loading = 'eager'; },
+                 unset: iframe => iframe.removeAttribute('loading'),
+                 navigated: iframe => { iframe.contentWindow.location = '/form'; },
+             };
+             const wait = time => new Promise(resolve => setTimeout(resolve, time));
+             const seen = {};
+             for (const [name, resume] of Object.entries(resumptions)) {
+                 const events = [];
+                 frame.srcdoc = `<div style='height: 1000vh'></div>
+                     <iframe loading=lazy src=/child></iframe>`;
+                 await loaded();
+                 const page = frame.contentDocument;
+                 const iframe = page.querySelector('iframe');
+                 iframe.onload = () => events.push(iframe.contentWindow.location.pathname);
+                 await wait(150);
+                 events.push('resume');
+                 resume(iframe);
+                 while (events.length < 2) await wait(10);
+                 iframe.scrollIntoView();
+                 await wait(150);
+                 seen[name] = events;
+             }
+             return seen;"
+        ),
+        json!({
+            "scrolled": ["resume", "/child"],
+            "eager": ["resume", "/child"],
+            "unset": ["resume", "/child"],
+            "navigated": ["resume", "/form"],
+        })
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
+#[test]
+fn a_document_that_script_holds_stays_usable_after_its_frame_goes_on() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-held-document");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            "const leave = {
+                 removed: child => child.remove(),
+                 srcdoc: child => { child.srcdoc = '<b>new</b>'; return load(child); },
+                 navigated: child => { child.contentWindow.location = '/child'; return load(child); },
+             };
+             const load = child => new Promise(resolve => { child.onload = resolve; });
+             const seen = {};
+             for (const [name, act] of Object.entries(leave)) {
+                 const child = document.createElement('iframe');
+                 child.srcdoc = '<p id=p>old</p><template id=t><i>inside</i></template>';
+                 document.body.append(child);
+                 await load(child);
+                 const page = child.contentDocument;
+                 const inside = page.getElementById('t').content;
+                 await act(child);
+                 page.body.append(page.createElement('em'));
+                 seen[name] = [
+                     page.getElementById('p').textContent,
+                     inside.textContent,
+                     page.activeElement === page.body,
+                     page.defaultView,
+                     page.URL,
+                     page.body.lastChild.localName,
+                     child.contentDocument === page,
+                 ];
+                 document.body.append(page.getElementById('p'));
+                 seen[name].push(document.body.lastChild.textContent);
+             }
+             return seen;"
+        ),
+        json!({
+            "removed": ["old", "inside", true, null, "about:srcdoc", "em", false, "old"],
+            "srcdoc": ["old", "inside", true, null, "about:srcdoc", "em", false, "old"],
+            "navigated": ["old", "inside", true, null, "about:srcdoc", "em", false, "old"],
+        })
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#concept-realm-settings-object
+// https://html.spec.whatwg.org/multipage/browsers.html#same-origin
+#[test]
+fn a_function_of_an_old_window_cannot_read_the_page_that_replaced_it() {
+    const STORING: &[u8] = b"<!doctype html><script>
+localStorage.key = 'other';
+sessionStorage.key = 'other';
+</script>";
+    let other = TestServer::start(vec![("/", ok("text/html", STORING))], None);
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-old-window");
+    assert_eq!(
+        in_frame(
+            &mut client,
+            &session,
+            &format!(
+                "localStorage.key = 'own';
+                 sessionStorage.key = 'own';
+                 frame.srcdoc = '<p>old</p>';
+                 await loaded();
+                 const read = frame.contentWindow.eval(`({{
+                     local: () => localStorage.getItem('key'),
+                     session: () => sessionStorage.getItem('key'),
+                     realm: () => location.toString.constructor === Function,
+                     href: () => location.href,
+                     window: () => {{ try {{ return window.localStorage.key; }} catch (error) {{ return error.name; }} }},
+                 }})`);
+                 frame.removeAttribute('srcdoc');
+                 frame.src = 'http://{}/';
+                 await loaded();
+                 return Object.fromEntries(Object.entries(read).map(([name, get]) => [name, get()]));",
+                other.address()
+            )
+        ),
+        json!({ "local": "own", "session": "own", "realm": true, "href": "about:srcdoc", "window": "SecurityError" })
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#the-end — the removal of the last iframe that loads ends the wait for the load event, also when the page inserts it again at once
+#[test]
+fn a_page_loads_when_its_only_iframe_moves_in_each_of_its_loads() {
+    const PAGE: &[u8] = b"<!doctype html><body><script>
+let moves = 0;
+const move = () => {
+    if (++moves < 100) document.body.append(document.querySelector('iframe'));
+};
+onload = () => { globalThis.moves_before_load = moves; };
+</script>
+<iframe srcdoc=\"<script>onload = () => parent.eval('move()');</script>\"></iframe>";
+    let server = TestServer::start(vec![("/", ok("text/html", PAGE))], None);
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-frame-moves",
+        &format!("http://{}/", server.address()),
+    );
+    let before = evaluate(&mut client, &session, "moves_before_load");
+    assert!(before.as_u64().is_some_and(|moves| moves < 5), "{before}");
+}
+
+// https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
+#[test]
+fn a_message_names_the_window_whose_function_posted_it() {
+    let (_server, _fixture, mut client, session) = open_blank("tinybrowser-message-incumbent");
+    let seen = evaluate(
+        &mut client,
+        &session,
+        "new Promise(resolve => {
+             const frame = document.body.appendChild(document.createElement('iframe'));
+             frame.contentWindow.eval(`
+                 globalThis.post = (target, data) => target.postMessage(data, '*');
+                 globalThis.postLater = (target, data) => Promise.resolve().then(() => post(target, data));
+                 globalThis.listen = (target, message) => target.addEventListener('ping', message);
+             `);
+             const sources = {};
+             addEventListener('message', event => {
+                 sources[event.data] = event.source === window ? 'page'
+                     : event.source === frame.contentWindow ? 'frame' : String(event.source);
+                 if (event.data === 'last') resolve(sources);
+             });
+             postMessage('own', '*');
+             frame.contentWindow.post(window, 'called');
+             frame.contentWindow.postLater(window, 'job');
+             frame.contentWindow.parent.postMessage('proxy', '*');
+             frame.contentWindow.listen(document.body, postMessage.bind(window, 'listener', '*', undefined));
+             document.body.dispatchEvent(new Event('ping'));
+             setTimeout(() => postMessage('last', '*'));
+         })",
+    );
+    assert_eq!(
+        seen,
+        json!({
+            "own": "page", "called": "frame", "job": "frame", "proxy": "page", "listener": "frame", "last": "page",
+        })
     );
 }

@@ -1,12 +1,9 @@
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 
 use rquickjs::prelude::Func;
 use rquickjs::{Ctx, Exception};
 use serde_json::{Value, json};
 
-use crate::js::World as JsWorld;
 use crate::js::bridge;
 use crate::{
     ActionApiCall, ActionColor, ActionIcon, ActionIconPath, AlarmCreateInfo, AlarmsApiCall,
@@ -28,18 +25,14 @@ use crate::{
 };
 
 // https://developer.chrome.com/docs/extensions/reference/api
-pub(crate) fn install(
-    ctx: &Ctx<'_>,
-    world: &Rc<RefCell<JsWorld>>,
-    context: ExtensionContext,
-) -> rquickjs::Result<()> {
+pub(crate) fn install(ctx: &Ctx<'_>, context: ExtensionContext) -> rquickjs::Result<()> {
     let host = bridge::object(ctx)?;
     host.set("__tbExtensionOrigin", true)?;
     if let ExtensionContext::ContentScript { extension } = context {
         host.set("__tbExtensionId", extension.to_string())?;
         host.set("__tbContentScript", true)?;
     }
-    let call_world = Rc::downgrade(world);
+    let call_world = super::bindings::RealmWorld::of(ctx);
     host.set(
         "__tbExtensionCall",
         Func::from(

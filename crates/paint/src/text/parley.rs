@@ -111,11 +111,50 @@ pub(crate) struct DrawTextContext {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct TextPaintOptions {
+pub(crate) struct TextPaintOptions<'a> {
     pub scale: f64,
     pub brush_override: Option<Color>,
     pub hint: bool,
     pub within: Option<NodeId>,
+    pub scope: Option<InlineScope<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct InlineScope<'a> {
+    pub root: NodeId,
+    pub groups: &'a [NodeId],
+    pub group: Option<NodeId>,
+}
+
+impl InlineScope<'_> {
+    fn group_of(&self, path_from_node: impl IntoIterator<Item = NodeId>) -> Option<NodeId> {
+        if self.groups.is_empty() {
+            return None;
+        }
+        path_from_node
+            .into_iter()
+            .take_while(|&id| id != self.root)
+            .find(|id| self.groups.contains(id))
+    }
+
+    pub(crate) fn contains(&self, doc: DocRef<'_>, node_id: NodeId) -> bool {
+        self.group_of(ancestors(doc, Some(node_id))) == self.group
+    }
+
+    pub(crate) fn group_around(&self, doc: DocRef<'_>, group_id: NodeId) -> Option<NodeId> {
+        self.group_of(ancestors(doc, doc.tree()[group_id].parent))
+    }
+
+    pub(crate) fn of_group(self, group_id: NodeId) -> Self {
+        Self {
+            group: Some(group_id),
+            ..self
+        }
+    }
+}
+
+fn ancestors(doc: DocRef<'_>, first: Option<NodeId>) -> impl Iterator<Item = NodeId> {
+    std::iter::successors(first, move |&id| doc.tree()[id].parent)
 }
 
 pub(crate) fn stroke_inline_layout(
@@ -123,7 +162,7 @@ pub(crate) fn stroke_inline_layout(
     text: &TextLayout,
     doc: DocRef<'_>,
     transforms: LineTransforms<'_>,
-    options: TextPaintOptions,
+    options: TextPaintOptions<'_>,
     inline_root_id: NodeId,
     context: &mut DrawTextContext,
 ) {
@@ -170,6 +209,7 @@ pub(crate) fn stroke_inline_layout(
         .and_then(|clamped| clamped.ellipsis.as_ref());
     if let Some(ellipsis) = ellipsis
         && options.within.is_none()
+        && options.scope.is_none_or(|scope| scope.group.is_none())
     {
         stroke_text(
             scene,
@@ -193,7 +233,7 @@ pub(crate) fn stroke_text<'a>(
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
     doc: DocRef<'_>,
     transforms: LineTransforms<'_>,
-    options: TextPaintOptions,
+    options: TextPaintOptions<'_>,
     inline_root_id: NodeId,
     context: &mut DrawTextContext,
 ) {
@@ -202,6 +242,7 @@ pub(crate) fn stroke_text<'a>(
         brush_override,
         hint,
         within,
+        scope,
     } = options;
     let hint = hint && transforms.vertical.is_none();
     let DrawTextContext {
@@ -248,7 +289,11 @@ pub(crate) fn stroke_text<'a>(
             let is_hidden = doc.primary_styles(style.brush.id).is_some_and(|styles| {
                 styles.get_inherited_box().visibility != StyloVisibility::Visible
             });
-            if is_hidden || within.is_some_and(|node_id| !path_scratch.contains(&node_id)) {
+            let is_elsewhere = within.is_some_and(|node_id| !path_scratch.contains(&node_id))
+                || scope.is_some_and(|scope| {
+                    scope.group_of(path_scratch.iter().rev().copied()) != scope.group
+                });
+            if is_hidden || is_elsewhere {
                 run_records.push(RunRecord {
                     fill_color: Color::TRANSPARENT,
                     shadows: None,

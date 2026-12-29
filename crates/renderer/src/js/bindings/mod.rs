@@ -152,6 +152,20 @@ pub(super) fn attr_class<'js>(value: &Value<'js>) -> Option<Class<'js, JsAttr<'j
     object.into_class::<JsAttr>().ok()
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#concept-realm-settings-object — a host function works on the world of its own realm; the frame that realm was made for can hold a page of another origin by now
+#[derive(Clone, Copy)]
+pub(crate) struct RealmWorld(usize);
+
+impl RealmWorld {
+    pub(crate) fn of(ctx: &Ctx<'_>) -> Self {
+        Self(ctx.as_raw().as_ptr() as usize)
+    }
+
+    pub(crate) fn upgrade(self) -> Option<Rc<RefCell<World>>> {
+        REALM_WORLDS.with(|worlds| worlds.borrow().get(&self.0).and_then(Weak::upgrade))
+    }
+}
+
 fn register_world(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) {
     let registry = world.borrow().registry();
     let context = ctx.as_raw().as_ptr() as usize;
@@ -171,6 +185,21 @@ pub(crate) fn forget_world(context: &rquickjs::Context) {
     let context = context.as_raw().as_ptr() as usize;
     REALM_WORLDS.with(|worlds| {
         worlds.borrow_mut().remove(&context);
+    });
+}
+
+pub(crate) fn move_realm(context: &rquickjs::Context, world: &Rc<RefCell<World>>) {
+    let context = context.as_raw().as_ptr() as usize;
+    REALM_WORLDS.with(|worlds| {
+        worlds.borrow_mut().insert(context, Rc::downgrade(world));
+    });
+}
+
+pub(crate) fn forget_dropped_worlds() {
+    REALM_WORLDS.with(|worlds| {
+        worlds
+            .borrow_mut()
+            .retain(|_, world| world.strong_count() > 0);
     });
 }
 
@@ -575,17 +604,17 @@ fn worker_script_blocked(creator: &World, worker: crate::worker::WorkerId, url: 
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
-fn install_worker_constructor_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
+fn install_worker_constructor_hosts(ctx: &Ctx<'_>) -> Result<()> {
     let host = crate::js::bridge::object(ctx)?;
-    let url_world = Rc::clone(world);
+    let url_world = RealmWorld::of(ctx);
     host.set(
         "__tbParseWorkerURL",
         rquickjs::prelude::Func::from(move |href: String, base: String| -> Option<String> {
-            let world = url_world.borrow();
-            worker_script_url(&world, &href, &base)
+            let world = url_world.upgrade()?;
+            worker_script_url(&world.borrow(), &href, &base)
         }),
     )?;
-    let create_world = Rc::clone(world);
+    let create_world = RealmWorld::of(ctx);
     host.set(
         "__tbWorkerCreate",
         rquickjs::prelude::Func::from(
@@ -599,7 +628,10 @@ fn install_worker_constructor_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -
                     .map_err(|_| Exception::throw_type(&ctx, "Invalid worker script URL"))?;
                 let credentials = net::cors::CredentialsMode::from_idl(&credentials)
                     .ok_or_else(|| Exception::throw_type(&ctx, "Invalid worker credentials"))?;
-                let current = create_world.borrow();
+                let current = create_world
+                    .upgrade()
+                    .ok_or_else(|| Exception::throw_internal(&ctx, "missing JS world"))?;
+                let current = current.borrow();
                 let id = current.runtime.next_worker_id();
                 if worker_script_blocked(&current, id, &parsed) {
                     return Ok(id.get());
@@ -618,8 +650,8 @@ fn install_worker_constructor_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -
         ),
     )?;
     // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworker
-    install_shared_worker_constructor_host(ctx, world)?;
-    let post_world = Rc::clone(world);
+    install_shared_worker_constructor_host(ctx)?;
+    let post_world = RealmWorld::of(ctx);
     host.set(
         "__tbWorkerPost",
         rquickjs::prelude::Func::from(
@@ -628,7 +660,10 @@ fn install_worker_constructor_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -
                     return;
                 };
                 let worker = crate::worker::WorkerId::new(id);
-                let world = post_world.borrow();
+                let Some(world) = post_world.upgrade() else {
+                    return;
+                };
+                let world = world.borrow();
                 let message = world.take_serialized_message(payload, ports);
                 // https://html.spec.whatwg.org/multipage/web-messaging.html#transfer-receiving-steps
                 {
@@ -652,24 +687,26 @@ fn install_worker_constructor_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -
             },
         ),
     )?;
-    let terminate_world = Rc::clone(world);
+    let terminate_world = RealmWorld::of(ctx);
     host.set(
         "__tbWorkerTerminate",
         rquickjs::prelude::Func::from(move |id: u64| {
-            terminate_world
-                .borrow()
-                .runtime
-                .worker_dir
-                .terminate(crate::worker::WorkerId::new(id));
+            if let Some(world) = terminate_world.upgrade() {
+                world
+                    .borrow()
+                    .runtime
+                    .worker_dir
+                    .terminate(crate::worker::WorkerId::new(id));
+            }
         }),
     )?;
     Ok(())
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworker
-fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
+fn install_shared_worker_constructor_host(ctx: &Ctx<'_>) -> Result<()> {
     let host = crate::js::bridge::object(ctx)?;
-    let shared_world = Rc::clone(world);
+    let shared_world = RealmWorld::of(ctx);
     host.set(
         "__tbSharedWorkerCreate",
         rquickjs::prelude::Func::from(
@@ -694,7 +731,10 @@ fn install_shared_worker_constructor_host(ctx: &Ctx<'_>, world: &Rc<RefCell<Worl
                             })?,
                     ),
                 };
-                let current = shared_world.borrow();
+                let current = shared_world
+                    .upgrade()
+                    .ok_or_else(|| Exception::throw_internal(&ctx, "missing JS world"))?;
+                let current = current.borrow();
                 let first_party = current.doc().first_party;
                 // https://privacycg.github.io/saa-non-cookie-storage/#shared-worker
                 let same_site_cookies = match requested {
@@ -767,18 +807,21 @@ fn install_worker_global_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Res
     host.set("__tbIsWorker", true)?;
     host.set("__tbIsSharedWorker", world.borrow().is_shared_worker())?;
     host.set("__tbIsServiceWorker", world.borrow().is_service_worker())?;
-    service_worker::install_worker(ctx, world)?;
+    service_worker::install_worker(ctx)?;
     host.set("__tbWorkerName", name)?;
     host.set("__tbWorkerURL", url)?;
     host.set("__tbWorkerModule", world.borrow().worker_is_module())?;
     // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
-    install_worker_constructor_hosts(ctx, world)?;
-    let unhandled_world = Rc::clone(world);
+    install_worker_constructor_hosts(ctx)?;
+    let unhandled_world = RealmWorld::of(ctx);
     host.set(
         "__tbWorkerUnhandled",
         rquickjs::prelude::Func::from(
             move |message: String, filename: String, lineno: u32, colno: u32| {
-                let world = unhandled_world.borrow();
+                let Some(world) = unhandled_world.upgrade() else {
+                    return;
+                };
+                let world = world.borrow();
                 let Some(worker) = world.worker_id() else {
                     return;
                 };
@@ -800,14 +843,17 @@ fn install_worker_global_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Res
             },
         ),
     )?;
-    let parent_world = Rc::clone(world);
+    let parent_world = RealmWorld::of(ctx);
     host.set(
         "__tbWorkerPostToParent",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'_>, payload: String, ports: Vec<f64>| {
             let Some(ports) = messaging::accept_worker_transfer(&ctx, &payload, ports) else {
                 return;
             };
-            let world = parent_world.borrow();
+            let Some(world) = parent_world.upgrade() else {
+                return;
+            };
+            let world = world.borrow();
             let Some(worker) = world.worker_id() else {
                 return;
             };
@@ -824,11 +870,14 @@ fn install_worker_global_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Res
                 });
         }),
     )?;
-    let close_world = Rc::clone(world);
+    let close_world = RealmWorld::of(ctx);
     host.set(
         "__tbWorkerClose",
         rquickjs::prelude::Func::from(move || {
-            let world = close_world.borrow();
+            let Some(world) = close_world.upgrade() else {
+                return;
+            };
+            let world = world.borrow();
             if world.worker_id().is_some() {
                 // https://html.spec.whatwg.org/multipage/workers.html#close-a-worker
                 world.worker_close_requested.set(true);
@@ -897,7 +946,7 @@ fn install_common(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
 fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     let globals = ctx.globals();
     install_webdriver_bridge(ctx)?;
-    service_worker::install(ctx, world)?;
+    service_worker::install(ctx)?;
     // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
     Class::<JsNode>::define(&globals)?;
     Class::<JsNodeList>::define(&globals)?;
@@ -968,7 +1017,7 @@ fn install_document(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
     globals.set("frames", globals.clone())?;
     globals.set("opener", Value::new_null(ctx.clone()))?;
     crate::js::bridge::object(ctx)?.set("__tbIsWorker", false)?;
-    install_worker_constructor_hosts(ctx, world)?;
+    install_worker_constructor_hosts(ctx)?;
     Ok(())
 }
 
@@ -1578,12 +1627,17 @@ pub(crate) fn destroy_child_navigables(ctx: &Ctx<'_>, containers: &[NodeId]) -> 
         if let Some(child) = &child {
             fire_frame_unload(child);
         }
+        if let Some(owner) = owning_world(ctx, *container) {
+            let owner = owner.borrow();
+            owner.doc_mut().state.lazy_frames.forget(*container);
+        }
         let shared = world.borrow().shared();
         let mut shared = shared.lock();
         if shared.tree.frame_for_container(*container) == Some(frame) {
             shared.remove_child_navigable(frame, *container);
         }
         drop(shared);
+        realm_registry(ctx)?.borrow_mut().forget_frame(*container);
         if let Some(child) = child
             && let Some(mut parsed) = child.borrow().main_document_mut()
         {
@@ -1935,12 +1989,7 @@ fn install_brands(ctx: &Ctx<'_>) -> Result<()> {
 }
 
 pub(crate) fn try_world(ctx: &Ctx<'_>) -> Option<Rc<RefCell<World>>> {
-    REALM_WORLDS.with(|worlds| {
-        worlds
-            .borrow()
-            .get(&(ctx.as_raw().as_ptr() as usize))
-            .and_then(Weak::upgrade)
-    })
+    RealmWorld::of(ctx).upgrade()
 }
 
 pub(crate) fn world(ctx: &Ctx<'_>) -> Result<Rc<RefCell<World>>> {
@@ -2479,6 +2528,7 @@ mod realm_tests {
     use super::{world, wrap_node};
     use crate::js::Stop;
     use crate::js::node_wrappers::NodeWrappers;
+    use crate::js::retired_documents::forget_retired_documents;
     use crate::js::{JsRealm, SharedJsRuntime, World};
     use crate::protocol::{BrowserServices, FrameId};
     use crate::test_services::{ManualClock, NullServices};
@@ -2801,6 +2851,8 @@ mod realm_tests {
                     .expect("foreign tree");
             assert!(mine && theirs);
         });
+        drop((realm_b, realm_a));
+        forget_retired_documents(&registry);
     }
 
     #[test]
@@ -2895,6 +2947,8 @@ mod realm_tests {
                 super::super::eval_classic(&ctx, "__el_from_a === __el").expect("identity");
             assert!(same, "cross-realm property reads return the shared wrapper");
         });
+        drop((realm_b, realm_a));
+        forget_retired_documents(&registry);
     }
 
     #[test]

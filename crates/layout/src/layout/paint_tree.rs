@@ -10,6 +10,7 @@ use thin_vec::ThinVec;
 
 use crate::layout::damage::ALL_DAMAGE;
 use crate::layout::overflow_clip::OverflowClip;
+use crate::node::TextLayout;
 use crate::{DocMut, LayoutTable, Node, StyleTable};
 use dom::tree::NodeTree;
 use servo_style::properties::generated::longhands::position::computed_value::T as Position;
@@ -163,6 +164,15 @@ pub struct StackingContext {
     hoisted_content_bbox: Cell<(u64, Rect<f32>)>,
 }
 
+pub(crate) fn union(a: Rect<f32>, b: Rect<f32>) -> Rect<f32> {
+    Rect {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
 impl StackingContext {
     fn from_children(children: ThinVec<HoistedPaintChild>) -> Self {
         let mut sc = Self {
@@ -211,14 +221,12 @@ impl StackingContext {
             })
         };
 
-        let mut rects = self.children.iter().filter_map(child_rect);
-        let mut area = rects.next().unwrap_or(Rect::ZERO);
-        for pos in rects {
-            area.left = area.left.min(pos.left);
-            area.top = area.top.min(pos.top);
-            area.right = area.right.max(pos.right);
-            area.bottom = area.bottom.max(pos.bottom);
-        }
+        let area = self
+            .children
+            .iter()
+            .filter_map(child_rect)
+            .reduce(union)
+            .unwrap_or(Rect::ZERO);
         self.hoisted_content_bbox.set((frame.generation, area));
         area
     }
@@ -430,7 +438,14 @@ impl DocMut<'_> {
             slot.layout_children = Some(children);
         }
 
+        let inline_groups = if stacking_context.is_some() {
+            self.take_inline_group_entries(node_id, &mut entries)
+        } else {
+            ThinVec::new()
+        };
         let slot = self.layout.ensure(node_id);
+        slot.inline_groups = (!inline_groups.is_empty())
+            .then(|| Box::new(StackingContext::from_children(inline_groups)));
         if let Some(stacking_context) = stacking_context {
             slot.stacking_context = None;
             stacking_context.extend(entries.iter().cloned());
@@ -439,6 +454,35 @@ impl DocMut<'_> {
             slot.sc_contribution_cache.clear();
             slot.stacking_context = Some(Box::new(StackingContext::from_children(entries)));
         }
+    }
+
+    // https://drafts.csswg.org/css2/#painting-order — an inline element that forms a stacking context paints its positioned descendants
+    fn take_inline_group_entries(
+        &self,
+        node_id: NodeId,
+        entries: &mut ThinVec<HoistedPaintChild>,
+    ) -> ThinVec<HoistedPaintChild> {
+        if entries.is_empty() {
+            return ThinVec::new();
+        }
+        let groups: Vec<NodeId> = self
+            .layout
+            .inline_layout_data(node_id)
+            .into_iter()
+            .flat_map(TextLayout::inline_elements)
+            .filter(|&id| self.nodes[id].applies_atomic_paint_effect(&self.styles))
+            .collect();
+        if groups.is_empty() {
+            return ThinVec::new();
+        }
+        let (in_groups, outside) = std::mem::take(entries).into_iter().partition(|entry| {
+            std::iter::successors(self.nodes[entry.node_id].parent, |&id| {
+                self.nodes[id].parent
+            })
+            .any(|id| groups.contains(&id))
+        });
+        *entries = outside;
+        in_groups
     }
 
     fn layout_child_containing(&self, node_id: NodeId, id: NodeId) -> Option<NodeId> {

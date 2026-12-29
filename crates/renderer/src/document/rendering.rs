@@ -405,11 +405,25 @@ impl Document {
         now: Instant,
         implicit_clip: crate::js::ImplicitRootClip,
     ) {
+        self.load_lazy_frames();
         let timestamp = self.performance_now_at(now);
         self.fire_js(|js| js.update_intersection_observations(timestamp, implicit_clip));
         self.for_each_isolated_realm(|js| {
             js.update_intersection_observations(timestamp, implicit_clip)
         });
+    }
+
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-intersection-observer
+    fn load_lazy_frames(&mut self) {
+        let mut world = self.world.borrow_mut();
+        for container in world.waiting_frames() {
+            let intersects = world
+                .main_document()
+                .is_some_and(|parsed| parsed.base().lazy_element_in_viewport(container));
+            if intersects {
+                world.resume_lazy_frame(container);
+            }
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — a rendering update runs the same steps for every realm of the document.

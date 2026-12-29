@@ -3,29 +3,27 @@ mod background;
 mod border;
 mod box_shadow;
 mod clip_path;
+mod effects;
 mod form_controls;
 mod mask;
 
 use layout::CopyStyleGetters;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::sync::Arc;
 
 use super::kurbo_css::CssBox;
-use crate::blend::convert_blend_mode;
 use crate::color::{Color, ToColorColor};
-use crate::filters::convert_filters;
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::{LayerEffects, LayerManager};
 use crate::sizing::compute_object_fit;
-use crate::text::{DrawTextContext, LineTransforms, TextPaintOptions};
+use crate::text::{DrawTextContext, InlineScope, LineTransforms, TextPaintOptions};
 use anyrender::{AntiAliasing, PaintScene};
 use layout::node::{
     ListItemLayout, ListItemLayoutPosition, Marker, NodeData, RasterImageData, TextInputData,
 };
 use layout::{
-    DocRef, ElementData, Fragment, FragmentHoistedChild, FragmentId, HighlightColors, Highlights,
-    InlineFragment, Node, NodeId, OverflowClip, local_name,
+    DocRef, ElementData, Fragment, FragmentHoistedChild, FragmentId, FragmentPaintChild,
+    HighlightColors, Highlights, InlineFragment, Node, NodeId, OverflowClip, local_name,
 };
 
 use servo_style::values::computed::{BorderCornerRadius, ColorOrAuto, OutlineStyle};
@@ -43,9 +41,8 @@ use servo_style::{
 };
 
 use kurbo::{self, Affine, BezPath, Insets, Point, Rect, Shape, Size, Vec2};
-use peniko::{self, BlendMode, Fill, ImageData, ImageSampler};
+use peniko::{self, Fill, ImageData, ImageSampler};
 use servo_style::computed_values::direction::T as Direction;
-use servo_style::computed_values::isolation::T as Isolation;
 use taffy::Layout;
 
 pub(super) const ALMOST_OPAQUE: f32 = 1.0 - f32::EPSILON;
@@ -241,6 +238,21 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
         })
     }
 
+    fn paint_child_transform(&self, child: &FragmentPaintChild, parent: Affine) -> Affine {
+        if child.is_root_fixed {
+            let scroll = paint_scroll_offset(self.dom.fragment_tree().viewport_scroll());
+            parent.pre_translate(scroll * self.scale)
+        } else if let Some(offset) = child.lifted_offset {
+            self.hoisted_transform(offset, parent)
+        } else {
+            parent
+        }
+    }
+
+    fn hoisted_transform(&self, position: taffy::Point<f32>, parent: Affine) -> Affine {
+        parent.pre_translate(Vec2::new(f64::from(position.x), f64::from(position.y)) * self.scale)
+    }
+
     fn node_transform(&self, node_id: NodeId, parent: Affine) -> Affine {
         let layout = self.dom.as_ref().layout();
         let location = layout.painted_location(node_id);
@@ -310,6 +322,7 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
                 brush_override: Some(Color::BLACK),
                 hint: self.visual_zoom == 1.0,
                 within: Some(node_id),
+                scope: None,
             },
             root.id,
             &mut self.draw_text_context.borrow_mut(),
@@ -382,6 +395,7 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
                     brush_override: Some(Color::BLACK),
                     hint: self.visual_zoom == 1.0,
                     within: None,
+                    scope: None,
                 },
                 node.id,
                 &mut self.draw_text_context.borrow_mut(),
@@ -444,7 +458,6 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
         if opacity == 0.0 {
             return;
         }
-        let has_opacity = opacity < 1.0;
 
         let should_clip = frag.overflow_clip.clips();
 
@@ -515,12 +528,6 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
             clip_rect
         };
 
-        let clip_path_shape = cx.clip_path_shape();
-        let has_clip_path = clip_path_shape.is_some();
-        let default_clip = cx.frame.border_box_path();
-        let mut clip_path_for_layer = clip_path_shape.unwrap_or(default_clip);
-        clip_path_for_layer.apply_affine(Affine::scale(self.scale));
-
         let css_clip_rect = cx.css_clip_rect();
         if css_clip_rect.is_some_and(|rect| rect.is_zero_area()) {
             return;
@@ -552,125 +559,67 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
             &css_clip_rect.unwrap_or(Rect::ZERO),
         );
 
-        let blend = convert_blend_mode(effects.mix_blend_mode);
-        let isolate = styles.get_box().isolation == Isolation::Isolate;
-        let blend_layer_pushed = self.layer_manager.maybe_push_layer(
-            scene,
-            isolate || blend != BlendMode::default(),
-            LayerEffects {
-                blend_mode: blend,
-                opacity: if isolate { 1.0 - f32::EPSILON } else { 1.0 },
-                filter: None,
-                backdrop_filter: None,
-            },
-            Affine::IDENTITY,
-            &Rect::new(
-                self.initial_x,
-                self.initial_y,
-                self.initial_x + f64::from(self.width),
-                self.initial_y + f64::from(self.height),
-            ),
-        );
-
         let paints_own_box = is_visible && !node.is_inline_with_only_block_children();
-
-        if is_visible {
-            cx.draw_outline(scene);
-        }
-        if paints_own_box {
-            cx.draw_outset_box_shadow(scene);
-        }
-
-        self.layer_manager.maybe_with_layer(
+        cx.with_group_effects(
             scene,
-            has_clip_path,
-            LayerEffects::clip_only(),
-            cx.transform,
-            &clip_path_for_layer,
-            |scene| {
-                let mask_layer_pushed = cx.maybe_push_css_mask_layer(scene);
-                let unscrolled_transform = cx.transform;
+            |_| self.ink_overflow(frag_id),
+            |cx, scene| {
+                if is_visible {
+                    cx.draw_outline(scene);
+                }
+                if paints_own_box {
+                    cx.draw_outset_box_shadow(scene);
+                    // https://drafts.csswg.org/css-backgrounds-3/#body-background
+                    if self.canvas_background_node_id != Some(node_id) {
+                        cx.draw_background(scene);
+                    }
+                    cx.draw_inset_box_shadow(scene);
+                }
+                cx.draw_carried_table_row_backgrounds(scene);
+                cx.draw_table_row_backgrounds(scene);
+                cx.draw_table_borders(scene);
+                if paints_own_box {
+                    cx.draw_border(scene);
+                }
 
-                let border_box = cx.frame.border_box_path().bounding_box();
-                let filter = convert_filters(&effects.filter.0, border_box).map(Arc::new);
-                let backdrop_filter =
-                    convert_filters(&effects.backdrop_filter.0, border_box).map(Arc::new);
-
-                let filter_expansion_area =
-                    filter.as_ref().map_or(Rect::ZERO, |f| f.expansion_rect());
-
-                let mut effect_layer_clip = border_box;
-                effect_layer_clip.x0 += filter_expansion_area.x0;
-                effect_layer_clip.y0 += filter_expansion_area.y0;
-                effect_layer_clip.x1 += filter_expansion_area.x1;
-                effect_layer_clip.y1 += filter_expansion_area.y1;
+                // https://drafts.csswg.org/css-contain-2/#skips-its-contents
+                if frag.skips_contents {
+                    return;
+                }
 
                 self.layer_manager.maybe_with_layer(
                     scene,
-                    has_opacity || filter.is_some() || backdrop_filter.is_some(),
-                    LayerEffects {
-                        blend_mode: BlendMode::default(),
-                        opacity,
-                        filter,
-                        backdrop_filter,
-                    },
+                    should_clip,
+                    LayerEffects::clip_only(),
                     cx.transform,
-                    &effect_layer_clip,
+                    &overflow_clip_shape,
                     |scene| {
-                        if paints_own_box {
-                            // https://drafts.csswg.org/css-backgrounds-3/#body-background
-                            if self.canvas_background_node_id != Some(node_id) {
-                                cx.draw_background(scene);
-                            }
-                            cx.draw_inset_box_shadow(scene);
+                        cx.transform = self.fragment_scrolled_transform(frag, cx.transform);
+                        if is_visible {
+                            cx.draw_image(scene);
+                            cx.draw_svg(scene);
+                            cx.draw_sub_document(scene);
+                            cx.draw_input(scene);
+                            cx.draw_replaced_highlight(scene);
+                            cx.draw_drop_down_arrow(scene);
+                            cx.draw_text_input_text(scene, content_position);
                         }
-                        cx.draw_carried_table_row_backgrounds(scene);
-                        cx.draw_table_row_backgrounds(scene);
-                        cx.draw_table_borders(scene);
-                        if paints_own_box {
-                            cx.draw_border(scene);
+                        let groups = cx.inline_groups();
+                        let scope = InlineScope {
+                            root: node_id,
+                            groups: &groups,
+                            group: None,
+                        };
+                        cx.draw_inline_layout(scene, content_position, scope, child_clip_rect);
+                        if is_visible {
+                            cx.draw_marker(scene, content_position);
                         }
-
-                        // https://drafts.csswg.org/css-contain-2/#skips-its-contents
-                        if frag.skips_contents {
-                            return;
-                        }
-
-                        self.layer_manager.maybe_with_layer(
-                            scene,
-                            should_clip,
-                            LayerEffects::clip_only(),
-                            cx.transform,
-                            &overflow_clip_shape,
-                            |scene| {
-                                cx.transform = self.fragment_scrolled_transform(frag, cx.transform);
-                                if is_visible {
-                                    cx.draw_image(scene);
-                                    cx.draw_svg(scene);
-                                    cx.draw_sub_document(scene);
-                                    cx.draw_input(scene);
-                                    cx.draw_replaced_highlight(scene);
-                                    cx.draw_drop_down_arrow(scene);
-                                    cx.draw_text_input_text(scene, content_position);
-                                }
-                                cx.draw_inline_layout(scene, content_position);
-                                if is_visible {
-                                    cx.draw_marker(scene, content_position);
-                                }
-                                cx.draw_children(scene, cx.transform, child_clip_rect);
-                            },
-                        );
+                        cx.draw_children(scene, cx.transform, child_clip_rect, scope);
                     },
                 );
-
-                cx.transform = unscrolled_transform;
-                cx.maybe_pop_css_mask_layer(scene, mask_layer_pushed);
             },
         );
 
-        if blend_layer_pushed {
-            scene.pop_layer();
-        }
         if css_clip_layer_pushed {
             scene.pop_layer();
         }
@@ -713,6 +662,7 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
             fragment,
             element,
             transform,
+            margin: layout.margin,
             svg: match layout_table.image_data(node.id) {
                 Some(layout::node::ImageData::Svg(svg)) => Some(svg),
                 _ => None,
@@ -776,6 +726,7 @@ struct ElementCx<'dom, 'a> {
     fragment: Option<&'dom Fragment>,
     element: &'dom ElementData,
     transform: Affine,
+    margin: taffy::Rect<f32>,
     svg: Option<&'dom layout::node::SvgImageData>,
     text_input: Option<&'dom TextInputData>,
     list_item: Option<&'dom ListItemLayout>,
@@ -833,9 +784,16 @@ impl ElementCx<'_, '_> {
         clippy::float_cmp,
         reason = "exact CSS default/identity float comparison"
     )]
-    fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
+    fn draw_inline_layout(
+        &self,
+        scene: &mut impl PaintScene,
+        pos: Point,
+        scope: InlineScope<'_>,
+        clip_rect: Rect,
+    ) {
         if self.node.flags.is_inline_root() {
-            let layout_table = self.context.dom.as_ref().layout();
+            let dom = self.context.dom;
+            let layout_table = dom.as_ref().layout();
             let text_layout = layout_table
                 .inline_layout_data(self.node.id)
                 .unwrap_or_else(|| {
@@ -856,7 +814,11 @@ impl ElementCx<'_, '_> {
                 self.scale,
             );
 
-            self.draw_inline_boxes(scene, pos, subpixel_offset, transforms);
+            let origin = Point::new(
+                pos.x + f64::from(subpixel_offset.x),
+                pos.y + f64::from(subpixel_offset.y),
+            );
+            self.draw_inline_boxes(scene, origin, transforms, scope);
 
             let mut highlights = Vec::new();
             for (range, colors) in self
@@ -891,30 +853,65 @@ impl ElementCx<'_, '_> {
                         brush_override,
                         hint: self.visual_zoom == 1.0,
                         within: None,
+                        scope: Some(scope),
                     },
                     self.node.id,
                     &mut draw_text_context,
                 );
             });
+            drop(draw_text_context);
+
+            for &group_id in scope.groups {
+                if scope.group_around(dom, group_id) == scope.group {
+                    self.draw_inline_group(scene, pos, origin, scope.of_group(group_id), clip_rect);
+                }
+            }
         }
     }
 
-    // https://drafts.csswg.org/css2/#painting-order
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
-    )]
-    fn draw_inline_boxes(
+    fn draw_inline_group(
         &self,
         scene: &mut impl PaintScene,
         pos: Point,
-        subpixel_offset: taffy::Point<f32>,
+        origin: Point,
+        scope: InlineScope<'_>,
+        clip_rect: Rect,
+    ) {
+        let group = scope
+            .group
+            .map(|group_id| &self.context.dom.tree()[group_id]);
+        let Some(mut cx) = group.and_then(|group| self.inline_group_cx(group, origin)) else {
+            return;
+        };
+        if cx.style.get_effects().opacity == 0.0 {
+            return;
+        }
+        let ink = |cx: &ElementCx<'_, '_>| {
+            let own_box = cx.context.box_ink(&cx.style, cx.frame.border_box);
+            self.fragment.map_or(own_box, |frag| {
+                let to_group = cx.transform.inverse() * self.transform;
+                own_box.union(to_group.transform_rect_bbox(self.context.ink_overflow(frag.id)))
+            })
+        };
+        cx.with_group_effects(scene, ink, |_, scene| {
+            self.draw_inline_layout(scene, pos, scope, clip_rect);
+            self.draw_children(scene, self.transform, clip_rect, scope);
+        });
+    }
+
+    // https://drafts.csswg.org/css2/#painting-order
+    fn draw_inline_boxes(
+        &self,
+        scene: &mut impl PaintScene,
+        origin: Point,
         transforms: LineTransforms<'_>,
+        scope: InlineScope<'_>,
     ) {
         let dom = self.context.dom;
         let fragments = dom.inline_fragments_in(self.node.id, |node_id| {
             dom.primary_styles(node_id)
                 .is_some_and(|style| paints_inline_box(&style))
+                && scope.contains(dom, node_id)
         });
         for InlineFragment {
             node_id,
@@ -923,25 +920,8 @@ impl ElementCx<'_, '_> {
             cut_sides,
         } in fragments
         {
-            let snap = |origin: f64, offset: f32, side: f32| {
-                ((origin + f64::from(offset) + f64::from(side)) * self.scale).round()
-            };
-            let rect = Rect::new(
-                snap(pos.x, subpixel_offset.x, border_box.left),
-                snap(pos.y, subpixel_offset.y, border_box.top),
-                snap(pos.x, subpixel_offset.x, border_box.right),
-                snap(pos.y, subpixel_offset.y, border_box.bottom),
-            );
-            let layout = Layout {
-                size: taffy::Size {
-                    width: (rect.width() / self.scale) as f32,
-                    height: (rect.height() / self.scale) as f32,
-                },
-                border: edges.border,
-                padding: edges.padding,
-                margin: edges.margin,
-                ..Layout::default()
-            };
+            let rect = self.snapped_inline_rect(origin, border_box);
+            let layout = self.inline_box_layout(rect, edges);
             let mut cx = self.context.element_cx(
                 &dom.tree()[node_id],
                 None,
@@ -1072,6 +1052,7 @@ impl ElementCx<'_, '_> {
                         brush_override: Some(placeholder.color.as_srgb_color()),
                         hint: self.visual_zoom == 1.0,
                         within: None,
+                        scope: None,
                     },
                     self.node.id,
                     &mut self.context.draw_text_context.borrow_mut(),
@@ -1153,6 +1134,7 @@ impl ElementCx<'_, '_> {
                         brush_override,
                         hint: self.visual_zoom == 1.0,
                         within: None,
+                        scope: None,
                     },
                     self.node.id,
                     &mut draw_text_context,
@@ -1218,6 +1200,7 @@ impl ElementCx<'_, '_> {
                     brush_override: None,
                     hint: self.visual_zoom == 1.0,
                     within: None,
+                    scope: None,
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1235,12 +1218,7 @@ impl ElementCx<'_, '_> {
         let context = self.context;
         let fragments = context.dom.fragment_tree();
         let to_screen = Affine::translate((-context.initial_x, -context.initial_y));
-        let translated = |by: taffy::Point<f32>| {
-            parent_style_transform.pre_translate(kurbo::Vec2 {
-                x: f64::from(by.x) * self.scale,
-                y: f64::from(by.y) * self.scale,
-            })
-        };
+        let translated = |by| context.hoisted_transform(by, parent_style_transform);
         let mut clip_rect = clip_rect;
         let mut pushed = 0;
         for clip in fragments.hoisted_clips(child) {
@@ -1287,36 +1265,39 @@ impl ElementCx<'_, '_> {
         scene: &mut impl PaintScene,
         parent_style_transform: Affine,
         clip_rect: Rect,
+        scope: InlineScope<'_>,
     ) {
         let Some(frag) = self.fragment else {
             return;
         };
-        let fragments = self.context.dom.fragment_tree();
+        let dom = self.context.dom;
+        let fragments = dom.fragment_tree();
+        let hoisted_in_scope = |child: &&FragmentHoistedChild| scope.contains(dom, child.node_id);
 
-        for hoisted_child in fragments.neg_z_hoisted(frag) {
+        for hoisted_child in fragments
+            .neg_z_hoisted(frag)
+            .iter()
+            .filter(hoisted_in_scope)
+        {
             self.draw_hoisted_child(scene, hoisted_child, parent_style_transform, clip_rect);
         }
 
         for child in fragments.paint_children(frag) {
-            let child_transform = if child.is_root_fixed {
-                let scroll = paint_scroll_offset(fragments.viewport_scroll());
-                parent_style_transform.pre_translate(kurbo::Vec2 {
-                    x: scroll.x * self.scale,
-                    y: scroll.y * self.scale,
-                })
-            } else if let Some(offset) = child.lifted_offset {
-                parent_style_transform.pre_translate(kurbo::Vec2 {
-                    x: f64::from(offset.x) * self.scale,
-                    y: f64::from(offset.y) * self.scale,
-                })
-            } else {
-                parent_style_transform
-            };
+            if !scope.contains(dom, child.node_id) {
+                continue;
+            }
+            let child_transform = self
+                .context
+                .paint_child_transform(child, parent_style_transform);
             self.context
                 .render_fragment(scene, child.fragment_id, child_transform, clip_rect);
         }
 
-        for hoisted_child in fragments.pos_z_hoisted(frag) {
+        for hoisted_child in fragments
+            .pos_z_hoisted(frag)
+            .iter()
+            .filter(hoisted_in_scope)
+        {
             self.draw_hoisted_child(scene, hoisted_child, parent_style_transform, clip_rect);
         }
     }

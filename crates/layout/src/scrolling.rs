@@ -12,7 +12,7 @@ use dom::time::Timestamp;
 use markup5ever::local_name;
 use servo_style::logical_geometry::{PhysicalSide, WritingMode};
 use servo_style::properties::generated::longhands::position::computed_value::T as Position;
-use servo_style::values::computed::Overflow;
+use servo_style::values::computed::{CSSPixelLength, NonNegativeLengthPercentageOrAuto, Overflow};
 
 use crate::util::Point;
 use crate::{BaseDocument, DocMut, DocRef, Node};
@@ -174,9 +174,17 @@ fn fixed_to_viewport(
             .is_none_or(|containing_block| containing_block == root)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollTargetArea {
+    BorderBox,
+    Within(kurbo::Rect),
+}
+
 struct ScrollIntoViewGeometry {
     current: (f64, f64),
     viewport: (f64, f64),
+    // https://drafts.csswg.org/css-scroll-snap-1/#optimal-viewing-region
+    padding: kurbo::Insets,
     target: (f64, f64),
     target_size: (f64, f64),
     writing_mode: WritingMode,
@@ -375,12 +383,64 @@ impl DocRef<'_> {
 }
 
 impl DocRef<'_> {
+    // https://drafts.csswg.org/css-scroll-snap-1/#scroll-padding
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
+    )]
+    fn scroll_padding(self, id: NodeId, scrollport: (f64, f64)) -> kurbo::Insets {
+        let Some(style) = self.styles.primary_styles(id) else {
+            return kurbo::Insets::ZERO;
+        };
+        let padding = style.get_padding();
+        let side = |value: &NonNegativeLengthPercentageOrAuto, basis: f64| match value {
+            NonNegativeLengthPercentageOrAuto::LengthPercentage(value) => {
+                f64::from(value.0.resolve(CSSPixelLength::new(basis as f32)).px())
+            }
+            NonNegativeLengthPercentageOrAuto::Auto => 0.0,
+        };
+        kurbo::Insets::new(
+            side(&padding.scroll_padding_left, scrollport.0),
+            side(&padding.scroll_padding_top, scrollport.1),
+            side(&padding.scroll_padding_right, scrollport.0),
+            side(&padding.scroll_padding_bottom, scrollport.1),
+        )
+    }
+
+    // https://drafts.csswg.org/cssom-view/#determine-the-scroll-into-view-position
+    // https://drafts.csswg.org/css-scroll-snap-1/#scroll-margin — the outsets belong to the element's own area, so a caret inside it has none.
+    fn scroll_into_view_rect(
+        self,
+        target: &Node,
+        area: ScrollTargetArea,
+        stop: Option<NodeId>,
+    ) -> kurbo::Rect {
+        let rect = self.scroll_target_rect(target, area, stop);
+        match (area, self.styles.primary_styles(target.id)) {
+            (ScrollTargetArea::BorderBox, Some(style)) => {
+                let margin = style.get_margin();
+                rect + kurbo::Insets::new(
+                    margin.scroll_margin_left.px().into(),
+                    margin.scroll_margin_top.px().into(),
+                    margin.scroll_margin_right.px().into(),
+                    margin.scroll_margin_bottom.px().into(),
+                )
+            }
+            (ScrollTargetArea::BorderBox, None) | (ScrollTargetArea::Within(_), _) => rect,
+        }
+    }
+
     // https://drafts.csswg.org/cssom-view/#determine-the-scroll-into-view-position
     #[expect(
         clippy::cast_possible_truncation,
         reason = "CSS layout/paint coordinates convert between f64, f32, and bounded integer units"
     )]
-    fn scroll_target_rect(self, target: &Node, stop: Option<NodeId>) -> kurbo::Rect {
+    fn scroll_target_rect(
+        self,
+        target: &Node,
+        area: ScrollTargetArea,
+        stop: Option<NodeId>,
+    ) -> kurbo::Rect {
         let fragments = target
             .inline_fragments(self.nodes, &self.styles, &self.layout)
             .into_iter()
@@ -392,7 +452,15 @@ impl DocRef<'_> {
                 right: bounds.right.max(rect.right),
                 bottom: bounds.bottom.max(rect.bottom),
             });
-        let (positioned, rect) = if let Some((rect, root)) =
+        let (positioned, rect) = if let ScrollTargetArea::Within(area) = area {
+            let rect = taffy::Rect {
+                left: area.x0 as f32,
+                top: area.y0 as f32,
+                right: area.x1 as f32,
+                bottom: area.y1 as f32,
+            };
+            (target, rect)
+        } else if let Some((rect, root)) =
             fragments.zip(target.inline_root_ancestor(self.nodes, &self.layout))
         {
             (root, rect)
@@ -963,13 +1031,17 @@ impl DocMut<'_> {
             .map(|started| started.scroll.clone())
     }
 
+    // https://drafts.csswg.org/cssom-view/#determine-the-scroll-into-view-position
     fn aligned_scroll_offset(
         current: f64,
-        viewport_size: f64,
+        scrollport_size: f64,
+        (padding_start, padding_end): (f64, f64),
         target_start: f64,
         target_size: f64,
         position: ScrollLogicalPosition,
     ) -> f64 {
+        let viewport_size = (scrollport_size - padding_start - padding_end).max(0.0);
+        let target_start = target_start - padding_start;
         let target_end = target_start + target_size;
         match position {
             ScrollLogicalPosition::Start => target_start,
@@ -1005,6 +1077,26 @@ impl DocMut<'_> {
         inline: ScrollLogicalPosition,
         container: ScrollIntoViewContainer,
     ) -> Vec<SmoothScroll> {
+        self.scroll_area_into_view(
+            node_id,
+            ScrollTargetArea::BorderBox,
+            behavior,
+            block,
+            inline,
+            container,
+        )
+    }
+
+    // https://drafts.csswg.org/cssom-view/#scroll-a-target-into-view
+    pub(crate) fn scroll_area_into_view(
+        &mut self,
+        node_id: NodeId,
+        area: ScrollTargetArea,
+        behavior: ScrollBehavior,
+        block: ScrollLogicalPosition,
+        inline: ScrollLogicalPosition,
+        container: ScrollIntoViewContainer,
+    ) -> Vec<SmoothScroll> {
         // https://drafts.csswg.org/css-contain-2/#available-to-user-agent-features
         if self.as_ref().is_in_hidden_contents(node_id) {
             return Vec::new();
@@ -1022,6 +1114,12 @@ impl DocMut<'_> {
             .nodes
             .get(node_id)
             .is_some_and(|node| fixed_to_viewport(&self.styles, &self.layout, node, root));
+        if matches!(area, ScrollTargetArea::Within(_))
+            && establishes_scrolling_box(self.nodes, &self.styles, target)
+            && !self.as_ref().overflow_propagates_to_viewport(node_id)
+        {
+            containers.push(node_id);
+        }
         let mut current = node_id;
         while let Some(id) = self.layout.containing_block(current) {
             let Some(node) = self.nodes.get(id) else {
@@ -1049,9 +1147,14 @@ impl DocMut<'_> {
         for container in containers {
             let target = ScrollTarget::Node(container);
             let before = self.scroll_state(target, true).0;
-            if let Some(scroll) = self
-                .scroll_target_in_container(node_id, container, behavior, block, inline, pending)
-            {
+            if let Some(scroll) = self.scroll_target_in_container(
+                (node_id, area),
+                container,
+                behavior,
+                block,
+                inline,
+                pending,
+            ) {
                 started.push(scroll);
                 let after = self.eventual_scroll(target);
                 pending.x += after.x - before.x;
@@ -1059,9 +1162,14 @@ impl DocMut<'_> {
             }
         }
         if (!nearest || !scrolled_containers) && !chain_fixed_to_viewport {
-            started.extend(
-                self.scroll_target_in_viewport(node_id, behavior, block, inline, root, pending),
-            );
+            started.extend(self.scroll_target_in_viewport(
+                (node_id, area),
+                behavior,
+                block,
+                inline,
+                root,
+                pending,
+            ));
         }
         started
     }
@@ -1079,7 +1187,7 @@ impl DocMut<'_> {
 
     fn scroll_target_in_container(
         &mut self,
-        target_id: NodeId,
+        (target_id, area): (NodeId, ScrollTargetArea),
         container_id: NodeId,
         behavior: ScrollBehavior,
         block: ScrollLogicalPosition,
@@ -1087,7 +1195,9 @@ impl DocMut<'_> {
         pending: Point<f64>,
     ) -> Option<SmoothScroll> {
         let target = self.nodes.get(target_id)?;
-        let target_rect = self.as_ref().scroll_target_rect(target, Some(container_id));
+        let target_rect = self
+            .as_ref()
+            .scroll_into_view_rect(target, area, Some(container_id));
         let container = self.nodes.get(container_id)?;
         let container_position = container.unshifted_position(self.nodes, &self.layout, 0.0, 0.0);
         let border = self.layout.final_layout(container_id).border;
@@ -1099,6 +1209,9 @@ impl DocMut<'_> {
             &ScrollIntoViewGeometry {
                 current: (scroll.x, scroll.y),
                 viewport: (client_width, client_height),
+                padding: self
+                    .as_ref()
+                    .scroll_padding(container_id, (client_width, client_height)),
                 target: (
                     target_rect.x0 - f64::from(container_position.x + border.left) - pending.x,
                     target_rect.y0 - f64::from(container_position.y + border.top) - pending.y,
@@ -1114,7 +1227,7 @@ impl DocMut<'_> {
 
     fn scroll_target_in_viewport(
         &mut self,
-        target_id: NodeId,
+        (target_id, area): (NodeId, ScrollTargetArea),
         behavior: ScrollBehavior,
         block: ScrollLogicalPosition,
         inline: ScrollLogicalPosition,
@@ -1123,7 +1236,7 @@ impl DocMut<'_> {
     ) -> Option<SmoothScroll> {
         let root = root?;
         let target = self.nodes.get(target_id)?;
-        let target_rect = self.as_ref().scroll_target_rect(target, None);
+        let target_rect = self.as_ref().scroll_into_view_rect(target, area, None);
         let writing_mode = self
             .nodes
             .get(root)
@@ -1136,6 +1249,9 @@ impl DocMut<'_> {
             &ScrollIntoViewGeometry {
                 current: (scroll.x, scroll.y),
                 viewport: (viewport_width, viewport_height),
+                padding: self
+                    .as_ref()
+                    .scroll_padding(root, (viewport_width, viewport_height)),
                 target: (target_rect.x0 - pending.x, target_rect.y0 - pending.y),
                 target_size: (target_rect.width(), target_rect.height()),
                 writing_mode,
@@ -1154,6 +1270,7 @@ impl DocMut<'_> {
         let ScrollIntoViewGeometry {
             current,
             viewport,
+            padding,
             target,
             target_size,
             writing_mode,
@@ -1162,17 +1279,29 @@ impl DocMut<'_> {
         let inline_axis = LogicalAxis::inline(writing_mode);
         let block = block_axis.position(block);
         let inline = inline_axis.position(inline);
-        if block_axis.horizontal {
-            (
-                Self::aligned_scroll_offset(current.0, viewport.0, target.0, target_size.0, block),
-                Self::aligned_scroll_offset(current.1, viewport.1, target.1, target_size.1, inline),
-            )
+        let (horizontal, vertical) = if block_axis.horizontal {
+            (block, inline)
         } else {
-            (
-                Self::aligned_scroll_offset(current.0, viewport.0, target.0, target_size.0, inline),
-                Self::aligned_scroll_offset(current.1, viewport.1, target.1, target_size.1, block),
-            )
-        }
+            (inline, block)
+        };
+        (
+            Self::aligned_scroll_offset(
+                current.0,
+                viewport.0,
+                (padding.x0, padding.x1),
+                target.0,
+                target_size.0,
+                horizontal,
+            ),
+            Self::aligned_scroll_offset(
+                current.1,
+                viewport.1,
+                (padding.y0, padding.y1),
+                target.1,
+                target_size.1,
+                vertical,
+            ),
+        )
     }
 
     #[expect(

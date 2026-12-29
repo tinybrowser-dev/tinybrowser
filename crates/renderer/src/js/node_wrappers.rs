@@ -9,11 +9,15 @@ use rustc_hash::FxHashMap;
 use crate::documents::DocumentStore;
 use crate::dom::tree::{NodeId, shadow_including_root, shadow_root, template_contents};
 
+use super::world::SameObject;
+
 type SavedWrapper = Persistent<Value<'static>>;
 
 struct Entry {
     serial: u64,
     wrapper: SavedWrapper,
+    // https://webidl.spec.whatwg.org/#SameObject
+    same_objects: Vec<(SameObject, SavedWrapper)>,
 }
 
 // https://webidl.spec.whatwg.org/#js-platform-objects — a platform object keeps its identity while its node can be reached, so the cache owns every wrapper.
@@ -94,11 +98,41 @@ impl NodeWrappers {
     }
 
     pub(crate) fn insert(&self, node: NodeId, serial: u64, wrapper: SavedWrapper) {
-        let replaced = self
-            .entries
-            .borrow_mut()
-            .insert(node, Entry { serial, wrapper });
+        let replaced = self.entries.borrow_mut().insert(
+            node,
+            Entry {
+                serial,
+                wrapper,
+                same_objects: Vec::new(),
+            },
+        );
         drop(replaced);
+    }
+
+    // https://webidl.spec.whatwg.org/#SameObject
+    pub(crate) fn same_object(&self, node: NodeId, member: SameObject) -> Option<SavedWrapper> {
+        self.entries
+            .borrow()
+            .get(&node)?
+            .same_objects
+            .iter()
+            .find_map(|(name, value)| (*name == member).then(|| value.clone()))
+    }
+
+    // https://webidl.spec.whatwg.org/#SameObject
+    pub(crate) fn intern_same_object(&self, node: NodeId, member: SameObject, value: SavedWrapper) {
+        let mut entries = self.entries.borrow_mut();
+        let Some(entry) = entries.get_mut(&node) else {
+            return;
+        };
+        let saved = entry
+            .same_objects
+            .iter()
+            .position(|(name, _)| *name == member)
+            .map(|index| entry.same_objects.swap_remove(index));
+        entry.same_objects.push((member, value));
+        drop(entries);
+        drop(saved);
     }
 
     pub(crate) fn retain(&self, mut keep: impl FnMut(NodeId) -> bool) {
@@ -116,6 +150,10 @@ impl NodeWrappers {
         drop(released);
     }
 
+    pub(crate) fn documents(&self) -> &RefCell<DocumentStore> {
+        &self.documents
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries.borrow().len()
     }
@@ -127,12 +165,9 @@ impl NodeWrappers {
         else {
             return;
         };
-        if entries
-            .get(&node)
-            .is_none_or(|entry| entry.serial != serial)
-        {
+        let Some(own) = entries.get(&node).filter(|entry| entry.serial == serial) else {
             return;
-        }
+        };
         let trees = HostingTrees {
             documents: &documents,
         };
@@ -140,6 +175,9 @@ impl NodeWrappers {
             && let Some(entry) = entries.get(&next)
         {
             entry.wrapper.trace(tracer);
+            for (_, value) in &own.same_objects {
+                value.trace(tracer);
+            }
         }
     }
 

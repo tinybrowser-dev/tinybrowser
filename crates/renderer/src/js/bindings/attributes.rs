@@ -1,6 +1,6 @@
 use super::{
     FromJs, HANDLER_ATTRIBUTES, OptString, WINDOW_HANDLER_NAMES, WebIdlString, build_realm,
-    child_value, deref_weak, is_window_reflecting_handler, make_weak, realm_registry,
+    child_value, deref_weak, is_window_reflecting_handler, make_weak, owning_world, realm_registry,
     schedule_mutation_delivery, string_value, throw_dom, with_node_data, world, world_for_node,
     wrap_node,
 };
@@ -1952,6 +1952,13 @@ pub(crate) fn after_attribute_change(
             owner.borrow_mut().apply_base_element(element);
         }
     }
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-resumption-steps
+    if local == "loading"
+        && let Some(owner) = owning_world(ctx, element)
+        && !owner.borrow().will_lazy_load_frame(element)
+    {
+        owner.borrow_mut().resume_lazy_frame(element);
+    }
     if local != "src" && local != "srcdoc" {
         return Ok(());
     }
@@ -2029,7 +2036,7 @@ fn navigate_from_attribute_change(
     spec: &str,
     srcdoc: Option<String>,
 ) -> Result<()> {
-    let world = world(ctx)?;
+    let world = world_for_node(ctx, element)?;
     if !is_iframe {
         let run = crate::js::dynamic_script_run_mode(&world.borrow(), element);
         world.borrow_mut().queue_script(element, run);
@@ -2046,7 +2053,9 @@ fn navigate_from_attribute_change(
     if let Some(markup) = srcdoc {
         let mut navigation = FrameNavigation::srcdoc(NavigationTarget::Container(element), markup);
         navigation.replace = replace;
-        world.borrow_mut().queue_frame_navigation(navigation);
+        world
+            .borrow_mut()
+            .process_changed_frame(element, navigation);
         return Ok(());
     }
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-referrerpolicy
@@ -2058,7 +2067,9 @@ fn navigate_from_attribute_change(
         FrameNavigation::get(NavigationTarget::Container(element), spec.to_owned())
             .with_referrer_policy(referrer_policy);
     navigation.replace = replace;
-    world.borrow_mut().queue_frame_navigation(navigation);
+    world
+        .borrow_mut()
+        .process_changed_frame(element, navigation);
     Ok(())
 }
 

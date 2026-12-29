@@ -1,0 +1,14 @@
+id: rust-host-function-through-realm-world
+language: Rust
+severity: error
+message: Capture RealmWorld::of(ctx) in a host function, not a handle to the World.
+note: A frame keeps its World when it navigates, so a host function of the old realm that captured the World reads the storage, cookies and location of the new page, which can be of another origin. RealmWorld finds the world of the realm the function belongs to.
+files:
+  - crates/renderer/src/js/bindings/**/*.rs
+  - crates/renderer/src/js/bridge.rs
+  - crates/renderer/src/js/extension.rs
+  - crates/renderer/src/js/mod.rs
+rule:
+  any:
+    - pattern: let $NAME = Rc::downgrade(world);
+    - pattern: let $NAME = Rc::clone(world);

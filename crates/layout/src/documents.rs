@@ -1065,7 +1065,7 @@ impl WebDocument {
 
 #[derive(Default)]
 pub struct DocumentTable {
-    slots: Vec<Option<Parsed>>,
+    slots: Vec<Option<Box<Parsed>>>,
 }
 
 impl DocumentTable {
@@ -1075,11 +1075,11 @@ impl DocumentTable {
 
     #[must_use]
     pub fn get(&self, id: u32) -> Option<&Parsed> {
-        self.slots.get(Self::index(id)?)?.as_ref()
+        self.slots.get(Self::index(id)?)?.as_deref()
     }
 
     pub fn get_mut(&mut self, id: u32) -> Option<&mut Parsed> {
-        self.slots.get_mut(Self::index(id)?)?.as_mut()
+        self.slots.get_mut(Self::index(id)?)?.as_deref_mut()
     }
 
     fn get_two_mut(&mut self, first: u32, second: u32) -> Option<(&mut Parsed, &mut Parsed)> {
@@ -1091,11 +1091,11 @@ impl DocumentTable {
     }
 
     fn iter(&self) -> impl Iterator<Item = &Parsed> {
-        self.slots.iter().flatten()
+        self.slots.iter().flatten().map(Box::as_ref)
     }
 
     fn iter_mut(&mut self) -> impl Iterator<Item = &mut Parsed> {
-        self.slots.iter_mut().flatten()
+        self.slots.iter_mut().flatten().map(Box::as_mut)
     }
 
     fn insert(&mut self, id: u32, parsed: Parsed) {
@@ -1105,7 +1105,7 @@ impl DocumentTable {
         if self.slots.len() <= index {
             self.slots.resize_with(index + 1, || None);
         }
-        self.slots[index] = Some(parsed);
+        self.slots[index] = Some(Box::new(parsed));
     }
 
     fn remove(&mut self, id: u32) -> Option<Parsed> {
@@ -1113,7 +1113,7 @@ impl DocumentTable {
         while self.slots.last().is_some_and(Option::is_none) {
             self.slots.pop();
         }
-        removed
+        removed.map(|parsed| *parsed)
     }
 }
 
@@ -1381,6 +1381,11 @@ impl DocumentStore {
     #[must_use]
     pub fn contains_node(&self, id: NodeId) -> bool {
         self.nodes.get(id).is_some()
+    }
+
+    #[must_use]
+    pub fn document_nodes(&self, id: u32) -> Vec<NodeId> {
+        self.nodes.document_nodes(id).to_vec()
     }
 
     #[must_use]

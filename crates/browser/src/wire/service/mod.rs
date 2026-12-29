@@ -78,6 +78,8 @@ pub enum BrowsingContextCall {
     FrameDestroyed(browsing::FrameDestroyed),
     WindowClose(browsing::WindowClose),
     Opener(browsing::Opener),
+    DisownOpener(browsing::DisownOpener),
+    Creator(browsing::Creator),
     WindowMessage(browsing::WindowMessage),
     UserPrompt(browsing::UserPrompt),
 }
@@ -178,6 +180,8 @@ service_requests!(browsing in BrowsingContextCall as BrowsingContext {
     FrameDestroyed => (),
     WindowClose => (),
     Opener => Option<WindowId>,
+    DisownOpener => (),
+    Creator => Option<WindowId>,
     WindowMessage => (),
     UserPrompt => renderer::PromptOutcome,
 });

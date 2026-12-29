@@ -349,12 +349,20 @@ enum NavigationStarter {
     Page,
 }
 
+// https://url.spec.whatwg.org/#concept-url-blob-entry — a URL record keeps the blob URL entry it named when it was parsed
+#[derive(Clone, Debug)]
+pub(crate) struct PageUrl {
+    pub(crate) url: Url,
+    pub(crate) blob: Option<webstorage::NavigationBlob>,
+}
+
 struct GotoRequest {
     starter: NavigationStarter,
     purpose: NavigationPurpose,
     // https://w3c.github.io/webdriver-bidi/#type-browsingContext-Navigation
     id: NavigationId,
     url: String,
+    blob: Option<webstorage::NavigationBlob>,
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submit-as-entity-body
     navigation: renderer::NavigationPayload,
     initiator: Option<NavigationInitiator>,
@@ -504,7 +512,7 @@ enum NavigationCommand {
         reply: ReplySender<()>,
     },
     Goto {
-        request: GotoRequest,
+        request: Box<GotoRequest>,
         reply: ReplySender<GotoOutcome>,
     },
     SettlePageNavigation {
@@ -543,7 +551,7 @@ impl NavigationCommand {
                 reply,
             } => answer(reply, tab.import_history(entries, current_index).await),
             Self::Goto { request, reply } => {
-                let _result = reply.send(tab.goto_command(request).await);
+                let _result = reply.send(tab.goto_command(*request).await);
             }
             Self::SettlePageNavigation { navigation, reply } => {
                 drain_renderer_events(tab, server, waiters).await;
@@ -922,6 +930,7 @@ impl TabHandle {
             .and_then(|spec| Url::parse(spec).ok())
             .map(|referrer_url| NavigationInitiator {
                 origin: web_origin::from_url(&referrer_url),
+                client: web_origin::from_url(&referrer_url),
                 referrer: Some(referrer_url),
                 referrer_policy: net::ReferrerPolicy::UnsafeUrl,
                 secure_context: true,
@@ -930,14 +939,15 @@ impl TabHandle {
             });
         self.ask(|reply| {
             Command::Navigate(NavigationCommand::Goto {
-                request: GotoRequest {
+                request: Box::new(GotoRequest {
                     starter: NavigationStarter::Client,
                     purpose: NavigationPurpose::Navigate,
                     id: NavigationId::mint(),
                     url: url.to_owned(),
+                    blob: None,
                     navigation: renderer::NavigationPayload::get(),
                     initiator,
-                },
+                }),
                 reply,
             })
         })
@@ -947,7 +957,7 @@ impl TabHandle {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     pub(crate) async fn goto_from(
         &self,
-        url: &str,
+        url: PageUrl,
         initiator: NavigationInitiator,
         navigation: renderer::NavigationPayload,
     ) -> Result<GotoOutcome, TabError> {
@@ -959,7 +969,7 @@ impl TabHandle {
     pub(crate) async fn open_from(
         &self,
         source: (TabId, FrameId),
-        url: &str,
+        url: PageUrl,
         initiator: NavigationInitiator,
         navigation: renderer::NavigationPayload,
     ) -> Result<GotoOutcome, TabError> {
@@ -975,20 +985,21 @@ impl TabHandle {
     async fn goto_for(
         &self,
         purpose: NavigationPurpose,
-        url: &str,
+        PageUrl { url, blob }: PageUrl,
         initiator: NavigationInitiator,
         navigation: renderer::NavigationPayload,
     ) -> Result<GotoOutcome, TabError> {
         self.ask(|reply| {
             Command::Navigate(NavigationCommand::Goto {
-                request: GotoRequest {
+                request: Box::new(GotoRequest {
                     starter: NavigationStarter::Page,
                     purpose,
                     id: NavigationId::mint(),
-                    url: url.to_owned(),
+                    url: url.into(),
+                    blob,
                     navigation,
                     initiator: Some(initiator),
-                },
+                }),
                 reply,
             })
         })
@@ -1486,14 +1497,15 @@ impl TabHandle {
             return self
                 .ask(|reply| {
                     Command::Navigate(NavigationCommand::Goto {
-                        request: GotoRequest {
+                        request: Box::new(GotoRequest {
                             starter: NavigationStarter::Client,
                             purpose: NavigationPurpose::Navigate,
                             id: navigation,
                             url: url.to_owned(),
+                            blob: None,
                             navigation: renderer::NavigationPayload::get(),
                             initiator: None,
-                        },
+                        }),
                         reply,
                     })
                 })
@@ -1715,6 +1727,8 @@ impl Drop for TabTask {
 #[derive(Clone, Debug)]
 pub(crate) struct NavigationInitiator {
     pub(crate) origin: url::Origin,
+    // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-requests — cookies follow the client of the request, which differs from its origin when a document reloads itself
+    pub(crate) client: url::Origin,
     pub(crate) referrer: Option<Url>,
     pub(crate) referrer_policy: net::ReferrerPolicy,
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
@@ -1750,6 +1764,14 @@ impl ReloadCache {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadSource {
+    Document,
+    // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis#name-reload-navigations
+    UserAgent,
+}
+
 // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/loader/navigation_url_loader_impl.cc — a history traversal shows the stored response without validating it
 const TRAVERSAL_CACHE: net::RequestCache = net::RequestCache::ForceCache;
 
@@ -1758,6 +1780,7 @@ struct NavigationRequest {
     starter: NavigationStarter,
     purpose: NavigationPurpose,
     url: NavigableUrl,
+    blob: Option<webstorage::NavigationBlob>,
     navigation: renderer::NavigationPayload,
     // https://fetch.spec.whatwg.org/#concept-request-cache-mode
     cache: net::RequestCache,
@@ -1773,6 +1796,7 @@ impl NavigationRequest {
             starter: NavigationStarter::Client,
             purpose: NavigationPurpose::Navigate,
             url,
+            blob: None,
             navigation: renderer::NavigationPayload::get(),
             cache,
             initiator: None,
@@ -2086,6 +2110,7 @@ struct Tab {
     // https://w3c.github.io/webdriver-bidi/#event-script-message — held until the tab has a subscriber.
     held_bindings: std::collections::VecDeque<TabEvent>,
     dropped_held_bindings: usize,
+    histories_stale: bool,
 }
 
 const MAX_HELD_BINDINGS: usize = 64;
@@ -2166,6 +2191,7 @@ impl Tab {
             subscribers: events.subscribers,
             held_bindings: std::collections::VecDeque::new(),
             dropped_held_bindings: 0,
+            histories_stale: false,
         }
     }
 
@@ -2427,10 +2453,13 @@ impl Tab {
 
     fn begin_navigation(
         &mut self,
-        request: NavigationRequest,
+        mut request: NavigationRequest,
         phase: NavigationPhase,
         _unload: UnloadPermit,
     ) {
+        if request.blob.is_none() {
+            request.blob = self.navigation_blob(&request.url);
+        }
         self.traversal = None;
         self.renderer_commit = RendererCommit::Auto;
         self.nav_epoch = self.nav_epoch.saturating_add(1);
@@ -2440,6 +2469,13 @@ impl Tab {
             epoch: self.nav_epoch,
             phase,
         }));
+    }
+
+    // https://w3c.github.io/FileAPI/#blob-url-resolve
+    fn navigation_blob(&self, url: &NavigableUrl) -> Option<webstorage::NavigationBlob> {
+        (url.scheme() == "blob")
+            .then(|| self.partition.object_urls.resolve_navigation(url.as_str()))
+            .flatten()
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -2465,6 +2501,7 @@ impl Tab {
                 return Err(TabError::InvalidUrl { spec: request.url });
             }
         };
+        let blob = request.blob.or_else(|| self.navigation_blob(&url));
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
         if request.navigation.method == net::Method::GET && self.navigates_to_fragment(&url) {
             self.requested_navigations.insert(FrameId::MAIN, request.id);
@@ -2493,6 +2530,7 @@ impl Tab {
             starter: request.starter,
             purpose: request.purpose,
             url,
+            blob,
             navigation: request.navigation,
             cache,
             initiator: request.initiator,
@@ -2985,7 +3023,7 @@ impl Tab {
 
     // https://fetch.spec.whatwg.org/#data-url-processor
     // https://w3c.github.io/FileAPI/#blob-url-resolve
-    fn take_data_navigation(&mut self) -> Option<(NavigationId, NavigableUrl, NavigationPhase)> {
+    fn take_data_navigation(&mut self) -> Option<ActiveNavigation> {
         let local = self.navigation.active().is_some_and(|nav| {
             nav.phase != NavigationPhase::Fetching
                 && (matches!(nav.request.url.scheme(), "data" | "blob")
@@ -2994,23 +3032,25 @@ impl Tab {
         if !local {
             return None;
         }
-        self.navigation
-            .take_active()
-            .map(|nav| (nav.request.id, nav.request.url, nav.phase))
+        self.navigation.take_active()
     }
 
     async fn run_data_navigation(
         &mut self,
-        nav_id: NavigationId,
-        url: NavigableUrl,
-        phase: NavigationPhase,
+        ActiveNavigation { request, phase, .. }: ActiveNavigation,
     ) {
+        let NavigationRequest {
+            id: nav_id,
+            url,
+            blob,
+            ..
+        } = request;
         self.committing_nav = Some(nav_id);
         if phase == NavigationPhase::Accepted {
             self.record_navigation_began(nav_id, FrameId::MAIN, url.to_string())
                 .await;
         }
-        let mounted = self.commit_data_navigation(url).await;
+        let mounted = self.commit_data_navigation(url, blob).await;
         if mounted {
             self.navigation.clear_failure();
         }
@@ -3024,8 +3064,8 @@ impl Tab {
     }
 
     fn decode_local_navigation(
-        &self,
         url: &NavigableUrl,
+        blob: Option<webstorage::NavigationBlob>,
     ) -> Option<(String, Vec<u8>, Option<url::Origin>)> {
         if url.scheme() == "about" && url.path() == "blank" {
             return Some((
@@ -3035,18 +3075,24 @@ impl Tab {
             ));
         }
         if url.scheme() == "blob" {
-            let (body, content_type, origin) = self
-                .partition
-                .object_urls
-                .resolve_navigation(url.as_str())?;
-            return Some((content_type, body, origin));
+            let blob = blob?;
+            return Some((
+                blob.content_type.to_string(),
+                blob.contents.to_vec(),
+                blob.origin,
+            ));
         }
         let (content_type, body) = renderer::decode_data_url_bounded(url.as_str())?;
         Some((content_type, body, None))
     }
 
-    async fn commit_data_navigation(&mut self, url: NavigableUrl) -> bool {
-        let Some((content_type, body, blob_origin)) = self.decode_local_navigation(&url) else {
+    async fn commit_data_navigation(
+        &mut self,
+        url: NavigableUrl,
+        blob: Option<webstorage::NavigationBlob>,
+    ) -> bool {
+        let Some((content_type, body, blob_origin)) = Self::decode_local_navigation(&url, blob)
+        else {
             self.navigation = Navigation::Failed;
             return false;
         };
@@ -3852,7 +3898,7 @@ impl Tab {
             | BrowserEvent::ScrollRestorationChanged { .. } => self.history.persist(frame, event),
             BrowserEvent::HistoryRevision { revision } => {
                 self.history.acknowledge(*revision);
-                self.sync_histories().await;
+                self.histories_stale = true;
             }
             BrowserEvent::HistoryUpdated {
                 url,
@@ -3867,6 +3913,7 @@ impl Tab {
                 deltas,
                 steps_since,
             } => {
+                self.sync_stale_histories().await;
                 for delta in deltas {
                     self.record_event(TabEvent::HistoryTraversal { delta: *delta })
                         .await;
@@ -4002,8 +4049,7 @@ impl Tab {
         }
         let source = match NavigableUrl::from_url(url.clone()) {
             Ok(local) if matches!(local.scheme(), "data" | "blob") => DownloadSource::Local {
-                body: self
-                    .decode_local_navigation(&local)
+                body: Self::decode_local_navigation(&local, self.navigation_blob(&local))
                     .map(|(_, body, _)| body),
                 suggested_filename: download::suggested_filename(None, filename, &url),
             },
@@ -4012,6 +4058,7 @@ impl Tab {
                 DownloadSource::Hyperlink {
                     network: self.network.clone(),
                     initiator: Box::new(NavigationInitiator {
+                        client: origin.clone(),
                         origin,
                         secure_context: referrer
                             .as_ref()
@@ -4248,11 +4295,11 @@ impl Tab {
         let Some(state) = self.renderer_document_state().await else {
             return;
         };
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment — a fragment navigation does not create a new document, and the load handler that starts one runs after the renderer reported the document complete, so the reported URL may already carry a fragment the browser has not recorded.
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps — the load handler can change the URL of the document, so the URL to compare is the one from before the handler ran, which the event carries.
         let matches = if self.navigation.is_active() {
-            state.url == expected.as_str()
+            url == expected.as_str()
         } else {
-            same_document(&expected, &state.url)
+            same_document(&expected, url)
         };
         if state.ready_state != renderer::ReadyState::Complete || !matches {
             return;
@@ -4406,7 +4453,15 @@ impl Tab {
             .and_then(|entry| self.history.entry_url(entry))
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-the-history-object-length-and-index — the renderer drops a snapshot older than its last revision, so one snapshot answers every revision already queued.
+    async fn sync_stale_histories(&mut self) {
+        if self.histories_stale {
+            self.sync_histories().await;
+        }
+    }
+
     async fn sync_histories(&mut self) {
+        self.histories_stale = false;
         if !self.binding.is_attached() {
             return;
         }
@@ -4522,7 +4577,12 @@ impl Tab {
                 self.sync_outgoing_name();
             }
             return self
-                .reload_frame(NavigationId::mint(), caller, ReloadCache::Revalidate)
+                .reload_frame(
+                    NavigationId::mint(),
+                    caller,
+                    ReloadCache::Revalidate,
+                    ReloadSource::Document,
+                )
                 .await;
         }
         let Some(target_step) = self.history.target_step(step) else {
@@ -4705,6 +4765,7 @@ impl Tab {
         let referrer = self.history.request(entry).referrer?;
         Some(NavigationInitiator {
             origin: web_origin::from_url(&referrer),
+            client: web_origin::from_url(&referrer),
             secure_context: referrer.scheme() == "https",
             referrer: Some(referrer),
             referrer_policy: net::ReferrerPolicy::UnsafeUrl,
@@ -4713,11 +4774,28 @@ impl Tab {
         })
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload — the request keeps the initiator origin and the referrer of the history entry, and the reloading document is its client
+    fn reload_initiator(
+        &self,
+        entry: EntryId,
+        source: ReloadSource,
+    ) -> Option<NavigationInitiator> {
+        let initiator = self.history_initiator(entry)?;
+        Some(match source {
+            ReloadSource::Document => NavigationInitiator {
+                client: self.document_origin.clone(),
+                ..initiator
+            },
+            ReloadSource::UserAgent => initiator,
+        })
+    }
+
     async fn reload_frame(
         &mut self,
         navigation: NavigationId,
         frame: FrameId,
         cache: ReloadCache,
+        source: ReloadSource,
     ) -> Result<(), TabError> {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
         let permit = self
@@ -4740,7 +4818,7 @@ impl Tab {
                 return self.mount_local(None, url, html, tab, permit).await;
             }
             let request = NavigationRequest {
-                initiator: self.history_initiator(entry),
+                initiator: self.reload_initiator(entry, source),
                 navigation: self
                     .history
                     .request(entry)
@@ -4927,8 +5005,8 @@ async fn coordinator_loop(
     let mut waiters = Vec::new();
     let mut delivery_rx = Some(delivery_rx);
     loop {
-        if let Some((nav_id, url, phase)) = tab.take_data_navigation() {
-            tab.run_data_navigation(nav_id, url, phase).await;
+        if let Some(navigation) = tab.take_data_navigation() {
+            tab.run_data_navigation(navigation).await;
             continue;
         }
         tab.launch_navigation().await;
@@ -4981,6 +5059,7 @@ async fn coordinator_loop(
             }
             Wake::Renderer(wake) => {
                 handle_renderer_wake(&mut tab, &server, &mut waiters, wake).await;
+                drain_renderer_events(&mut tab, &server, &mut waiters).await;
             }
             Wake::Delivery(Some(message)) => {
                 let _result = tab.deliver_window_message(message).await;
@@ -5106,6 +5185,7 @@ async fn drain_renderer_events(tab: &mut Tab, server: &TabServer, waiters: &mut 
             break;
         }
     }
+    tab.sync_stale_histories().await;
 }
 
 async fn handle_command(
@@ -5314,7 +5394,9 @@ impl InspectionCommand {
                 cache,
                 reply,
             } => {
-                let result = tab.reload_frame(navigation, frame, cache).await;
+                let result = tab
+                    .reload_frame(navigation, frame, cache, ReloadSource::UserAgent)
+                    .await;
                 let _result = reply.send(result);
             }
             Self::PromptToUnload { frame, reply } => {
@@ -5653,13 +5735,14 @@ async fn reseed_random(tab: &mut Tab, seed: u64) -> Result<(), TabError> {
 async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::ScheduleState>) {
     // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a worker starting in another renderer is work this tab's paused-clock host must not skip past, so it reports as worker activity.
     let pending = tab.partition.service_workers.has_pending_work();
+    let navigating = usize::from(tab.navigation.active().is_some());
     if !tab.binding.is_attached() {
         answer(
             reply,
             Ok(renderer::ScheduleState {
                 next_task_nanos: None,
                 next_frame_nanos: None,
-                pending_dials: 0,
+                pending_dials: navigating,
                 pending_images: false,
                 active_workers: pending,
             }),
@@ -5671,6 +5754,7 @@ async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::Schedu
         .await
         .map(|mut schedule| {
             schedule.active_workers |= pending;
+            schedule.pending_dials += navigating;
             schedule
         });
     answer(reply, schedule);

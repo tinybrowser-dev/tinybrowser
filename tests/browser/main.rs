@@ -1,3 +1,4 @@
+mod accessibility;
 mod bodies;
 mod browse_live;
 mod canvas;
@@ -30,6 +31,7 @@ mod images;
 mod inline_rects;
 mod modes;
 mod network;
+mod paint_groups;
 mod private_network;
 mod pseudo_attributes;
 mod renderer_process;

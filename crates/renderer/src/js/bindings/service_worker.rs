@@ -1,12 +1,11 @@
 // https://w3c.github.io/ServiceWorker/
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use rquickjs::{Ctx, Exception, Result};
 use service_workers::{JobError, UpdateViaCache, WorkerType};
 
+use crate::js::bindings::RealmWorld;
 use crate::js::world::World;
 use crate::protocol::ServiceWorkerOutcome;
 
@@ -41,15 +40,16 @@ fn job_json(job: std::result::Result<u64, JobError>) -> String {
     }
 }
 
-pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
+pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
     let host = crate::js::bridge::object(ctx)?;
-    install_container(&host, world)?;
-    install_registration(ctx, &host, world)
+    install_container(&host)?;
+    install_registration(&host)
 }
 
 // https://w3c.github.io/ServiceWorker/#navigator-service-worker-register
-fn install_container(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
-    let register_world = Rc::downgrade(world);
+fn install_container(host: &rquickjs::Object<'_>) -> Result<()> {
+    let ctx = host.ctx();
+    let register_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerRegister",
         rquickjs::prelude::Func::from(
@@ -91,7 +91,7 @@ fn install_container(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) ->
     )?;
 
     // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
-    let client_world = Rc::downgrade(world);
+    let client_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerClient",
         rquickjs::prelude::Func::from(move || -> Option<String> {
@@ -104,12 +104,9 @@ fn install_container(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) ->
 }
 
 // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistration
-fn install_registration(
-    _ctx: &Ctx<'_>,
-    host: &rquickjs::Object<'_>,
-    world: &Rc<RefCell<World>>,
-) -> Result<()> {
-    let get_world = Rc::downgrade(world);
+fn install_registration(host: &rquickjs::Object<'_>) -> Result<()> {
+    let ctx = host.ctx();
+    let get_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerGetRegistration",
         rquickjs::prelude::Func::from(move |client_url: String| -> Option<String> {
@@ -125,7 +122,7 @@ fn install_registration(
     )?;
 
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations
-    let get_all_world = Rc::downgrade(world);
+    let get_all_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerGetRegistrations",
         rquickjs::prelude::Func::from(move |client_url: String| -> Vec<String> {
@@ -145,7 +142,7 @@ fn install_registration(
     )?;
 
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-update
-    let update_world = Rc::downgrade(world);
+    let update_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerUpdate",
         rquickjs::prelude::Func::from(move |scope: String, client_url: String| -> String {
@@ -161,7 +158,7 @@ fn install_registration(
     )?;
 
     // https://w3c.github.io/ServiceWorker/#navigator-service-worker-unregister
-    let unregister_world = Rc::downgrade(world);
+    let unregister_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerUnregister",
         rquickjs::prelude::Func::from(move |scope: String, client_url: String| -> String {
@@ -176,17 +173,15 @@ fn install_registration(
         }),
     )?;
 
-    install_service_worker_ports(host, world)?;
+    install_service_worker_ports(host)?;
 
     Ok(())
 }
 
 // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
-fn install_service_worker_ports(
-    host: &rquickjs::Object<'_>,
-    world: &Rc<RefCell<World>>,
-) -> Result<()> {
-    let post_world = Rc::downgrade(world);
+fn install_service_worker_ports(host: &rquickjs::Object<'_>) -> Result<()> {
+    let ctx = host.ctx();
+    let post_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerPostMessage",
         rquickjs::prelude::Func::from(
@@ -219,7 +214,7 @@ fn install_service_worker_ports(
     )?;
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
-    let relay_world = Rc::downgrade(world);
+    let relay_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerPortRegister",
         rquickjs::prelude::Func::from(move |endpoint: Option<String>| -> Option<String> {
@@ -238,7 +233,7 @@ fn install_service_worker_ports(
     )?;
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
-    let post_port_world = Rc::downgrade(world);
+    let post_port_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerPortPost",
         rquickjs::prelude::Func::from(move |token: String, data: String| {
@@ -250,7 +245,7 @@ fn install_service_worker_ports(
     )?;
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-window-focus
-    let focus_world = Rc::downgrade(world);
+    let focus_world = RealmWorld::of(ctx);
     host.set(
         "__tbFocusWindow",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'_>| -> rquickjs::Result<()> {
@@ -276,8 +271,9 @@ fn install_service_worker_ports(
     Ok(())
 }
 
-fn install_worker_info(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
-    let info_world = Rc::downgrade(world);
+fn install_worker_info(host: &rquickjs::Object<'_>) -> Result<()> {
+    let ctx = host.ctx();
+    let info_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerScope",
         rquickjs::prelude::Func::from(move || {
@@ -292,7 +288,7 @@ fn install_worker_info(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) 
                 .unwrap_or_default()
         }),
     )?;
-    let id_world = Rc::downgrade(world);
+    let id_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerId",
         rquickjs::prelude::Func::from(move || {
@@ -302,7 +298,7 @@ fn install_worker_info(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) 
                 .unwrap_or(0)
         }),
     )?;
-    let skip_world = Rc::downgrade(world);
+    let skip_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerSkipWaiting",
         rquickjs::prelude::Func::from(move || {
@@ -322,13 +318,13 @@ fn install_worker_info(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) 
 }
 
 // https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope-interface
-pub(crate) fn install_worker(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
+pub(crate) fn install_worker(ctx: &Ctx<'_>) -> Result<()> {
     let host = crate::js::bridge::object(ctx)?;
-    install_worker_info(&host, world)?;
-    install_worker_clients(&host, world)?;
+    install_worker_info(&host)?;
+    install_worker_clients(&host)?;
 
     // https://w3c.github.io/ServiceWorker/#client-postmessage
-    let message_world = Rc::downgrade(world);
+    let message_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerPostClientMessage",
         rquickjs::prelude::Func::from(move |client: String, data: String, ports: Vec<String>| {
@@ -347,7 +343,7 @@ pub(crate) fn install_worker(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Resul
     )?;
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
-    let worker_port_world = Rc::downgrade(world);
+    let worker_port_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerWorkerPortRegister",
         rquickjs::prelude::Func::from(
@@ -365,7 +361,7 @@ pub(crate) fn install_worker(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Resul
     )?;
 
     // https://w3c.github.io/ServiceWorker/#installation-algorithm
-    let install_world = Rc::downgrade(world);
+    let install_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerInstallFinished",
         rquickjs::prelude::Func::from(move |worker: u64, success: bool| {
@@ -380,7 +376,7 @@ pub(crate) fn install_worker(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Resul
     )?;
 
     // https://w3c.github.io/ServiceWorker/#activation-algorithm
-    let activate_world = Rc::downgrade(world);
+    let activate_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerActivateFinished",
         rquickjs::prelude::Func::from(move |worker: u64| {
@@ -398,9 +394,10 @@ pub(crate) fn install_worker(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Resul
 }
 
 // https://w3c.github.io/ServiceWorker/#clients-matchall
-fn install_worker_clients(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
+fn install_worker_clients(host: &rquickjs::Object<'_>) -> Result<()> {
+    let ctx = host.ctx();
     // https://w3c.github.io/ServiceWorker/#clients-matchall
-    let clients_world = Rc::downgrade(world);
+    let clients_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerClients",
         rquickjs::prelude::Func::from(
@@ -424,7 +421,7 @@ fn install_worker_clients(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>
     )?;
 
     // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
-    let worker_client_world = Rc::downgrade(world);
+    let worker_client_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerWorkerClient",
         rquickjs::prelude::Func::from(move |client_type: String, url: String| -> Option<String> {
@@ -440,7 +437,7 @@ fn install_worker_clients(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>
     )?;
 
     // https://w3c.github.io/ServiceWorker/#clients-claim-algorithm
-    let claim_world = Rc::downgrade(world);
+    let claim_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerClaim",
         rquickjs::prelude::Func::from(move || {
@@ -458,7 +455,7 @@ fn install_worker_clients(host: &rquickjs::Object<'_>, world: &Rc<RefCell<World>
     )?;
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
-    let relay_world = Rc::downgrade(world);
+    let relay_world = RealmWorld::of(ctx);
     host.set(
         "__tbServiceWorkerPortPost",
         rquickjs::prelude::Func::from(move |token: String, data: String| {

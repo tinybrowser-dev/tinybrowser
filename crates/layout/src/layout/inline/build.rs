@@ -1,5 +1,5 @@
 use crate::LayoutNodeExt;
-use crate::stylo_taffy::CopyStyleGetters;
+use crate::stylo_taffy::{CopyStyleGetters, WritingModeExt};
 use dom::NodeId;
 use markup5ever::local_name;
 use parley::{FloatedBox, FontContext, InlineBox, LayoutContext, WhiteSpaceCollapse};
@@ -124,6 +124,16 @@ pub(crate) fn build_inline_layout_into(
     }) = layout.list_item_data(inline_context_root_node_id)
     {
         let marker_id = inline_context_root_node_id.as_u64();
+        // https://html.spec.whatwg.org/multipage/rendering.html#lists
+        let controls = root_node_style.as_deref().and_then(|style| {
+            stylo_to_parley::bidi_controls(
+                style.clone_direction(),
+                stylo_to_parley::stylo::UnicodeBidi::Isolate,
+            )
+        });
+        if let Some(controls) = controls {
+            builder.push_bidi_controls(InlineSide::Start, controls.start);
+        }
         match marker {
             Marker::Char(char) => {
                 builder.push_modified_span(
@@ -134,6 +144,9 @@ pub(crate) fn build_inline_layout_into(
                 builder.pop_span();
             }
             Marker::String(str) => builder.push_generated_text(marker_id, str),
+        }
+        if let Some(controls) = controls {
+            builder.push_bidi_controls(InlineSide::End, controls.end);
         }
     }
     builder.push_word_boundary();
@@ -157,6 +170,12 @@ pub(crate) fn build_inline_layout_into(
         return;
     }
 
+    let root_controls = root_node_style.as_deref().and_then(|style| {
+        stylo_to_parley::root_bidi_controls(style.clone_direction(), style.clone_unicode_bidi())
+    });
+    if let Some(controls) = root_controls {
+        builder.push_bidi_controls(InlineSide::Start, controls.start);
+    }
     let mut anchors = Anchors::default();
     build_inline_children(
         &mut builder,
@@ -166,6 +185,9 @@ pub(crate) fn build_inline_layout_into(
         styles,
         root_node,
     );
+    if let Some(controls) = root_controls {
+        builder.push_bidi_controls(InlineSide::End, controls.end);
+    }
 
     let built = builder.build_into(&mut text_layout.layout);
     for (index, anchor) in anchors.boxes {
@@ -274,8 +296,17 @@ pub(crate) fn build_inline_layout_into(
                     (DisplayOutside::Inline, DisplayInside::Flow) if !element_data.is_atomic() => {
                         let text_index = builder.text().len();
                         let edges = style.map_or(PresentEdges::NONE, |s| PresentEdges::of(s));
+                        // https://drafts.csswg.org/css-writing-modes-4/#line-mappings — lines in sideways-lr run from top to bottom here, so the inline start is at their other end
                         let rtl = style.is_some_and(|s| {
-                            s.clone_direction() == stylo_to_parley::stylo::Direction::Rtl
+                            let is_rtl =
+                                s.clone_direction() == stylo_to_parley::stylo::Direction::Rtl;
+                            is_rtl != s.writing_mode.line_left_is_bottom()
+                        });
+                        let controls = style.and_then(|s| {
+                            stylo_to_parley::bidi_controls(
+                                s.clone_direction(),
+                                s.clone_unicode_bidi(),
+                            )
                         });
                         text_layout.inlines.push(InlineElement {
                             node_id,
@@ -319,6 +350,9 @@ pub(crate) fn build_inline_layout_into(
                                 |s| stylo_to_parley::style(node.id, s),
                             );
                             builder.push_span(style, text_transform);
+                            if let Some(controls) = controls {
+                                builder.push_bidi_controls(InlineSide::Start, controls.start);
+                            }
                             if edges.inline_axis {
                                 push_edge(builder, text_layout, node_id, InlineSide::Start, rtl);
                             }
@@ -332,6 +366,9 @@ pub(crate) fn build_inline_layout_into(
                             );
                             if edges.inline_axis {
                                 push_edge(builder, text_layout, node_id, InlineSide::End, rtl);
+                            }
+                            if let Some(controls) = controls {
+                                builder.push_bidi_controls(InlineSide::End, controls.end);
                             }
                             builder.pop_span();
                         }

@@ -8,7 +8,7 @@ use rquickjs::{
 };
 
 use super::World;
-use super::bindings::world;
+use super::bindings::{RealmWorld, world};
 
 pub(crate) fn prepare(runtime: &Runtime, world: &Rc<RefCell<World>>) -> Result<()> {
     let registry = world.borrow().registry();
@@ -56,7 +56,7 @@ pub(crate) fn install(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<()> {
             ("__tbClassId", 1, wrap_class_id),
         ]
     );
-    let isolated_world = Rc::downgrade(world);
+    let isolated_world = RealmWorld::of(ctx);
     bridge.set(
         "__tb_mint",
         Func::from(move || {

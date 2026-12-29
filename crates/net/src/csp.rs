@@ -2,6 +2,8 @@
 // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
 // https://w3c.github.io/webappsec-csp/#should-elements-inline-type-behavior-be-blocked-by-content-security-policy
 
+use std::collections::BTreeSet;
+
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -1505,6 +1507,9 @@ impl List {
             .iter()
             .filter(|policy| policy.disposition == Disposition::Enforce)
             .collect();
+        if !trusted_types_subsumed(required, &returned_policies) {
+            return false;
+        }
         for directive in SUBSUMPTION_DIRECTIVES {
             let Some((effective_name, required_tokens)) =
                 effective_directive_value(required, directive)
@@ -1529,6 +1534,100 @@ impl List {
         }
         true
     }
+}
+
+// https://w3c.github.io/trusted-types/dist/spec/#trusted-types-csp-directive
+#[derive(PartialEq, Eq)]
+struct TrustedTypesRule<'a> {
+    names: PolicyNames<'a>,
+    allow_duplicates: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum PolicyNames<'a> {
+    Any,
+    Listed(BTreeSet<&'a str>),
+}
+
+impl<'a> TrustedTypesRule<'a> {
+    // https://w3c.github.io/trusted-types/dist/spec/#should-block-create-policy
+    fn parse(tokens: &'a [String]) -> Self {
+        let names = if tokens.iter().any(|token| token == "*") {
+            PolicyNames::Any
+        } else {
+            PolicyNames::Listed(
+                tokens
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|token| is_trusted_types_policy_name(token))
+                    .collect(),
+            )
+        };
+        Self {
+            names,
+            allow_duplicates: has_keyword(tokens, "'allow-duplicates'"),
+        }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        let names = match (self.names, other.names) {
+            (PolicyNames::Any, names) | (names, PolicyNames::Any) => names,
+            (PolicyNames::Listed(left), PolicyNames::Listed(right)) => {
+                PolicyNames::Listed(left.intersection(&right).copied().collect())
+            }
+        };
+        Self {
+            names,
+            allow_duplicates: self.allow_duplicates && other.allow_duplicates,
+        }
+    }
+
+    fn normalized(self) -> Self {
+        let names_a_policy = match &self.names {
+            PolicyNames::Any => true,
+            PolicyNames::Listed(names) => !names.is_empty(),
+        };
+        Self {
+            allow_duplicates: self.allow_duplicates && names_a_policy,
+            ..self
+        }
+    }
+}
+
+// https://w3c.github.io/trusted-types/dist/spec/#trusted-types-csp-directive — tt-policy-name
+fn is_trusted_types_policy_name(token: &str) -> bool {
+    token
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"-#=_/@.%".contains(&byte))
+}
+
+// https://w3c.github.io/webappsec-cspee/#subsume-csp-list
+// https://source.chromium.org/chromium/chromium/src/+/main:services/network/public/cpp/content_security_policy/content_security_policy.cc — CSP Embedded Enforcement does not define Trusted Types, so this is Chromium's rule: the required list and the intersection of the returned lists are equal
+fn trusted_types_subsumed(required: &Policy, returned: &[&Policy]) -> bool {
+    if requires_trusted_types_for_script(required)
+        && !returned
+            .iter()
+            .any(|policy| requires_trusted_types_for_script(policy))
+    {
+        return false;
+    }
+    let Some(required) = directive_value(required, "trusted-types") else {
+        return true;
+    };
+    returned
+        .iter()
+        .filter_map(|policy| directive_value(policy, "trusted-types"))
+        .map(TrustedTypesRule::parse)
+        .reduce(TrustedTypesRule::intersect)
+        .is_some_and(|combined| {
+            combined.normalized() == TrustedTypesRule::parse(required).normalized()
+        })
+}
+
+// https://w3c.github.io/trusted-types/dist/spec/#require-trusted-types-for-csp-directive
+fn requires_trusted_types_for_script(policy: &Policy) -> bool {
+    directive_value(policy, "require-trusted-types-for")
+        .is_some_and(|sinks| sinks.iter().any(|sink| sink == "'script'"))
 }
 
 // https://w3c.github.io/webappsec-cspee/#process-response

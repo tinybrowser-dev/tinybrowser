@@ -634,6 +634,14 @@ impl ImageInitiator {
     }
 }
 
+// https://www.w3.org/TR/mixed-content/#categorize-settings-object — the rule from the ancestor navigables of the document that sends the request
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AncestorMixedContent {
+    #[default]
+    Allowed,
+    Restricted,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DialRequest {
     pub policy: RequestPolicy,
@@ -692,9 +700,9 @@ pub struct DialRequest {
     // https://w3c.github.io/webappsec-cspee/#set-the-sec-required-csp-header
     #[serde(default)]
     pub required_csp: Option<String>,
-    // https://www.w3.org/TR/mixed-content/#categorize-settings-object — for Destination::Iframe, whether any ancestor navigable restricts mixed content.
+    // https://www.w3.org/TR/mixed-content/#categorize-settings-object
     #[serde(default)]
-    pub ancestor_restricts_mixed_content: Option<bool>,
+    pub ancestor_mixed_content: AncestorMixedContent,
 }
 
 enumerated::enumerated! {
@@ -789,7 +797,7 @@ impl DialRequest {
             image_initiator: ImageInitiator::Standard,
             header_modifications: Vec::new(),
             required_csp: None,
-            ancestor_restricts_mixed_content: None,
+            ancestor_mixed_content: AncestorMixedContent::Allowed,
         }
     }
 }

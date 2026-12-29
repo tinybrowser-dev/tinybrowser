@@ -38,8 +38,8 @@ pub use csp::{CspHeaders, RedirectGate, RequestCheck, integrity_verifies};
 pub use disposition::ContentDisposition;
 pub use error::{NetError, TimeoutKind, TransportError};
 pub use fetch::{
-    AddressSpace, BodyDelivery, BodyPart, CorsMode, CorsRequest, Destination, DialFailure,
-    DialKind, DialOutcome, DialRequest, ExecutionTarget, FrameId, HeaderModification,
+    AddressSpace, AncestorMixedContent, BodyDelivery, BodyPart, CorsMode, CorsRequest, Destination,
+    DialFailure, DialKind, DialOutcome, DialRequest, ExecutionTarget, FrameId, HeaderModification,
     HeaderModificationOperation, ImageInitiator, MAX_RESPONSE_BODY_BYTES, Navigation,
     ReferrerRequest, RequestCache, RequestInitiator, RequestPolicy, RequestTimeout, ResponseBody,
     SandboxFlag, SandboxFlags, SerializedOrigin, StreamId, WorkerId, classify_ip,
@@ -58,13 +58,14 @@ pub use referrer::{Referrer, ReferrerClient, ReferrerPolicy, determine_referrer}
 #[cfg(feature = "native")]
 pub use transport::native::{NativeOptions, native_transport};
 #[cfg(feature = "native")]
-pub use transport::sockets::{SocketLimit, SocketSlot};
+pub use transport::sockets::{ConnectionKey, SocketLimit, SocketSlot};
 
 pub use request_body::{
     RequestAborted, RequestBody, RequestChunk, RequestStream, RequestStreamBody, request_stream,
 };
 pub use transport::{
-    HopBudget, InvalidCa, Transport, TrustedCa, WireBody, WireRequest, WireResponse, buffered_body,
+    ConnectionScope, HopBudget, InvalidCa, NetworkPartition, Transport, TrustedCa, WireBody,
+    WireRequest, WireResponse, buffered_body,
 };
 pub use websocket::{
     WebSocketRequest, WireWebSocket, WireWebSocketPayload, WireWebSocketReceived,

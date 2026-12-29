@@ -15,7 +15,7 @@ use taffy::prelude::Layout;
 
 use crate::layout::overflow_clip::OverflowClip;
 use crate::layout::paint_tree::{
-    HoistFrame, HoistedClip, hoisted_child_clips, hoisted_child_position,
+    HoistFrame, HoistedClip, hoisted_child_clips, hoisted_child_position, union,
 };
 use crate::node::HitCollector;
 use crate::{LayoutTable, Point, StyleTable};
@@ -153,9 +153,10 @@ impl FragmentTree {
         let overflow_clip = OverflowClip::of(tree, styles, layout, self.root_element_id, node_id);
         let skips_contents = node.skips_contents(styles, layout);
         let hoisted_content_bbox = layout
-            .stacking_context(node_id)
+            .painted_contexts(node_id)
             .filter(|_| !skips_contents)
-            .map(|sc| sc.hoisted_content_bbox(tree, styles, layout, hoist_frame, self.scale));
+            .map(|sc| sc.hoisted_content_bbox(tree, styles, layout, hoist_frame, self.scale))
+            .reduce(union);
 
         self.fragments.push(Fragment {
             id,
@@ -189,7 +190,7 @@ impl FragmentTree {
 
         let mut neg_z = Vec::new();
         let mut pos_z = Vec::new();
-        if let Some(sc) = layout.stacking_context(node_id) {
+        for sc in layout.painted_contexts(node_id) {
             for hoisted in sc.neg_z_hoisted_children() {
                 if !tree.contains_key(hoisted.node_id) {
                     continue;
@@ -255,7 +256,7 @@ impl FragmentTree {
             }
         }
 
-        if let Some(sc) = layout.stacking_context(node_id) {
+        for sc in layout.painted_contexts(node_id) {
             for hoisted in sc.pos_z_hoisted_children() {
                 if !tree.contains_key(hoisted.node_id) {
                     continue;

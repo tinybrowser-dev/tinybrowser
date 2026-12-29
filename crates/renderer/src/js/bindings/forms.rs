@@ -92,6 +92,12 @@ fn install_control_state(globals: &Object<'_>) -> Result<()> {
             ("__tbNumberBuffer", 1, wrap_number_buffer),
             ("__tbSetNumberBuffer", 2, wrap_set_number_buffer),
             ("__tbCaret", 1, wrap_caret),
+            (
+                "__tbRevealTextControlCaret",
+                1,
+                wrap_reveal_text_control_caret
+            ),
+            ("__tbRevealRangeCaret", 2, wrap_reveal_range_caret),
             ("__tbSetCaret", 2, wrap_set_caret),
             ("__tbOutputValueMode", 1, wrap_output_value_mode),
             ("__tbSetOutputValueMode", 2, wrap_set_output_value_mode),
@@ -278,6 +284,47 @@ fn set_caret<'js>(ctx: Ctx<'js>, element: Value<'js>, position: u32) {
             control.caret = Some(position);
         });
     }
+}
+
+fn with_laid_out_document(
+    ctx: &Ctx<'_>,
+    node: NodeId,
+    action: impl FnOnce(&mut crate::documents::ParsedMut<'_>),
+) -> Result<()> {
+    let Some(world) = owning_world(ctx, node) else {
+        return Ok(());
+    };
+    {
+        let world = world.borrow();
+        let Some(mut parsed) = world.document_mut(node) else {
+            return Ok(());
+        };
+        parsed
+            .base_mut()
+            .resolve_if_needed(world.runtime.animation_seconds());
+        action(&mut parsed.view_mut());
+    }
+    super::node::scrolling::settle_scroll_promises(ctx)
+}
+
+fn reveal_text_control_caret<'js>(ctx: Ctx<'js>, control: Value<'js>) -> Result<()> {
+    let Some(control) = host_node_id(&ctx, &control) else {
+        return Ok(());
+    };
+    with_laid_out_document(&ctx, control, |parsed| {
+        parsed.doc_mut().reveal_text_control_caret(control);
+    })
+}
+
+fn reveal_range_caret<'js>(ctx: Ctx<'js>, container: Value<'js>, offset: u32) -> Result<()> {
+    let Some(node) = host_node_id(&ctx, &container) else {
+        return Ok(());
+    };
+    with_laid_out_document(&ctx, node, |parsed| {
+        parsed
+            .base_mut()
+            .reveal_range_caret(crate::dom::range::BoundaryPoint { node, offset });
+    })
 }
 
 fn output_value_mode<'js>(ctx: Ctx<'js>, element: Value<'js>) -> bool {
@@ -792,6 +839,8 @@ crate::js::host_fn::host_fn!(wrap_default_step_js = default_step_js(ctx, type_na
 crate::js::host_fn::host_fn!(wrap_number_buffer_state_js = number_buffer_state_js(text: String) -> u8);
 crate::js::host_fn::host_fn!(wrap_user_edited = user_edited(ctx, element: Value<'js>) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_actually_disabled = is_actually_disabled(ctx, element: Value<'js>) -> bool);
+crate::js::host_fn::host_fn!(wrap_reveal_text_control_caret = reveal_text_control_caret(ctx, control: Value<'js>) -> try ());
+crate::js::host_fn::host_fn!(wrap_reveal_range_caret = reveal_range_caret(ctx, container: Value<'js>, offset: u32) -> try ());
 crate::js::host_fn::host_fn!(wrap_mark_user_edited = mark_user_edited(ctx, element: Value<'js>) -> ());
 crate::js::host_fn::host_fn!(wrap_grapheme_boundary = grapheme_boundary(text: rquickjs::String<'js>, offset: u32, forward: bool) -> try u32);
 crate::js::host_fn::host_fn!(wrap_commit_change = commit_change(ctx, element: Value<'js>) -> try ());

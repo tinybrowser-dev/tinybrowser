@@ -45,7 +45,11 @@ pub fn encoding_parse_url(
     {
         return Some(url);
     }
-    let before_fragment = href.split('#').next().unwrap_or_default();
+    // https://url.spec.whatwg.org/#concept-basic-url-parser — C0 control or space is stripped from both ends, and tab or newline everywhere.
+    let input = href
+        .trim_matches(|ch: char| ch <= ' ')
+        .replace(['\t', '\n', '\r'], "");
+    let before_fragment = input.split('#').next().unwrap_or_default();
     let Some((_, raw)) = before_fragment.split_once('?') else {
         return Some(url);
     };

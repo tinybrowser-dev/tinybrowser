@@ -13,6 +13,7 @@ const __tbFrameId = host.__tb_frameId;
 const __tbDeleteProperty = Reflect.deleteProperty;
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window
 const __tbFrameProxies = Object.create(null);
+let __tbWindowReplaced = false;
 // https://html.spec.whatwg.org/multipage/window-object.html#the-windowproxy-exotic-object
 // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-getownproperty
 const __tbFrameNamedChild = (frame, name) => {
@@ -23,10 +24,16 @@ const __tbFrameNamedChild = (frame, name) => {
   }
   return null;
 };
+// https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-getownproperty — an array index property name
+const __tbFrameIndex = property => {
+  if (typeof property !== 'string') return null;
+  const index = Number(property) >>> 0;
+  return __tbStringCtor(index) === property && index !== 4294967295 ? index : null;
+};
 const __tbCrossOriginLocations = host.slots('tinybrowser.location.cross-origin');
 const __tbFrameProxy = frame => {
   if (frame == null) return undefined;
-  if (frame === __tbFrameId) return globalThis;
+  if (frame === __tbFrameId && !__tbWindowReplaced) return globalThis;
   if (__tbFrameProxies[frame] !== undefined) return __tbFrameProxies[frame];
   let proxy;
   const crossOrigin = () => {
@@ -141,7 +148,10 @@ const __tbFrameProxy = frame => {
         }
         // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-getownproperty
         if (typeof property === 'string') {
-          const child = __tbFrameNamedChild(frame, property);
+          const index = __tbFrameIndex(property);
+          const child = index === null
+            ? __tbFrameNamedChild(frame, property)
+            : host.__tbFrameChild(frame, index);
           if (child != null) return __tbFrameProxy(child);
         }
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#crossoriginpropertyfallback-(-p-)
@@ -216,6 +226,8 @@ const __tbFrameProxy = frame => {
         case 'location': case 'opener': case 'focus': case 'blur':
           return true;
       }
+      const index = __tbFrameIndex(property);
+      if (index !== null) return host.__tbFrameChild(frame, index) != null;
       return typeof property === 'string' && __tbFrameNamedChild(frame, property) != null;
     },
     getPrototypeOf() {
@@ -234,8 +246,8 @@ const __tbFrameProxy = frame => {
     deleteProperty(target, property) {
       const sameOrigin = host.__tbFrameGlobal(frame);
       if (sameOrigin == null) crossOrigin();
-      const index = typeof property === 'string' ? Number(property) >>> 0 : 0;
-      if (__tbStringCtor(index) === property && index !== 4294967295) {
+      const index = __tbFrameIndex(property);
+      if (index !== null) {
         return host.__tbFrameChild(frame, index) == null;
       }
       return __tbDeleteProperty(sameOrigin, property);
@@ -247,6 +259,17 @@ const __tbFrameProxy = frame => {
   return proxy;
 };
 host.__tbFrameProxy = __tbFrameProxy;
+// https://html.spec.whatwg.org/multipage/window-object.html#concept-windowproxy-window — `window` in a script of the old window is the proxy, which leads to the window that replaced it
+host.__tbReplaceWindow = () => {
+  if (!host.__tbFrameRegistered(__tbFrameId)) return;
+  __tbWindowReplaced = true;
+  const proxy = __tbFrameProxy(__tbFrameId);
+  for (const name of ['window', 'self', 'frames']) {
+    __tbDefineProperty(globalThis, name, {
+      __proto__: null, value: proxy, writable: true, enumerable: true, configurable: true,
+    });
+  }
+};
 // https://w3c.github.io/webdriver-bidi/#get-the-navigable
 host.__tbWindowFrame = value => {
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return undefined;
@@ -396,6 +419,11 @@ Object.defineProperty(globalThis, 'name', {
           case 'closed': return closedTabs.has(tab);
           case 'postMessage': return postMessage;
           case 'opener': {
+            const sameOrigin = host.__tbWindowGlobal(tab);
+            const own = sameOrigin == null
+              ? undefined
+              : __tbReflectGetOwnPropertyDescriptor(sameOrigin, 'opener');
+            if (own !== undefined && own.set === undefined) return own.value;
             const opener = host.__tbWindowOpenerId(tab);
             if (opener === null || opener === undefined) return null;
             return opener === host.__tbOwnWindow() ? globalThis : remoteWindow(opener);
@@ -542,6 +570,16 @@ Object.defineProperty(globalThis, 'name', {
       const tab = host.__tbWindowOpener();
       return tab === null || tab === undefined ? null : remoteWindow(tab);
     },
+    set(value) {
+      if (value === null) {
+        host.__tbDisownOpener();
+        return;
+      }
+      __tbDefineProperty(this === undefined ? globalThis : this, 'opener', {
+        value, writable: true, enumerable: true, configurable: true,
+      });
+    },
+    enumerable: true,
     configurable: true,
   });
 })();

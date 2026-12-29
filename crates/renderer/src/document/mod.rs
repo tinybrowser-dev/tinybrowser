@@ -51,6 +51,8 @@ pub(crate) use crate::js::ScriptValue;
 pub(crate) struct CreatedFrame {
     pub(crate) frame: FrameId,
     pub(crate) container: crate::dom::tree::NodeId,
+    // https://url.spec.whatwg.org/#concept-url-blob-entry — of the src the insertion parsed
+    pub(crate) blob: Option<crate::js::world::BlobUrlEntry>,
     pub(crate) document: Document,
 }
 
@@ -598,11 +600,25 @@ fn materialize_iframe_document(
             .borrow_mut()
             .set_frame_document(container, root);
     }
+    let blob = frame_blob_entry(world_rc, container);
     new_frames.borrow_mut().push(CreatedFrame {
         frame,
         container,
+        blob,
         document,
     });
+}
+
+// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#shared-attribute-processing-steps-for-iframe-and-frame-elements — the insertion parses src, so the blob URL entry is the one of that moment
+fn frame_blob_entry(
+    world_rc: &Rc<RefCell<World>>,
+    container: crate::dom::tree::NodeId,
+) -> Option<crate::js::world::BlobUrlEntry> {
+    let world = world_rc.borrow();
+    let src = world.document(container).and_then(|parsed| {
+        crate::dom::tree::attr(parsed.base(), container, "src").map(str::to_owned)
+    })?;
+    world.blob_url_entry(&src)
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
@@ -787,6 +803,8 @@ pub(crate) struct Document {
     // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigable
     new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
     load_fired: bool,
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end — set when the removal of a frame leaves nothing that delays the load event
+    load_undelayed: bool,
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
     dom_content_loaded_fired: bool,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
@@ -1214,6 +1232,7 @@ impl Document {
             frame_traversals: None,
             new_frames,
             load_fired: false,
+            load_undelayed: false,
             dom_content_loaded_fired: false,
             pending_document_end: false,
             loading_stopped: false,
@@ -1326,10 +1345,10 @@ impl Document {
         self.world.borrow().encoding_parse_url(spec)
     }
 
-    // https://w3c.github.io/FileAPI/#blob-url-obtain-object
+    // https://url.spec.whatwg.org/#concept-url-blob-entry
     #[must_use]
-    pub(crate) fn object_url(&self, url: &str) -> Option<crate::protocol::BlobRecord> {
-        self.world.borrow().object_url(url)
+    pub(crate) fn blob_url_entry(&self, spec: &str) -> Option<crate::js::world::BlobUrlEntry> {
+        self.world.borrow().blob_url_entry(spec)
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
@@ -1343,7 +1362,9 @@ impl Document {
         self.materialize_pending_frames();
         for container in created {
             // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
-            self.mark_frame_load_pending(container);
+            if !self.world.borrow().frame_was_lazy_loaded(container) {
+                self.mark_frame_load_pending(container);
+            }
         }
     }
 
@@ -1410,9 +1431,11 @@ impl Document {
                     .borrow_mut()
                     .set_frame_document(container, root);
             }
+            let blob = frame_blob_entry(&self.world, container);
             loaded.push(CreatedFrame {
                 frame,
                 container,
+                blob,
                 document,
             });
         }
@@ -1638,6 +1661,13 @@ impl Document {
         // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
         let current = self.world.borrow().partition_key();
         default_partition_key(&mut dial.req, current);
+        // https://www.w3.org/TR/mixed-content/#categorize-settings-object
+        let ancestor_restricts = self.world.borrow().doc().ancestor_restricts_mixed_content();
+        dial.req.ancestor_mixed_content = if ancestor_restricts {
+            net::AncestorMixedContent::Restricted
+        } else {
+            net::AncestorMixedContent::Allowed
+        };
         if self
             .world
             .borrow()
@@ -1935,6 +1965,11 @@ impl Document {
         let resolved_by_browser = std::mem::take(&mut self.name_resolved);
         self.committed = true;
         let creation_url = url.clone();
+        {
+            let world = self.world.borrow();
+            let left = world.doc().environment();
+            world.doc_mut().left = Some(left);
+        }
         self.set_document_url(url, origin);
         // https://html.spec.whatwg.org/multipage/document-lifecycle.html#concept-document-creation-url
         self.world.borrow().doc_mut().creation_url = creation_url;
@@ -3415,6 +3450,7 @@ impl Document {
         }
         self.cancel_document_body();
         self.load_fired = false;
+        self.load_undelayed = false;
         self.dom_content_loaded_fired = false;
         self.pending_document_end = false;
         self.loading_stopped = false;
@@ -3438,9 +3474,9 @@ impl Document {
     }
 
     fn close_js_realms(&mut self) {
+        self.close_isolated_realms();
         self.js = Rc::new(OnceCell::new());
         self.world.borrow_mut().set_realm_slot(&self.js);
-        self.close_isolated_realms();
     }
 
     fn close_isolated_realms(&mut self) {
@@ -3532,6 +3568,7 @@ impl Document {
         // https://drafts.csswg.org/cssom-view/#run-the-resize-steps — a resize of the previous document is not a change of the new one
         self.viewport_changes.resize_pending = false;
         self.load_fired = false;
+        self.load_undelayed = false;
         self.dom_content_loaded_fired = false;
         self.pending_document_end = false;
         self.loading_stopped = false;
@@ -6347,7 +6384,7 @@ impl Document {
         if self.world.borrow().main_ready_state() == ReadyState::Loading {
             return false;
         }
-        if self.load_delay.is_pending() || self.frame_load_unstarted() {
+        if self.load_delayed() {
             return false;
         }
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — UA task-queue choice: timers already due run before the queued load event.
@@ -6856,8 +6893,14 @@ impl Document {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:potentially-delays-the-load-event
     pub(crate) fn mark_frame_load_pending(&mut self, container: crate::dom::tree::NodeId) {
-        self.frame_loads.start(container, self.load_delay.guard());
+        let delay = if self.world.borrow().frame_was_lazy_loaded(container) {
+            LoadDelayGuard::without_delay()
+        } else {
+            self.load_delay.guard()
+        };
+        self.frame_loads.start(container, delay);
     }
 
     pub(crate) fn pending_frame_loads(&self) -> Vec<crate::dom::tree::NodeId> {
@@ -6911,6 +6954,17 @@ impl Document {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end — Chromium looks for the end of the load when it detaches a frame, so a page that inserts the frame again in the same task still loads
+    pub(crate) fn frame_removed(&mut self, container: crate::dom::tree::NodeId) {
+        if self.frame_loads.take_pending(container).is_some()
+            && !self.load_delay.is_pending()
+            && self.dom_content_loaded_fired
+        {
+            self.load_undelayed = true;
+        }
+    }
+
     pub(crate) fn cancel_frame_load(&mut self, container: crate::dom::tree::NodeId) {
         let _ = self
             .world
@@ -6918,6 +6972,12 @@ impl Document {
             .doc_mut()
             .insertion_load_fired
             .remove(&container);
+        self.world
+            .borrow()
+            .doc_mut()
+            .state
+            .lazy_frames
+            .forget(container);
         let _ = self.frame_loads.take_pending(container);
     }
 

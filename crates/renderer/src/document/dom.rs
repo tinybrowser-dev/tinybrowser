@@ -701,10 +701,6 @@ impl Document {
         };
         let focused = self.world.borrow().active_element_in_document_of(node);
         let base_url = self.world.borrow().document_base_url(node);
-        let options = AxTreeOptions {
-            max_nodes: Some(1),
-            ..AxTreeOptions::default()
-        };
         let world = self.world.borrow();
         let Some(mut parsed) = world.document_mut(node) else {
             return DomReply::AxNode { node: None };
@@ -712,15 +708,14 @@ impl Document {
         parsed
             .base_mut()
             .resolve_if_needed(world.runtime.animation_seconds());
-        let built = crate::accessibility::build_ax_tree(
+        let built = crate::accessibility::build_ax_node(
             &mut parsed.view_mut(),
             node,
             focused,
             Some(&base_url),
-            &options,
         );
         DomReply::AxNode {
-            node: built.nodes.into_iter().next().map(|(_, mut node)| {
+            node: built.map(|mut node| {
                 node.backend_dom_node_id = Some(remote);
                 node
             }),

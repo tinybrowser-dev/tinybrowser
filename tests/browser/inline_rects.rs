@@ -1,6 +1,6 @@
 // https://drafts.csswg.org/cssom-view/#dom-element-getclientrects
 
-use crate::fixture::{TestServer, evaluate, ok, open_page};
+use crate::fixture::{Page, TestServer, evaluate, ok, open_page};
 
 const PAGE: &[u8] =
     b"<!doctype html><p><span id=text>text</span><span id=empty></span><a id=after>after</a></p>";
@@ -162,5 +162,38 @@ fn scrolling_a_box_moves_what_it_holds_and_not_the_box() {
     assert_eq!(
         evaluate(&mut client, &session, script),
         serde_json::json!([[0, -20, 0, -20, -20], 0, 20])
+    );
+}
+
+// https://drafts.csswg.org/css-text-4/#letter-spacing-property
+#[test]
+fn letter_spacing_skips_inline_box_edges_and_formatting_characters() {
+    const SPACED: &[u8] = b"<!doctype html><style>span { font: 20px monospace; letter-spacing: 10px }\
+        b { font-weight: normal; padding: 0 3px }</style>\
+        <span id=plain>abc</span><br><span id=padded>a<b>b</b>c</span><br><span id=marked>a&#x202A;b&#x202C;c</span>";
+    let mut page = Page::open("tinybrowser-letter-spacing", SPACED);
+    assert_eq!(
+        page.evaluate(
+            "(() => { const width = id => document.getElementById(id).getBoundingClientRect().width; \
+             return ['padded', 'marked'].map(id => Math.round(width(id) - width('plain'))); })()"
+        ),
+        serde_json::json!([6, 0])
+    );
+}
+
+// https://drafts.csswg.org/cssom-view/#dom-range-getclientrects
+#[test]
+fn text_that_loses_its_box_has_no_client_rects() {
+    let mut page = Page::open(
+        "tinybrowser-emptied-text",
+        b"<!doctype html><div id=host>a<p>b</p></div>",
+    );
+    assert_eq!(
+        page.evaluate(
+            "(() => { const text = host.firstChild; const range = document.createRange(); \
+             range.selectNodeContents(text); const count = () => range.getClientRects().length; \
+             const before = count(); text.data = ''; return [before, count()]; })()"
+        ),
+        serde_json::json!([1, 0])
     );
 }

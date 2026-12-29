@@ -10,6 +10,8 @@ pub struct Open {
     pub url: Url,
     // https://fetch.spec.whatwg.org/#concept-request-origin
     pub initiator: renderer::SerializedOrigin,
+    // https://www.w3.org/TR/mixed-content/#categorize-settings-object
+    pub ancestor_restricts_mixed_content: bool,
     pub protocols: Vec<String>,
 }
 

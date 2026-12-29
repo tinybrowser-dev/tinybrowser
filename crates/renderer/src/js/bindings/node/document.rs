@@ -2,12 +2,11 @@ use super::super::{
     CollectionKind, JsImplementation, LegacyNullString, NodeContext, OptString, WebIdlCodeUnits,
     WebIdlString, attr_wrapper, child_value, deref_weak, destroy_child_navigables,
     document_base_url_string, document_is_html, document_is_html_content, document_url_string,
-    element_at_point_ctx, elements_at_point, elements_by_tag, find_element_by_id,
-    fixup_focus_after_removal, host, host_node_id, import_attr, is_main_document, live_collection,
-    make_weak, new_detached_attr, node_is_shadow_root, realm_window, schedule_mutation_delivery,
-    set_attribute_sync, throw_dom, throw_dom_error, valid_attribute_local_name,
-    valid_element_local_name, validate_and_extract, with_node_data, world, world_for_node,
-    wrap_new_document_in_world, wrap_node,
+    element_at_point_ctx, elements_at_point, elements_by_tag, find_element_by_id, host,
+    host_node_id, import_attr, is_main_document, live_collection, make_weak, new_detached_attr,
+    node_is_shadow_root, realm_window, schedule_mutation_delivery, set_attribute_sync, throw_dom,
+    throw_dom_error, valid_attribute_local_name, valid_element_local_name, validate_and_extract,
+    with_node_data, world, world_for_node, wrap_new_document_in_world, wrap_node,
 };
 use crate::dom::adoption::{ImportSnapshot, ShadowRoots, import_snapshot, materialize_import};
 use rquickjs::function::Rest;
@@ -25,8 +24,8 @@ use crate::js::events;
 use crate::js::world::World;
 
 use crate::dom::insertion::{
-    InsertionStep, collect_html_insertion_steps, collect_nonce_elements, insert_parsed,
-    place_journaled, replace_all_journaled, replace_parsed,
+    InsertionStep, collect_html_insertion_steps, collect_nonce_elements, place_journaled,
+    replace_all_journaled,
 };
 use crate::dom::tree::{
     NodeId, Sibling, html_namespace, is_connected, is_html_element, qualified_name,
@@ -854,7 +853,11 @@ impl JsNode {
         let Ok(owner) = world_for_node(ctx, self.handle.0) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        if !owner.borrow().is_main_document(self.handle.0) {
+        let has_window = {
+            let owner = owner.borrow();
+            owner.is_main_document(self.handle.0) && owner.has_browsing_context()
+        };
+        if !has_window {
             return Ok(Value::new_null(ctx.clone()));
         }
         Ok(realm_window(ctx, &owner)?.map_or_else(
@@ -1373,30 +1376,13 @@ impl JsNode {
                     .and_then(|candidate| candidate.parent);
             }
         }
-        {
-            let world = world_rc.borrow();
-            let Some(mut parsed) = world.document_mut(self.handle.0) else {
-                return Err(Exception::throw_type(ctx, "no document"));
-            };
-            if let Some(current) = current {
-                drop(parsed);
-                drop(world);
-                let replacement = super::core::replace_target(ctx, root_element, id)?;
-                let world = world_rc.borrow();
-                let Some(mut parsed) = world.document_mut(self.handle.0) else {
-                    return Err(Exception::throw_type(ctx, "no document"));
-                };
-                replace_parsed(&mut parsed.view_mut(), root_element, current, replacement);
-                drop(parsed);
-                drop(world);
-                fixup_focus_after_removal(ctx, current)?;
-            } else {
-                insert_parsed(&mut parsed.view_mut(), root_element, id, None);
-                drop(parsed);
-                drop(world);
+        match current {
+            Some(current) => {
+                let moved = super::core::replace_in_tree(ctx, root_element, current, id)?;
+                super::core::apply_inserted(ctx, root_element, &moved, true)
             }
+            None => super::core::insert_tree_node(ctx, root_element, id, None),
         }
-        schedule_mutation_delivery(ctx)
     }
 
     // https://html.spec.whatwg.org/multipage/dom.html#dom-document-head
@@ -1489,7 +1475,7 @@ impl JsNode {
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-location
     pub(super) fn location<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        if is_main_document(ctx, self.handle.0) {
+        if is_main_document(ctx, self.handle.0) && world(ctx)?.borrow().has_browsing_context() {
             return ctx.globals().get("location");
         }
         Ok(Value::new_null(ctx.clone()))

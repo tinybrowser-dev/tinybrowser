@@ -623,12 +623,13 @@ impl<'js> parent_node_generated::ParentNode<'js> for JsNode {
         };
         let (node, _) =
             insertion_excluding_children(&ctx, parent, NodeReference::Tree(node), None, &excluded)?;
+        let mut iframes = begin_leaving_parent(&ctx, node)?;
         let world = world(&ctx)?;
         let world = world.borrow();
         let Some(mut parsed) = world.document_mut(parent) else {
             return Err(Exception::throw_type(&ctx, "no document"));
         };
-        let iframes = replace_all_with_node(&mut parsed.view_mut(), parent, node);
+        iframes.extend(replace_all_with_node(&mut parsed.view_mut(), parent, node));
         let added = child_ids(parsed.base(), parent);
         drop(parsed);
         drop(world);
@@ -808,15 +809,7 @@ impl<'js> child_node_generated::ChildNode<'js> for JsNode {
                 NodeReference::Tree(node),
                 Some(NodeReference::Tree(target)),
             )?;
-            let replacement = replace_target(&ctx, parent, node)?;
-            let world = world(&ctx)?;
-            let world = world.borrow();
-            let Some(mut parsed) = world.document_mut(target) else {
-                return Err(Exception::throw_type(&ctx, "no document"));
-            };
-            let moved = replace_parsed(&mut parsed.view_mut(), parent, target, replacement);
-            drop(parsed);
-            drop(world);
+            let moved = replace_in_tree(&ctx, parent, target, node)?;
             return apply_inserted(&ctx, parent, &moved, true);
         }
         let reference = viable_next;
@@ -864,6 +857,23 @@ pub(in crate::js::bindings) fn remove_tree_node(ctx: &Ctx<'_>, node: NodeId) -> 
     destroy_child_navigables(ctx, &iframes)?;
     fixup_focus_after_removal(ctx, node)?;
     schedule_mutation_delivery(ctx)
+}
+
+// https://dom.spec.whatwg.org/#concept-node-adopt
+// https://dom.spec.whatwg.org/#concept-node-remove — the steps of "remove" that a node with a parent needs before it moves; the caller unlinks the node and then destroys the returned child navigables
+#[must_use = "destroy these child navigables after the node left its parent"]
+fn begin_leaving_parent(ctx: &Ctx<'_>, node: NodeId) -> Result<Vec<NodeId>> {
+    if tree_parent(ctx, node)?.is_none() {
+        return Ok(Vec::new());
+    }
+    notify_node_iterator_pre_remove(ctx, node)?;
+    fixup_focus_after_removal(ctx, node)?;
+    let owner = world_for_node(ctx, node)?;
+    let world = owner.borrow();
+    let Some(parsed) = world.document(node) else {
+        return Err(Exception::throw_type(ctx, "no document"));
+    };
+    Ok(iframe_containers_in_subtrees(parsed.view(), &[node]))
 }
 
 // https://dom.spec.whatwg.org/#nodeiterator-pre-removing-steps
@@ -1912,7 +1922,7 @@ pub(super) fn adopt_foreign_fragment_children(
 }
 
 // https://dom.spec.whatwg.org/#concept-node-replace
-pub(super) fn replace_target(ctx: &Ctx<'_>, parent: NodeId, node: NodeId) -> Result<Replacement> {
+fn replace_target(ctx: &Ctx<'_>, parent: NodeId, node: NodeId) -> Result<Replacement> {
     adopt_node(ctx, parent, node)?;
     if let Some(adopted) = adopt_foreign_fragment_children(ctx, parent, node)? {
         return Ok(Replacement::Adopted(adopted));
@@ -2082,8 +2092,24 @@ pub(in crate::js::bindings) fn replace_tree_node(
     let Some(child) = child.tree() else {
         return Err(throw_dom(ctx, "NotFoundError", "attributes have no parent"));
     };
+    let moved = replace_in_tree(ctx, parent, child, node)?;
+    apply_inserted(ctx, parent, &moved, true)?;
+    Ok(child)
+}
+
+// https://dom.spec.whatwg.org/#concept-node-replace
+pub(super) fn replace_in_tree(
+    ctx: &Ctx<'_>,
+    parent: NodeId,
+    child: NodeId,
+    node: NodeId,
+) -> Result<Vec<NodeId>> {
     let replacement = replace_target(ctx, parent, node)?;
-    notify_node_iterator_pre_remove(ctx, child)?;
+    ensure_insertion_point(ctx, parent, node, Some(child))?;
+    let mut iframes = begin_leaving_parent(ctx, child)?;
+    if node != child {
+        iframes.extend(begin_leaving_parent(ctx, node)?);
+    }
     let moved = {
         let world = world(ctx)?;
         let world = world.borrow();
@@ -2092,9 +2118,30 @@ pub(in crate::js::bindings) fn replace_tree_node(
         };
         replace_parsed(&mut parsed.view_mut(), parent, child, replacement)
     };
-    fixup_focus_after_removal(ctx, child)?;
-    apply_inserted(ctx, parent, &moved, true)?;
-    Ok(child)
+    destroy_child_navigables(ctx, &iframes)?;
+    Ok(moved)
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/dom/container_node.cc — RecheckNodeInsertionStructuralPrereq: an unload handler that runs while a node is adopted can change the tree
+fn ensure_insertion_point(
+    ctx: &Ctx<'_>,
+    parent: NodeId,
+    node: NodeId,
+    reference: Option<NodeId>,
+) -> Result<()> {
+    let owner = world_for_node(ctx, parent)?;
+    let world = owner.borrow();
+    let Some(parsed) = world.document(parent) else {
+        return Err(Exception::throw_type(ctx, "no document"));
+    };
+    let base = parsed.base();
+    ensure_no_cycle(base, parent, node).map_err(|error| throw_dom_error(ctx, error))?;
+    match reference {
+        Some(reference) => {
+            ensure_parented(base, parent, reference).map_err(|error| throw_dom_error(ctx, error))
+        }
+        None => Ok(()),
+    }
 }
 
 pub(in crate::js::bindings) fn apply_inserted(
@@ -2121,7 +2168,9 @@ pub(super) fn insert_tree_node_inner(
     deliver: bool,
 ) -> Result<()> {
     let world_rc = world(ctx)?;
-    if let Some(moved) = adopt_foreign_fragment_children(ctx, parent, node)? {
+    let adopted = adopt_foreign_fragment_children(ctx, parent, node)?;
+    ensure_insertion_point(ctx, parent, node, reference)?;
+    if let Some(moved) = adopted {
         {
             let world = world_rc.borrow();
             let Some(mut parsed) = world.document_mut(parent) else {
@@ -2145,6 +2194,7 @@ pub(super) fn insert_tree_node_inner(
             vec![node]
         }
     };
+    let iframes = begin_leaving_parent(ctx, node)?;
     {
         let world = world_rc.borrow();
         let Some(mut parsed) = world.document_mut(parent) else {
@@ -2152,6 +2202,7 @@ pub(super) fn insert_tree_node_inner(
         };
         insert_parsed(&mut parsed.view_mut(), parent, node, reference);
     }
+    destroy_child_navigables(ctx, &iframes)?;
     apply_inserted(ctx, parent, &moved, deliver)
 }
 

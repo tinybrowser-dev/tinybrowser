@@ -934,10 +934,10 @@ fn destination_matches_policy(request: &renderer::DialRequest) -> bool {
 }
 
 // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
-fn partition_key_for(request: &renderer::DialRequest, site: &crate::site::Site) -> Option<String> {
+fn partition_key_for(request: &renderer::DialRequest, top_level: Option<String>) -> Option<String> {
     match request.destination {
         net::Destination::Document { .. } => net::site(&request.url).map(|site| site.to_string()),
-        net::Destination::Iframe | net::Destination::Subresource => site.as_partition_key(),
+        net::Destination::Iframe | net::Destination::Subresource => top_level,
     }
 }
 
@@ -1149,7 +1149,8 @@ fn open_websocket(
         return Ok(());
     }
     // https://www.w3.org/TR/mixed-content/#should-block-fetch
-    let secure_client = secure_context::is_potentially_trustworthy(&initiator_url(&initiator));
+    let secure_client = open.ancestor_restricts_mixed_content
+        || secure_context::is_potentially_trustworthy(&initiator_url(&initiator));
     if secure_client && !secure_context::is_potentially_trustworthy(&open.url) {
         fail_websocket(assignment, open.target, open.id);
         return Ok(());
@@ -1175,7 +1176,7 @@ fn open_websocket(
         protocols: open.protocols,
         initiator_space: space,
         destination: net::Destination::Subresource,
-        partition_key: assignment.site.as_partition_key(),
+        partition_key: assignment.partition_key(&context.tabs),
         owner: Some(assignment_id.get()),
         header_modifications: Vec::new(),
         cookie_header: None,
@@ -1315,7 +1316,7 @@ fn route_dial_call(
     }
     // https://wicg.github.io/private-network-access/#integration-with-fetch
     let initiator_space = assignment.address_space(&context.tabs, &initiator);
-    request.partition_key = partition_key_for(&request, &assignment.site);
+    request.partition_key = partition_key_for(&request, assignment.partition_key(&context.tabs));
     let worker_network = assignment.network.clone();
     let responder = context.responder.clone();
     let worker_kill = context.kill.clone();
@@ -1449,6 +1450,7 @@ fn window_initiator(
         referrer_policy
     };
     Ok(crate::actor::NavigationInitiator {
+        client: origin.clone(),
         origin,
         referrer,
         referrer_policy,
@@ -1522,7 +1524,7 @@ fn plan_window_open(
             let Some(url) = navigable_popup_url(url) else {
                 return Ok(WindowOpenPlan::Refused);
             };
-            Some(url)
+            Some(assignment.page_url(url))
         }
         None => None,
     };
@@ -1709,8 +1711,9 @@ impl WindowRouter<'_> {
             } else {
                 let initiator = window_initiator(&context.tabs, assignment, source, opener)?;
                 if let Ok(handle) = context.browser.tab(target) {
+                    let url = assignment.page_url(url);
                     rt::spawn(async move {
-                        let _result = handle.goto_from(url.as_str(), initiator, payload).await;
+                        let _result = handle.goto_from(url, initiator, payload).await;
                     });
                 }
             }
@@ -1795,8 +1798,16 @@ async fn route_window_call(
             }
         }
         BrowsingContextCall::Opener(_) => {
-            let opener = context.tabs.opener(tab).map(TabId::window);
+            let opener = context.tabs.window_opener(tab).map(TabId::window);
             send_typed_reply::<browsing::Opener>(&context.responder, id, &opener).await?;
+        }
+        BrowsingContextCall::DisownOpener(_) => {
+            context.tabs.disown_opener(tab);
+            send_typed_reply::<browsing::DisownOpener>(&context.responder, id, &()).await?;
+        }
+        BrowsingContextCall::Creator(_) => {
+            let creator = context.tabs.opener(tab).map(TabId::window);
+            send_typed_reply::<browsing::Creator>(&context.responder, id, &creator).await?;
         }
         BrowsingContextCall::WindowMessage(browsing::WindowMessage { window, message }) => {
             route_window_message(context, assignment, tab, id, window, message).await?;
@@ -2133,7 +2144,7 @@ impl StorageRouter<'_> {
     // https://privacycg.github.io/CHIPS/
     fn cookie_get(&self, url: &str) -> Result<ServicePayload, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
-        let partition_key = self.authority.site.as_partition_key();
+        let partition_key = self.authority.partition_key(&self.context.tabs);
         let cookies = self
             .authority
             .partition
@@ -2144,7 +2155,7 @@ impl StorageRouter<'_> {
 
     fn cookie_set(&self, value: &str, url: &str) -> Result<ServicePayload, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
-        let partition_key = self.authority.site.as_partition_key();
+        let partition_key = self.authority.partition_key(&self.context.tabs);
         self.authority
             .partition
             .cookies
@@ -2154,7 +2165,7 @@ impl StorageRouter<'_> {
 
     fn cookie_store_get(&self, url: &str) -> Result<ServicePayload, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
-        let partition_key = self.authority.site.as_partition_key();
+        let partition_key = self.authority.partition_key(&self.context.tabs);
         let records = self
             .authority
             .partition
@@ -2169,7 +2180,7 @@ impl StorageRouter<'_> {
         url: &str,
     ) -> Result<ServicePayload, RendererViolation> {
         let url = self.authorize_cookie_url(url)?;
-        let partition_key = self.authority.site.as_partition_key();
+        let partition_key = self.authority.partition_key(&self.context.tabs);
         self.authority
             .partition
             .cookies
@@ -3307,10 +3318,10 @@ impl ServiceContext {
                             window_initiator(&self.tabs, assignment, source, opener).ok()?;
                         if let Ok(handle) = self.browser.tab(target) {
                             let guard = handle.begin_pending_navigation();
+                            let url = assignment.page_url(url);
                             rt::spawn(async move {
                                 let _guard = guard;
-                                let _result =
-                                    handle.goto_from(url.as_str(), initiator, payload).await;
+                                let _result = handle.goto_from(url, initiator, payload).await;
                             });
                         }
                     }
@@ -3334,6 +3345,13 @@ impl ServiceContext {
                 Some(ServicePayload::reply::<browsing::WindowClose>(&()))
             }
             BrowsingContextCall::Opener(_) => Some(ServicePayload::reply::<browsing::Opener>(
+                &self.tabs.window_opener(caller).map(TabId::window),
+            )),
+            BrowsingContextCall::DisownOpener(_) => {
+                self.tabs.disown_opener(caller);
+                Some(ServicePayload::reply::<browsing::DisownOpener>(&()))
+            }
+            BrowsingContextCall::Creator(_) => Some(ServicePayload::reply::<browsing::Creator>(
                 &self.tabs.opener(caller).map(TabId::window),
             )),
             BrowsingContextCall::WindowMessage(browsing::WindowMessage { window, message }) => {
@@ -4386,7 +4404,7 @@ mod tests {
         };
         assert!(super::destination_matches_policy(&request));
         assert_eq!(
-            super::partition_key_for(&request, &site).as_deref(),
+            super::partition_key_for(&request, site.as_partition_key()).as_deref(),
             Some("https://idp.example"),
             "a top-level navigation is partitioned under its target site"
         );
@@ -4395,7 +4413,7 @@ mod tests {
         request.destination = net::Destination::Iframe;
         assert!(super::destination_matches_policy(&request));
         assert_eq!(
-            super::partition_key_for(&request, &site).as_deref(),
+            super::partition_key_for(&request, site.as_partition_key()).as_deref(),
             Some("https://old.example"),
             "a subframe stays in the tab's partition"
         );

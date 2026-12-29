@@ -74,6 +74,8 @@ pub struct WebSocketOpenRequest {
     pub url: Url,
     // https://fetch.spec.whatwg.org/#concept-request-origin
     pub initiator: SerializedOrigin,
+    // https://www.w3.org/TR/mixed-content/#categorize-settings-object
+    pub ancestor_restricts_mixed_content: bool,
     pub protocols: Vec<String>,
 }
 
@@ -2389,7 +2391,13 @@ pub trait BrowsingContextHost: Send + Sync + 'static {
 
     fn window_close(&self, window: WindowId);
 
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
     fn window_opener(&self) -> Option<WindowId>;
+
+    fn disown_opener(&self);
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#one-permitted-sandboxed-navigator
+    fn window_creator(&self) -> Option<WindowId>;
 
     fn window_post_message(&self, window: WindowId, message: PostedMessage);
 }
@@ -2450,6 +2458,12 @@ impl BrowsingContextHost for NoBrowsingContextHost {
     fn window_close(&self, _window: WindowId) {}
 
     fn window_opener(&self) -> Option<WindowId> {
+        None
+    }
+
+    fn disown_opener(&self) {}
+
+    fn window_creator(&self) -> Option<WindowId> {
         None
     }
 

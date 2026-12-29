@@ -12,7 +12,6 @@ use crate::node::{
     CanvasData, CustomElementRegistry, Dirtiness, NodeFlags, ShadowRootInit, SpecialElementData,
 };
 use crate::stylo_driver::DeviceChanges;
-use crate::stylo_taffy::CopyStyleGetters;
 use crate::util::ImageType;
 use crate::{
     Attribute, BaseDocument, DocMut, DocRef, ElementData, FormControlState, Node, NodeData,
@@ -1764,7 +1763,7 @@ impl DocMut<'_> {
             let lazy = node
                 .attr(local_name!("loading"))
                 .is_some_and(|value| value.eq_ignore_ascii_case("lazy"));
-            if !lazy || mutator.doc.lazy_image_in_viewport(node_id) {
+            if !lazy || mutator.doc.lazy_element_in_viewport(node_id) {
                 mutator.load_image(node_id, ImageMutation::LazyTrigger);
             }
         }
@@ -1784,7 +1783,9 @@ impl DocMut<'_> {
                 .doc
                 .object_elements
                 .iter()
-                .filter(|(node, determined)| **determined != Some(self.is_being_rendered(**node)))
+                .filter(|(node, determined)| {
+                    **determined != Some(self.as_ref().is_being_rendered(**node))
+                })
                 .map(|(node, _)| *node)
                 .collect();
             if stale.is_empty() {
@@ -1794,7 +1795,7 @@ impl DocMut<'_> {
             for node_id in stale {
                 match mutator.doc.object_elements.get(&node_id) {
                     Some(None) => {
-                        let being_rendered = mutator.doc.is_being_rendered(node_id);
+                        let being_rendered = mutator.doc.as_ref().is_being_rendered(node_id);
                         mutator.determine_object_representation(node_id, being_rendered);
                     }
                     Some(Some(_)) => mutator.load_object(node_id),
@@ -1802,36 +1803,6 @@ impl DocMut<'_> {
                 }
             }
         }
-    }
-
-    // https://html.spec.whatwg.org/multipage/rendering.html#being-rendered
-    fn is_being_rendered(&self, node_id: NodeId) -> bool {
-        let Some(node) = self.nodes.get(node_id) else {
-            return false;
-        };
-        if !node.flags.is_in_document()
-            || self
-                .styles
-                .primary_styles(node_id)
-                .is_none_or(|styles| styles.clone_display().is_contents())
-        {
-            return false;
-        }
-        let mut current = Some(node);
-        while let Some(node) = current {
-            if node.is_element()
-                && self
-                    .styles
-                    .primary_styles(node.id)
-                    .is_none_or(|styles| styles.clone_display().is_none())
-            {
-                return false;
-            }
-            current = node
-                .flat_parent(self.nodes)
-                .map(|parent| &self.nodes[parent]);
-        }
-        true
     }
 }
 

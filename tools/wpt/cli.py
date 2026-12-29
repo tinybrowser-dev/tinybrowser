@@ -803,6 +803,12 @@ def patch_wpt(wpt_root: Path) -> None:
 
     mock.patch.object(browser_base, "wait_for_service", wait_for_webdriver).start()
 
+    import wpt_servers
+    from tools.serve import serve
+
+    for name in ("start_http_server", "start_https_server", "start_http2_server"):
+        mock.patch.object(serve, name, getattr(wpt_servers, name)).start()
+
 
 def inner_main(options: Options, argv: list[str]) -> int:
     """Runs under the venv python: patch upstream, then `wpt run`."""

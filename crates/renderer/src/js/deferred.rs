@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use rquickjs::class::{Trace, Tracer};
 use rquickjs::{Atom, Ctx, Exception, Function, IntoAtom, Object, Persistent, Result};
 
 use super::bindings::world;
@@ -34,6 +35,16 @@ pub(crate) struct DeferredMember {
 
 #[derive(Default)]
 pub(crate) struct Definitions(Vec<Definition>);
+
+impl<'js> Trace<'js> for Definitions {
+    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        for definition in &self.0 {
+            if let Definition::Function(function) = definition {
+                function.trace(tracer);
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 enum Definition {

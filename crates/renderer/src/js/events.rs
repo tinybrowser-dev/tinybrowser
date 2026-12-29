@@ -1,7 +1,7 @@
 // https://dom.spec.whatwg.org/#events
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use rquickjs::{
     Class, Ctx, Exception, FromJs, Function, Object, Persistent, Result, Value,
@@ -971,6 +971,8 @@ fn add_listener_parsed_in(
         }
     }
     let realm = bindings::world(ctx)?.borrow().realm_id();
+    let callback_context =
+        crate::js::incumbent_world(ctx).map_or_else(Weak::new, |world| Rc::downgrade(&world));
     world.borrow_mut().add_listener(
         target,
         Rc::new(Listener {
@@ -983,6 +985,7 @@ fn add_listener_parsed_in(
             removed: Cell::new(false),
             handler_name: None,
             realm,
+            callback_context,
         }),
     );
     Ok(())
@@ -2146,6 +2149,7 @@ fn invoke<'js>(
                 },
                 &item.reference,
                 item.invocation_target_in_shadow_tree,
+                Weak::clone(&listener.callback_context),
                 |realm, seen| call_listener(realm, &value, &seen.this, &seen.event),
             );
         }
@@ -2194,11 +2198,13 @@ fn call_with_current_event<'js>(
     seen: &SeenEvent<'js>,
     reference: &EventTargetRef,
     invocation_target_in_shadow_tree: bool,
+    callback_context: Weak<RefCell<World>>,
     call: impl FnOnce(&Ctx<'js>, &SeenEvent<'js>) -> Result<()>,
 ) {
     let realm = listener_realm(callback);
     let Some(world) = bindings::try_world(&realm) else {
-        if let Err(error) = crate::js::run_callback(&realm, || call(&realm, seen)) {
+        if let Err(error) = crate::js::run_callback(&realm, callback_context, || call(&realm, seen))
+        {
             report_exception(&realm, &error);
         }
         return;
@@ -2216,7 +2222,7 @@ fn call_with_current_event<'js>(
         world.borrow_mut().handles.current_event =
             Some(Persistent::save(&realm, seen.event.clone()));
     }
-    let outcome = crate::js::run_callback(&realm, || call(&realm, &seen));
+    let outcome = crate::js::run_callback(&realm, callback_context, || call(&realm, &seen));
     if let Err(error) = outcome {
         report_exception(&realm, &error);
     }
@@ -2628,6 +2634,7 @@ fn call_handler_attribute<'js>(
             },
             &item.reference,
             item.invocation_target_in_shadow_tree,
+            Weak::new(),
             |_, seen| {
                 if special_error {
                     call_error_handler(ctx, function, &seen.this, &seen.event).map(|_| ())
@@ -2801,6 +2808,7 @@ fn handler_listener(script_world: RealmId, name: &str) -> Rc<Listener> {
         removed: Cell::new(false),
         handler_name: Some(name.to_owned()),
         realm: script_world,
+        callback_context: Weak::new(),
     })
 }
 
@@ -2935,6 +2943,7 @@ fn run_handler_listener<'js>(
         },
         &item.reference,
         item.invocation_target_in_shadow_tree,
+        Weak::new(),
         |realm, seen| {
             let return_value: Value = if special_error {
                 call_error_handler(realm, function, &seen.this, &seen.event)?

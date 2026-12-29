@@ -544,50 +544,45 @@ async fn run_testharness(tab: &TabHandle, run: &Run) -> Result<Completed, Failur
     }
 }
 
-// https://web-platform-tests.org/writing-tests/crashtest.html — a crashtest completes once the load event has fired and the root element no longer carries `test-wait`; the harness then plays one rendering update. third_party/wpt/tools/wptrunner/wptrunner/executors/test-wait.js is the reference.
+// https://web-platform-tests.org/writing-tests/crashtest.html — a crashtest completes once the load event has fired and the root element no longer carries `test-wait`; the harness then plays two rendering updates, also when the page never becomes idle. third_party/wpt/tools/wptrunner/wptrunner/executors/test-wait.js is the reference.
 async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure> {
     open(tab, run).await?;
     let mut rendered = false;
-    let mut settled = false;
+    let mut updates_left = 2_u8;
     loop {
         let schedule = context_schedule(tab, run).await?;
-        if is_busy(schedule) {
-            wait_while_busy(run, schedule).await?;
-            continue;
-        }
-        if schedule.next_task_nanos == Some(0) {
-            advance(run, schedule).await?;
-            continue;
-        }
         let loaded = run
             .within(tab.evaluate_text(FrameId::MAIN, "String(document.readyState === 'complete')"))
             .await?;
-        if loaded != "true" {
-            advance_crashtest_deadline(run, schedule).await?;
-            continue;
-        }
-        if root_is_waiting(tab, run).await? {
-            if !rendered {
-                run.within(tab.evaluate_text(
-                    FrameId::MAIN,
-                    "document.documentElement.dispatchEvent(new Event('TestRendered', {bubbles: true}))",
-                ))
-                .await?;
-                rendered = true;
+        if loaded == "true" && !root_is_waiting(tab, run).await? {
+            if updates_left == 0 {
+                return Ok(crashtest_passed());
+            }
+            if let Some(nanos) = schedule.next_frame_nanos {
+                updates_left -= 1;
+                advance_nanos(run, nanos).await?;
                 continue;
             }
-            advance_crashtest_deadline(run, schedule).await?;
-            continue;
-        }
-        if settled {
-            return Ok(crashtest_passed());
-        }
-        match schedule.next_frame_nanos {
-            Some(nanos) => {
-                settled = true;
-                advance_nanos(run, nanos).await?;
+            if !is_busy(schedule) {
+                if schedule.next_task_nanos != Some(0) {
+                    return Ok(crashtest_passed());
+                }
+                updates_left -= 1;
             }
-            None => return Ok(crashtest_passed()),
+        }
+        if is_busy(schedule) {
+            wait_while_busy(run, schedule).await?;
+        } else if schedule.next_task_nanos == Some(0) {
+            advance(run, schedule).await?;
+        } else if loaded == "true" && !rendered {
+            run.within(tab.evaluate_text(
+                FrameId::MAIN,
+                "document.documentElement.dispatchEvent(new Event('TestRendered', {bubbles: true}))",
+            ))
+            .await?;
+            rendered = true;
+        } else {
+            advance_crashtest_deadline(run, schedule).await?;
         }
     }
 }

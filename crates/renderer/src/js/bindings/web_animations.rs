@@ -74,6 +74,7 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
             ("__tb_next_animation_order", 0, wrap_next_animation_order),
             ("__tb_property_animatable", 1, wrap_property_animatable),
             ("__tb_parse_easing", 1, wrap_parse_easing),
+            ("__tb_is_animation_range", 1, wrap_is_animation_range),
             ("__tb_ease", 3, wrap_ease),
             ("__tb_keyframe_value", 2, wrap_keyframe_value),
             (
@@ -156,6 +157,10 @@ fn main_base<T>(ctx: &Ctx<'_>, read: impl FnOnce(&layout::BaseDocument) -> T) ->
 // https://drafts.csswg.org/web-animations-1/#dom-effecttiming-easing
 fn parse_easing(ctx: Ctx<'_>, easing: String) -> Result<Option<String>> {
     main_base(&ctx, |base| base.serialize_easing(&easing))
+}
+
+fn is_animation_range(ctx: Ctx<'_>, range: String) -> Result<bool> {
+    main_base(&ctx, |base| base.is_animation_range(&range))
 }
 
 fn ease(ctx: Ctx<'_>, easing: String, progress: f64, before: bool) -> Result<f64> {
@@ -354,6 +359,7 @@ crate::js::host_fn::host_fn!(wrap_request_animation_update = request_animation_u
 crate::js::host_fn::host_fn!(wrap_next_animation_order = next_animation_order() -> f64);
 crate::js::host_fn::host_fn!(wrap_property_animatable = property_animatable(property: String) -> bool);
 crate::js::host_fn::host_fn!(wrap_parse_easing = parse_easing(ctx, easing: String) -> try Option<String>);
+crate::js::host_fn::host_fn!(wrap_is_animation_range = is_animation_range(ctx, range: String) -> try bool);
 crate::js::host_fn::host_fn!(wrap_ease = ease(ctx, easing: String, progress: f64, before: bool) -> try f64);
 crate::js::host_fn::host_fn!(wrap_keyframe_value = keyframe_value(ctx, property: String, value: String) -> try Option<String>);
 crate::js::host_fn::host_fn!(wrap_define_script_animation = define_script_animation(ctx, order: f64, target: Value<'js>, pseudo: String, keyframes: Array<'js>) -> try ());

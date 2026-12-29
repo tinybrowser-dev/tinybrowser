@@ -405,7 +405,7 @@ fn draw_decoration_line<S: PaintScene>(
 pub(crate) fn flush_line_decorations(
     scene: &mut impl PaintScene,
     transform: Affine,
-    options: TextPaintOptions,
+    options: TextPaintOptions<'_>,
     decorations: LineDecorations<'_>,
     win_ascent_ratios: &mut WinAscentCache,
     shadow: Option<RunShadow<'_>>,
@@ -541,7 +541,7 @@ pub(crate) fn draw_line_text_shadows(
     decorations: LineDecorations<'_>,
     win_ascent_ratios: &mut WinAscentCache,
     transform: Affine,
-    options: TextPaintOptions,
+    options: TextPaintOptions<'_>,
 ) {
     let line_metrics = line.metrics();
     let line_height = f64::from(line_metrics.block_max_coord - line_metrics.block_min_coord);

@@ -1,4 +1,4 @@
-use super::{events, main_document, world, world_for_node};
+use super::{RealmWorld, events, main_document, world, world_for_node};
 use rquickjs::function::{Opt, This};
 use rquickjs::object::Accessor;
 
@@ -176,7 +176,7 @@ fn sandbox_allows_navigation(caller: &Rc<RefCell<World>>, owner: &Rc<RefCell<Wor
         && caller
             .win()
             .own_window
-            .is_some_and(|window| owner.runtime.services.window_opener() == Some(window));
+            .is_some_and(|window| owner.runtime.services.window_creator() == Some(window));
     if flags.is_empty() || owner_is_popup_of_caller {
         return true;
     }
@@ -364,6 +364,9 @@ fn navigate_to_fragment(
     if owner.borrow().is_unloading() {
         return;
     }
+    if let Some(frame) = owner.borrow().frame() {
+        owner.borrow().cancel_lazy_navigation(frame);
+    }
     let user_activated = caller.borrow().user_activation_active();
     let replace = force_replace || location_must_replace(owner, user_activated);
     owner.borrow().queue_scroll_report();
@@ -409,10 +412,10 @@ pub(crate) fn install_location<'js>(
     globals: &Object<'js>,
     world: &Rc<RefCell<World>>,
 ) -> Result<()> {
-    let location = build_location(ctx, world)?;
+    let location = build_location(ctx)?;
     world.borrow_mut().handles.location_object = Some(Persistent::save(ctx, location));
-    let getter_owner = Rc::downgrade(world);
-    let setter_owner = Rc::downgrade(world);
+    let getter_owner = RealmWorld::of(ctx);
+    let setter_owner = RealmWorld::of(ctx);
     globals.prop(
         "location",
         Accessor::new(
@@ -452,7 +455,7 @@ fn require_same_origin_location(ctx: &Ctx<'_>, owner: &Rc<RefCell<World>>) -> Re
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-location-interface
-fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Object<'js>> {
+fn build_location<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let components = [
         ("pathname", Component::Pathname),
         ("href", Component::Href),
@@ -466,7 +469,7 @@ fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Obj
     ];
     let location = Object::new(ctx.clone())?;
     for (name, component) in components {
-        let owner = Rc::downgrade(world);
+        let owner = RealmWorld::of(ctx);
         let getter = Accessor::new_get(move |ctx: Ctx<'js>| -> Result<String> {
             let Some(owner) = owner.upgrade() else {
                 return Err(Exception::throw_internal(&ctx, "location is gone"));
@@ -478,7 +481,7 @@ fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Obj
             location.prop(name, getter.enumerable())?;
             continue;
         }
-        let owner = Rc::downgrade(world);
+        let owner = RealmWorld::of(ctx);
         location.prop(
             name,
             getter
@@ -495,7 +498,7 @@ fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Obj
         )?;
     }
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-assign
-    let assign_owner = Rc::downgrade(world);
+    let assign_owner = RealmWorld::of(ctx);
     location.set(
         "assign",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
@@ -507,7 +510,7 @@ fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Obj
         }),
     )?;
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-replace
-    let replace_owner = Rc::downgrade(world);
+    let replace_owner = RealmWorld::of(ctx);
     location.set(
         "replace",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
@@ -518,7 +521,7 @@ fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Obj
         }),
     )?;
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-reload
-    let reload_owner = Rc::downgrade(world);
+    let reload_owner = RealmWorld::of(ctx);
     location.set(
         "reload",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>| -> Result<()> {
@@ -530,7 +533,7 @@ fn build_location<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>) -> Result<Obj
             Ok(())
         }),
     )?;
-    let tostring_owner = Rc::downgrade(world);
+    let tostring_owner = RealmWorld::of(ctx);
     location.set(
         "toString",
         rquickjs::prelude::Func::from(move |ctx: Ctx<'js>| -> Result<String> {
@@ -577,7 +580,7 @@ fn navigate_scripted_location<'js>(
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-reload
 fn queue_scripted_reload(owner: &Rc<RefCell<World>>) {
     if owner.borrow().has_browsing_context() {
-        owner.borrow().queue_traversal(0);
+        owner.borrow().queue_reload();
     }
 }
 

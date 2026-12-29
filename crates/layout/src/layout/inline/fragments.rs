@@ -6,7 +6,7 @@ use std::range::Range;
 use style::CopyStyleGetters;
 
 use crate::node::{BoxEdges, ContentArea, InlineElement, InlineLayoutBoxKind, Node, TextLayout};
-use crate::parley_web::PhysicalSide;
+use crate::parley_web::{PhysicalSide, is_formatting_code};
 use crate::text::parley::stylo_to_parley;
 use crate::{LayoutNodeExt, LayoutTable, NodeTree, StyleTable};
 
@@ -129,6 +129,9 @@ impl<'a> InlineFragments<'a> {
             let mut open: SmallVec<[OpenFragment<'a>; 4]> = SmallVec::new();
             let content = self.line_content(&line, last_clamped_line == Some(line_index));
             for item in line.items() {
+                if self.is_invisible(&item) {
+                    continue;
+                }
                 let mut item = self.line_item(&item);
                 item.extent.left = item.extent.left.clamp(content.start, content.end);
                 item.extent.right = item.extent.right.clamp(content.start, content.end);
@@ -236,6 +239,14 @@ impl<'a> InlineFragments<'a> {
             }
         }
         bounds
+    }
+
+    // https://www.unicode.org/reports/tr9/#Directional_Formatting_Codes
+    fn is_invisible(&self, item: &PositionedLayoutItem<'_, crate::node::TextBrush>) -> bool {
+        let PositionedLayoutItem::GlyphRun(run) = item else {
+            return false;
+        };
+        run.advance() <= 0.0 && self.text.text[run.run().text_range()].contains(is_formatting_code)
     }
 
     fn line_item(&self, item: &PositionedLayoutItem<'_, crate::node::TextBrush>) -> LineItem {

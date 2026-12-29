@@ -23,6 +23,9 @@ use crate::document::{CreatedFrame, Document, EventOverflow, WindowMessage, abou
 use crate::js::FrameRuntime;
 use crate::js::Stop;
 use crate::js::node_wrappers::NodeWrappers;
+use crate::js::retired_documents::{
+    forget_retired_documents, reclaim_retired_documents, retired_worlds_are_the_last,
+};
 use crate::js::world::{NavigationKind, same_document_url};
 
 pub const DEFAULT_VIEWPORT: Viewport = Viewport::DEFAULT;
@@ -65,6 +68,8 @@ struct ChildPlace {
     parent: FrameId,
     container: crate::dom::tree::NodeId,
     sandbox: crate::protocol::SandboxFlags,
+    // https://url.spec.whatwg.org/#concept-url-blob-entry — of the src the insertion parsed
+    blob: Option<crate::js::world::BlobUrlEntry>,
 }
 
 #[derive(Default)]
@@ -129,6 +134,7 @@ impl EngineGroup {
     pub fn collect_released_realms(&self) {
         self.registry.borrow_mut().forget_released_realms();
         self.js_runtime.collect();
+        reclaim_retired_documents(&self.registry, &self.wrappers);
     }
 
     #[must_use]
@@ -139,6 +145,9 @@ impl EngineGroup {
 
 impl Drop for EngineGroup {
     fn drop(&mut self) {
+        if retired_worlds_are_the_last(&self.registry.borrow()) {
+            forget_retired_documents(&self.registry);
+        }
         if Rc::strong_count(&self.registry) == 1 {
             crate::js::forget_registry(&self.registry);
             self.registry.borrow_mut().clear();
@@ -936,71 +945,104 @@ impl Engine {
         }
     }
 
-    fn adopt_pending_frames(&mut self) -> bool {
-        if !self.frames.values().any(Document::has_new_frames) {
-            return false;
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable — a removal is handled before the frames created after it, which start at the step the removal leaves.
+    fn forget_removed_frames(&mut self) {
+        let removed = self.runtime.shared.lock().take_removed_frames();
+        for (frame, container, history) in &removed {
+            if let Some(container) = container {
+                self.runtime.registry.borrow_mut().forget_frame(*container);
+                for document in self.frames.values_mut() {
+                    document.frame_removed(*container);
+                }
+            }
+            self.runtime
+                .registry
+                .borrow_mut()
+                .forget_frame_world(self.runtime.engine_id, *frame);
+            self.drop_frame_document(*frame);
+            self.pending_entries.remove(frame);
+            self.pending_events
+                .push((*frame, BrowserEvent::FrameRemoved { history: *history }));
+            self.runtime.services.frame_destroyed(*frame);
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes — a frame that an adopted frame adds to a document outside it starts in a later turn, so a page that keeps creating frames does not hold the event loop
+    fn adopt_pending_frames(&mut self) -> bool {
+        let mut parents: Vec<FrameId> = self.frames.keys().copied().collect();
         let mut adopted = false;
-        let mut batch = Vec::new();
-        loop {
-            for (&parent, document) in &mut self.frames {
-                for created in document.take_new_frames() {
-                    batch.push((parent, created));
-                }
-            }
-            if batch.is_empty() {
-                return adopted;
-            }
-            adopted = true;
-            for (parent, created) in batch.drain(..) {
-                let CreatedFrame {
-                    frame,
-                    container,
-                    mut document,
-                } = created;
-                if !self.runtime.shared.lock().tree.is_alive(frame) {
-                    document.flush_keepalive_fetches();
-                    continue;
-                }
-                // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
-                let sandbox = self
-                    .frames
-                    .get(&parent)
-                    .map_or_else(crate::protocol::SandboxFlags::default, |document| {
-                        crate::document::sandboxing_flags(&document.world(), container)
-                    });
-                self.runtime.services.frame_created(frame, parent, sandbox);
-                self.frames.insert(frame, document);
-                // https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
-                let position = self
-                    .frames
-                    .get(&parent)
-                    .and_then(|document| document.parsed_frame_position(container));
-                let nested = position.and_then(|position| {
-                    self.frames
-                        .get_mut(&parent)
-                        .and_then(|document| document.take_nested_navigable(position))
-                });
-                self.seed_frame_history(
-                    frame,
-                    position,
-                    nested.as_ref().map(|nested| nested.navigable),
-                );
-                let place = ChildPlace {
-                    frame,
-                    parent,
-                    container,
-                    sandbox,
-                };
-                match nested {
-                    Some(nested) => self.load_restored_child(&place, nested),
-                    None => self.load_new_child(&place),
-                }
+        while !parents.is_empty() {
+            let mut batch = Vec::new();
+            for parent in parents {
                 if let Some(document) = self.frames.get_mut(&parent) {
-                    document.mark_frame_load_pending(container);
+                    batch.extend(
+                        document
+                            .take_new_frames()
+                            .into_iter()
+                            .map(|created| (parent, created)),
+                    );
                 }
-                self.publish_frame_document(container, frame);
             }
+            adopted |= !batch.is_empty();
+            parents = batch.iter().map(|(_, created)| created.frame).collect();
+            self.adopt_frames(batch);
+        }
+        adopted
+    }
+
+    fn adopt_frames(&mut self, batch: Vec<(FrameId, CreatedFrame)>) {
+        for (parent, created) in batch {
+            let CreatedFrame {
+                frame,
+                container,
+                blob,
+                mut document,
+            } = created;
+            if !self.runtime.shared.lock().tree.is_alive(frame) {
+                document.flush_keepalive_fetches();
+                continue;
+            }
+            // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
+            let sandbox = self
+                .frames
+                .get(&parent)
+                .map_or_else(crate::protocol::SandboxFlags::default, |document| {
+                    crate::document::sandboxing_flags(&document.world(), container)
+                });
+            self.runtime.services.frame_created(frame, parent, sandbox);
+            self.frames.insert(frame, document);
+            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
+            let position = self
+                .frames
+                .get(&parent)
+                .and_then(|document| document.parsed_frame_position(container));
+            let nested = position.and_then(|position| {
+                self.frames
+                    .get_mut(&parent)
+                    .and_then(|document| document.take_nested_navigable(position))
+            });
+            self.seed_frame_history(
+                frame,
+                position,
+                nested.as_ref().map(|nested| nested.navigable),
+            );
+            let place = ChildPlace {
+                frame,
+                parent,
+                container,
+                sandbox,
+                blob,
+            };
+            match nested {
+                Some(nested) => self.load_restored_child(&place, nested),
+                None => self.load_new_child(&place),
+            }
+            if !self.was_lazy_loaded(&place)
+                && let Some(document) = self.frames.get_mut(&parent)
+            {
+                document.mark_frame_load_pending(container);
+            }
+            self.publish_frame_document(container, frame);
         }
     }
 
@@ -1012,12 +1054,32 @@ impl Engine {
         let navigation = match parent.frame_srcdoc(place.container) {
             Some(markup) => FrameNavigation::srcdoc(target, markup),
             None => FrameNavigation::get(target, parent.frame_src(place.container)?)
-                .with_referrer_policy(parent.frame_referrer_policy(place.container)),
+                .with_referrer_policy(parent.frame_referrer_policy(place.container))
+                .with_blob(place.blob.clone()),
         };
         Some(navigation.with_sandbox(place.sandbox))
     }
 
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#current-navigation-was-lazy-loaded
+    fn was_lazy_loaded(&self, place: &ChildPlace) -> bool {
+        self.frames.get(&place.parent).is_some_and(|document| {
+            document
+                .world()
+                .borrow()
+                .frame_was_lazy_loaded(place.container)
+        })
+    }
+
+    fn cancel_lazy_navigation(&self, frame: FrameId) {
+        if let Some(document) = self.frames.get(&frame) {
+            document.world().borrow().cancel_lazy_navigation(frame);
+        }
+    }
+
     fn load_new_child(&mut self, place: &ChildPlace) {
+        if self.was_lazy_loaded(place) {
+            return;
+        }
         let Some(navigation) = self.attribute_navigation(place) else {
             return;
         };
@@ -1038,6 +1100,7 @@ impl Engine {
             self.load_new_child(place);
             return;
         }
+        self.cancel_lazy_navigation(place.frame);
         let navigation =
             match attributes {
                 Some(navigation) if shows_attributes => Some(navigation),
@@ -1047,6 +1110,11 @@ impl Engine {
                         .with_referrer_policy(self.frames.get(&place.parent).map_or_default(
                             |document| document.frame_referrer_policy(place.container),
                         ))
+                        .with_blob(
+                            self.frames
+                                .get(&place.parent)
+                                .and_then(|document| document.blob_url_entry(&nested.url)),
+                        )
                         .with_sandbox(place.sandbox),
                 ),
             };
@@ -1987,11 +2055,16 @@ impl Engine {
         }
     }
 
+    fn has_new_frames(&self) -> bool {
+        self.frames.values().any(Document::has_new_frames)
+    }
+
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — runnable tasks and due worker timers, without the rendering step that has its own deadline.
     fn has_ready_task_work(&self) -> bool {
         let now = self.runtime.now();
         let epoch = self.runtime.animation_epoch;
-        self.frames.values().any(Document::has_ready_work)
+        self.has_new_frames()
+            || self.frames.values().any(Document::has_ready_work)
             || self.runtime.worker_dir.has_pending_inline()
             || self
                 .inline_workers
@@ -2296,6 +2369,12 @@ impl Engine {
         }
     }
 
+    // https://dom.spec.whatwg.org/#garbage-collection
+    fn collect_retired_documents(&self) {
+        self.js_runtime.collect();
+        reclaim_retired_documents(&self.runtime.registry, &self.runtime.wrappers);
+    }
+
     #[must_use]
     pub fn drain_ready(&mut self) -> bool {
         self.drain_ready_until(std::time::Instant::now() + crate::TURN_SCRIPT_BUDGET)
@@ -2318,13 +2397,18 @@ impl Engine {
         self.expire_worker_scripts();
         self.run_pending_unload_checks();
         self.reconcile_frames();
+        if self.runtime.registry.borrow().retired.needs_collection() {
+            self.collect_retired_documents();
+        }
         let mut steps = 0_usize;
         let mut frames: Vec<FrameId> = Vec::new();
         loop {
             if self.runtime.stop.is_set() {
                 return false;
             }
-            if steps >= MAX_DRAIN_STEPS || std::time::Instant::now() >= yield_deadline {
+            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a slice that starts new frames can use up its time, so it still runs one task before it ends.
+            if steps >= MAX_DRAIN_STEPS || steps > 0 && std::time::Instant::now() >= yield_deadline
+            {
                 return self.has_ready_work();
             }
             steps += 1;
@@ -2333,7 +2417,7 @@ impl Engine {
             frames.clear();
             frames.extend(self.frames.keys().copied());
             for &frame in &frames {
-                if std::time::Instant::now() >= yield_deadline {
+                if ran && std::time::Instant::now() >= yield_deadline {
                     return self.has_ready_work();
                 }
                 let more = self
@@ -2504,7 +2588,13 @@ impl Engine {
         if self.check_unload(frame) == UnloadCheck::Canceled {
             return Err(TabError::NavigationCanceled);
         }
-        let navigation = FrameNavigation::get(NavigationTarget::Frame(frame), spec.to_owned());
+        let blob = self
+            .frames
+            .get(&frame)
+            .and_then(|document| document.blob_url_entry(spec));
+        let navigation =
+            FrameNavigation::get(NavigationTarget::Frame(frame), spec.to_owned()).with_blob(blob);
+        self.cancel_lazy_navigation(frame);
         if let Some(chosen) = self.choose_navigable(frame, navigation) {
             self.commit_navigation(&chosen);
         }
@@ -2891,27 +2981,17 @@ impl Engine {
 
     fn reconcile_frames(&mut self) -> bool {
         let mut applied = false;
+        let mut adopts = true;
         loop {
             self.poll_js_waiters();
             let workers = self.adopt_worker_requests();
             let inline = self.adopt_inline_workers();
-            // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable — removals are reported before the frames created after them, which start at the step the removals leave.
-            let removed = self.runtime.shared.lock().take_removed_frames();
-            for (frame, container, history) in &removed {
-                if let Some(container) = container {
-                    self.runtime.registry.borrow_mut().forget_frame(*container);
-                }
-                self.runtime
-                    .registry
-                    .borrow_mut()
-                    .forget_frame_world(self.runtime.engine_id, *frame);
-                self.drop_frame_document(*frame);
-                self.pending_entries.remove(frame);
-                self.pending_events
-                    .push((*frame, BrowserEvent::FrameRemoved { history: *history }));
-                self.runtime.services.frame_destroyed(*frame);
+            self.forget_removed_frames();
+            let adopted = std::mem::take(&mut adopts) && self.adopt_pending_frames();
+            if self.has_new_frames() {
+                applied = true;
+                break;
             }
-            let adopted = self.adopt_pending_frames();
             self.sync_child_frame_viewports();
             let PendingWork {
                 removed_containers,
@@ -3473,14 +3553,6 @@ impl Engine {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
-    fn ancestor_restricts_mixed_content(&self, child: FrameId) -> bool {
-        let parent = self.runtime.shared.lock().tree.parent(child);
-        self.ancestor_urls(parent)
-            .iter()
-            .any(|ancestor| ancestor.scheme() == "https")
-    }
-
     fn load_frame_url(
         &mut self,
         child: FrameId,
@@ -3587,8 +3659,6 @@ impl Engine {
             .get(&initiator)
             .map(|document| document.world().borrow().doc().policy.cross_origin_isolated);
         let partition_key = self.navigation_partition_key(initiator, url, top_level_navigation);
-        let ancestor_restricts_mixed_content =
-            (!top_level_navigation).then(|| self.ancestor_restricts_mixed_content(child));
         let mut request = crate::protocol::DialRequest::new(
             crate::protocol::RequestPolicy::FrameLoad,
             url,
@@ -3600,8 +3670,6 @@ impl Engine {
             request.destination = net::Destination::Document {
                 user_activated: navigation.user_activated,
             };
-        } else {
-            request.ancestor_restricts_mixed_content = ancestor_restricts_mixed_content;
         }
         request.referrer = referrer;
         request.method.clone_from(&navigation.method);
@@ -3796,10 +3864,10 @@ impl Engine {
         required_csp: Option<String>,
     ) {
         // https://fetch.spec.whatwg.org/#scheme-fetch
-        let Some(blob) = self
-            .frames
-            .get(&parent)
-            .and_then(|document| document.object_url(url.as_str()))
+        let Some(blob) = navigation
+            .blob
+            .as_ref()
+            .and_then(|entry| entry.record_of(url))
         else {
             if let Some(document) = self.frames.get_mut(&child) {
                 document.load_error_document(url);
@@ -3812,7 +3880,8 @@ impl Engine {
         let referrer = self.local_frame_referrer(parent, navigation, url);
         if let Some(document) = self.frames.get_mut(&child) {
             // https://html.spec.whatwg.org/multipage/browsers.html#determining-navigation-params-policy-container
-            let head = ResponseHead::local(url.clone(), Some(blob.content_type), Some(policy));
+            let head =
+                ResponseHead::local(url.clone(), Some(blob.content_type.clone()), Some(policy));
             document.record_navigated(url, crate::protocol::DocumentRequest::default());
             document.set_document_referrer(referrer);
             document.install_frame_response(&head, &blob.contents, Some(origin));
@@ -4291,7 +4360,10 @@ impl Drop for Engine {
         self.shared_workers.clear();
         self.forget_window_registration();
         self.frames.clear();
-        self.js_runtime.collect();
+        self.collect_retired_documents();
+        if retired_worlds_are_the_last(&self.runtime.registry.borrow()) {
+            forget_retired_documents(&self.runtime.registry);
+        }
     }
 }
 
@@ -8117,6 +8189,82 @@ mod paint_tests {
                 .eval_in(FrameId::MAIN, "window.log.join('|')")
                 .expect("evaluate"),
             "ctor:0:0:false|attr:id=a|connected:a:1"
+        );
+    }
+
+    // https://dom.spec.whatwg.org/#garbage-collection
+    #[test]
+    fn a_document_of_a_closed_window_goes_when_script_lets_go_of_it() {
+        const PAGE: &str = "<p id=p class=a>x</p><script>\
+            const p = document.getElementById('p');\
+            const list = p.classList, style = p.style, attr = p.getAttributeNode('id');\
+            window.addEventListener('click', () => list);\
+            p.addEventListener('click', () => [style, attr, document.scripts]);\
+            p.onclick = () => p;\
+            new MutationObserver(() => p).observe(p, { attributes: true });\
+            </script>";
+        let mut engine = engine();
+        mount(&mut engine, "<!doctype html><body>");
+        let _ready = engine.drain_ready();
+        for step in [
+            "window.f = document.createElement('iframe'); document.body.append(f)",
+            "f.remove(); window.f = null",
+        ] {
+            engine.eval_in(FrameId::MAIN, step).expect("runs");
+            let _ready = engine.drain_ready();
+        }
+        engine.collect_retired_documents();
+        let before = engine.runtime.documents.borrow_mut().values_mut().count();
+        engine
+            .eval_in(
+                FrameId::MAIN,
+                &format!(
+                    "window.f = document.createElement('iframe'); f.srcdoc = {PAGE:?}; \
+                     document.body.append(f)"
+                ),
+            )
+            .expect("runs");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while engine
+            .eval_in(FrameId::MAIN, "f.contentDocument.scripts.length")
+            .expect("runs")
+            != "1"
+        {
+            assert!(std::time::Instant::now() < deadline);
+            let _ready = engine.drain_ready();
+            std::thread::yield_now();
+        }
+        let held = engine
+            .eval_in(
+                FrameId::MAIN,
+                "window.d = f.contentDocument; f.remove(); window.f = null; \
+                 d.addEventListener('x', () => d); d.body.classList.add('b'); \
+                 d.querySelectorAll('p').length + d.getElementById('p').classList.value",
+            )
+            .expect("runs");
+        assert_eq!(held, "1a");
+        let _ready = engine.drain_ready();
+        engine.collect_retired_documents();
+        assert_eq!(
+            engine.runtime.documents.borrow_mut().values_mut().count(),
+            before + 1
+        );
+        let held = engine
+            .eval_in(
+                FrameId::MAIN,
+                "d.querySelectorAll('p').length + d.body.className + d.getElementById('p').getAttributeNode('id').value",
+            )
+            .expect("runs");
+        assert_eq!(held, "1bp");
+        engine
+            .eval_in(FrameId::MAIN, "window.d = null")
+            .expect("runs");
+        let _ready = engine.drain_ready();
+        engine.collect_retired_documents();
+        engine.collect_retired_documents();
+        assert_eq!(
+            engine.runtime.documents.borrow_mut().values_mut().count(),
+            before
         );
     }
 

@@ -12,7 +12,10 @@ use crate::error::{NetError, TimeoutKind, TransportError};
 use crate::fetch::RequestCache;
 use crate::protocol::{HeaderMap, Method, basic_authorization};
 use crate::referrer::{Referrer, ReferrerPolicy, determine_referrer};
-use crate::transport::{CallBudget, HopBudget, Transport, WireBody, WireRequest, WireResponse};
+use crate::transport::{
+    CallBudget, ConnectionScope, HopBudget, NetworkPartition, Transport, WireBody, WireRequest,
+    WireResponse,
+};
 use async_compression::tokio::bufread::{BrotliDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder};
 use bytes::Bytes;
 use cookies::{
@@ -344,7 +347,7 @@ impl Agent {
             url,
             method: &request.method,
             destination: request.destination,
-            initiator: request.initiator.as_ref(),
+            client: request.client.as_ref().or(request.initiator.as_ref()),
             same_site_policy: request.same_site_cookie_policy,
             partition_key: request.partition_key.as_deref(),
             cross_site_redirect: false,
@@ -367,7 +370,7 @@ impl Agent {
             } else {
                 MethodSafety::Unsafe
             },
-            initiator: context.initiator,
+            initiator: context.client,
             redirect_context: if context.cross_site_redirect {
                 RedirectContext::CrossSite
             } else {
@@ -470,6 +473,11 @@ impl Agent {
                     initiator_space: dial.initiator_space,
                     destination: dial.destination,
                     owner: dial.owner,
+                    // https://fetch.spec.whatwg.org/#cors-preflight-fetch — the credentials mode of the preflight is "same-origin", so a cross-origin preflight never includes credentials
+                    connection: ConnectionScope {
+                        partition: dial.network_partition(wire),
+                        credentials: false,
+                    },
                 },
                 budget,
             )
@@ -523,7 +531,7 @@ impl Agent {
             identity,
             destination: request.destination,
             initiator_space: request.initiator_space,
-            initiator: request.initiator.as_ref(),
+            client: request.client.as_ref().or(request.initiator.as_ref()),
             on_redirect: None,
             same_site_cookie_policy: request.same_site_cookie_policy,
             partition_key: request.partition_key.as_deref(),
@@ -538,7 +546,7 @@ impl Agent {
             url: &request.url,
             method: &hop.method,
             destination: dial.destination,
-            initiator: dial.initiator,
+            client: dial.client,
             same_site_policy: dial.same_site_cookie_policy,
             partition_key: dial.partition_key,
             cross_site_redirect: false,
@@ -655,7 +663,7 @@ impl Agent {
             identity,
             destination: request.destination,
             initiator_space: request.initiator_space,
-            initiator: request.initiator.as_ref(),
+            client: request.client.as_ref().or(request.initiator.as_ref()),
             on_redirect: request.on_redirect.as_ref(),
             same_site_cookie_policy: request.same_site_cookie_policy,
             partition_key: request.partition_key.as_deref(),
@@ -770,6 +778,7 @@ impl Agent {
         hop: &Hop,
         url: Url,
         headers: HeaderMap,
+        connection: &ConnectionScope,
         budget: &HopBudget,
     ) -> Result<WireResponse, NetError> {
         let mut retried = false;
@@ -782,6 +791,7 @@ impl Agent {
                 initiator_space: dial.initiator_space,
                 destination: dial.destination,
                 owner: dial.owner,
+                connection: connection.clone(),
             };
             match self.transport.exchange(request, budget.clone()).await {
                 Err(error) if !retried && retry_on_closed_connection(&error, hop) => {
@@ -806,6 +816,10 @@ impl Agent {
             Lookup::NetworkError => return Err(NetError::RejectedRequest),
             Lookup::Fetch(revalidation) => revalidation,
         };
+        let connection = ConnectionScope {
+            partition: dial.network_partition(request.url),
+            credentials: request.credentialed,
+        };
         let mut cookies_stored = false;
         loop {
             let mut headers = request.headers.clone();
@@ -813,7 +827,7 @@ impl Agent {
                 revalidation.apply(&mut headers);
             }
             let response = self
-                .send_with_retry(dial, hop, request.url.clone(), headers, budget)
+                .send_with_retry(dial, hop, request.url.clone(), headers, &connection, budget)
                 .await?;
             if request.credentialed {
                 cookies_stored |= self.store_set_cookie_lines(
@@ -853,7 +867,7 @@ impl Agent {
             url,
             method: &hop.method,
             destination: dial.destination,
-            initiator: dial.initiator,
+            client: dial.client,
             same_site_policy: dial.same_site_cookie_policy,
             partition_key: dial.partition_key,
             cross_site_redirect,
@@ -1119,6 +1133,8 @@ pub struct Request {
     // https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-requests
     pub initiator: Option<url::Origin>,
+    // https://fetch.spec.whatwg.org/#concept-request-client — the same as `initiator` when it is not set
+    pub client: Option<url::Origin>,
     pub body: Option<crate::RequestBody>,
     pub deadline: Option<Instant>,
     // https://fetch.spec.whatwg.org/#concept-request-cache-mode
@@ -1153,6 +1169,7 @@ impl std::fmt::Debug for Request {
             .field("destination", &self.destination)
             .field("initiator_space", &self.initiator_space)
             .field("initiator", &self.initiator)
+            .field("client", &self.client)
             .field("body", &self.body)
             .field("deadline", &self.deadline)
             .field("cache", &self.cache)
@@ -1188,6 +1205,7 @@ impl Request {
             destination: Destination::Subresource,
             initiator_space: crate::AddressSpace::Public,
             initiator: None,
+            client: None,
             body: None,
             deadline: None,
             cache: RequestCache::Default,
@@ -1418,7 +1436,7 @@ struct Dial<'a> {
     identity: &'a crate::ValidIdentity,
     destination: Destination,
     initiator_space: crate::AddressSpace,
-    initiator: Option<&'a url::Origin>,
+    client: Option<&'a url::Origin>,
     on_redirect: Option<&'a RedirectGate>,
     same_site_cookie_policy: SameSiteCookiePolicy,
     partition_key: Option<&'a str>,
@@ -1433,6 +1451,18 @@ impl Dial<'_> {
     fn credentials_include(&self) -> bool {
         self.cors.credentials.includes()
     }
+
+    // https://fetch.spec.whatwg.org/#determine-the-network-partition-key
+    fn network_partition(&self, url: &Url) -> NetworkPartition {
+        match (
+            partition_site(self.destination, url, self.partition_key),
+            self.owner,
+        ) {
+            (Some(site), _) => NetworkPartition::Site(site),
+            (None, Some(owner)) => NetworkPartition::Opaque { owner },
+            (None, None) => NetworkPartition::Null,
+        }
+    }
 }
 
 // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
@@ -1440,7 +1470,7 @@ struct CookieContext<'a> {
     url: &'a Url,
     method: &'a Method,
     destination: Destination,
-    initiator: Option<&'a url::Origin>,
+    client: Option<&'a url::Origin>,
     same_site_policy: SameSiteCookiePolicy,
     partition_key: Option<&'a str>,
     cross_site_redirect: bool,
@@ -1448,13 +1478,21 @@ struct CookieContext<'a> {
 
 impl CookieContext<'_> {
     // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
-    // https://fetch.spec.whatwg.org/#determine-the-network-partition-key — a top-level navigation is partitioned by the site it is loading, at every redirect
     fn partition(&self) -> Option<Site> {
-        if self.destination.is_top_level_navigation() {
-            Site::for_url(self.url)
-        } else {
-            self.partition_key.and_then(Site::parse)
-        }
+        partition_site(self.destination, self.url, self.partition_key)
+    }
+}
+
+// https://fetch.spec.whatwg.org/#determine-the-network-partition-key — a top-level navigation is partitioned by the site it is loading, at every redirect
+fn partition_site(
+    destination: Destination,
+    url: &Url,
+    partition_key: Option<&str>,
+) -> Option<Site> {
+    if destination.is_top_level_navigation() {
+        Site::for_url(url)
+    } else {
+        partition_key.and_then(Site::parse)
     }
 }
 

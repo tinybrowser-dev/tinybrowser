@@ -15,6 +15,16 @@ use rquickjs::{Ctx, Exception, Result, Value};
 pub(crate) fn adopt_across_documents(ctx: &Ctx<'_>, parent: NodeId, node: NodeId) -> Result<()> {
     let source = world_for_node(ctx, node)?;
     let store = world(ctx)?.borrow().runtime.documents.clone();
+    let parented = {
+        let store = store.borrow();
+        if store.owner_document(node) == store.owner_document(parent) {
+            return Ok(());
+        }
+        has_parent(&store, node)
+    };
+    if parented {
+        super::node::core::remove_tree_node(ctx, node)?;
+    }
     let adopted = adopt_across_store(&mut store.borrow_mut(), parent, node)
         .map_err(|err| throw_dom_error(ctx, err))?;
     if adopted.is_empty() {
@@ -23,6 +33,15 @@ pub(crate) fn adopt_across_documents(ctx: &Ctx<'_>, parent: NodeId, node: NodeId
     finish_adoption(&source, &adopted);
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-content-attributes
     super::install_parsed_handlers(ctx, node, super::HandlerUpdate::IfAbsent)
+}
+
+fn has_parent(store: &crate::documents::DocumentStore, node: NodeId) -> bool {
+    store.parsed_of(node).is_some_and(|parsed| {
+        parsed
+            .base()
+            .get_node(node)
+            .is_some_and(|node| node.parent.is_some())
+    })
 }
 
 // https://dom.spec.whatwg.org/#concept-node-adopt — a node keeps its relevant realm and its own state.
@@ -72,15 +91,12 @@ pub(crate) fn adopt_into_document(ctx: &Ctx<'_>, document: NodeId, node: NodeId)
         store.owner_document(node) == store.owner_document(document)
     };
     if same_document {
-        store
-            .borrow_mut()
-            .parsed_of_mut(node)
-            .ok_or_else(|| Exception::throw_type(ctx, "no document"))
-            .and_then(|mut parsed| {
-                crate::dom::adoption::detach_for_adopt(&mut parsed.doc_mut(), node)
-                    .map_err(|err| throw_dom_error(ctx, err))
-            })?;
-        return Ok(());
+        let parented = has_parent(&store.borrow(), node);
+        return if parented {
+            super::node::core::remove_tree_node(ctx, node)
+        } else {
+            Ok(())
+        };
     }
     adopt_across_documents(ctx, document, node)
 }

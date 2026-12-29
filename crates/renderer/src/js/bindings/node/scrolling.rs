@@ -19,6 +19,12 @@ pub(crate) struct ScrollPromise {
     resolve: Persistent<Function<'static>>,
 }
 
+impl<'js> rquickjs::class::Trace<'js> for ScrollPromise {
+    fn trace<'a>(&self, tracer: rquickjs::class::Tracer<'a, 'js>) {
+        self.resolve.trace(tracer);
+    }
+}
+
 impl ScrollPromise {
     fn has_state(&self, state: SmoothScrollState) -> bool {
         self.scrolls.iter().any(|scroll| scroll.state() == state)

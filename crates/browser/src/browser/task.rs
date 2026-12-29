@@ -49,6 +49,8 @@ struct TabRecord {
     group: BrowsingContextGroupId,
     opener: Option<TabId>,
     opener_frame: Option<renderer::FrameId>,
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener — "opener = null" clears what the page reads; the opener can still navigate, message and close the window
+    opener_disowned: bool,
     // https://w3c.github.io/webdriver-bidi/#original-opener
     original_opener: Option<(TabId, renderer::FrameId)>,
     names: TabNames,
@@ -73,6 +75,7 @@ impl TabRecord {
             group,
             opener: None,
             opener_frame: None,
+            opener_disowned: false,
             original_opener: None,
             names: TabNames::default(),
             frames: crate::frames::FrameTree::default(),
@@ -726,6 +729,20 @@ impl TabRegistry {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
+    pub(crate) fn window_opener(&self, id: TabId) -> Option<TabId> {
+        self.lock()
+            .get(&id)
+            .filter(|record| !record.opener_disowned)
+            .and_then(|record| record.opener)
+    }
+
+    pub(crate) fn disown_opener(&self, id: TabId) {
+        if let Some(record) = self.lock().get_mut(&id) {
+            record.opener_disowned = true;
+        }
+    }
+
     pub(crate) fn opener(&self, id: TabId) -> Option<TabId> {
         self.lock().get(&id).and_then(|record| record.opener)
     }
@@ -794,6 +811,12 @@ impl TabRegistry {
             .frames
             .origin(frame)
             .map(|origin| renderer::SerializedOrigin::from(&origin))
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
+    pub(crate) fn main_origin_is_sandboxed(&self, tab: TabId) -> bool {
+        self.frame_sandbox(tab, renderer::FrameId::MAIN)
+            .is_some_and(renderer::SandboxFlags::origin_is_opaque)
     }
 
     pub(crate) fn frame_sandbox(
@@ -1627,6 +1650,7 @@ impl BrowserTask {
             popup_sandbox,
             opener_assignment,
         } = request;
+        let target_url = url.as_ref().map(|page| page.url.clone());
         let user_context = source.map_or_else(UserContextId::default_context, |tab| {
             self.tabs.user_context(tab)
         });
@@ -1665,7 +1689,7 @@ impl BrowserTask {
         if let Some(opener_tab) = opener_tab {
             self.context.copy_session(opener_tab, id);
         }
-        if let (Some(source_tab), Some(target_url)) = (source, url.as_ref()) {
+        if let (Some(source_tab), Some(target_url)) = (source, target_url.as_ref()) {
             self.context.extension_api().created_navigation_target(
                 source_tab,
                 source_frame,
@@ -1674,14 +1698,14 @@ impl BrowserTask {
             );
         }
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — mark the popup navigation pending before any await point so paused-clock hosts cannot fast-forward past it while adopting the popup renderer.
-        let pending_navigation = url
+        let pending_navigation = target_url
             .as_ref()
             .filter(|target| target.as_str() != "about:blank")
             .map(|_| handle.begin_pending_navigation());
         // https://html.spec.whatwg.org/multipage/browsers.html#process-isolation
         // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context — only a popup that keeps its opener shares the opener's browsing context group, so only it may adopt the opener's renderer; a noopener popup starts a new group and its own renderer.
         let local = if opener_tab.is_some() {
-            self.adopt_local_popup(&handle, url.as_ref(), opener_assignment)
+            self.adopt_local_popup(&handle, target_url.as_ref(), opener_assignment)
                 .await
         } else {
             None
@@ -1694,10 +1718,10 @@ impl BrowserTask {
                 let _result = match source {
                     Some(tab) => {
                         handle
-                            .open_from((tab, source_frame), url.as_str(), initiator, payload)
+                            .open_from((tab, source_frame), url, initiator, payload)
                             .await
                     }
-                    None => handle.goto_from(url.as_str(), initiator, payload).await,
+                    None => handle.goto_from(url, initiator, payload).await,
                 };
             });
         }

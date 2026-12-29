@@ -183,6 +183,34 @@ impl CssBox {
         )
     }
 
+    // https://drafts.csswg.org/css-shapes-1/#valdef-shape-box-margin-box
+    pub(crate) fn margin_box_path(&self, margin: Insets) -> BezPath {
+        let grown = |radius: f64, margin: f64| {
+            if radius == 0.0 {
+                0.0
+            } else if margin <= 0.0 || radius >= margin {
+                (radius + margin).max(0.0)
+            } else {
+                radius + margin * (1.0 + (radius / margin - 1.0).powi(3))
+            }
+        };
+        let radii = self.border_radii;
+        let corner =
+            |radius: Vec2, x: f64, y: f64| Vec2::new(grown(radius.x, x), grown(radius.y, y));
+        Self::new(
+            self.border_box + margin,
+            Insets::ZERO,
+            Insets::ZERO,
+            NonUniformRoundedRectRadii {
+                top_left: corner(radii.top_left, margin.x0, margin.y0),
+                top_right: corner(radii.top_right, margin.x1, margin.y0),
+                bottom_right: corner(radii.bottom_right, margin.x1, margin.y1),
+                bottom_left: corner(radii.bottom_left, margin.x0, margin.y1),
+            },
+        )
+        .border_box_path()
+    }
+
     pub fn border_box_shape(&self) -> NonUniformRoundedRect {
         self.box_shape(CssBoxKind::BorderBox)
     }

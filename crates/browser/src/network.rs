@@ -1333,6 +1333,7 @@ impl TabNetworkHandle {
             deadline,
             navigation,
         );
+        request.client = source.map(|source| source.client.clone());
         request.method = prepared.method;
         request.cache = prepared.cache;
         request.credentials = prepared

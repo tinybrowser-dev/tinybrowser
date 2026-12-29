@@ -10,7 +10,7 @@ use crate::extensions::restart_daemon;
 use crate::fixture::{
     PIXEL, TestServer, attach, create_target, evaluate, load_page, navigate, ok,
     open_browser_context, open_page, poll_until, read_request_head, redirect, redirect_status,
-    request_header, server, start_daemon, wait_for_load,
+    request_header, request_target, server, start_daemon, wait_for_load,
 };
 
 const LOAD: Duration = Duration::from_secs(10);
@@ -663,6 +663,102 @@ fn a_host_gets_six_http1_connections_and_a_busy_one_blocks_no_other_host() {
         ),
         json!(HELD_REQUESTS),
         "a freed connection serves the next request"
+    );
+}
+
+// https://www.rfc-editor.org/rfc/rfc9112#section-9.3 — keeps every connection open and reports the target and the client port of each request.
+fn start_persistent_server() -> (SocketAddr, mpsc::Receiver<(String, u16)>) {
+    let (listener, address) = server();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let sender = sender.clone();
+            thread::spawn(move || {
+                let port = stream.peer_addr().expect("the client address").port();
+                while let Some(head) = read_request_head(&mut stream) {
+                    let target = request_target(&head).expect("a request target").to_owned();
+                    let _ = sender.send((target, port));
+                    let policy = if head.contains("GET /sandboxed ") {
+                        "Content-Security-Policy: sandbox allow-scripts\r\n"
+                    } else {
+                        ""
+                    };
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{policy}Content-Length: 4\r\n\r\nbody"
+                    );
+                    if stream.write_all(answer.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (address, receiver)
+}
+
+// https://fetch.spec.whatwg.org/#concept-connection-obtain
+// https://fetch.spec.whatwg.org/#network-partition-keys
+#[test]
+fn a_connection_serves_one_top_level_site_and_one_credentials_value() {
+    let (address, requests) = start_persistent_server();
+    let port = address.port();
+    let (_fixture, mut client) =
+        start_daemon("tinybrowser-connection-partition", RESOLVE_TEST_HOSTS);
+    let connection = |client: &mut cdp::Client, session: &str, name: &str, credentials: &str| {
+        let init = json!({"mode": "no-cors", "credentials": credentials});
+        let url = format!("http://third.test:{port}/{name}");
+        assert_eq!(
+            fetch_outcome(client, session, &url, &init),
+            json!("opaque"),
+            "{name}"
+        );
+        loop {
+            let (target, client_port) = requests.recv_timeout(LOAD).expect("a request");
+            if target == format!("/{name}") {
+                return client_port;
+            }
+        }
+    };
+    let open = |client: &mut cdp::Client, host: &str, path: &str| {
+        load_page(client, &format!("http://{host}:{port}/{path}"), LOAD)
+    };
+    let page = |client: &mut cdp::Client, host: &str| open(client, host, "page");
+
+    let first = page(&mut client, "one.test");
+    let omitted = connection(&mut client, &first, "omitted", "omit");
+    assert_eq!(
+        connection(&mut client, &first, "omitted-again", "omit"),
+        omitted,
+        "one site keeps its connection"
+    );
+    let included = connection(&mut client, &first, "included", "include");
+    assert_ne!(
+        included, omitted,
+        "a request with credentials shares no connection with one without"
+    );
+
+    let same_site = page(&mut client, "sub.one.test");
+    assert_eq!(
+        connection(&mut client, &same_site, "same-site", "omit"),
+        omitted,
+        "a second page of the site shares the connection"
+    );
+
+    let other_site = page(&mut client, "two.test");
+    let other = connection(&mut client, &other_site, "other-site", "omit");
+    assert!(
+        ![omitted, included].contains(&other),
+        "another top-level site gets its own connection"
+    );
+
+    let sandboxed = open(&mut client, "one.test", "sandboxed");
+    let opaque = connection(&mut client, &sandboxed, "opaque", "omit");
+    let sandboxed_again = open(&mut client, "one.test", "sandboxed");
+    let opaque_again = connection(&mut client, &sandboxed_again, "opaque-again", "omit");
+    assert!(
+        ![omitted, included, other].contains(&opaque)
+            && ![omitted, included, other, opaque].contains(&opaque_again),
+        "each sandboxed top-level page is a site of its own"
     );
 }
 

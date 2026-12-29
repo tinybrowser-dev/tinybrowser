@@ -118,6 +118,19 @@ impl Assignment {
         }
     }
 
+    // https://fetch.spec.whatwg.org/#determine-the-network-partition-key — the site of the top-level origin, which the sandbox makes opaque although the process is locked to the URL of the document
+    #[must_use]
+    pub(crate) fn partition_key(&self, tabs: &crate::browser::TabRegistry) -> Option<String> {
+        let sandboxed = self
+            .client
+            .tab()
+            .is_some_and(|tab| tabs.main_origin_is_sandboxed(tab));
+        if sandboxed {
+            return None;
+        }
+        self.site.as_partition_key()
+    }
+
     #[must_use]
     pub(crate) fn allows_url(&self, tabs: &crate::browser::TabRegistry, url: &url::Url) -> bool {
         match self.client.tab() {
@@ -288,6 +301,16 @@ impl Assignment {
                 }
             });
         saturated
+    }
+}
+
+impl Assignment {
+    // https://url.spec.whatwg.org/#concept-url-blob-entry
+    pub(crate) fn page_url(&self, url: url::Url) -> crate::actor::PageUrl {
+        let blob = (url.scheme() == "blob")
+            .then(|| self.partition.object_urls.resolve_navigation(url.as_str()))
+            .flatten();
+        crate::actor::PageUrl { url, blob }
     }
 }
 
