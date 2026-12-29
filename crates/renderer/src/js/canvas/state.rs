@@ -2703,24 +2703,9 @@ impl Canvas2D {
         Some(png)
     }
 
-    pub(crate) fn to_jpeg(&self, quality: JpegQuality) -> Option<Vec<u8>> {
+    pub(crate) fn to_jpeg(&self, quality: jpeg::Quality) -> Option<Vec<u8>> {
         let pixels = self.read_pixels(0, 0, self.width, self.height)?;
-        // https://html.spec.whatwg.org/multipage/canvas.html#a-serialisation-of-the-bitmap-as-a-file
-        let mut rgb = Vec::with_capacity(pixels.len() / 4 * 3);
-        for pixel in pixels.as_chunks::<4>().0 {
-            let alpha = u16::from(pixel[3]);
-            for channel in &pixel[..3] {
-                let value = (u16::from(*channel) * alpha + 127) / 255;
-                rgb.push(u8::try_from(value).unwrap_or(u8::MAX));
-            }
-        }
-        encode_jpeg(
-            &rgb,
-            self.width,
-            self.height,
-            image::ExtendedColorType::Rgb8,
-            quality,
-        )
+        encode_jpeg(&pixels, self.width, self.height, quality)
     }
 
     pub(crate) fn blank_png(width: u32, height: u32) -> Option<Vec<u8>> {
@@ -2744,16 +2729,9 @@ impl Canvas2D {
         Some(out)
     }
 
-    pub(crate) fn blank_jpeg(width: u32, height: u32, quality: JpegQuality) -> Option<Vec<u8>> {
-        let pixels = crate::js::world::canvas_bytes(width, height)?;
-        let pixels = pixels / 4 * 3;
-        encode_jpeg(
-            &vec![0; pixels],
-            width,
-            height,
-            image::ExtendedColorType::Rgb8,
-            quality,
-        )
+    pub(crate) fn blank_jpeg(width: u32, height: u32, quality: jpeg::Quality) -> Option<Vec<u8>> {
+        let pixels = vec![0; crate::js::world::canvas_bytes(width, height)?];
+        encode_jpeg(&pixels, width, height, quality)
     }
 
     // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-getimagedata
@@ -3872,32 +3850,20 @@ fn box_blur_vertical(data: &mut [u8], width: usize, height: usize, radius: usize
     data.copy_from_slice(&out);
 }
 
-fn encode_jpeg(
-    pixels: &[u8],
-    width: u32,
-    height: u32,
-    color: image::ExtendedColorType,
-    quality: JpegQuality,
-) -> Option<Vec<u8>> {
-    let mut jpeg = Vec::new();
-    image::ImageEncoder::write_image(
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality.0),
+// https://html.spec.whatwg.org/multipage/canvas.html#a-serialisation-of-the-bitmap-as-a-file — "the image must be composited onto a solid black background" for a format without alpha. Chromium keeps full chroma only at quality 100 (image_encoder.cc).
+fn encode_jpeg(pixels: &[u8], width: u32, height: u32, quality: jpeg::Quality) -> Option<Vec<u8>> {
+    jpeg::encode(
         pixels,
         width,
         height,
-        color,
+        jpeg::EncodeOptions {
+            quality,
+            chroma_sampling: if quality.is_maximum() {
+                jpeg::ChromaSampling::Full
+            } else {
+                jpeg::ChromaSampling::HalfWidthHalfHeight
+            },
+            backdrop: jpeg::Backdrop::Black,
+        },
     )
-    .ok()?;
-    Some(jpeg)
-}
-
-// https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-todataurl
-#[derive(Clone, Copy)]
-pub(crate) struct JpegQuality(u8);
-
-impl JpegQuality {
-    pub(crate) fn new(quality: f64) -> Self {
-        let scaled = (quality * 100.0).round().clamp(1.0, 100.0);
-        Self(scaled.to_u8().unwrap_or(100))
-    }
 }

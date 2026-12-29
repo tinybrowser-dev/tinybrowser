@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
-use anyrender::Scene;
-use paint::ExternalSubDocumentProvider;
+use paint::{ExternalSubDocumentProvider, Scene};
 
 use super::{Engine, FrameId};
 

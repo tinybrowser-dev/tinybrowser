@@ -1,5 +1,6 @@
 // https://html.spec.whatwg.org/multipage/canvas.html#a-serialisation-of-the-bitmap-as-a-file
 
+use num_traits::ToPrimitive as _;
 use rquickjs::function::This;
 use rquickjs::object::Property;
 use rquickjs::prelude::Opt;
@@ -8,7 +9,7 @@ use rquickjs::{
     Array, Ctx, Exception, FromJs, Function, Object, Persistent, Result, TypedArray, Value,
 };
 
-use super::state::{Canvas2D, JpegQuality};
+use super::state::Canvas2D;
 use super::{
     CanvasHost, CanvasString, ElementCanvas, OffscreenCanvasHost, offscreen_canvas_id, world,
 };
@@ -94,6 +95,10 @@ fn quality(value: Option<f64>) -> f64 {
         .unwrap_or(0.92)
 }
 
+fn jpeg_quality(quality: f64) -> jpeg::Quality {
+    jpeg::Quality::new((quality * 100.0).round().to_u8().unwrap_or(100))
+}
+
 // https://webidl.spec.whatwg.org/#idl-any
 fn any_quality(value: Option<&Value<'_>>) -> f64 {
     value
@@ -168,7 +173,7 @@ fn encode(
             "the canvas is not origin-clean",
         ));
     }
-    let quality = JpegQuality::new(quality);
+    let quality = jpeg_quality(quality);
     let bytes = match (format, origin_clean, host.canvas_id(ctx)) {
         (CanvasImageFormat::Png, Some(_), Some(id)) => {
             let world = world(ctx)?;

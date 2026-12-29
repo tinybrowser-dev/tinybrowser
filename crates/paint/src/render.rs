@@ -15,9 +15,9 @@ use super::kurbo_css::CssBox;
 use crate::color::{Color, ToColorColor};
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::{LayerEffects, LayerManager};
+use crate::scene::{AntiAliasing, NonUniformRoundedRect, PaintScene};
 use crate::sizing::compute_object_fit;
 use crate::text::{DrawTextContext, InlineScope, LineTransforms, TextPaintOptions};
-use anyrender::{AntiAliasing, PaintScene};
 use layout::node::{
     ListItemLayout, ListItemLayoutPosition, Marker, NodeData, RasterImageData, TextInputData,
 };
@@ -274,7 +274,7 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
     pub(crate) fn draw_svg_image(
         &self,
         scene: &mut impl PaintScene,
-        tree: &anyrender_svg::usvg::Tree,
+        tree: &usvg::Tree,
         transform: Affine,
     ) {
         self.layer_manager.maybe_with_layer(
@@ -288,7 +288,7 @@ impl<'dom, 'a> DocumentPainter<'dom, 'a> {
                 self.initial_x + f64::from(self.width),
                 self.initial_y + f64::from(self.height),
             ),
-            |scene| anyrender_svg::render_svg_tree(scene, tree, transform),
+            |scene| crate::svg::render_svg_tree(scene, tree, transform),
         );
     }
 
@@ -1488,7 +1488,7 @@ impl ElementCx<'_, '_> {
                 LayerEffects::clip_only(),
                 self.transform,
                 &self.frame.content_box_path(),
-                |scene| scene.append_scene(sub_scene.clone(), transform),
+                |scene| scene.append_scene(sub_scene, transform),
             );
         }
     }
@@ -1601,7 +1601,7 @@ pub(crate) const UNCLIPPED_REACH: f64 = 1.0e6;
 
 impl ElementCx<'_, '_> {
     // https://drafts.csswg.org/css-overflow-4/#overflow-clip-edge
-    fn overflow_clip_shape(&self, clip: OverflowClip) -> anyrender::NonUniformRoundedRect {
+    fn overflow_clip_shape(&self, clip: OverflowClip) -> NonUniformRoundedRect {
         let frame = &self.frame;
         if self.text_input.is_some() {
             return frame.text_input_clip_shape();

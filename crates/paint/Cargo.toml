@@ -9,16 +9,16 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-anyrender = "0.16.0"
-anyrender_svg = { version = "0.17.0", default-features = false, features = [
-    "image_format_png",
-    "image_format_gif",
-    "image_format_jpeg",
-    "image_format_webp",
-] }
-anyrender_tiny_skia = "0.2.0"
 bytemuck = "1"
 color = "0.3"
+filtra = "0.1.1"
+glifo = { version = "0.6.0", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "gif",
+    "jpeg",
+    "webp",
+] }
 kurbo = "0.13.1"
 layout = { workspace = true }
 parley = { version = "0.14", default-features = false, features = ["bytemuck"] }
@@ -36,4 +36,12 @@ taffy = { version = "0.17", default-features = false, features = [
     "content_size",
     "calc",
     "detailed_layout_info",
+] }
+usvg = { version = "0.51.0", default-features = false, features = ["text", "svgz"] }
+vello_common = { version = "0.5.0", default-features = false, features = ["std"] }
+vello_cpu = { version = "0.5.0", default-features = false, features = [
+    "std",
+    "text",
+    "u8_pipeline",
+    "poly-pnorm",
 ] }

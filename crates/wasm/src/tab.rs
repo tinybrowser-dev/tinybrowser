@@ -14,8 +14,9 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
     AxNode, AxTree, AxTreeOptions, ContentSize, DomError, Event, Exception as WitException,
     Frame as WitFrame, FrameEvent, GotoOutcome as WitGotoOutcome, GuestTab,
     HistoryEntry as WitHistoryEntry, HistoryHandling as WitHistoryHandling, InputEvent,
-    NavigationResponse, NavigationStart, NodeHandle, NodeState, OriginStorage, Rect, RenderedFrame,
-    ScreenshotFormat, ScreenshotRequest, StorageEntry, TabState as WitTabState, UploadFile,
+    NavigationResponse, NavigationStart, NodeHandle, NodeState, OriginStorage, Rect, RenderedDelta,
+    RenderedFrame, RenderedPatch, ScreenshotFormat, ScreenshotRequest, StorageEntry,
+    TabState as WitTabState, UploadFile,
 };
 use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
 use crate::input;
@@ -570,6 +571,43 @@ impl GuestTab for TabBinding {
             width: frame.width,
             height: frame.height,
             rgba: frame.pixels,
+        })
+    }
+
+    fn render_delta(&self, width: u32, height: u32) -> Result<RenderedDelta, String> {
+        self.ensure_open()?;
+        if width == 0 || height == 0 {
+            return Err("viewport dimensions must be positive".into());
+        }
+        let original =
+            runtime::drive_sync(self.handle.viewport())?.map_err(|error| error.to_string())?;
+        let resized = original.width != width || original.height != height;
+        if resized {
+            runtime::drive_sync(self.handle.set_viewport(original.with_size(width, height)))?
+                .map_err(|error| error.to_string())?;
+        }
+        let rendered = runtime::drive_sync(self.handle.render_delta(FrameId::MAIN));
+        if resized {
+            let _ = runtime::drive_sync(self.handle.set_viewport(original));
+        }
+        let delta = rendered?.map_err(|error| error.to_string())?;
+        Ok(RenderedDelta {
+            width: delta.width,
+            height: delta.height,
+            full_frame: delta.full_frame,
+            scroll_dx: delta.scroll_dx,
+            scroll_dy: delta.scroll_dy,
+            patches: delta
+                .patches
+                .into_iter()
+                .map(|patch| RenderedPatch {
+                    x: patch.x,
+                    y: patch.y,
+                    width: patch.width,
+                    height: patch.height,
+                    rgba: patch.data,
+                })
+                .collect(),
         })
     }
 

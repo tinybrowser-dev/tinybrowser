@@ -2,7 +2,7 @@ use layout::util::ToColorColor as _;
 use servo_style::color::AbsoluteColor;
 pub(crate) use servo_style::computed_values::filter::single_value::T as StyloFilter;
 
-use anyrender::filters::{Filter, FilterEffect};
+use crate::scene::{Filter, FilterEffect};
 use kurbo::Rect;
 
 pub(crate) fn convert_filters(filters: &[StyloFilter], bounds: Rect) -> Option<Filter> {

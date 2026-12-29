@@ -12,3 +12,7 @@
 	path = third_party/stylo
 	url = https://github.com/tinybrowser-dev/stylo.git
 	branch = main
+[submodule "third_party/vello"]
+	path = third_party/vello
+	url = https://github.com/tinybrowser-dev/vello.git
+	branch = sparse-strips-0.5

@@ -2372,6 +2372,81 @@ fn page_screencast_streams_frames_until_stop() {
     }
 }
 
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
+#[test]
+fn page_screencast_jpeg_streams_frames_across_mutation_and_scroll() {
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><style>\
+                  body { margin: 0; height: 1200px; background: #fff }\
+                  #box { position: absolute; left: 20px; top: 20px; width: 64px; height: 64px; background: #e11 }\
+                  #lower { position: absolute; left: 20px; top: 400px; width: 120px; height: 120px; background: #192 }\
+                  </style><div id=box></div><div id=lower></div>",
+            ),
+        )],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let (_fixture, mut client, session) = open_page("tinybrowser-cdp-screencast-jpeg", &url);
+
+    client
+        .call(
+            "Page.startScreencast",
+            &json!({"format": "jpeg", "quality": 80}),
+            Some(&session),
+        )
+        .expect("start jpeg screencast");
+    let first = next_screencast_frame(&mut client, &session);
+    let first_jpeg = base64_decode(first["params"]["data"].as_str().expect("first jpeg"));
+    assert!(
+        first_jpeg.starts_with(&[0xFF, 0xD8]) && first_jpeg.ends_with(&[0xFF, 0xD9]),
+        "first screencast frame must be a valid JPEG stream"
+    );
+    let frame_session = first["params"]["sessionId"].as_u64().expect("session id");
+    client
+        .call(
+            "Page.screencastFrameAck",
+            &json!({"sessionId": frame_session}),
+            Some(&session),
+        )
+        .expect("ack first jpeg");
+
+    let _ = evaluate(
+        &mut client,
+        &session,
+        "document.getElementById('box').style.background = '#12c'; 'mutated'",
+    );
+    let mutated = next_screencast_frame(&mut client, &session);
+    let mutated_jpeg = base64_decode(mutated["params"]["data"].as_str().expect("mutated jpeg"));
+    assert!(
+        mutated_jpeg.starts_with(&[0xFF, 0xD8]) && mutated_jpeg.ends_with(&[0xFF, 0xD9]),
+        "mutated screencast frame must be a valid JPEG stream"
+    );
+    assert_ne!(mutated_jpeg, first_jpeg, "mutation must update JPEG bytes");
+    client
+        .call(
+            "Page.screencastFrameAck",
+            &json!({"sessionId": frame_session}),
+            Some(&session),
+        )
+        .expect("ack mutated jpeg");
+
+    let _ = evaluate(&mut client, &session, "window.scrollTo(0, 128); 'scrolled'");
+    let scrolled = next_screencast_frame(&mut client, &session);
+    let scrolled_jpeg = base64_decode(scrolled["params"]["data"].as_str().expect("scrolled jpeg"));
+    assert!(
+        scrolled_jpeg.starts_with(&[0xFF, 0xD8]) && scrolled_jpeg.ends_with(&[0xFF, 0xD9]),
+        "scrolled screencast frame must be a valid JPEG stream"
+    );
+    assert_ne!(scrolled_jpeg, mutated_jpeg, "scroll must update JPEG bytes");
+    client
+        .call("Page.stopScreencast", &json!({}), Some(&session))
+        .expect("stop jpeg screencast");
+}
+
 // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchMouseEvent
 // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-insertText
 #[test]

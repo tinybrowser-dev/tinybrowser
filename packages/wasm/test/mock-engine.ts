@@ -36,6 +36,7 @@ import type {
   RawScreenshotRequest,
   RawTab,
   RawWebDriverCore,
+  RenderedDelta,
   RenderedFrame,
   UploadFile,
   WitCookie,
@@ -485,6 +486,26 @@ export class MockTab implements RawTab {
       width,
       height,
       rgba: new Uint8Array(width * height * 4),
+    };
+  }
+
+  renderDelta(width: number, height: number): RenderedDelta {
+    this.state.renderCalls += 1;
+    return {
+      width,
+      height,
+      fullFrame: true,
+      scrollDx: 0,
+      scrollDy: 0,
+      patches: [
+        {
+          x: 0,
+          y: 0,
+          width,
+          height,
+          rgba: new Uint8Array(width * height * 4),
+        },
+      ],
     };
   }
 

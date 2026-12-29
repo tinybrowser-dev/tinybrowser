@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyrender::PaintScene;
+use crate::scene::PaintScene;
 use kurbo::{Affine, Rect, Shape, Size, Vec2};
 use layout::node::{Node, TextLayout};
 use layout::{FragmentId, InlineFragment, NodeId, StyledNodeExt};
@@ -8,6 +8,7 @@ use peniko::BlendMode;
 use servo_style::computed_values::isolation::T as Isolation;
 use servo_style::properties::ComputedValues;
 use servo_style::values::computed::OutlineStyle;
+use servo_style::values::specified::box_::WillChangeBits;
 use taffy::Layout;
 
 use super::{DocumentPainter, ElementCx, UNCUT};
@@ -170,8 +171,14 @@ impl<'dom, 'a> ElementCx<'dom, 'a> {
         let effects = style.get_effects();
         let transform = self.transform;
 
+        // https://drafts.fxtf.org/filter-effects-2/#BackdropRoot
         let blend = convert_blend_mode(effects.mix_blend_mode);
-        let isolate = style.get_box().isolation == Isolation::Isolate;
+        let isolate = style.get_box().isolation == Isolation::Isolate
+            || style
+                .get_box()
+                .will_change
+                .bits
+                .contains(WillChangeBits::BACKDROP_ROOT);
         let blend_layer_pushed = layers.maybe_push_layer(
             scene,
             isolate || blend != BlendMode::default(),
@@ -189,39 +196,56 @@ impl<'dom, 'a> ElementCx<'dom, 'a> {
         let clip_path_pushed = layers.maybe_push_layer(
             scene,
             clip_path.is_some(),
-            LayerEffects::clip_only(),
+            LayerEffects::opacity(super::ALMOST_OPAQUE),
             transform,
             &clip_path.unwrap_or_default(),
         );
         let mask_pushed = self.maybe_push_css_mask_layer(scene);
 
+        // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty — backdrop-filter clips the backdrop root image to the element's border box.
         let has_filter = !effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty();
-        let effects_pushed = if effects.opacity < 1.0 || has_filter {
+        let (effects_pushed, backdrop_pushed) = if effects.opacity < 1.0 || has_filter {
             let ink = ink(self).expand();
             let filter = convert_filters(&effects.filter.0, ink).map(Arc::new);
             let backdrop_filter = convert_filters(&effects.backdrop_filter.0, ink).map(Arc::new);
             let region = filter
                 .as_ref()
                 .map_or(ink, |filter| expanded(ink, filter.expansion_rect()));
-            layers.maybe_push_layer(
+            let effects_pushed = layers.maybe_push_layer(
                 scene,
-                effects.opacity < 1.0 || filter.is_some() || backdrop_filter.is_some(),
+                effects.opacity < 1.0 || filter.is_some(),
                 LayerEffects {
                     blend_mode: BlendMode::default(),
                     opacity: effects.opacity,
                     filter,
-                    backdrop_filter,
+                    backdrop_filter: None,
                 },
                 transform,
                 &region,
-            )
+            );
+            let backdrop_pushed = layers.maybe_push_layer(
+                scene,
+                backdrop_filter.is_some(),
+                LayerEffects {
+                    blend_mode: BlendMode::default(),
+                    opacity: super::ALMOST_OPAQUE,
+                    filter: None,
+                    backdrop_filter,
+                },
+                transform,
+                &self.frame.border_box_shape(),
+            );
+            (effects_pushed, backdrop_pushed)
         } else {
-            false
+            (false, false)
         };
 
         paint(self, scene);
         self.transform = transform;
 
+        if backdrop_pushed {
+            scene.pop_layer();
+        }
         if effects_pushed {
             scene.pop_layer();
         }

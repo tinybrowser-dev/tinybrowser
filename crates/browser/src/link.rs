@@ -425,6 +425,77 @@ impl RendererHandle {
         }
     }
 
+    pub(crate) async fn request_rgba_delta(
+        &self,
+        assignment: RendererAssignmentId,
+        request: command::RenderDelta,
+    ) -> Result<renderer::FrameDelta, TabError> {
+        let (response, bytes) = self
+            .bounded(self.client.call_download(
+                RendererCall::Command {
+                    assignment,
+                    command: request.into(),
+                },
+                MAX_RENDERER_STREAM_BYTES,
+                Queue::Data,
+            ))
+            .await?;
+        let header = settle_reply(
+            &self.kill,
+            assigned_reply(assignment, &response)
+                .and_then(ReplyPayload::decode::<command::RenderDelta>),
+        )?;
+        let mut patches = Vec::with_capacity(header.rects.len());
+        let mut cursor = 0usize;
+        for rect in header.rects {
+            let Some(len) = usize::try_from(rect.width)
+                .ok()
+                .zip(usize::try_from(rect.height).ok())
+                .and_then(|(w, h)| w.checked_mul(h))
+                .and_then(|px| px.checked_mul(4))
+            else {
+                return settle_reply(
+                    &self.kill,
+                    Err(ReplyMismatch {
+                        message: "rendered delta patch size overflow".into(),
+                    }),
+                );
+            };
+            let Some(end) = cursor.checked_add(len).filter(|&end| end <= bytes.len()) else {
+                return settle_reply(
+                    &self.kill,
+                    Err(ReplyMismatch {
+                        message: "rendered delta stream truncated".into(),
+                    }),
+                );
+            };
+            patches.push(renderer::RgbaPatch {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                data: bytes[cursor..end].to_vec(),
+            });
+            cursor = end;
+        }
+        if cursor != bytes.len() {
+            return settle_reply(
+                &self.kill,
+                Err(ReplyMismatch {
+                    message: "rendered delta stream length mismatch".into(),
+                }),
+            );
+        }
+        Ok(renderer::FrameDelta {
+            width: header.width,
+            height: header.height,
+            full_frame: header.full_frame,
+            scroll_dx: header.scroll_dx,
+            scroll_dy: header.scroll_dy,
+            patches,
+        })
+    }
+
     pub(crate) async fn mount(
         self: &Arc<Self>,
         assignment: RendererAssignmentId,

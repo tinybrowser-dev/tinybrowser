@@ -1,9 +1,10 @@
 mod png;
 mod scene;
 
-pub(crate) use png::encode_screenshot;
+pub(crate) use png::{encode_screenshot, screenshot_jpeg_options};
 pub(crate) use scene::{
-    INVALID_BASE_URL, MAX_VIEWPORT_SIDE, ScenePainter, layout_base_url, resolve_until_settled,
+    INVALID_BASE_URL, MAX_VIEWPORT_SIDE, PaintTarget, ScenePainter, layout_base_url,
+    resolve_until_settled,
 };
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast — maxWidth/maxHeight bound the frame, so the snapshot scales to fit both bounds and keeps the surface aspect ratio.
@@ -87,6 +88,25 @@ fn absolute_px(length: svgtypes::Length) -> Option<u32> {
         reason = "finite and positive; `as` saturates at u32::MAX instead of wrapping"
     )]
     Some(px.floor() as u32)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RgbaPatch {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FrameDelta {
+    pub width: u32,
+    pub height: u32,
+    pub full_frame: bool,
+    pub scroll_dx: i32,
+    pub scroll_dy: i32,
+    pub patches: Vec<RgbaPatch>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

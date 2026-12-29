@@ -12,7 +12,7 @@ run:
 
     tools/worktree-init
 
-It initializes html5ever, stylo, rquickjs, and rquickjs's nested
+It initializes html5ever, stylo, vello, rquickjs, and rquickjs's nested
 sys/quickjs with the canonical checkout's clones as git alternates: the
 worktree keeps its own checkouts and refs, while immutable objects are
 read from the canonical store. It also sets
@@ -36,6 +36,12 @@ which clones each submodule's object store again.
   They share types, so all of them come from the fork.
 - stylo at third_party/stylo, branch main.
   [patch.crates-io] every crate of its workspace, since they share types.
+- vello at third_party/vello, branch sparse-strips-0.5.
+  [patch.crates-io] vello_common, vello_cpu, and glifo (carrying Cloudflare
+  Kitesurf's Apache-2.0 patches for backdrop-filter, ColorMatrix filters,
+  shared gradient LUT, bounded row bands, blurred rounded-rect polynomial
+  p-norm, glyph mask cache, and SIMD fine-kernel optimizations). Own workspace,
+  excluded from ours.
 - Update: pull upstream in the submodule, push the fork branch, bump
   the pointer here. Check pins with git submodule status. Fresh clones
   (canonical checkout): git submodule update --init --recursive.

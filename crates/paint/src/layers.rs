@@ -1,4 +1,4 @@
-use anyrender::{Filter, PaintScene};
+use crate::scene::{Filter, PaintScene};
 use kurbo::{Affine, Shape};
 use peniko::{BlendMode, Fill};
 use std::{cell::Cell, sync::Arc};

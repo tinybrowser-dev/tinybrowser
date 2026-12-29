@@ -2,7 +2,7 @@ use super::{ALMOST_OPAQUE, ElementCx, to_image_quality, to_peniko_image};
 use crate::color::{Color, ToColorColor};
 use crate::gradient::to_peniko_gradient;
 use crate::layers::LayerEffects;
-use anyrender::{AntiAliasing, NonUniformRoundedRect, PaintScene};
+use crate::scene::{AntiAliasing, NonUniformRoundedRect, PaintScene};
 use kurbo::{self, Affine, Point, Rect, Shape, Size, Vec2};
 use layout::CopyStyleGetters;
 use layout::NodeId;
@@ -242,7 +242,7 @@ impl ElementCx<'_, '_> {
         if let Some(area) = self.canvas_background_paint_area {
             return NonUniformRoundedRect::new(
                 area,
-                anyrender::NonUniformRoundedRectRadii::default(),
+                crate::scene::NonUniformRoundedRectRadii::default(),
             );
         }
         match css_box {
@@ -609,22 +609,12 @@ impl ElementCx<'_, '_> {
             return None;
         }
 
-        let mut painter =
-            anyrender_tiny_skia::TinySkiaScenePainter::new(width as u32, height as u32);
-        anyrender_svg::render_svg_tree(
-            &mut painter,
+        let pixels = crate::raster::rasterize_svg(
             &svg.tree,
+            width as u32,
+            height as u32,
             super::svg_viewport_affine(svg, width as f32, height as f32),
-        );
-        let pixels = painter
-            .pixmap()
-            .pixels()
-            .iter()
-            .flat_map(|pixel| {
-                let color = pixel.demultiply();
-                [color.red(), color.green(), color.blue(), color.alpha()]
-            })
-            .collect();
+        )?;
         Some(RasterImageData::new(
             width as u32,
             height as u32,
@@ -772,7 +762,7 @@ impl ElementCx<'_, '_> {
             scene.fill(
                 peniko::Fill::NonZero,
                 transform,
-                anyrender::Paint::Gradient(&*gradient),
+                crate::scene::PaintRef::Gradient(&*gradient),
                 *gradient_transform,
                 &tile_rect,
                 AntiAliasing::Enabled,

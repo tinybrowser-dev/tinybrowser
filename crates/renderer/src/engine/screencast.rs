@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 use std::time::UNIX_EPOCH;
 
-use crate::protocol::{FrameId, ScreencastFrame, ScreencastMetadata, ScreencastOptions, TabError};
+use crate::protocol::{
+    FrameId, ScreencastFormat, ScreencastFrame, ScreencastMetadata, ScreencastOptions, TabError,
+};
 
 use super::Engine;
 
@@ -18,6 +20,9 @@ pub(crate) struct Screencast {
     first_frame: bool,
     awaiting_ack: bool,
     painted: Option<PaintGeneration>,
+    last_emitted_seq: Option<u64>,
+    last_jpeg_seq: Option<u64>,
+    jpeg_cache: Option<jpeg::RowCache>,
     last_pixels: Option<crate::RgbaImage>,
     frames: VecDeque<ScreencastFrame>,
 }
@@ -31,10 +36,19 @@ impl Screencast {
             first_frame: true,
             awaiting_ack: false,
             painted: None,
+            last_emitted_seq: None,
+            last_jpeg_seq: None,
+            jpeg_cache: None,
             last_pixels: None,
             frames: VecDeque::new(),
         }
     }
+}
+
+fn needs_scaling(width: u32, height: u32, max_width: Option<u32>, max_height: Option<u32>) -> bool {
+    let over_w = max_width.is_some_and(|max| max > 0 && width > max);
+    let over_h = max_height.is_some_and(|max| max > 0 && height > max);
+    over_w || over_h
 }
 
 impl Engine {
@@ -156,7 +170,8 @@ impl Engine {
             clip: None,
             omit_background: false,
         };
-        let image = self.paint_frame(FrameId::MAIN, &request)?;
+        let (output, _) = self.paint_frame_incremental(FrameId::MAIN, &request)?;
+        let current_seq = self.scene.paint_seq();
         let painted = self.paint_generation();
         let (scroll_offset_x, scroll_offset_y) =
             self.frames
@@ -169,37 +184,66 @@ impl Engine {
                         (offset.x, offset.y)
                     })
                 });
-        let image = crate::render::scale_to_fit(image, options.max_width, options.max_height)
-            .map_err(|error| TabError::Render {
-                message: error.to_string(),
-            })?;
+        let scaled = needs_scaling(
+            output.width,
+            output.height,
+            options.max_width,
+            options.max_height,
+        );
+        let scaled_image = if scaled {
+            Some(
+                crate::render::scale_to_fit(
+                    self.scene.copy_image(),
+                    options.max_width,
+                    options.max_height,
+                )
+                .map_err(|error| TabError::Render {
+                    message: error.to_string(),
+                })?,
+            )
+        } else {
+            None
+        };
+
         let Some(state) = self.screencast.as_mut() else {
             return Ok(());
         };
         if let Some(painted) = painted {
             state.painted = Some(painted);
         }
-        if state.last_pixels.as_ref() == Some(&image) {
+        if frame_unchanged(
+            state,
+            &self.scene,
+            &output,
+            scaled_image.as_ref(),
+            current_seq,
+        ) {
+            state.last_emitted_seq = Some(current_seq);
             return Ok(());
         }
+
         let first_frame = std::mem::take(&mut state.first_frame);
         state.frame_counter = state.frame_counter.saturating_add(1);
         if !first_frame && state.frame_counter % u64::from(options.every_nth_frame.get()) != 0 {
             return Ok(());
         }
-        let data =
-            crate::render::encode_screenshot(&image, options.format.into()).map_err(|error| {
-                TabError::Render {
-                    message: error.to_string(),
-                }
-            })?;
+
+        let data = encode_screencast_frame(
+            state,
+            &self.scene,
+            &output,
+            scaled_image,
+            options.format,
+            current_seq,
+        )?;
+
         let timestamp = self
             .runtime
             .clock
             .now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |elapsed| elapsed.as_secs_f64());
-        state.last_pixels = Some(image);
+        state.last_emitted_seq = Some(current_seq);
         state.frames.push_back(ScreencastFrame {
             session_id,
             data,
@@ -215,5 +259,110 @@ impl Engine {
         });
         state.awaiting_ack = true;
         Ok(())
+    }
+}
+
+fn frame_unchanged(
+    state: &Screencast,
+    scene: &crate::render::ScenePainter,
+    output: &::paint::RasterOutput,
+    scaled_image: Option<&crate::RgbaImage>,
+    current_seq: u64,
+) -> bool {
+    if state.first_frame {
+        return false;
+    }
+    let consecutive = state
+        .last_emitted_seq
+        .is_some_and(|prev| prev.wrapping_add(1) == current_seq);
+    if consecutive
+        && !output.full_frame
+        && output.dirty_rects.is_empty()
+        && output.scroll_dx == 0
+        && output.scroll_dy == 0
+    {
+        return true;
+    }
+    match (&state.last_pixels, scaled_image) {
+        (Some(prev), Some(curr)) => prev == curr,
+        (Some(prev), None) => {
+            prev.width == output.width
+                && prev.height == output.height
+                && prev.data.as_slice() == scene.pixels()
+        }
+        _ => false,
+    }
+}
+
+fn encode_screencast_frame(
+    state: &mut Screencast,
+    scene: &crate::render::ScenePainter,
+    output: &::paint::RasterOutput,
+    scaled_image: Option<crate::RgbaImage>,
+    format: ScreencastFormat,
+    current_seq: u64,
+) -> Result<Vec<u8>, TabError> {
+    match format {
+        ScreencastFormat::Jpeg { quality } => {
+            let jpeg_opts = crate::render::screenshot_jpeg_options(quality);
+            let scaled = scaled_image.is_some();
+            let (width, height, rgba) = match &scaled_image {
+                Some(img) => (img.width, img.height, img.data.as_slice()),
+                None => (output.width, output.height, scene.pixels()),
+            };
+            let consecutive_jpeg = state
+                .last_jpeg_seq
+                .is_some_and(|prev| prev.wrapping_add(1) == current_seq);
+            let encoded = if let Some(cache) = state
+                .jpeg_cache
+                .as_mut()
+                .filter(|c| c.matches(width, height, jpeg_opts))
+            {
+                if !scaled
+                    && consecutive_jpeg
+                    && !output.full_frame
+                    && output.scroll_dx == 0
+                    && output.scroll_dy == 0
+                {
+                    let dirty_y: Vec<(u32, u32)> = output
+                        .dirty_rects
+                        .iter()
+                        .map(|r| (r.y, r.bottom()))
+                        .collect();
+                    cache.encode_dirty_bands(rgba, &dirty_y).map(<[u8]>::to_vec)
+                } else {
+                    cache.encode_reusing(rgba).map(<[u8]>::to_vec)
+                }
+            } else if let Some(cache) = jpeg::RowCache::encode(rgba, width, height, jpeg_opts) {
+                let bytes = cache.bytes().to_vec();
+                state.jpeg_cache = Some(cache);
+                Some(bytes)
+            } else {
+                None
+            };
+            let data = if let Some(bytes) = encoded {
+                state.last_jpeg_seq = Some(current_seq);
+                bytes
+            } else {
+                state.jpeg_cache = None;
+                state.last_jpeg_seq = None;
+                jpeg::encode(rgba, width, height, jpeg_opts).ok_or_else(|| TabError::Render {
+                    message: crate::render::RenderError::Encode.to_string(),
+                })?
+            };
+            state.last_pixels = None;
+            Ok(data)
+        }
+        ScreencastFormat::Png => {
+            let image = scaled_image.unwrap_or_else(|| scene.copy_image());
+            let data =
+                crate::render::encode_screenshot(&image, format.into()).map_err(|error| {
+                    TabError::Render {
+                        message: error.to_string(),
+                    }
+                })?;
+            state.last_pixels = Some(image);
+            Ok(data)
+        }
     }
 }

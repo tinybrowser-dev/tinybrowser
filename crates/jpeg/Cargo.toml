@@ -1,0 +1,13 @@
+[package]
+name = "jpeg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# `simd` adds AVX2 paths, chosen at run time. Other targets use the scalar code.
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }

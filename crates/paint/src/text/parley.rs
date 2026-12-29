@@ -1,4 +1,4 @@
-use anyrender::{AntiAliasing, GlyphPixelSnap, PaintScene};
+use crate::scene::{AntiAliasing, Glyph, GlyphPixelSnap, Paint, PaintScene};
 use kurbo::{Affine, Rect, Vec2};
 use layout::LayoutNodeExt;
 use layout::{
@@ -485,11 +485,11 @@ pub(crate) fn draw_glyph_run(
         normalized_coords,
         embolden,
         Fill::NonZero,
-        &anyrender::Paint::from(color),
+        &Paint::from(color),
         1.0,
         transform,
         glyph_xform,
-        glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
+        glyph_run.positioned_glyphs().map(|glyph| Glyph {
             id: glyph.id as _,
             x: glyph.x,
             y: glyph.y,

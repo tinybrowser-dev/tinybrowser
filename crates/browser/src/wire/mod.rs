@@ -50,6 +50,24 @@ pub struct RgbaSize {
     pub height: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaHeader {
+    pub width: u32,
+    pub height: u32,
+    pub full_frame: bool,
+    pub scroll_dx: i32,
+    pub scroll_dy: i32,
+    pub rects: Vec<PatchRect>,
+}
+
 impl From<renderer::RgbaImage> for RgbaFrame {
     fn from(image: renderer::RgbaImage) -> Self {
         Self {

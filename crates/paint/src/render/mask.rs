@@ -4,7 +4,7 @@ use crate::render::background::get_cyclic;
 
 use super::background::ImageLayerStyles;
 use super::{ALMOST_OPAQUE, ElementCx};
-use anyrender::{AntiAliasing, MaskMode, PaintScene};
+use crate::scene::{AntiAliasing, MaskMode, PaintScene};
 use layout::CopyStyleGetters as _;
 use layout::node::ImageData;
 use peniko::{BlendMode, Color, Compose, Fill, Mix};

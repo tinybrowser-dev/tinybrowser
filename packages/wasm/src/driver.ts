@@ -95,6 +95,7 @@ import type {
   RawPointerEvent,
   RawScreenshotRequest,
   RawTab,
+  RenderedDelta,
   RenderedFrame,
   ScreenshotRequest,
   StepResult,
@@ -1672,6 +1673,15 @@ export class BrowserTab {
     await this.#ensureFonts();
     this.#assertLive();
     return this.raw.render(renderWidth, renderHeight);
+  }
+
+  async renderDelta(width: number, height: number): Promise<RenderedDelta> {
+    this.#assertLive();
+    const renderWidth = dimension(width, "render width");
+    const renderHeight = dimension(height, "render height");
+    await this.#ensureFonts();
+    this.#assertLive();
+    return this.raw.renderDelta(renderWidth, renderHeight);
   }
 
   sessionStorage(origin: string): StorageEntry[] {

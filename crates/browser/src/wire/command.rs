@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use renderer::{EntryId, ExecutionTarget, FrameId, RemoteValue, TabError};
 
-use super::RgbaSize;
 use super::payload::{self, ReplyMismatch};
+use super::{DeltaHeader, RgbaSize};
 
 pub trait RendererRequest: Into<Command> {
     type Reply: Serialize + DeserializeOwned;
@@ -71,6 +71,12 @@ pub enum Screencast {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Render {
+    pub frame: FrameId,
+    pub request: renderer::RenderRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenderDelta {
     pub frame: FrameId,
     pub request: renderer::RenderRequest,
 }
@@ -269,6 +275,7 @@ pub enum Command {
     Screenshot(Screenshot),
     Screencast(Screencast),
     Render(Render),
+    RenderDelta(RenderDelta),
     DocumentGeneration(DocumentGeneration),
     WaitForJs(WaitForJs),
     WaitForServiceWorkerJs(WaitForServiceWorkerJs),
@@ -325,6 +332,7 @@ renderer_requests! {
     Screenshot => u32;
     Screencast => ();
     Render => RgbaSize;
+    RenderDelta => DeltaHeader;
     DocumentGeneration => u64;
     WaitForJs => ();
     WaitForServiceWorkerJs => ();
