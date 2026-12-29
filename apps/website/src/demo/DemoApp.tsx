@@ -1,7 +1,4 @@
-import { For, Show, createSignal, flush, onSettled, untrack, useContext } from "solid-js"
-import { RegistryContext, useAtomValue } from "@effect/atom-solid"
-import * as Effect from "effect/Effect"
-import * as AtomRegistry from "effect/reactivity/AtomRegistry"
+import { For, Show, createSignal, flush, onSettled, untrack } from "solid-js"
 import type {
   DomRect,
   InputEvent,
@@ -38,21 +35,20 @@ import {
   type UserAgentPreset,
 } from "./engine"
 import type { DemoContext, WorkerOpenedTab } from "./panels/context"
-import type { WorkerBrowser, WorkerTab } from "./worker/client"
+import type { WorkerBrowser, WorkerExtension, WorkerTab } from "./worker/client"
 import { QUICK_SITES, SNAPSHOT_SITES, type LabId } from "./labs"
 import { AgentPanel } from "./panels/AgentPanel"
 import { ElementsPanel } from "./panels/ElementsPanel"
 import { NotAnIframe, NOT_AN_IFRAME_URL } from "./labs/NotAnIframe"
 import { ScreenshotLab } from "./labs/ScreenshotLab"
 import { SnapshotLab } from "./labs/SnapshotLab"
-import { ExtensionPane, WebExtensionControls } from "./labs/WebExtensionLab"
+import { ExtensionPane, WebExtensionControls, type UbolState } from "./labs/WebExtensionLab"
 import { ConsolePanel } from "./shell/ConsolePanel"
 import { NetworkPanel } from "./shell/NetworkPanel"
 import { SettingsPanel } from "./shell/SettingsPanel"
 import { StoragePanel } from "./shell/StoragePanel"
 import { formatConsoleArgs, type ConsoleEntry } from "./shell/console"
 import { drawHighlightBox } from "./shell/overlay"
-import { hopsAtom } from "./hops"
 import { ariaBool } from "./ui"
 
 const PROGRESSIVE_PAINT_INTERVAL_MS = 200
@@ -135,14 +131,13 @@ export function DemoApp(props: { lab: LabId }) {
   const [consoleEntries, setConsoleEntries] = createSignal<ReadonlyArray<ConsoleEntry>>([])
   const [sourceHtml, setSourceHtml] = createSignal(interactiveAppHtml)
 
-  const registry = useContext(RegistryContext)
-  const [browserRuntime, setBrowserRuntime] = createSignal<
-    typeof import("./browser-runtime") | null
-  >(null)
-  const hopLog = useAtomValue(() => hopsAtom)
-  const hops = (): ReadonlyArray<HopEntry> =>
-    Array.from(hopLog().values()).filter(isOwnHop).reverse()
+  const [hopLog, setHopLog] = createSignal<ReadonlyMap<number, HopEntry>>(new Map())
+  const hops = (): ReadonlyArray<HopEntry> => Array.from(hopLog().values()).reverse()
   const requestCount = (): number => hops().length
+
+  const [ubolExtension, setUbolExtension] = createSignal<WorkerExtension | null>(null)
+  const [ubolPending, setUbolPending] = createSignal(false)
+  const [ubolError, setUbolError] = createSignal<string | null>(null)
 
   const [cookies, setCookies] = createSignal<ReadonlyArray<StorageCookie>>([])
   const [localEntries, setLocalEntries] = createSignal<ReadonlyArray<StorageEntry>>([])
@@ -162,6 +157,7 @@ export function DemoApp(props: { lab: LabId }) {
   let stackEl: HTMLElement | undefined
 
   let browser: WorkerBrowser | null = null
+  let disposed = false
   let sessionA: SessionState | null = null
   let openedTabClaim: ((opened: WorkerOpenedTab) => Promise<boolean> | boolean) | null = null
   let sessionB: SessionState | null = null
@@ -188,9 +184,27 @@ export function DemoApp(props: { lab: LabId }) {
     return activeSlotSignal() === "b" && sessionB !== null ? sessionB : sessionA
   }
 
-  function isOwnHop(hop: HopEntry): boolean {
-    if (lab !== "browse") return true
-    return hop.tabId === sessionA?.tab.tabId || hop.tabId === sessionB?.tab.tabId
+  const ubol: UbolState = {
+    extension: () => {
+      const ext = ubolExtension()
+      return ext === null || ext.isUninstalled() ? null : ext
+    },
+    pending: () => ubolPending(),
+    error: () => ubolError(),
+    setEnabled: async (enabled: boolean): Promise<boolean> => {
+      if (browser === null || ubolPending()) return false
+      setUbolPending(true)
+      setUbolError(null)
+      try {
+        setUbolExtension(await browser.setUbolEnabled(enabled))
+        return true
+      } catch (cause: unknown) {
+        setUbolError(`Install failed: ${formatError(cause)}`)
+        return false
+      } finally {
+        setUbolPending(false)
+      }
+    },
   }
 
   function bumpRevision(): void {
@@ -223,7 +237,7 @@ export function DemoApp(props: { lab: LabId }) {
   }
 
   function clearHops(): void {
-    registry.set(hopsAtom, new Map())
+    setHopLog(new Map())
   }
 
   function activeOverlay(): HTMLCanvasElement | undefined {
@@ -1178,23 +1192,50 @@ export function DemoApp(props: { lab: LabId }) {
 
   async function boot(): Promise<void> {
     try {
-      const runtime = await import("./browser-runtime")
-      const started = await Effect.runPromise(
-        AtomRegistry.getResult(registry, runtime.browserAtom, { suspendOnWaiting: true }),
-      )
+      const { startBrowser } = await import("./browser-runtime")
+      const started = await startBrowser({
+        onHopStart: (info) => {
+          setHopLog((current) =>
+            new Map(current).set(info.id, {
+              id: info.id,
+              tabId: info.tabId,
+              owner: info.owner,
+              method: info.method,
+              url: info.url,
+            }),
+          )
+        },
+        onHopSettled: (record) => {
+          setHopLog((current) =>
+            new Map(current).set(record.id, {
+              id: record.id,
+              tabId: record.tabId,
+              owner: record.owner,
+              method: record.method,
+              url: record.url,
+              record,
+            }),
+          )
+        },
+      })
+      if (disposed) {
+        started.terminate()
+        return
+      }
       browser = started
-      setBrowserRuntime(runtime)
       sessionA = await openSession(started, {
         slot: "a",
         label: "Profile A",
         lastSource: { kind: "url", url: LIVE_PAGE_URL },
       })
+      if (disposed) return
 
       setReady(true)
       flush()
 
       await startLab(sessionA)
     } catch (error: unknown) {
+      if (disposed) return
       setConsoleEntries([
         {
           id: 1,
@@ -1212,10 +1253,15 @@ export function DemoApp(props: { lab: LabId }) {
   onSettled(() => {
     void boot()
     return () => {
+      disposed = true
+      sessionA?.pump?.controller.abort()
+      sessionB?.pump?.controller.abort()
       if (diffTimer !== null) clearTimeout(diffTimer)
       if (viewportFrame !== null) cancelAnimationFrame(viewportFrame)
       if (viewportResizeTimer !== null) clearTimeout(viewportResizeTimer)
       stackResizeObserver?.disconnect()
+      browser?.terminate()
+      browser = null
     }
   })
 
@@ -1436,8 +1482,8 @@ export function DemoApp(props: { lab: LabId }) {
               <NotAnIframe ctx={ctx} />
             </Show>
 
-            <Show when={lab === "extensions" && ready() ? browserRuntime() : null}>
-              {(runtime) => <ExtensionPane ctx={ctx} ubol={runtime().ubolAtom} />}
+            <Show when={lab === "extensions" && ready()}>
+              <ExtensionPane ctx={ctx} ubol={ubol} />
             </Show>
           </div>
 
@@ -1503,12 +1549,12 @@ export function DemoApp(props: { lab: LabId }) {
             <ScreenshotLab ctx={ctx} />
           </Show>
 
-          <Show when={lab === "extensions" && ready() ? browserRuntime() : null}>
-            {(runtime) => <WebExtensionControls ctx={ctx} ubol={runtime().ubolAtom} />}
+          <Show when={lab === "extensions" && ready()}>
+            <WebExtensionControls ctx={ctx} ubol={ubol} />
           </Show>
         </div>
 
-        <aside class="demo-devtools" id="demo-devtools" aria-label="DevTools">
+        <aside class="demo-devtools" aria-label="DevTools">
           <div class="devtools-tabs" role="tablist" aria-label="DevTools tabs">
             <For each={DEVTOOLS_TABS}>
               {(tab) => (

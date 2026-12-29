@@ -1,14 +1,17 @@
 import { For, Show, createEffect, createSignal, onCleanup, onSettled, untrack } from "solid-js"
-import { useAtomSet, useAtomValue } from "@effect/atom-solid"
-import * as Cause from "effect/Cause"
-import * as AsyncResult from "effect/reactivity/AsyncResult"
 import type { InputEvent } from "@tinybrowser/wasm"
 
-import type { ubolAtom } from "../browser-runtime"
 import { applyRenderDelta, canvasPoint, formatError, keyInputEvent } from "../engine"
 import type { DemoContext, WorkerOpenedTab } from "../panels/context"
 import type { WorkerExtension, WorkerTab } from "../worker/client"
 import { setCanvasScale } from "../scale"
+
+export interface UbolState {
+  readonly extension: () => WorkerExtension | null
+  readonly pending: () => boolean
+  readonly error: () => string | null
+  readonly setEnabled: (enabled: boolean) => Promise<boolean>
+}
 
 export const WEB_EXTENSION_PAGE_URL = "https://www.gsmarena.com/"
 
@@ -33,35 +36,11 @@ const EXTENSION_PAGES: ReadonlyMap<string, ExtensionView> = new Map([
   ["/report.html", "report"],
 ])
 
-function installedExtension(
-  result: AsyncResult.AsyncResult<WorkerExtension | null, unknown>,
-): WorkerExtension | null {
-  return AsyncResult.match(result, {
-    onInitial: () => null,
-    onFailure: () => null,
-    onSuccess: (success) =>
-      success.value === null || success.value.isUninstalled() ? null : success.value,
-  })
-}
-
-export function WebExtensionControls(props: { ctx: DemoContext; ubol: typeof ubolAtom }) {
-  const ubol = useAtomValue(() => props.ubol)
-  const setEnabled = useAtomSet(() => props.ubol, { mode: "promise" })
-
-  const enabled = (): boolean => installedExtension(ubol()) !== null
-
-  const installError = (): string | null => {
-    const result = ubol()
-    if (result.waiting) return null
-    return AsyncResult.match(result, {
-      onInitial: () => null,
-      onFailure: (failure) => `Install failed: ${Cause.pretty(failure.cause)}`,
-      onSuccess: () => null,
-    })
-  }
+export function WebExtensionControls(props: { ctx: DemoContext; ubol: UbolState }) {
+  const enabled = (): boolean => props.ubol.extension() !== null
 
   async function apply(next: boolean): Promise<void> {
-    await setEnabled(next)
+    if (!(await props.ubol.setEnabled(next))) return
     await props.ctx.navigate(WEB_EXTENSION_PAGE_URL)
   }
 
@@ -75,7 +54,7 @@ export function WebExtensionControls(props: { ctx: DemoContext; ubol: typeof ubo
         <button
           class="demo-action"
           type="button"
-          disabled={!props.ctx.ready() || ubol().waiting}
+          disabled={!props.ctx.ready() || props.ubol.pending()}
           aria-pressed={enabled() ? "true" : "false"}
           onClick={() => void apply(!enabled())}
         >
@@ -84,13 +63,13 @@ export function WebExtensionControls(props: { ctx: DemoContext; ubol: typeof ubo
         <button
           class="demo-action"
           type="button"
-          disabled={!props.ctx.ready() || ubol().waiting}
+          disabled={!props.ctx.ready() || props.ubol.pending()}
           onClick={() => void props.ctx.navigate(WEB_EXTENSION_PAGE_URL)}
         >
           Reload the page
         </button>
       </div>
-      <Show when={installError()}>{(message) => <p class="lab-note">{message()}</p>}</Show>
+      <Show when={props.ubol.error()}>{(message) => <p class="lab-note">{message()}</p>}</Show>
       <p class="lab-note">
         Requests run inside tinybrowser through the demo proxy onto a canvas, so your host browser's
         ad blocker will not affect this test. The element zapper and picker don't work yet (
@@ -100,13 +79,12 @@ export function WebExtensionControls(props: { ctx: DemoContext; ubol: typeof ubo
   )
 }
 
-export function ExtensionPane(props: { ctx: DemoContext; ubol: typeof ubolAtom }) {
-  const ubol = useAtomValue(() => props.ubol)
+export function ExtensionPane(props: { ctx: DemoContext; ubol: UbolState }) {
   const [view, setView] = createSignal<ExtensionView>("popup")
   const [error, setError] = createSignal<string | null>(null)
   const [blank, setBlank] = createSignal(false)
 
-  const extension = (): WorkerExtension | null => installedExtension(ubol())
+  const extension = (): WorkerExtension | null => props.ubol.extension()
 
   const views = new Map<ExtensionView, { tab: WorkerTab; pageUrl: string }>()
   const sizes = new WeakMap<WorkerTab, { width: number; height: number; scale: number }>()

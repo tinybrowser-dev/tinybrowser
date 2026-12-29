@@ -1,3 +1,5 @@
+import { createUniqueId } from "solid-js"
+
 import { MAX_VIEWPORT_WIDTH, type UserAgentPreset } from "../engine"
 import { ariaBool } from "../ui"
 
@@ -19,15 +21,17 @@ interface SettingsPanelProps {
 }
 
 export function SettingsPanel(props: SettingsPanelProps) {
+  const viewportWidthId = createUniqueId()
+
   return (
     <>
       <div class="lab-control-row">
-        <label class="lab-row-label" for="vp-width">
+        <label class="lab-row-label" for={viewportWidthId}>
           Viewport
         </label>
         <div class="lab-group lab-vp-controls" role="group" aria-label="Viewport size">
           <input
-            id="vp-width"
+            id={viewportWidthId}
             type="range"
             min={320}
             max={MAX_VIEWPORT_WIDTH}
