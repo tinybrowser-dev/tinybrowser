@@ -17,6 +17,7 @@ const points = [...index].reverse().flatMap((entry) => {
       total: entry.totals.subtests,
       date: entry.date,
       sha: entry.sha ?? "",
+      wptRevision: entry.wpt_revision ?? "",
     },
   ]
 })
@@ -36,16 +37,38 @@ const x = (i: number) =>
   pad.left + (points.length <= 1 ? plotW / 2 : (i / (points.length - 1)) * plotW)
 const y = (pct: number) => pad.top + (1 - (pct - low) / span) * plotH
 
-const chartPoints = points.map((point, i) => ({
-  cx: Number(x(i).toFixed(2)),
-  cy: Number(y(point.pct).toFixed(2)),
-  pct: point.pct.toFixed(1),
-  counts: `${formatCount(point.pass)} / ${formatCount(point.total)}`,
-  date: formatShortDate(point.date),
-  sha: point.sha.slice(0, 8),
-}))
+const chartPoints = points.map((point, i) => {
+  const prev = i > 0 ? points[i - 1] : undefined
+  const pinChanged =
+    prev !== undefined &&
+    prev.wptRevision !== "" &&
+    point.wptRevision !== "" &&
+    prev.wptRevision !== point.wptRevision
+  return {
+    cx: Number(x(i).toFixed(2)),
+    cy: Number(y(point.pct).toFixed(2)),
+    pct: point.pct.toFixed(1),
+    counts: `${formatCount(point.pass)} / ${formatCount(point.total)}`,
+    date: formatShortDate(point.date),
+    sha: point.sha.slice(0, 8),
+    wpt: point.wptRevision.slice(0, 8),
+    pinChanged,
+  }
+})
 
-const line = chartPoints.map((point) => `${point.cx},${point.cy}`).join(" ")
+const segments: Array<string> = []
+let currentSegment: Array<string> = []
+for (const point of chartPoints) {
+  if (point.pinChanged && currentSegment.length > 0) {
+    segments.push(currentSegment.join(" "))
+    currentSegment = []
+  }
+  currentSegment.push(`${point.cx},${point.cy}`)
+}
+if (currentSegment.length > 0) {
+  segments.push(currentSegment.join(" "))
+}
+const pinBumps = chartPoints.filter((point) => point.pinChanged)
 const grid = [low, low + span / 2, high]
 const [firstPoint] = points
 const lastPoint = points.at(-1)
@@ -83,8 +106,21 @@ const last = lastPoint ? formatShortDate(lastPoint.date) : ""
             {value.toFixed(0)}%
           </text>
         </g>)}
+        {pinBumps.map((bump) => <g class="chart-pin-bump">
+          <line x1={bump.cx} x2={bump.cx} y1={pad.top} y2={height - pad.bottom} />
+          <text
+            x={bump.cx > width - 120 ? bump.cx - 4 : bump.cx + 4}
+            y={pad.top + 10}
+            text-anchor={bump.cx > width - 120 ? "end" : "start"}
+            class="axis chart-pin-label"
+          >
+            wpt {bump.wpt}
+          </text>
+        </g>)}
         <line class="chart-crosshair" x1="0" x2="0" y1={pad.top} y2={height - pad.bottom} hidden />
-        <polyline points={line} class="line" />
+        {segments.map((segment) => (
+          <polyline points={segment} class="line" />
+        ))}
         {chartPoints.map((point) => (
           <circle cx={point.cx} cy={point.cy} r="2.5" class="point" />
         ))}
@@ -113,6 +149,8 @@ const last = lastPoint ? formatShortDate(lastPoint.date) : ""
     counts: string
     date: string
     sha: string
+    wpt: string
+    pinChanged: boolean
   }
 
   for (const wrap of document.querySelectorAll<HTMLElement>("[data-chart]")) {
@@ -146,7 +184,11 @@ const last = lastPoint ? formatShortDate(lastPoint.date) : ""
 
       pctEl.textContent = `${point.pct}%`
       countsEl.textContent = point.counts
-      metaEl.textContent = point.sha ? `${point.date} · ${point.sha}` : point.date
+      const parts = [point.date]
+      if (point.sha) parts.push(point.sha)
+      if (point.pinChanged && point.wpt) parts.push(`wpt → ${point.wpt}`)
+      else if (point.wpt) parts.push(`wpt ${point.wpt}`)
+      metaEl.textContent = parts.join(" · ")
 
       const xRatio = point.cx / viewW
       const yRatio = point.cy / viewH

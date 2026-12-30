@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,9 +36,6 @@ impl Budgets {
         }
     }
 }
-
-// https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — the most renderers the command-line browser allows, so a test that opens many `noopener` windows runs as it does there.
-const RENDERER_LIMIT: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 
 const POLL: &str =
     "String(globalThis.__tinybrowser_result === undefined ? '' : globalThis.__tinybrowser_result)";
@@ -177,8 +173,7 @@ impl Session {
                     carrier: Arc::new(
                         EmbeddedCarrier::new()
                             .with_turn_budget(turn_budget)
-                            .with_expose_gc(true)
-                            .with_renderer_limit(RENDERER_LIMIT),
+                            .with_expose_gc(true),
                     ),
                     permission_request: None,
                     extension_test: false,

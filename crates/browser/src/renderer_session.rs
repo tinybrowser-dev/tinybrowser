@@ -1,3 +1,4 @@
+use rt::SyncMutex;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -20,8 +21,8 @@ use crate::wire::MAX_BODY_CHUNK_BYTES;
 use crate::wire::service::{self, browsing, messaging, network, storage, websocket, worker};
 use crate::wire::{
     AssignmentReleased, BrowserCall, Command, FromRenderer, HostNotice, RendererAssignmentId,
-    RendererCall, RendererNotice, RendererReply, RendererRequest, ReplyMismatch, ReplyPayload,
-    ResponseStart, ServiceCall, ServicePayload, ServiceRequest, ToRenderer, command,
+    RendererCall, RendererGroup, RendererNotice, RendererReply, RendererRequest, ReplyMismatch,
+    ReplyPayload, ResponseStart, ServiceCall, ServicePayload, ServiceRequest, ToRenderer, command,
 };
 use renderer::{OpenerPolicy, WindowId};
 
@@ -898,8 +899,13 @@ impl ServiceWorkerHost for HostServices {
 }
 
 pub(crate) struct Session {
-    group: EngineGroup,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-formalism — each browsing context group owns its own JS runtime, timezone, and DOM store inside a shared site renderer.
+    groups: HashMap<RendererGroup, EngineGroup>,
+    engine_groups: HashMap<RendererAssignmentId, RendererGroup>,
+    group_stops: Arc<SyncMutex<HashMap<RendererGroup, Arc<Stop>>>>,
     fonts: renderer::Fonts,
+    worker_hosting: renderer::WorkerHosting,
+    js_heap_limit: renderer::JsHeapLimit,
     engines: BTreeMap<RendererAssignmentId, Engine>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a slice that ran out of time continues with the page it did not reach, so a busy page cannot starve the pages after it.
     resume_at: Option<RendererAssignmentId>,
@@ -921,10 +927,30 @@ impl Session {
         client: Arc<dyn HostClient>,
         worker_hosting: renderer::WorkerHosting,
     ) -> Self {
+        Self::with_group_stops(
+            stop,
+            Arc::new(SyncMutex::new(HashMap::new())),
+            wake,
+            client,
+            worker_hosting,
+        )
+    }
+
+    pub(crate) fn with_group_stops(
+        stop: Arc<Stop>,
+        group_stops: Arc<SyncMutex<HashMap<RendererGroup, Arc<Stop>>>>,
+        wake: Arc<Notify>,
+        client: Arc<dyn HostClient>,
+        worker_hosting: renderer::WorkerHosting,
+    ) -> Self {
         let fonts = renderer::Fonts::system();
         Self {
-            group: EngineGroup::new(&fonts, worker_hosting),
+            groups: HashMap::new(),
+            engine_groups: HashMap::new(),
+            group_stops,
             fonts,
+            worker_hosting,
+            js_heap_limit: renderer::JsHeapLimit::default(),
             engines: BTreeMap::new(),
             resume_at: None,
             quiet_since: None,
@@ -955,8 +981,8 @@ impl Session {
             Some(Frame::Notify(notice)) => self.handle_notice(notice),
             Some(Frame::Call {
                 id,
-                body: RendererCall::Assign { assignment },
-            }) => self.handle_assign(out, id, assignment),
+                body: RendererCall::Assign { assignment, group },
+            }) => self.handle_assign(out, id, assignment, group),
             Some(Frame::Call {
                 id,
                 body:
@@ -991,9 +1017,10 @@ impl Session {
         out: &mut impl FnMut(FromRenderer) -> bool,
         id: RequestId,
         assignment: RendererAssignmentId,
+        group: RendererGroup,
     ) -> bool {
         self.generations.insert(assignment, 0);
-        self.assign_engine(assignment);
+        self.assign_engine(assignment, group);
         reply_result(out, id, (assignment, Ok(())))
     }
 
@@ -1004,7 +1031,16 @@ impl Session {
                 js_heap_limit,
             } => {
                 self.identity = *identity;
-                self.group.set_js_heap_limit(js_heap_limit);
+                self.js_heap_limit = js_heap_limit;
+                for engine_group in self.groups.values() {
+                    engine_group.set_js_heap_limit(js_heap_limit);
+                }
+                true
+            }
+            HostNotice::Adopt { assignment, opener } => {
+                if let Some(&group) = self.engine_groups.get(&opener) {
+                    self.engine_groups.insert(assignment, group);
+                }
                 true
             }
             HostNotice::Release { assignment } => {
@@ -1012,6 +1048,9 @@ impl Session {
                 self.generations.remove(&assignment);
                 if let Some(mut engine) = self.engines.remove(&assignment) {
                     engine.release();
+                }
+                if let Some(group) = self.engine_groups.remove(&assignment) {
+                    self.reclaim_group_if_empty(group);
                 }
                 true
             }
@@ -1169,7 +1208,7 @@ impl Session {
 
     fn collect_when_quiet(&mut self, now: Instant, ran: bool) -> Option<Instant> {
         if ran
-            || !self.group.has_released_realms()
+            || !self.groups.values().any(EngineGroup::has_released_realms)
             || self
                 .engines
                 .values()
@@ -1183,7 +1222,9 @@ impl Session {
             return Some(due);
         }
         self.quiet_since = None;
-        self.group.collect_released_realms();
+        for engine_group in self.groups.values() {
+            engine_group.collect_released_realms();
+        }
         None
     }
 
@@ -1191,6 +1232,8 @@ impl Session {
         for mut engine in std::mem::take(&mut self.engines).into_values() {
             engine.shutdown();
         }
+        self.engine_groups.clear();
+        self.groups.clear();
     }
 
     fn handle_request_end(
@@ -1280,28 +1323,61 @@ impl Session {
         }
     }
 
-    fn assign_engine(&mut self, assignment: RendererAssignmentId) {
+    fn assign_engine(&mut self, assignment: RendererAssignmentId, group: RendererGroup) {
         if self.engines.contains_key(&assignment) {
             return;
         }
+        let engine_group = self.groups.entry(group).or_insert_with(|| {
+            let created = EngineGroup::new(&self.fonts, self.worker_hosting);
+            created.set_js_heap_limit(self.js_heap_limit);
+            created
+        });
+        let stop = {
+            let mut stops = self.group_stops.lock();
+            Arc::clone(stops.entry(group).or_insert_with(|| {
+                let stop = Arc::new(Stop::new());
+                if self.stop.is_set() {
+                    stop.request();
+                }
+                stop
+            }))
+        };
         let assignment_services = Arc::new(HostServices::new(assignment, Arc::clone(&self.client)));
+        self.engine_groups.insert(assignment, group);
         self.engines.insert(
             assignment,
             Engine::in_group(
-                &self.group,
+                engine_group,
                 assignment_services,
-                Arc::clone(&self.stop),
+                stop,
                 Arc::clone(&self.wake),
                 self.identity.clone(),
             ),
         );
     }
 
+    fn reclaim_group_if_empty(&mut self, group: RendererGroup) {
+        if self
+            .engine_groups
+            .values()
+            .any(|candidate| *candidate == group)
+        {
+            return;
+        }
+        self.groups.remove(&group);
+        self.group_stops.lock().remove(&group);
+    }
+
     fn drain_pending_windows(&mut self) {
-        for (assignment, engine) in self.group.take_pending_windows() {
-            self.engines
-                .entry(RendererAssignmentId::new(assignment))
-                .or_insert(engine);
+        let mut pending = Vec::new();
+        for (&group, engine_group) in &self.groups {
+            for (assignment, engine) in engine_group.take_pending_windows() {
+                pending.push((group, RendererAssignmentId::new(assignment), engine));
+            }
+        }
+        for (group, assignment, engine) in pending {
+            self.engine_groups.insert(assignment, group);
+            self.engines.entry(assignment).or_insert(engine);
         }
     }
 

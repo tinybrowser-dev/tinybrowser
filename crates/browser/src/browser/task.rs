@@ -1596,8 +1596,6 @@ impl BrowserTask {
         let Some((mut task, removed)) = self.tabs.remove(id) else {
             return Err(BrowserError::UnknownTab);
         };
-        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the tab's renderer starts leaving the process budget here, so a page that needs that slot waits for this teardown instead of failing.
-        self.renderers.registry().begin_tab_teardown(id);
         self.prompt_broker.dismiss_tab(id);
         self.network_broker.clear_tab(id);
         self.context.extension_api().forget_navigation(id);
@@ -1796,6 +1794,17 @@ impl BrowserTask {
             network,
             partition,
         );
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
+        if !opener
+            .process()
+            .notify(crate::wire::HostNotice::Adopt {
+                assignment: assignment.id(),
+                opener: opener.id(),
+            })
+            .await
+        {
+            return None;
+        }
         let navigates = url.is_some_and(|url| url.as_str() != "about:blank");
         let adoption = if navigates {
             RendererAdoption::Navigating

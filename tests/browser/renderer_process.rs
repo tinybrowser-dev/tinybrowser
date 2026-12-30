@@ -555,9 +555,29 @@ fn wait_for_url(client: &mut cdp::Client, target: &str, url: &str, what: &str) {
     });
 }
 
+fn set_and_assert_timezone(client: &mut cdp::Client, target: &str, session: &str, tz: &str) {
+    client
+        .call(
+            "Emulation.setTimezoneOverride",
+            &json!({"timezoneId": tz}),
+            Some(session),
+        )
+        .expect("set timezone");
+    assert_eq!(
+        eval(
+            client,
+            target,
+            "Intl.DateTimeFormat().resolvedOptions().timeZone"
+        )
+        .unwrap(),
+        format!("\"{tz}\"")
+    );
+}
+
+// https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
 // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
 #[test]
-fn same_site_assignments_share_only_within_a_browsing_context_group() {
+fn same_site_tabs_share_one_renderer_with_isolated_groups_and_timezones() {
     let server = TestServer::start(
         vec![(
             "/",
@@ -568,8 +588,8 @@ fn same_site_assignments_share_only_within_a_browsing_context_group() {
     let address = server.address();
     let url = format!("http://{address}/");
 
-    let mut fixture = Fixture::new("tinybrowser-renderer-budget");
-    fixture.spawn_daemon_with_env("TINYBROWSER_RENDERER_PROCESS_LIMIT", "1");
+    let mut fixture = Fixture::new("tinybrowser-renderer-shared-site");
+    fixture.spawn_daemon();
     let _ = fixture.wait_json();
     let daemon = daemon_pid(&fixture);
     wait_for_renderer_count(daemon, 1, Duration::from_secs(5));
@@ -581,6 +601,7 @@ fn same_site_assignments_share_only_within_a_browsing_context_group() {
         .expect("enable");
     navigate(&mut client, &first_session, &url);
     wait_for_url(&mut client, &first, &url, "the first page to load");
+    wait_for_renderer_count(daemon, 2, Duration::from_secs(5));
 
     let known = target_ids(&mut client);
     assert_eq!(
@@ -592,19 +613,13 @@ fn same_site_assignments_share_only_within_a_browsing_context_group() {
         .unwrap(),
         "true"
     );
-    let mut popup = None;
-    for _ in 0..50 {
-        popup = target_ids(&mut client)
+    let popup = test_support::wait_until("the popup target", Duration::from_secs(5), || {
+        target_ids(&mut client)
             .into_iter()
-            .find(|id| !known.contains(id));
-        if popup.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let popup = popup.expect("the popup target");
+            .find(|id| !known.contains(id))
+    });
     wait_for_url(&mut client, &popup, &url, "the popup to load");
-    assert_eq!(renderer_children(daemon).len(), 1);
+    assert_eq!(renderer_children(daemon).len(), 2);
     assert_eq!(
         eval(&mut client, &first, "window.marker = 41").unwrap(),
         "41"
@@ -620,34 +635,34 @@ fn same_site_assignments_share_only_within_a_browsing_context_group() {
         .call("Page.enable", &json!({}), Some(&second_session))
         .expect("enable");
     navigate(&mut client, &second_session, &url);
-    std::thread::sleep(Duration::from_millis(500));
-    let blocked = eval(&mut client, &second, "document.URL");
-    assert!(
-        blocked
-            .as_ref()
-            .map_or(true, |loaded| loaded != &format!("\"{url}\"")),
-        "an independent tab did not load on a renderer from another browsing context group: {blocked:?}"
-    );
+    wait_for_url(&mut client, &second, &url, "the second page to load");
     assert_eq!(
         renderer_children(daemon).len(),
-        1,
-        "the independent tab spent no renderer of its own"
+        2,
+        "independent same-site tabs share one renderer process"
+    );
+    assert_eq!(
+        eval(&mut client, &second, "typeof window.marker").unwrap(),
+        "\"undefined\""
+    );
+
+    set_and_assert_timezone(&mut client, &first, &first_session, "Asia/Tokyo");
+    set_and_assert_timezone(&mut client, &second, &second_session, "UTC");
+    assert_eq!(
+        eval(
+            &mut client,
+            &first,
+            "Intl.DateTimeFormat().resolvedOptions().timeZone"
+        )
+        .unwrap(),
+        "\"Asia/Tokyo\""
     );
 
     close(&mut client, &first);
     assert_eq!(eval(&mut client, &popup, "2+2").unwrap(), "4");
-    close(&mut client, &popup);
-    test_support::wait_until(
-        "the independent tab to load on the reclaimed renderer",
-        Duration::from_secs(5),
-        || {
-            navigate(&mut client, &second_session, &url);
-            eval(&mut client, &second, "document.URL")
-                .ok()
-                .and_then(|loaded| (loaded == format!("\"{url}\"")).then_some(()))
-        },
-    );
     assert_eq!(eval(&mut client, &second, "2+2").unwrap(), "4");
+    close(&mut client, &popup);
+    close(&mut client, &second);
     wait_for_renderer_count(daemon, 1, Duration::from_secs(5));
 }
 

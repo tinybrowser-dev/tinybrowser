@@ -17,7 +17,6 @@ pub(crate) struct ServeConfig {
     pub(crate) data_home: PathBuf,
     pub(crate) port: Option<u16>,
     pub(crate) sandbox: RendererSandbox,
-    pub(crate) process_limit: usize,
     pub(crate) fonts: FontConfig,
     pub(crate) renderer_env: Vec<(String, String)>,
     pub(crate) log: LogConfig,
@@ -179,10 +178,6 @@ pub(crate) enum CliError {
         "invalid value '{0}' for 'TINYBROWSER_SERVICE_WORKER_IDLE_MS'; expected a positive integer"
     )]
     InvalidServiceWorkerIdleTimeout(String),
-    #[error(
-        "invalid value '{0}' for 'TINYBROWSER_RENDERER_PROCESS_LIMIT'; expected a positive integer"
-    )]
-    InvalidRendererProcessLimit(String),
     #[error(transparent)]
     DataHome(#[from] io::Error),
 }
@@ -1572,7 +1567,6 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             data_home: default_data_home()?,
             port: self.port,
             sandbox: self.sandbox.unwrap_or(RendererSandbox::Enabled),
-            process_limit: process_limit_from_env()?,
             fonts: font_config_from_env(),
             renderer_env: renderer_env(),
             log,
@@ -1704,70 +1698,6 @@ fn parse_renderer_call_policy(value: Option<&OsStr>) -> Result<RendererCallPolic
         |millis| RendererCallPolicy::with_request_timeout_millis(millis).ok(),
         CliError::InvalidRendererRequestTimeout,
     )
-}
-
-fn process_limit_from_env() -> Result<usize, CliError> {
-    match std::env::var_os("TINYBROWSER_RENDERER_PROCESS_LIMIT") {
-        Some(value) => parse_process_limit(&value),
-        None => Ok(default_process_limit()),
-    }
-}
-
-fn parse_process_limit(value: &OsStr) -> Result<usize, CliError> {
-    parse_positive_value(
-        value,
-        |limit| usize::try_from(limit).ok().filter(|limit| *limit > 0),
-        CliError::InvalidRendererProcessLimit,
-    )
-}
-
-fn default_process_limit() -> usize {
-    if let Some(available_kib) = system_memory_kib() {
-        return (available_kib / (64 * 1024)).clamp(1, 128);
-    }
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .saturating_mul(2)
-        .clamp(1, 128)
-}
-
-fn system_memory_kib() -> Option<usize> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        parse_meminfo_kib(&text, "MemAvailable:").or_else(|| parse_meminfo_kib(&text, "MemTotal:"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let output = std::process::Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let bytes = std::str::from_utf8(&output.stdout)
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()?;
-        usize::try_from(bytes / 1024).ok()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    {
-        None
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn parse_meminfo_kib(text: &str, prefix: &str) -> Option<usize> {
-    text.lines().find_map(|line| {
-        line.strip_prefix(prefix)?
-            .split_whitespace()
-            .next()?
-            .parse::<usize>()
-            .ok()
-    })
 }
 
 fn font_config_from_env() -> FontConfig {

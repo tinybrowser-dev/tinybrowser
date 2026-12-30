@@ -2,7 +2,6 @@ use rt::SyncMutex;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
-use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,9 +20,6 @@ use crate::wire::{
     service::{network, websocket},
 };
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct — UA-defined: each embedded renderer is one OS thread with its own event loop and stack, so the cap bounds the stack and event-loop state the embedded carrier reserves.
-const DEFAULT_RENDERER_LIMIT: NonZeroUsize = NonZeroUsize::new(8).unwrap();
-
 // https://html.spec.whatwg.org/multipage/browsers.html#top-level-browsing-context — a page runs the same Rust DOM and layout code on an embedded renderer thread as in the renderer process, whose main thread gets the platform default stack, so this thread reserves the same amount: deep document walks and serializations recurse past a smaller one.
 const EMBEDDED_RENDERER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
@@ -31,7 +27,6 @@ pub struct EmbeddedCarrier {
     prompt_handler: Option<Arc<PromptHandler>>,
     turn_budget: std::time::Duration,
     expose_gc: bool,
-    renderer_limit: NonZeroUsize,
 }
 
 impl Default for EmbeddedCarrier {
@@ -47,15 +42,7 @@ impl EmbeddedCarrier {
             prompt_handler: None,
             turn_budget: renderer::TURN_SCRIPT_BUDGET,
             expose_gc: false,
-            renderer_limit: DEFAULT_RENDERER_LIMIT,
         }
-    }
-
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — every group needs its own renderer, so a page that opens more `noopener` windows than this fails to navigate the rest.
-    #[must_use]
-    pub const fn with_renderer_limit(mut self, renderer_limit: NonZeroUsize) -> Self {
-        self.renderer_limit = renderer_limit;
-        self
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a host that drives the clock must regain control between page turns.
@@ -81,10 +68,6 @@ impl EmbeddedCarrier {
 }
 
 impl RendererCarrier for EmbeddedCarrier {
-    fn renderer_limit(&self) -> usize {
-        self.renderer_limit.get()
-    }
-
     fn prompt_handler(&self) -> Option<Arc<PromptHandler>> {
         self.prompt_handler.clone()
     }
@@ -532,16 +515,15 @@ async fn wait_for_deadline(deadline: Option<Instant>, manual: bool) {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::num::NonZeroUsize;
     use std::pin::Pin;
     use std::sync::Arc;
     use std::time::Duration;
 
-    use renderer::{ExecutionTarget, FrameId, RemoteValue, ScriptSource, TabError};
+    use renderer::{ExecutionTarget, FrameId, RemoteValue, ScriptSource};
     use tokio::sync::watch;
     use tokio::task::LocalSet;
 
-    use super::{DEFAULT_RENDERER_LIMIT, EmbeddedCarrier};
+    use super::EmbeddedCarrier;
     use crate::actor::{ExecuteScriptOptions, GotoOutcome, RunUntilJsTrueOptions, TabEvent};
     use crate::browser::{Browser, BrowserOptions};
     use crate::carrier::{RendererCarrier, RendererLink};
@@ -1513,7 +1495,7 @@ mod tests {
                         .expect("60 seconds is positive"),
                 );
                 let handle = browser.handle();
-                for round in 0..=DEFAULT_RENDERER_LIMIT.get() {
+                for round in 0..=8 {
                     let context = handle.create_user_context().await.expect("a user context");
                     let tab = handle
                         .create_tab(&context)
@@ -1548,148 +1530,6 @@ mod tests {
                 browser.close().await.expect("browser closes");
             },
             "removing a user context kept its service workers' renderers busy",
-        )
-        .await;
-    }
-
-    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a navigation waits for a renderer process that is being torn down, because that teardown is bounded and the process is already gone.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_page_waits_for_a_renderer_slot_instead_of_failing_its_navigation() {
-        run_embedded(
-            Duration::from_secs(30),
-            async {
-                let browser = open(Arc::new(EmbeddedCarrier::new()));
-                let handle = browser.handle();
-                let mut tabs = Vec::new();
-                for _ in 0..DEFAULT_RENDERER_LIMIT.get() {
-                    let context = handle.create_user_context().await.expect("a user context");
-                    let tab = handle.create_tab(&context).await.expect("a tab");
-                    tab.goto("https://example.test/a").await.expect("a page");
-                    let loaded = tab
-                        .run_until_js_true(RunUntilJsTrueOptions {
-                            target: ExecutionTarget::MAIN,
-                            source: ScriptSource::Page("document.URL === 'https://example.test/a'"),
-                            timeout: Some(Duration::from_secs(10)),
-                        })
-                        .await
-                        .expect("the first page loads");
-                    assert!(loaded, "the first page loads");
-                    tabs.push((context, tab));
-                }
-                let (busy_context, busy) = tabs.remove(0);
-                let script = rt::spawn({
-                    let busy = busy.clone();
-                    async move {
-                        busy.execute_script(ExecuteScriptOptions {
-                            target: ExecutionTarget::MAIN,
-                            source: ScriptSource::Page("while (true) {}"),
-                            timeout: Some(Duration::from_millis(300)),
-                        })
-                        .await
-                    }
-                });
-                rt::sleep(Duration::from_millis(20)).await;
-                handle
-                    .close_tab(busy.id())
-                    .await
-                    .expect("the busy tab closes");
-                let context = handle.create_user_context().await.expect("a user context");
-                let waiting = handle.create_tab(&context).await.expect("a waiting tab");
-                let outcome = waiting.goto("https://example.test/b").await;
-                let loaded = waiting
-                    .run_until_js_true(RunUntilJsTrueOptions {
-                        target: ExecutionTarget::MAIN,
-                        source: ScriptSource::Page("document.URL === 'https://example.test/b'"),
-                        timeout: Some(Duration::from_secs(5)),
-                    })
-                    .await;
-                assert!(
-                    matches!(outcome, Ok(GotoOutcome::CrossDocument)) && matches!(loaded, Ok(true)),
-                    "a page waits for the slot the busy tab releases: {outcome:?} {loaded:?}"
-                );
-                let interrupted = script.await.expect("the busy script task ran");
-                assert!(
-                    interrupted.is_err(),
-                    "the busy script is cut by its timeout"
-                );
-                handle
-                    .close_tab(waiting.id())
-                    .await
-                    .expect("the waiting tab closes");
-                handle
-                    .remove_user_context(&context)
-                    .await
-                    .expect("the context closes");
-                handle
-                    .remove_user_context(&busy_context)
-                    .await
-                    .expect("the busy context closes");
-                browser.close().await.expect("browser closes");
-            },
-            "a page failed its navigation while another renderer was being torn down",
-        )
-        .await;
-    }
-
-    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — a live renderer never gives its slot back, so a page that finds every slot held by one must fail its navigation at once instead of waiting for a release that never comes.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_page_fails_at_once_when_live_renderers_hold_every_slot() {
-        run_embedded(
-            Duration::from_secs(20),
-            async {
-                let browser = open(Arc::new(EmbeddedCarrier::new()));
-                let handle = browser.handle();
-                let mut tabs = Vec::new();
-                for _ in 0..DEFAULT_RENDERER_LIMIT.get() {
-                    let context = handle.create_user_context().await.expect("a user context");
-                    let tab = handle.create_tab(&context).await.expect("a tab");
-                    tab.goto("https://example.test/a").await.expect("a page");
-                    let loaded = tab
-                        .run_until_js_true(RunUntilJsTrueOptions {
-                            target: ExecutionTarget::MAIN,
-                            source: ScriptSource::Page("document.URL === 'https://example.test/a'"),
-                            timeout: Some(Duration::from_secs(10)),
-                        })
-                        .await
-                        .expect("the page loads");
-                    assert!(loaded, "the page loads");
-                    tabs.push((context, tab));
-                }
-                let context = handle.create_user_context().await.expect("a user context");
-                let waiting = handle.create_tab(&context).await.expect("a waiting tab");
-                let outcome = rt::timeout(Duration::from_secs(2), async {
-                    let _ = waiting.goto("https://example.test/b").await;
-                    waiting
-                        .run_until_js_true(RunUntilJsTrueOptions {
-                            target: ExecutionTarget::MAIN,
-                            source: ScriptSource::Page("document.URL === 'https://example.test/b'"),
-                            timeout: Some(Duration::from_secs(2)),
-                        })
-                        .await
-                })
-                .await;
-                assert!(
-                    matches!(outcome, Ok(Err(TabError::RendererUnavailable { .. }))),
-                    "a full budget of live renderers fails the page at once: {outcome:?}"
-                );
-                handle
-                    .close_tab(waiting.id())
-                    .await
-                    .expect("the waiting tab closes");
-                handle
-                    .remove_user_context(&context)
-                    .await
-                    .expect("the context closes");
-                for (context, tab) in tabs {
-                    handle.close_tab(tab.id()).await.expect("the tab closes");
-                    handle
-                        .remove_user_context(&context)
-                        .await
-                        .expect("the context closes");
-                }
-                browser.close().await.expect("browser closes");
-            },
-            "a full budget of live renderers hung the page",
         )
         .await;
     }
@@ -1732,23 +1572,21 @@ mod tests {
         .await;
     }
 
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — independently created tabs spend one renderer each, a popup shares its opener's renderer, and closing tabs return their slots to the budget.
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — independent same-site tabs share one renderer while keeping separate agent clusters, and a popup joins its opener's group.
     #[tokio::test(flavor = "current_thread")]
-    async fn independent_tabs_spend_a_renderer_each_and_closing_reclaims_it() {
+    async fn same_site_tabs_share_a_renderer_with_isolated_groups() {
         run_embedded(
             Duration::from_secs(60),
             async {
-                let browser = open(Arc::new(
-                    EmbeddedCarrier::new()
-                        .with_renderer_limit(NonZeroUsize::new(2).expect("a limit")),
-                ));
+                let browser = open(Arc::new(EmbeddedCarrier::new()));
                 let handle = browser.handle();
                 let first = open_page(&browser, "https://example.test/a").await;
                 let second = open_page(&browser, "https://example.test/b").await;
+                let third = open_page(&browser, "https://example.test/a").await;
 
                 first
                     .execute_script(page(
-                        "window.__popup = window.open('https://example.test/a'); !!window.__popup",
+                        "window.__marker = 41; window.__popup = window.open('https://example.test/a'); !!window.__popup",
                     ))
                     .await
                     .expect("the popup opens");
@@ -1756,7 +1594,7 @@ mod tests {
                     .all_tabs()
                     .expect("tabs")
                     .into_iter()
-                    .find(|id| *id != first.id() && *id != second.id())
+                    .find(|id| *id != first.id() && *id != second.id() && *id != third.id())
                     .expect("the popup is a tab");
                 let popup = handle.tab(popup_id).expect("the popup handle");
                 let loaded = popup
@@ -1767,49 +1605,21 @@ mod tests {
                     })
                     .await
                     .expect("the popup loads");
-                assert!(
-                    loaded,
-                    "a popup shares its opener's renderer even when the budget is full"
+                assert!(loaded, "the popup loads");
+                assert_eq!(
+                    third
+                        .execute_script(page("typeof window.__marker"))
+                        .await
+                        .expect("third marker"),
+                    RemoteValue::String("undefined".to_owned())
                 );
-
-                let third = handle
-                    .create_tab(&UserContextId::default_context())
-                    .await
-                    .expect("a third tab");
-                let _begun = third.goto("https://example.test/a").await;
-                let blocked = third
-                    .run_until_js_true(RunUntilJsTrueOptions {
-                        target: ExecutionTarget::MAIN,
-                        source: ScriptSource::Page(
-                            "document.URL === 'https://example.test/a'",
-                        ),
-                        timeout: Some(Duration::from_secs(2)),
-                    })
-                    .await;
-                assert!(
-                    matches!(blocked, Err(TabError::RendererUnavailable { .. })),
-                    "an independent tab cannot share a renderer across browsing context groups: {blocked:?}"
-                );
-
                 handle.close_tab(popup.id()).await.expect("the popup closes");
                 handle.close_tab(first.id()).await.expect("the first tab closes");
-                let outcome = third.goto("https://example.test/a").await;
-                assert!(
-                    matches!(outcome, Ok(GotoOutcome::CrossDocument)),
-                    "closing tabs reclaim their renderer for the waiting tab: {outcome:?}"
-                );
-                let loaded = third
-                    .run_until_js_true(RunUntilJsTrueOptions {
-                        target: ExecutionTarget::MAIN,
-                        source: ScriptSource::Page("document.title === 'a'"),
-                        timeout: Some(Duration::from_secs(10)),
-                    })
-                    .await
-                    .expect("the third tab loads");
-                assert!(loaded, "the third tab loads on the reclaimed renderer");
+                handle.close_tab(second.id()).await.expect("the second tab closes");
+                handle.close_tab(third.id()).await.expect("the third tab closes");
                 browser.close().await.expect("browser closes");
             },
-            "independent tabs did not spend or reclaim renderers by browsing context group",
+            "same-site tabs did not share a renderer cleanly",
         )
         .await;
     }
