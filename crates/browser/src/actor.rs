@@ -4498,11 +4498,11 @@ impl Tab {
         let Some(state) = self.renderer_document_state().await else {
             return;
         };
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps — the load handler can change the URL of the document, so the URL to compare is the one from before the handler ran, which the event carries.
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps — the load handler or a same-document history traversal can change the URL of the document without replacing it, so either the event URL or the live document URL matches the current document.
         let matches = if self.navigation.is_active() {
             url == expected.as_str()
         } else {
-            same_document(&expected, url)
+            same_document(&expected, url) || same_document(&expected, &state.url)
         };
         if state.ready_state != renderer::ReadyState::Complete || !matches {
             return;
