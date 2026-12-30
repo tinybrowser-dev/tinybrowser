@@ -1370,9 +1370,13 @@ fn message_related(context: &ServiceContext, assignment: &Assignment, target: Ta
     let Some(tab) = assignment.tab() else {
         return false;
     };
-    target == tab
-        || context.tabs.opener(target) == Some(tab)
-        || context.tabs.opener(tab) == Some(target)
+    if target == tab {
+        return true;
+    }
+    if context.tabs.browsing_context_group(target) != context.tabs.browsing_context_group(tab) {
+        return false;
+    }
+    context.tabs.opener(target) == Some(tab) || context.tabs.opener(tab) == Some(target)
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-closable
@@ -1383,7 +1387,10 @@ fn spawn_window_close(
     target: TabId,
 ) {
     rt::spawn(async move {
-        if target != caller && tabs.opener(target) != Some(caller) {
+        if target != caller
+            && (tabs.opener(target) != Some(caller)
+                || tabs.browsing_context_group(target) != tabs.browsing_context_group(caller))
+        {
             return;
         }
         let Ok(tab) = browser.tab(target) else {
@@ -1785,6 +1792,11 @@ async fn route_window_call(
             if let Ok(target) = TabId::try_from(window) {
                 spawn_window_close(context.browser.clone(), context.tabs.clone(), tab, target);
             }
+        }
+        BrowsingContextCall::WindowClosed(browsing::WindowClosed { window }) => {
+            let closed = TabId::try_from(window)
+                .map_or(true, |target| context.tabs.is_window_closed(tab, target));
+            send_typed_reply::<browsing::WindowClosed>(&context.responder, id, &closed).await?;
         }
         BrowsingContextCall::Opener(_) => {
             let opener = context.tabs.window_opener(tab).map(TabId::window);
@@ -3332,6 +3344,11 @@ impl ServiceContext {
                     spawn_window_close(self.browser.clone(), self.tabs.clone(), caller, target);
                 }
                 Some(ServicePayload::reply::<browsing::WindowClose>(&()))
+            }
+            BrowsingContextCall::WindowClosed(browsing::WindowClosed { window }) => {
+                let closed = TabId::try_from(window)
+                    .map_or(true, |target| self.tabs.is_window_closed(caller, target));
+                Some(ServicePayload::reply::<browsing::WindowClosed>(&closed))
             }
             BrowsingContextCall::Opener(_) => Some(ServicePayload::reply::<browsing::Opener>(
                 &self.tabs.window_opener(caller).map(TabId::window),

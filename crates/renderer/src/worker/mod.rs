@@ -510,6 +510,8 @@ struct WorkerThreadState {
     pending_fetches: Arc<AtomicUsize>,
     next_deadline_nanos: Arc<AtomicU64>,
     wake: Arc<tokio::sync::Notify>,
+    // https://w3c.github.io/FileAPI/#lifeTime
+    blob_scope: u64,
 }
 
 pub(crate) struct WorkerDirectory {
@@ -610,6 +612,7 @@ impl WorkerDirectory {
         let id = created.id;
         let (commands, received) = std::sync::mpsc::channel();
         let commands_tx = commands.clone();
+        let blob_scope = self.runtime.next_blob_scope.fetch_add(1, Ordering::Relaxed);
         let state = WorkerThreadState {
             terminate: Arc::new(AtomicBool::new(false)),
             active: Arc::new(AtomicUsize::new(0)),
@@ -617,6 +620,7 @@ impl WorkerDirectory {
             pending_fetches: Arc::new(AtomicUsize::new(0)),
             next_deadline_nanos: Arc::new(AtomicU64::new(NO_DEADLINE)),
             wake: Arc::clone(&self.runtime.wake),
+            blob_scope,
         };
         let handle = WorkerHandle {
             origin: created.worker_origin.clone(),
@@ -626,7 +630,9 @@ impl WorkerDirectory {
             closed: Arc::clone(&state.closed),
             pending_fetches: Arc::clone(&state.pending_fetches),
             next_deadline_nanos: Arc::clone(&state.next_deadline_nanos),
-            wake: Arc::clone(&state.wake),
+            wake: Arc::clone(&self.runtime.wake),
+            services: Arc::clone(&self.runtime.services),
+            blob_scope,
             closed_local: false,
         };
         {
@@ -660,8 +666,14 @@ impl WorkerDirectory {
     }
 
     pub(crate) fn terminate(&self, id: WorkerId) {
-        if let Some(worker) = self.workers().get_mut(&id) {
-            worker.terminate();
+        let scope = self
+            .workers()
+            .get_mut(&id)
+            .and_then(WorkerHandle::terminate);
+        if let Some(scope) = scope {
+            // https://html.spec.whatwg.org/multipage/workers.html#terminate-a-worker
+            // https://w3c.github.io/FileAPI/#lifeTime
+            self.runtime.services.unload_object_urls(scope);
         }
     }
 
@@ -673,11 +685,18 @@ impl WorkerDirectory {
     }
 
     pub(crate) fn terminate_all(&self) {
-        let mut workers = self.workers();
-        for worker in workers.values_mut() {
-            worker.terminate();
+        let scopes: Vec<u64> = {
+            let mut workers = self.workers();
+            let scopes = workers
+                .values_mut()
+                .filter_map(WorkerHandle::terminate)
+                .collect();
+            workers.clear();
+            scopes
+        };
+        for scope in scopes {
+            self.runtime.services.unload_object_urls(scope);
         }
-        workers.clear();
     }
 
     pub(crate) fn remove_closed(&self) {
@@ -694,6 +713,8 @@ pub(crate) struct WorkerHandle {
     pending_fetches: Arc<AtomicUsize>,
     next_deadline_nanos: Arc<AtomicU64>,
     wake: Arc<tokio::sync::Notify>,
+    services: Arc<dyn crate::BrowserServices>,
+    blob_scope: u64,
     closed_local: bool,
 }
 
@@ -780,9 +801,9 @@ impl WorkerHandle {
         self.closed_local || self.closed.load(Ordering::Acquire)
     }
 
-    pub(crate) fn terminate(&mut self) {
+    pub(crate) fn terminate(&mut self) -> Option<u64> {
         if self.closed_local {
-            return;
+            return None;
         }
         self.closed_local = true;
         self.terminate.store(true, Ordering::Release);
@@ -793,12 +814,15 @@ impl WorkerHandle {
             guard: BusyGuard::acquire(&self.active, &self.wake),
         };
         let _ = self.commands.send(queued);
+        (!self.closed.load(Ordering::Acquire)).then_some(self.blob_scope)
     }
 }
 
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
-        self.terminate();
+        if let Some(scope) = self.terminate() {
+            self.services.unload_object_urls(scope);
+        }
     }
 }
 
@@ -1328,7 +1352,7 @@ impl Worker {
             embedder_policy: own_embedder_policy,
             csp: response_csp,
         } = loaded;
-        let world = if let Some(service_worker) = &created.service_worker {
+        let mut world = if let Some(service_worker) = &created.service_worker {
             World::new_service_worker(
                 worker_url.clone(),
                 runtime,
@@ -1354,6 +1378,7 @@ impl Worker {
                 created.module,
             )
         };
+        world.set_blob_scope(state.blob_scope);
         let world = Rc::new(RefCell::new(world));
         initialize_worker_world(&world, created, own_embedder_policy, response_csp);
         let tasks = crate::task_queue::TaskQueue::new(world.borrow().runtime.task_order.clone());

@@ -168,6 +168,8 @@ pub struct Engine {
     entry_cache: HashMap<EntryId, FrameHistoryEntry>,
     pointer_routes: Vec<input::PointerRoute>,
     pending_entries: HashMap<FrameId, (EntryId, FrameHistoryEntry)>,
+    // https://github.com/whatwg/html/issues/11562 — counts non-reload child navigations per frame so a stale document reload cannot clobber a later navigation.
+    frame_nav_gen: HashMap<FrameId, u64>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     pending_unloads: Vec<ChosenNavigation>,
     next_history_entry: u64,
@@ -260,6 +262,7 @@ impl Engine {
             entry_cache: HashMap::new(),
             pointer_routes: Vec::new(),
             pending_entries: HashMap::new(),
+            frame_nav_gen: HashMap::new(),
             pending_unloads: Vec::new(),
             next_history_entry: 1,
             pending_events: Vec::new(),
@@ -1477,6 +1480,7 @@ impl Engine {
             }
         }
         let entry_id = self.next_history_entry_id();
+        *self.frame_nav_gen.entry(frame).or_insert(0) += 1;
         if pending {
             self.pending_entries.insert(frame, (entry_id, entry));
         } else {
@@ -1563,9 +1567,9 @@ impl Engine {
                 net::RequestCache::ForceCache,
                 None,
             ),
-            FrameHistoryStep::Reload { cache, resource } => {
-                (NavigationKind::Reload, *cache, resource.clone())
-            }
+            FrameHistoryStep::Reload {
+                cache, resource, ..
+            } => (NavigationKind::Reload, *cache, resource.clone()),
         };
         let payload = resource.unwrap_or_else(NavigationPayload::get);
         let cached = self
@@ -1763,7 +1767,24 @@ impl Engine {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     pub fn prompt_to_unload(&mut self, frame: FrameId) -> UnloadCheck {
-        self.check_unload(frame)
+        let check = self.check_unload(frame);
+        if check == UnloadCheck::Canceled
+            && let Some(document) = self.frames.get(&frame)
+        {
+            document.world().borrow().win().closing.set(false);
+        }
+        check
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close
+    pub fn unload(&mut self, frame: FrameId) {
+        let navigables = self.navigable_subtree(frame);
+        for navigable in navigables {
+            if let Some(document) = self.frames.get_mut(&navigable) {
+                document.fire_unload();
+            }
+        }
+        self.reconcile_frames();
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — Chromium fires beforeunload on every frame in the tree and shows the user one prompt for all of them.
@@ -2420,6 +2441,16 @@ impl Engine {
         yield_deadline: std::time::Instant,
         script_deadline: std::time::Instant,
     ) -> bool {
+        self.drain_ready_slice_yielding(yield_deadline, script_deadline, &mut || false)
+    }
+
+    #[must_use]
+    pub fn drain_ready_slice_yielding(
+        &mut self,
+        yield_deadline: std::time::Instant,
+        script_deadline: std::time::Instant,
+        should_yield: &mut impl FnMut() -> bool,
+    ) -> bool {
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentdocument
         // https://html.spec.whatwg.org/multipage/webappapis.html#task-queue
         let _turn = self.runtime.open_turn(script_deadline);
@@ -2436,7 +2467,8 @@ impl Engine {
                 return false;
             }
             // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a slice that starts new frames can use up its time, so it still runs one task before it ends.
-            if steps >= MAX_DRAIN_STEPS || steps > 0 && std::time::Instant::now() >= yield_deadline
+            if steps >= MAX_DRAIN_STEPS
+                || steps > 0 && (std::time::Instant::now() >= yield_deadline || should_yield())
             {
                 return self.has_ready_work();
             }
@@ -2446,7 +2478,7 @@ impl Engine {
             frames.clear();
             frames.extend(self.frames.keys().copied());
             for &frame in &frames {
-                if ran && std::time::Instant::now() >= yield_deadline {
+                if ran && (std::time::Instant::now() >= yield_deadline || should_yield()) {
                     return self.has_ready_work();
                 }
                 let more = self
@@ -2490,7 +2522,7 @@ impl Engine {
             let mut workers_ran = self.drain_inline_workers(yield_deadline, script_deadline);
             self.runtime.worker_dir.with_workers(|workers| {
                 for worker in workers.values_mut() {
-                    if std::time::Instant::now() >= yield_deadline {
+                    if std::time::Instant::now() >= yield_deadline || should_yield() {
                         break;
                     }
                     if worker.wake_due_timer(now, epoch) {
@@ -2638,13 +2670,22 @@ impl Engine {
         url: &str,
         history: &crate::protocol::HistorySnapshot,
         step: &FrameHistoryStep,
-    ) -> Result<(), TabError> {
+    ) -> Result<bool, TabError> {
         if !self.frames.contains_key(&frame) {
             return Err(TabError::UnknownFrame { frame: frame.get() });
         }
+        // https://github.com/whatwg/html/issues/11562 — drop a document-queued reload that a later navigation in this frame has already superseded.
+        if let FrameHistoryStep::Reload {
+            generation: Some(generation),
+            ..
+        } = step
+            && self.frame_nav_gen.get(&frame).copied().unwrap_or(0) != *generation
+        {
+            return Ok(false);
+        }
         self.adopt_joint_history(&history.joint);
         self.install_frame_history(frame, entry, url, history, step);
-        Ok(())
+        Ok(true)
     }
 
     // https://w3c.github.io/ServiceWorker/#extendableevent-interface
@@ -3047,6 +3088,7 @@ impl Engine {
                     let event = BrowserEvent::HistoryTraversal {
                         deltas: queued.deltas,
                         steps_since: step.saturating_sub(queued.step),
+                        navigation_generation: self.frame_nav_gen.get(&frame).copied().unwrap_or(0),
                     };
                     (frame, event)
                 }));
@@ -3088,7 +3130,11 @@ impl Engine {
     // https://fetch.spec.whatwg.org/#keepalive-flag
     fn drop_frame_document(&mut self, frame: FrameId) {
         self.release_frame_workers(frame);
+        self.frame_nav_gen.remove(&frame);
         if let Some(mut document) = self.frames.remove(&frame) {
+            // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-a-document
+            // https://w3c.github.io/FileAPI/#lifeTime
+            document.world().borrow_mut().unload_object_urls_for_frame();
             document.flush_keepalive_fetches();
         }
     }
@@ -6140,7 +6186,11 @@ mod messaging_tests {
         assert!(
             matches!(
                 history.get(1),
-                Some(crate::protocol::BrowserEvent::HistoryTraversal { deltas, steps_since: 0 }) if deltas[..] == [-1]
+                Some(crate::protocol::BrowserEvent::HistoryTraversal {
+                    deltas,
+                    steps_since: 0,
+                    ..
+                }) if deltas[..] == [-1]
             ),
             "the back follows it: {history:?}"
         );

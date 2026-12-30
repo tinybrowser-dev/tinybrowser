@@ -96,7 +96,7 @@ const REPORT: &str = r#"
     }
   }, true);
   add_completion_callback(function (tests, harness_status) {
-    window.__tinybrowser_result = JSON.stringify({
+    const serialized = JSON.stringify({
       status: harness_status.status,
       message: harness_status.message,
       stack: harness_status.stack,
@@ -109,6 +109,10 @@ const REPORT: &str = r#"
         };
       })
     });
+    window.__tinybrowser_result = serialized;
+    if (typeof window.__tinybrowser_report === 'function') {
+      window.__tinybrowser_report(serialized);
+    }
   });
   setup({output: 0, timeout_multiplier: 1, explicit_timeout: false, debug: false,
          message_events: ["completion"]});

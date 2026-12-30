@@ -160,8 +160,11 @@ impl ResponseStage {
                 secure_context
                     && policy.cross_origin_embedder_policy.compatible()
                     && (if top_level {
-                        policy.cross_origin_opener_policy
-                            == crate::protocol::CrossOriginOpenerPolicy::SameOrigin
+                        matches!(
+                            policy.cross_origin_opener_policy,
+                            crate::protocol::CrossOriginOpenerPolicy::SameOrigin
+                                | crate::protocol::CrossOriginOpenerPolicy::SameOriginPlusCoep
+                        )
                     } else {
                         creator_isolated.unwrap_or(false)
                     })

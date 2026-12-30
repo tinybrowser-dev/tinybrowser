@@ -40,6 +40,8 @@ impl Budgets {
 const POLL: &str =
     "String(globalThis.__tinybrowser_result === undefined ? '' : globalThis.__tinybrowser_result)";
 
+const REPORT_BINDING: &str = "__tinybrowser_report";
+
 // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
 const SCREENSHOT_FRAMES: u32 = 3;
 
@@ -527,15 +529,56 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
     }
 }
 
+fn take_reported_result(events: &mut tokio::sync::mpsc::Receiver<TabEvent>) -> Option<String> {
+    while let Ok(event) = events.try_recv() {
+        if let TabEvent::Binding {
+            frame: FrameId::MAIN,
+            name,
+            payload,
+        } = event
+            && name == REPORT_BINDING
+            && !payload.is_empty()
+        {
+            return Some(payload);
+        }
+    }
+    None
+}
+
 async fn run_testharness(tab: &TabHandle, run: &Run) -> Result<Completed, Failure> {
-    open(tab, run).await?;
-    loop {
-        let result = run.within(tab.evaluate_text(FrameId::MAIN, POLL)).await?;
-        if !result.is_empty() {
+    let mut events = tab.subscribe().map_err(Failure::Tab)?;
+    run.within(tab.add_binding(
+        REPORT_BINDING,
+        browser::ScriptInstallTiming::OnlyNextDocument,
+    ))
+    .await?;
+    if let Err(error) = open(tab, run).await {
+        if let Some(result) = take_reported_result(&mut events) {
             return parse_result(&result);
         }
+        return Err(error);
+    }
+    loop {
+        if let Some(result) = take_reported_result(&mut events) {
+            return parse_result(&result);
+        }
+        match run.within(tab.evaluate_text(FrameId::MAIN, POLL)).await {
+            Ok(result) if !result.is_empty() => return parse_result(&result),
+            Ok(_) => {}
+            Err(error) => {
+                if let Some(result) = take_reported_result(&mut events) {
+                    return parse_result(&result);
+                }
+                return Err(error);
+            }
+        }
         run.room()?;
-        idle(tab, run).await?;
+        if let Err(error) = idle(tab, run).await {
+            if let Some(result) = take_reported_result(&mut events) {
+                return parse_result(&result);
+            }
+            return Err(error);
+        }
     }
 }
 
@@ -669,18 +712,13 @@ async fn has_pending_frame_callbacks(tab: &TabHandle, run: &Run) -> bool {
 
 // https://web-platform-tests.org/writing-tests/reftests.html#reftest-wait — the root element is the one owner of the "not finished yet" class.
 async fn root_is_waiting(tab: &TabHandle, run: &Run) -> Result<bool, Failure> {
-    for class in ["test-wait", "reftest-wait"] {
-        let waiting = run
-            .within(tab.evaluate_text(
-                FrameId::MAIN,
-                &format!("String(document.documentElement.classList.contains({class:?}))"),
-            ))
-            .await?;
-        if waiting == "true" {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let waiting = run
+        .within(tab.evaluate_text(
+            FrameId::MAIN,
+            "String(Boolean(document.documentElement && (document.documentElement.classList.contains('test-wait') || document.documentElement.classList.contains('reftest-wait'))))",
+        ))
+        .await?;
+    Ok(waiting == "true")
 }
 
 async fn settle(tab: &TabHandle, run: &Run, fire_test_rendered: bool) -> Result<(), Failure> {

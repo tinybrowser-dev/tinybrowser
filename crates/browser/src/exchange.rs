@@ -200,6 +200,10 @@ pub(crate) struct Receiver<T> {
 }
 
 impl<T> Receiver<T> {
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.control.is_empty() || !self.data.is_empty() || *self.closed.borrow()
+    }
+
     pub(crate) async fn recv(&mut self) -> Option<T> {
         if *self.closed.borrow() {
             self.control.close();

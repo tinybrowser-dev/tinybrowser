@@ -416,7 +416,7 @@ Object.defineProperty(globalThis, 'name', {
       get(target, property) {
         switch (property) {
           case 'close': return close;
-          case 'closed': return closedTabs.has(tab);
+          case 'closed': return closedTabs.has(tab) || host.__tbWindowClosed(tab);
           case 'postMessage': return postMessage;
           case 'opener': {
             const sameOrigin = host.__tbWindowGlobal(tab);

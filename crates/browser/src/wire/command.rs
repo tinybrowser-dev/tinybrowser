@@ -158,6 +158,12 @@ pub struct PromptToUnload {
     pub frame: FrameId,
 }
 
+// https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Unload {
+    pub frame: FrameId,
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NavigateFrame {
@@ -288,6 +294,7 @@ pub enum Command {
     SetHistory(SetHistory),
     StopLoading(StopLoading),
     PromptToUnload(PromptToUnload),
+    Unload(Unload),
     NavigateFrame(NavigateFrame),
     AddInitScript(AddInitScript),
     AddBinding(AddBinding),
@@ -340,11 +347,12 @@ renderer_requests! {
     WindowMessage => ();
     HistoryTraverse => ();
     NavigateFragment => ();
-    HistoryTraverseFrame => ();
+    HistoryTraverseFrame => bool;
     HistoryEvicted => ();
     SetHistory => ();
     StopLoading => ();
     PromptToUnload => renderer::protocol::UnloadCheck;
+    Unload => ();
     NavigateFrame => ();
     AddInitScript => ();
     AddBinding => ();

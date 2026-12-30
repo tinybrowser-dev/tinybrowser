@@ -561,6 +561,10 @@ impl BrowsingContextHost for HostServices {
         self.send(browsing::WindowClose { window });
     }
 
+    fn window_is_closed(&self, window: WindowId) -> bool {
+        or_unavailable(self.request(browsing::WindowClosed { window }), || true)
+    }
+
     fn window_opener(&self) -> Option<WindowId> {
         or_unavailable(self.request(browsing::Opener), || None)
     }
@@ -1143,6 +1147,7 @@ impl Session {
         &mut self,
         now: Instant,
         out: &mut impl FnMut(FromRenderer) -> bool,
+        should_yield: &mut impl FnMut() -> bool,
     ) -> Pump {
         self.drain_pending_windows();
         let yield_deadline = now + DRAIN_SLICE;
@@ -1157,13 +1162,13 @@ impl Session {
         while let Some((&assignment, engine)) =
             self.engines.range_mut((next, Bound::Unbounded)).next()
         {
-            if Instant::now() >= yield_deadline {
+            if Instant::now() >= yield_deadline || should_yield() {
                 self.resume_at = Some(assignment);
                 ran = true;
                 break;
             }
             next = Bound::Excluded(assignment);
-            if engine.drain_ready_slice(yield_deadline, script_deadline) {
+            if engine.drain_ready_slice_yielding(yield_deadline, script_deadline, should_yield) {
                 ran = true;
             }
             for (id, result) in engine.take_worker_script_results() {
@@ -1697,6 +1702,7 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
         Command::SetHistory(request) => answer(engine, request),
         Command::StopLoading(request) => answer(engine, request),
         Command::PromptToUnload(request) => answer(engine, request),
+        Command::Unload(request) => answer(engine, request),
         Command::NavigateFrame(request) => answer(engine, request),
         Command::CancelFilePicker(request) => answer(engine, request),
     }
@@ -1894,7 +1900,7 @@ impl Apply for command::NavigateFragment {
 }
 
 impl Apply for command::HistoryTraverseFrame {
-    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+    fn apply(self, engine: &mut Engine) -> Result<bool, TabError> {
         engine.traverse_frame_history(self.frame, self.entry, &self.url, &self.history, &self.step)
     }
 }
@@ -1924,6 +1930,14 @@ impl Apply for command::StopLoading {
 impl Apply for command::PromptToUnload {
     fn apply(self, engine: &mut Engine) -> Result<renderer::protocol::UnloadCheck, TabError> {
         Ok(engine.prompt_to_unload(self.frame))
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close
+impl Apply for command::Unload {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.unload(self.frame);
+        Ok(())
     }
 }
 

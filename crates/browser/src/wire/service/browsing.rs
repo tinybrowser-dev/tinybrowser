@@ -51,6 +51,12 @@ pub struct WindowClose {
     pub window: WindowId,
 }
 
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-closed
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WindowClosed {
+    pub window: WindowId,
+}
+
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Opener;

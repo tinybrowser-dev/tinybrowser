@@ -4839,7 +4839,11 @@ impl World {
             .then(|| self.doc.borrow().origin.clone())
     }
 
-    fn unload_object_urls_for_frame(&mut self) {
+    pub(crate) fn set_blob_scope(&mut self, scope: u64) {
+        self.doc.borrow_mut().blob_scope = scope;
+    }
+
+    pub(crate) fn unload_object_urls_for_frame(&mut self) {
         let scope = self.doc.borrow().blob_scope;
         self.runtime.services.unload_object_urls(scope);
     }

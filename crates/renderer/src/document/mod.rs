@@ -3292,6 +3292,25 @@ impl Document {
                 .contains(crate::protocol::SandboxFlag::Modals)
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload
+    pub(crate) fn fire_unload(&mut self) {
+        {
+            let world = self.world.borrow();
+            let mut doc = world.doc_mut();
+            doc.state.unload_counter += 1;
+            doc.state.ignore_opens_during_unload += 1;
+        }
+        self.fire_js(crate::js::JsRealm::fire_unload);
+        {
+            let world = self.world.borrow();
+            let mut doc = world.doc_mut();
+            doc.state.unload_counter = doc.state.unload_counter.saturating_sub(1);
+            doc.state.ignore_opens_during_unload =
+                doc.state.ignore_opens_during_unload.saturating_sub(1);
+        }
+        self.flush_keepalive_fetches();
+    }
+
     // https://html.spec.whatwg.org/multipage/input.html#common-input-element-apis:show-the-picker,-if-applicable
     pub(crate) fn cancel_file_picker(&self, picker: u64) {
         let Some(node) = self.world.borrow().file_picker_node(picker) else {
@@ -6957,10 +6976,10 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end — Chromium looks for the end of the load when it detaches a frame, so a page that inserts the frame again in the same task still loads
     pub(crate) fn frame_removed(&mut self, container: crate::dom::tree::NodeId) {
-        if self.frame_loads.take_pending(container).is_some()
-            && !self.load_delay.is_pending()
-            && self.dom_content_loaded_fired
-        {
+        let removed = self.frame_loads.take_pending(container);
+        let was_pending = removed.is_some();
+        drop(removed);
+        if was_pending && !self.load_delay.is_pending() && self.dom_content_loaded_fired {
             self.load_undelayed = true;
         }
     }

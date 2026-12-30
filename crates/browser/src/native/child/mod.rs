@@ -682,22 +682,26 @@ async fn run(
             stop.request();
             break;
         }
-        let pumped = session.pump(Instant::now(), &mut out);
+        let mut alive = true;
+        while alive {
+            match poll_inbox(&mut inbox).await {
+                Polled::Empty => break,
+                Polled::Received(received) => {
+                    alive = session.handle(*received, &mut out);
+                }
+            }
+        }
+        if !alive {
+            stop.request();
+            break;
+        }
+        let pumped = session.pump(Instant::now(), &mut out, &mut || inbox.has_pending());
         if pumped.failed {
             stop.request();
             break;
         }
         if pumped.ran {
             tokio::task::yield_now().await;
-            match poll_inbox(&mut inbox).await {
-                Polled::Empty => {}
-                Polled::Received(received) => {
-                    if !session.handle(*received, &mut out) {
-                        stop.request();
-                        break;
-                    }
-                }
-            }
         } else {
             let deadline = pumped.next_deadline;
             tokio::select! {

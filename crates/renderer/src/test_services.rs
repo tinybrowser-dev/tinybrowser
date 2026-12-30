@@ -536,6 +536,10 @@ impl BrowsingContextHost for NullServices {
 
     fn window_close(&self, _window: crate::protocol::WindowId) {}
 
+    fn window_is_closed(&self, _window: crate::protocol::WindowId) -> bool {
+        false
+    }
+
     fn window_opener(&self) -> Option<crate::protocol::WindowId> {
         None
     }
