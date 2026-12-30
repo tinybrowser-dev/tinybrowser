@@ -5,7 +5,19 @@ mod rendering;
 mod screencast;
 
 use self::history::FrameHistoryEntry;
-use self::screencast::Screencast;
+use self::screencast::{PaintGeneration, Screencast};
+
+struct ScreenshotCache {
+    frame: FrameId,
+    width: u32,
+    height: u32,
+    omit_background: bool,
+    format: crate::protocol::ScreenshotFormat,
+    generation: PaintGeneration,
+    paint_seq: u64,
+    bytes: Vec<u8>,
+    jpeg_cache: Option<jpeg::RowCache>,
+}
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -201,6 +213,7 @@ pub struct Engine {
     scene: crate::render::ScenePainter,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
     screencast: Option<Screencast>,
+    screenshot_cache: Option<ScreenshotCache>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
     last_rendering: Instant,
 }
@@ -281,6 +294,7 @@ impl Engine {
             last_stepped_inline_worker: None,
             scene: crate::render::ScenePainter::new(),
             screencast: None,
+            screenshot_cache: None,
             last_rendering,
         }
     }
@@ -2159,10 +2173,110 @@ impl Engine {
         request: &crate::ScreenshotRequest,
     ) -> Result<Vec<u8>, TabError> {
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-        let image = self.render_frame(frame, &request.render)?;
-        crate::render::encode_screenshot(&image, request.format).map_err(|error| TabError::Render {
-            message: error.to_string(),
-        })
+        self.prepare_render_opportunity();
+        if request.render.clip.is_some() {
+            let image = self.paint_frame(frame, &request.render)?;
+            return crate::render::encode_screenshot(&image, request.format).map_err(|error| {
+                TabError::Render {
+                    message: error.to_string(),
+                }
+            });
+        }
+        let (css_width, css_height) =
+            capture_sides(request.render.viewport_width, request.render.viewport_height)?;
+        let (width, height) = {
+            let document = self
+                .frames
+                .get(&frame)
+                .ok_or(TabError::UnknownFrame { frame: frame.get() })?;
+            Viewport::new(css_width, css_height, document.viewport.device_scale_factor)
+                .physical_size()
+        };
+        let generation = self.paint_generation_for(frame);
+        if let (Some(cache), Some(current_gen)) =
+            (self.screenshot_cache.as_ref(), generation.as_ref())
+            && cache.frame == frame
+            && cache.width == width
+            && cache.height == height
+            && cache.omit_background == request.render.omit_background
+            && cache.format == request.format
+            && &cache.generation == current_gen
+        {
+            return Ok(cache.bytes.clone());
+        }
+        let (output, _) = self.paint_frame_incremental(frame, &request.render)?;
+        let current_seq = self.scene.paint_seq();
+        let generation = self.paint_generation_for(frame);
+        let rgba = self.scene.pixels();
+        let mut jpeg_cache = self.screenshot_cache.take().and_then(|c| {
+            let prev_seq = c.paint_seq;
+            c.jpeg_cache.map(|rc| (rc, prev_seq))
+        });
+        let (bytes, next_jpeg_cache) = match request.format {
+            crate::protocol::ScreenshotFormat::Jpeg { quality } => {
+                let opts = crate::render::screenshot_jpeg_options(quality);
+                let reused = if let Some((mut rc, prev_seq)) = jpeg_cache
+                    .take()
+                    .filter(|(rc, _)| rc.matches(output.width, output.height, opts))
+                {
+                    let consecutive = prev_seq.wrapping_add(1) == current_seq;
+                    let enc = if consecutive
+                        && !output.full_frame
+                        && output.scroll_dx == 0
+                        && output.scroll_dy == 0
+                    {
+                        let dirty_y: Vec<(u32, u32)> = output
+                            .dirty_rects
+                            .iter()
+                            .map(|r| (r.y, r.bottom()))
+                            .collect();
+                        rc.encode_dirty_bands(rgba, &dirty_y).map(<[u8]>::to_vec)
+                    } else {
+                        rc.encode_reusing(rgba).map(<[u8]>::to_vec)
+                    };
+                    enc.map(|b| (b, Some(rc)))
+                } else if let Some(rc) =
+                    jpeg::RowCache::encode(rgba, output.width, output.height, opts)
+                {
+                    let b = rc.bytes().to_vec();
+                    Some((b, Some(rc)))
+                } else {
+                    None
+                };
+                if let Some(pair) = reused {
+                    pair
+                } else {
+                    let b =
+                        jpeg::encode(rgba, output.width, output.height, opts).ok_or_else(|| {
+                            TabError::Render {
+                                message: crate::render::RenderError::Encode.to_string(),
+                            }
+                        })?;
+                    (b, None)
+                }
+            }
+            other => {
+                let b = crate::render::encode_rgba(rgba, output.width, output.height, other)
+                    .map_err(|error| TabError::Render {
+                        message: error.to_string(),
+                    })?;
+                (b, None)
+            }
+        };
+        if let Some(current_gen) = generation {
+            self.screenshot_cache = Some(ScreenshotCache {
+                frame,
+                width: output.width,
+                height: output.height,
+                omit_background: request.render.omit_background,
+                format: request.format,
+                generation: current_gen,
+                paint_seq: current_seq,
+                bytes: bytes.clone(),
+                jpeg_cache: next_jpeg_cache,
+            });
+        }
+        Ok(bytes)
     }
 
     pub fn render_frame(
@@ -4317,6 +4431,7 @@ impl Engine {
 
     pub fn shutdown(&mut self) {
         self.screencast = None;
+        self.screenshot_cache = None;
         self.runtime.worker_dir.terminate_all();
         self.inline_workers.clear();
         self.shared_workers.clear();
@@ -4328,6 +4443,7 @@ impl Engine {
 
     pub fn release(&mut self) {
         self.screencast = None;
+        self.screenshot_cache = None;
         self.runtime.worker_dir.terminate_all();
         self.inline_workers.clear();
         self.shared_workers.clear();
