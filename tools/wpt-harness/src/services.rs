@@ -252,6 +252,7 @@ impl Origin {
         } else {
             String::from_utf8_lossy(&bytes).into_owned()
         };
+        let mut file_headers = Vec::new();
         for line in text.lines() {
             if line.is_empty() {
                 continue;
@@ -259,8 +260,14 @@ impl Origin {
             let Some((name, value)) = line.split_once(':') else {
                 continue;
             };
-            set_header(list, name.trim(), value.trim());
+            file_headers.push((
+                name.trim().to_ascii_lowercase(),
+                value.trim_matches([' ', '\t']).to_owned(),
+            ));
         }
+        // https://web-platform-tests.org/writing-tests/file-names.html#headers — a file's `.headers` overrides `__dir__.headers`, while repeated lines inside one `.headers` file are preserved.
+        list.retain(|(existing, _)| !file_headers.iter().any(|(name, _)| name == existing));
+        list.extend(file_headers);
     }
 
     fn respond(&self, url: &Url, request_headers: &[(String, String)]) -> Result<Served, Unserved> {
@@ -370,7 +377,7 @@ impl HeaderPipe {
         let mut arguments = pipe_arguments(arguments).into_iter();
         Some(Self {
             name: arguments.next()?.trim().to_owned(),
-            value: arguments.next()?.trim().to_owned(),
+            value: arguments.next()?.trim_matches([' ', '\t']).to_owned(),
             append: arguments
                 .next()
                 .is_some_and(|append| append.eq_ignore_ascii_case("true") || append == "1"),
@@ -551,7 +558,7 @@ impl net::Transport for FrameTransport {
             let mut mapped = net::HeaderMap::new();
             for (name, value) in served.headers {
                 mapped
-                    .append(&name, value)
+                    .append_response(&name, value)
                     .map_err(|_| connect("invalid response header"))?;
             }
             let content = Bytes::from(served.body);
@@ -586,13 +593,4 @@ impl net::Transport for FrameTransport {
 
 fn path_with_suffix(base: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(format!("{}{suffix}", base.display()))
-}
-
-fn set_header(list: &mut Vec<(String, String)>, name: &str, value: &str) {
-    let name = name.to_ascii_lowercase();
-    if let Some(entry) = list.iter_mut().find(|(existing, _)| *existing == name) {
-        value.clone_into(&mut entry.1);
-    } else {
-        list.push((name, value.to_owned()));
-    }
 }

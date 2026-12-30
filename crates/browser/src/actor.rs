@@ -555,6 +555,7 @@ impl NavigationCommand {
                 reply,
             } => answer(reply, tab.import_history(entries, current_index).await),
             Self::Goto { request, reply } => {
+                drain_renderer_events(tab, server, waiters).await;
                 let _result = reply.send(tab.goto_command(*request).await);
             }
             Self::SettlePageNavigation { navigation, reply } => {
@@ -2164,6 +2165,8 @@ struct Tab {
     began_navigations: HashMap<FrameId, NavigationId>,
     // https://github.com/whatwg/html/issues/11562 — mirrors Engine::frame_nav_gen so stale document reloads do not discard a newer pending navigation.
     frame_nav_gen: HashMap<FrameId, u64>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
+    stop_generation: u64,
     nav_epoch: u64,
     mount_generation: u64,
     dial_tx: mpsc::UnboundedSender<(u64, Result<NavOutcome, DialFailure>)>,
@@ -2249,6 +2252,7 @@ impl Tab {
             requested_navigations: HashMap::new(),
             began_navigations: HashMap::new(),
             frame_nav_gen: HashMap::new(),
+            stop_generation: 0,
             nav_epoch: 0,
             mount_generation: 0,
             dial_tx,
@@ -2550,9 +2554,9 @@ impl Tab {
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
     async fn goto_command(&mut self, request: GotoRequest) -> Result<GotoOutcome, TabError> {
-        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — the navigation a tab was opened for is its first one, so any other that already began replaced it.
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — the navigation a tab was opened for is its first one, so any other that already began or a window.stop() call canceled it.
         if matches!(request.purpose, NavigationPurpose::OpenNewTab { .. })
-            && self.began_navigations.contains_key(&FrameId::MAIN)
+            && (self.began_navigations.contains_key(&FrameId::MAIN) || self.stop_generation > 0)
         {
             return Err(TabError::NavigationCanceled);
         }
@@ -4469,6 +4473,7 @@ impl Tab {
         if frame != FrameId::MAIN {
             return;
         }
+        self.stop_generation += 1;
         self.cancel_dial();
         if self.navigation.take_active().is_some() {
             self.navigation = Navigation::Failed;

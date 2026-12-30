@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime};
 
 use bytes::Bytes;
 use cookies::Site;
-use http::header::{self, HeaderName, HeaderValue};
+use http::header::{self, HeaderValue};
 use http_body::{Body as _, Frame};
 use http_body_util::BodyExt as _;
 use rt::{Clock, SyncMutex};
@@ -1053,16 +1053,7 @@ fn merged_headers(stored: &HeaderMap, update: &HeaderMap) -> HeaderMap {
     let mut merged = stored.clone();
     // https://www.rfc-editor.org/rfc/rfc9111#section-4.2.3
     merged.remove("age");
-    let updates: Vec<(&HeaderName, &HeaderValue)> = update
-        .typed_iter()
-        .filter(|(name, _)| !MERGE_PROTECTED.contains(&name.as_str()))
-        .collect();
-    for (name, _) in &updates {
-        merged.remove(name.as_str());
-    }
-    for (name, value) in updates {
-        merged.append_header(name.clone(), value.clone());
-    }
+    merged.merge_from(update, &MERGE_PROTECTED);
     merged
 }
 

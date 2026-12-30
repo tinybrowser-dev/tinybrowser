@@ -112,9 +112,31 @@ pub enum HeaderError {
     InvalidValue(Box<str>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StoredHeaderValue {
+    Typed(HeaderValue),
+    Raw(Box<[u8]>),
+}
+
+impl StoredHeaderValue {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Typed(value) => value.as_bytes(),
+            Self::Raw(bytes) => bytes,
+        }
+    }
+
+    const fn as_typed(&self) -> Option<&HeaderValue> {
+        match self {
+            Self::Typed(value) => Some(value),
+            Self::Raw(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct HeaderMap {
-    entries: Vec<(HeaderName, HeaderValue)>,
+    entries: Vec<(HeaderName, StoredHeaderValue)>,
 }
 
 impl HeaderMap {
@@ -131,18 +153,55 @@ impl HeaderMap {
         let value = HeaderValue::from_bytes(&value).map_err(|_| {
             HeaderError::InvalidValue(String::from_utf8_lossy(&value).into_owned().into())
         })?;
-        self.entries.push((name, value));
+        self.entries.push((name, StoredHeaderValue::Typed(value)));
+        Ok(())
+    }
+
+    // https://fetch.spec.whatwg.org/#header-value — wire responses may contain obsolete bytes such as 0x0b, 0x0c, or bare 0x0d that http::HeaderValue rejects.
+    pub fn append_response(
+        &mut self,
+        name: &str,
+        value: impl Into<Vec<u8>>,
+    ) -> Result<(), HeaderError> {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| HeaderError::InvalidName(name.into()))?;
+        let value = value.into();
+        if value.contains(&0) || value.contains(&b'\n') {
+            return Err(HeaderError::InvalidValue(
+                String::from_utf8_lossy(&value).into_owned().into(),
+            ));
+        }
+        let stored = match HeaderValue::from_bytes(&value) {
+            Ok(typed) => StoredHeaderValue::Typed(typed),
+            Err(_) => StoredHeaderValue::Raw(value.into_boxed_slice()),
+        };
+        self.entries.push((name, stored));
         Ok(())
     }
 
     // https://fetch.spec.whatwg.org/#concept-header-list-append
     pub(crate) fn append_header(&mut self, name: HeaderName, value: HeaderValue) {
-        self.entries.push((name, value));
+        self.entries.push((name, StoredHeaderValue::Typed(value)));
+    }
+
+    // https://www.rfc-editor.org/rfc/rfc9111#section-3.2
+    pub(crate) fn merge_from(&mut self, update: &Self, skip: &[&str]) {
+        let updates: Vec<&(HeaderName, StoredHeaderValue)> = update
+            .entries
+            .iter()
+            .filter(|(name, _)| !skip.contains(&name.as_str()))
+            .collect();
+        for (name, _) in &updates {
+            self.remove(name.as_str());
+        }
+        for (name, value) in updates {
+            self.entries.push((name.clone(), value.clone()));
+        }
     }
 
     // https://fetch.spec.whatwg.org/#concept-header-list-set
     pub fn set(&mut self, name: HeaderName, value: HeaderValue) {
-        let mut replacement = Some(value);
+        let mut replacement = Some(StoredHeaderValue::Typed(value));
         self.entries.retain_mut(|(existing_name, existing_value)| {
             if existing_name != &name {
                 return true;
@@ -175,7 +234,7 @@ impl HeaderMap {
         self.entries
             .iter()
             .find(|(field, _)| field.as_str().eq_ignore_ascii_case(name))
-            .map(|(_, value)| value)
+            .and_then(|(_, value)| value.as_typed())
     }
 
     pub fn get_all<'s>(&'s self, name: &str) -> impl Iterator<Item = &'s [u8]> {
@@ -186,7 +245,9 @@ impl HeaderMap {
     }
 
     pub fn typed_iter(&self) -> impl Iterator<Item = (&HeaderName, &HeaderValue)> {
-        self.entries.iter().map(|(name, value)| (name, value))
+        self.entries
+            .iter()
+            .filter_map(|(name, value)| Some((name, value.as_typed()?)))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {

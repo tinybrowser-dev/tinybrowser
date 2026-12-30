@@ -1151,6 +1151,7 @@ impl Session {
     ) -> Pump {
         self.drain_pending_windows();
         let yield_deadline = now + DRAIN_SLICE;
+        let yield_after = now + YIELD_GRACE;
         let script_deadline = now + self.turn_budget;
         let mut ran = self.resume_at.is_some();
         let mut failed = false;
@@ -1162,13 +1163,19 @@ impl Session {
         while let Some((&assignment, engine)) =
             self.engines.range_mut((next, Bound::Unbounded)).next()
         {
-            if Instant::now() >= yield_deadline || should_yield() {
+            let now = Instant::now();
+            if now >= yield_deadline || (ran && now >= yield_after && should_yield()) {
                 self.resume_at = Some(assignment);
                 ran = true;
                 break;
             }
             next = Bound::Excluded(assignment);
-            if engine.drain_ready_slice_yielding(yield_deadline, script_deadline, should_yield) {
+            let mut yield_when_busy = || Instant::now() >= yield_after && should_yield();
+            if engine.drain_ready_slice_yielding(
+                yield_deadline,
+                script_deadline,
+                &mut yield_when_busy,
+            ) {
                 ran = true;
             }
             for (id, result) in engine.take_worker_script_results() {
@@ -1444,6 +1451,7 @@ fn reply_result(
 }
 
 const DRAIN_SLICE: Duration = Duration::from_millis(50);
+const YIELD_GRACE: Duration = Duration::from_millis(2);
 
 const QUIET_BEFORE_COLLECTION: Duration = Duration::from_millis(100);
 

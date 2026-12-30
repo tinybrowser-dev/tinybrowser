@@ -3827,10 +3827,12 @@ fn install_window_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
         "__tbStop",
         Func::from(move || {
             if let Some(stop) = stop.upgrade() {
-                stop.borrow()
+                let world = stop.borrow();
+                world
                     .outbox
                     .borrow_mut()
                     .push_back(RealmRequest::StopLoading);
+                world.runtime.wake.notify_one();
             }
         }),
     )?;

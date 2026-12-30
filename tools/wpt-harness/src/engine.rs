@@ -529,44 +529,54 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
     }
 }
 
-fn take_reported_result(events: &mut tokio::sync::mpsc::Receiver<TabEvent>) -> Option<String> {
+fn drain_reported_result(
+    events: &mut tokio::sync::mpsc::Receiver<TabEvent>,
+    last_report: &mut Option<String>,
+) {
     while let Ok(event) = events.try_recv() {
-        if let TabEvent::Binding {
-            frame: FrameId::MAIN,
-            name,
-            payload,
-        } = event
-            && name == REPORT_BINDING
-            && !payload.is_empty()
-        {
-            return Some(payload);
+        match event {
+            TabEvent::Navigated | TabEvent::DocumentCommitted { .. } => {
+                *last_report = None;
+            }
+            TabEvent::Binding {
+                frame: FrameId::MAIN,
+                name,
+                payload,
+            } if name == REPORT_BINDING && !payload.is_empty() => {
+                *last_report = Some(payload);
+            }
+            _ => {}
         }
     }
-    None
 }
 
 async fn run_testharness(tab: &TabHandle, run: &Run) -> Result<Completed, Failure> {
     let mut events = tab.subscribe().map_err(Failure::Tab)?;
+    let mut last_report = None;
     run.within(tab.add_binding(
         REPORT_BINDING,
         browser::ScriptInstallTiming::OnlyNextDocument,
     ))
     .await?;
     if let Err(error) = open(tab, run).await {
-        if let Some(result) = take_reported_result(&mut events) {
+        drain_reported_result(&mut events, &mut last_report);
+        if matches!(error, Failure::Tab(TabError::ActorStopped))
+            && let Some(result) = last_report
+        {
             return parse_result(&result);
         }
         return Err(error);
     }
     loop {
-        if let Some(result) = take_reported_result(&mut events) {
-            return parse_result(&result);
-        }
+        drain_reported_result(&mut events, &mut last_report);
         match run.within(tab.evaluate_text(FrameId::MAIN, POLL)).await {
             Ok(result) if !result.is_empty() => return parse_result(&result),
             Ok(_) => {}
             Err(error) => {
-                if let Some(result) = take_reported_result(&mut events) {
+                drain_reported_result(&mut events, &mut last_report);
+                if matches!(error, Failure::Tab(TabError::ActorStopped))
+                    && let Some(result) = last_report
+                {
                     return parse_result(&result);
                 }
                 return Err(error);
@@ -574,7 +584,10 @@ async fn run_testharness(tab: &TabHandle, run: &Run) -> Result<Completed, Failur
         }
         run.room()?;
         if let Err(error) = idle(tab, run).await {
-            if let Some(result) = take_reported_result(&mut events) {
+            drain_reported_result(&mut events, &mut last_report);
+            if matches!(error, Failure::Tab(TabError::ActorStopped))
+                && let Some(result) = last_report
+            {
                 return parse_result(&result);
             }
             return Err(error);

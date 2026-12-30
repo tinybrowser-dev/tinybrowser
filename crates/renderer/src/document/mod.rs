@@ -788,6 +788,7 @@ pub(crate) struct Document {
     fetched_link_sheets: Vec<crate::dom::tree::NodeId>,
     // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
     preloaded_stylesheets: HashSet<SubresourceKey>,
+    failed_preloads: HashSet<SubresourceKey>,
     in_flight_preloads: HashMap<SubresourceKey, Vec<(DocumentResourceRequest, LoadDelayGuard)>>,
     // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
     modulepreload_links: HashMap<crate::dom::tree::NodeId, String>,
@@ -1223,6 +1224,7 @@ impl Document {
             link_sheet_requests: HashMap::new(),
             fetched_link_sheets: Vec::new(),
             preloaded_stylesheets: HashSet::new(),
+            failed_preloads: HashSet::new(),
             in_flight_preloads: HashMap::new(),
             modulepreload_links: HashMap::new(),
             modulepreload_candidates: HashSet::new(),
@@ -3612,6 +3614,7 @@ impl Document {
         self.resource_requests.clear();
         self.subresource_bytes.clear();
         self.preloaded_stylesheets.clear();
+        self.failed_preloads.clear();
         self.in_flight_preloads.clear();
         self.style_policies.clear();
         self.deferred_image_events.clear();
@@ -5194,8 +5197,10 @@ impl Document {
     ) {
         let blocks = {
             let world = self.world.borrow();
-            let from_parent = parent_sheet
-                .is_some_and(|parent| world.doc().state.parser_stylesheet_urls.contains(parent));
+            let from_parent = match parent_sheet {
+                Some(parent) => world.doc().state.parser_stylesheet_urls.contains(parent),
+                None => node.is_none() && world.doc().parser_active,
+            };
             let from_node = node.is_some_and(|node| {
                 world.is_parser_inserted(node)
                     && world
@@ -5604,6 +5609,20 @@ impl Document {
             .borrow()
             .with_main_document(|parsed| parsed.document.base.has_pending_resource_requests())
             .unwrap_or(false)
+    }
+
+    pub(super) fn has_pending_image_settlements(&self) -> bool {
+        self.world
+            .borrow()
+            .with_main_document(|parsed| parsed.document.base.has_pending_image_settlements())
+            .unwrap_or(false)
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
+    pub(crate) fn finish_rendering_update(&mut self) {
+        self.adopt_js_work();
+        self.drain_image_settlements();
+        self.drain_font_face_settlements();
     }
 
     fn ingest_document_resource(
@@ -6713,8 +6732,12 @@ impl Document {
         }
         let succeeded = !blocked && (200..300).contains(&outcome.status) && body.is_some();
         if !succeeded {
-            for (request, _delay) in waiters {
-                self.fail_document_resource(request);
+            if waiters.is_empty() {
+                self.failed_preloads.insert(key);
+            } else {
+                for (request, _delay) in waiters {
+                    self.fail_document_resource(request);
+                }
             }
             return;
         }
@@ -6767,8 +6790,12 @@ impl Document {
 
     fn fail_preload_stylesheet(&mut self, key: &SubresourceKey) {
         if let Some(waiters) = self.in_flight_preloads.remove(key) {
-            for (request, _delay) in waiters {
-                self.fail_document_resource(request);
+            if waiters.is_empty() {
+                self.failed_preloads.insert(key.clone());
+            } else {
+                for (request, _delay) in waiters {
+                    self.fail_document_resource(request);
+                }
             }
         }
     }
@@ -6872,14 +6899,16 @@ impl Document {
             self.deliver_held_subresource(held, request);
             return;
         }
-        if destination == Some(net::csp::Destination::StyleSheet)
-            && incoming.integrity.is_none()
-            && let Some(waiters) = self
-                .in_flight_preloads
-                .get_mut(&(incoming.url.clone(), incoming.crossorigin))
-        {
-            waiters.push((request, self.load_delay.guard()));
-            return;
+        if destination == Some(net::csp::Destination::StyleSheet) && incoming.integrity.is_none() {
+            let preload_key = (incoming.url.clone(), incoming.crossorigin);
+            if self.failed_preloads.remove(&preload_key) {
+                self.fail_document_resource(request);
+                return;
+            }
+            if let Some(waiters) = self.in_flight_preloads.get_mut(&preload_key) {
+                waiters.push((request, self.load_delay.guard()));
+                return;
+            }
         }
         let (referrer, referrer_policy) = self
             .document_resource_referrer(incoming.style_sheet.clone(), request.key.referrer_policy);

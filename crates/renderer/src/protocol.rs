@@ -1166,10 +1166,22 @@ impl ResponseSource {
 fn structured_field_item_token(raw: &str) -> Option<&str> {
     let bytes = raw.as_bytes();
     let mut i = 0;
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+    while i < bytes.len() && bytes[i] == b' ' {
         i += 1;
     }
     let start = i;
+    i = parse_sf_token(bytes, i)?;
+    let token = &raw[start..i];
+    // https://httpwg.org/specs/rfc8941.html#parse-param
+    i = parse_sf_parameters(bytes, i)?;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    (i == bytes.len()).then_some(token)
+}
+
+// https://httpwg.org/specs/rfc8941.html#parse-token
+fn parse_sf_token(bytes: &[u8], mut i: usize) -> Option<usize> {
     let first = *bytes.get(i)?;
     if !(first.is_ascii_alphabetic() || first == b'*') {
         return None;
@@ -1203,33 +1215,99 @@ fn structured_field_item_token(raw: &str) -> Option<&str> {
             break;
         }
     }
-    let token = &raw[start..i];
-    let rest = &raw[i..];
-    let trimmed = rest.trim_matches([' ', '\t']);
-    if trimmed.is_empty() {
-        return Some(token);
-    }
-    if !trimmed.starts_with(';') {
-        return None;
-    }
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for byte in trimmed.bytes() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_quotes = false;
-            }
-        } else if byte == b'"' {
-            in_quotes = true;
-        } else if byte == b',' {
+    Some(i)
+}
+
+// https://httpwg.org/specs/rfc8941.html#parse-param
+fn parse_sf_parameters(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while bytes.get(i) == Some(&b';') {
+        i += 1;
+        while bytes.get(i) == Some(&b' ') {
+            i += 1;
+        }
+        let first = *bytes.get(i)?;
+        if !(first.is_ascii_lowercase() || first == b'*') {
             return None;
         }
+        i += 1;
+        while let Some(&b) = bytes.get(i) {
+            if b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'_' | b'-' | b'.' | b'*')
+            {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if bytes.get(i) == Some(&b'=') {
+            i = parse_sf_bare_item(bytes, i + 1)?;
+        }
     }
-    (!in_quotes).then_some(token)
+    Some(i)
+}
+
+// https://httpwg.org/specs/rfc8941.html#parse-bare-item
+fn parse_sf_bare_item(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let first = *bytes.get(i)?;
+    if first == b'"' {
+        i += 1;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'\\' {
+                let escaped = *bytes.get(i + 1)?;
+                if !matches!(escaped, b'"' | b'\\') {
+                    return None;
+                }
+                i += 2;
+            } else if b == b'"' {
+                return Some(i + 1);
+            } else if !(0x20..=0x7e).contains(&b) {
+                return None;
+            } else {
+                i += 1;
+            }
+        }
+        None
+    } else if first == b':' {
+        i += 1;
+        while let Some(&b) = bytes.get(i) {
+            if b == b':' {
+                return Some(i + 1);
+            }
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
+                return None;
+            }
+            i += 1;
+        }
+        None
+    } else if first == b'?' {
+        let next = *bytes.get(i + 1)?;
+        matches!(next, b'0' | b'1').then_some(i + 2)
+    } else if first == b'-' || first.is_ascii_digit() {
+        if first == b'-' {
+            i += 1;
+        }
+        let digits_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == digits_start {
+            return None;
+        }
+        if bytes.get(i) == Some(&b'.') {
+            i += 1;
+            let frac_start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            if i == frac_start {
+                return None;
+            }
+        }
+        Some(i)
+    } else {
+        parse_sf_token(bytes, i)
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#obtain-an-opener-policy

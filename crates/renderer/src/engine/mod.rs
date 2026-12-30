@@ -1767,6 +1767,9 @@ impl Engine {
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     pub fn prompt_to_unload(&mut self, frame: FrameId) -> UnloadCheck {
+        if let Some(document) = self.frames.get_mut(&frame) {
+            document.adopt_js_work();
+        }
         let check = self.check_unload(frame);
         if check == UnloadCheck::Canceled
             && let Some(document) = self.frames.get(&frame)
@@ -2478,7 +2481,7 @@ impl Engine {
             frames.clear();
             frames.extend(self.frames.keys().copied());
             for &frame in &frames {
-                if ran && (std::time::Instant::now() >= yield_deadline || should_yield()) {
+                if ran && std::time::Instant::now() >= yield_deadline {
                     return self.has_ready_work();
                 }
                 let more = self

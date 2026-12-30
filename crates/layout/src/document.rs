@@ -702,6 +702,11 @@ impl BaseDocument {
         std::mem::take(&mut self.pending_image_settlements)
     }
 
+    #[must_use]
+    pub fn has_pending_image_settlements(&self) -> bool {
+        !self.pending_image_settlements.is_empty()
+    }
+
     pub fn take_resource_requests(&mut self) -> Vec<ResourceRequest> {
         std::mem::take(&mut self.pending_resource_requests)
     }

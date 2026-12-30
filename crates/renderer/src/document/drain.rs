@@ -33,6 +33,7 @@ impl Document {
         }
         self.adopt_body_events();
         self.adopt_js_work();
+        self.drain_image_settlements();
         self.note_modulepreloads();
         self.drain_document_resources();
         self.launch_queued_dials();
@@ -97,7 +98,10 @@ impl Document {
         if self.has_pending_frame_install() {
             return true;
         }
-        if self.has_pending_document_resources() || self.bodies.has_event() {
+        if self.has_pending_document_resources()
+            || self.has_pending_image_settlements()
+            || self.bodies.has_event()
+        {
             return true;
         }
         if self.resource_response_pending {
