@@ -1884,7 +1884,13 @@ impl ServiceWorkerBroker {
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
-    pub(crate) fn post_port(&self, token: &str, data: String, caller: RendererId) {
+    pub(crate) fn post_port(
+        &self,
+        token: &str,
+        data: String,
+        caller: RendererId,
+        caller_assignment: RendererAssignmentId,
+    ) {
         let mut state = self.lock();
         let Some(route) = state.port_tokens.get(token).copied() else {
             return;
@@ -1894,10 +1900,10 @@ impl ServiceWorkerBroker {
                 reference,
                 endpoint,
             } => {
-                let hosted = state
-                    .hosts
-                    .values()
-                    .any(|host| host.assignment.renderer() == caller);
+                let hosted = state.hosts.values().any(|host| {
+                    host.assignment.renderer() == caller
+                        && host.assignment.id() == caller_assignment
+                });
                 if !hosted {
                     return;
                 }
@@ -1918,7 +1924,7 @@ impl ServiceWorkerBroker {
                 worker_endpoint,
                 client,
             } => {
-                if caller == worker_renderer {
+                if caller == worker_renderer && caller_assignment == worker_assignment {
                     state.deliver_to(
                         client.renderer,
                         client.assignment,
@@ -1929,7 +1935,7 @@ impl ServiceWorkerBroker {
                             endpoint: None,
                         },
                     );
-                } else if caller == client.renderer {
+                } else if caller == client.renderer && caller_assignment == client.assignment {
                     state.deliver_to(
                         worker_renderer,
                         worker_assignment,

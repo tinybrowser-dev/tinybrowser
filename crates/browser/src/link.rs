@@ -3917,7 +3917,7 @@ fn route_service_worker_call(
             &broker.register_worker_port(worker, &client, endpoint, context.renderer),
         )),
         ServiceWorkerCall::PortPost(worker::PortPost { token, data }) => {
-            broker.post_port(&token, data, context.renderer);
+            broker.post_port(&token, data, context.renderer, assignment.id());
             Ok(ServicePayload::reply::<worker::PortPost>(&()))
         }
         ServiceWorkerCall::FocusFrame(worker::FocusFrame { frame }) => {
