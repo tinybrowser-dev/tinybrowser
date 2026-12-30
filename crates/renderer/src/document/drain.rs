@@ -269,7 +269,7 @@ impl Document {
             return;
         };
         if let Some(mut timing) = timing {
-            timing.finish(received);
+            timing.finish(received, self.monotonic_now());
             self.response.container_timing = Some(timing);
         }
     }

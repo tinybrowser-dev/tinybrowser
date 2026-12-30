@@ -160,6 +160,20 @@ pub(crate) fn push_network(world: &Rc<RefCell<World>>, document: u32, text: &str
     }
 }
 
+// https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
+pub(crate) fn scan_preloads(
+    world: &Rc<RefCell<World>>,
+    document: u32,
+    foreign_depth: usize,
+) -> Vec<crate::html_parse::PreloadStylesheet> {
+    let world_ref = world.borrow();
+    let doc = world_ref.doc();
+    doc.state
+        .html_parsers
+        .get(&document)
+        .map_or_else(Vec::new, |parser| parser.scan_preloads(foreign_depth))
+}
+
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
 pub(crate) fn write(
     world: &Rc<RefCell<World>>,

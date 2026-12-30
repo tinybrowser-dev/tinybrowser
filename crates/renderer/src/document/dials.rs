@@ -224,6 +224,7 @@ fn delays_load(context: &DialContext) -> bool {
     match context {
         DialContext::JsFetch { .. }
         | DialContext::CspReport
+        | DialContext::PreloadStylesheet { .. }
         | DialContext::DocumentResource {
             destination: Some(net::csp::Destination::Img | net::csp::Destination::Object),
             ..
