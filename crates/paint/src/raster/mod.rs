@@ -179,9 +179,11 @@ impl Rasterizer {
             let threads = pool::thread_count();
             if threads > 1 && dirty_pixels >= PARALLEL_MIN_DIRTY_PIXELS {
                 let tasks = split_tasks_for_threads(&dirty_rects, &new_binned, threads);
+                let images = self.worker.prepare_scene_images(&new_scene);
                 let frame = Arc::new(SharedFrame {
                     scene: new_scene.clone(),
                     binned: new_binned.clone(),
+                    images,
                     omit_background,
                 });
                 let results = pool::run_bands(&mut self.worker, frame, tasks);
@@ -202,6 +204,7 @@ impl Rasterizer {
                     let src = self.worker.render_region(
                         &new_scene,
                         Some(&new_binned),
+                        None,
                         render_rect,
                         omit_background,
                     );
@@ -247,7 +250,13 @@ pub(crate) fn render_scene_premul(
     let mut shifted = Scene::new();
     shifted.append(scene, offset);
     let mut worker = VelloWorker::new();
-    let premul = worker.render_region(&shifted, None, PixelRect::new(0, 0, width, height), true);
+    let premul = worker.render_region(
+        &shifted,
+        None,
+        None,
+        PixelRect::new(0, 0, width, height),
+        true,
+    );
     Some(premul.to_vec())
 }
 
@@ -265,7 +274,13 @@ pub fn rasterize_svg(
     let mut scene = Scene::new();
     crate::svg::render_svg_tree(&mut scene, svg, transform);
     let mut worker = VelloWorker::new();
-    let premul = worker.render_region(&scene, None, PixelRect::new(0, 0, width, height), true);
+    let premul = worker.render_region(
+        &scene,
+        None,
+        None,
+        PixelRect::new(0, 0, width, height),
+        true,
+    );
     let mut out = vec![0u8; premul.len()];
     for (dst, src) in out
         .as_chunks_mut::<4>()

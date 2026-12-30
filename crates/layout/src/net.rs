@@ -493,7 +493,7 @@ pub(crate) fn parse_image_bytes(
         Ok(image) => {
             let width = image.width();
             let height = image.height();
-            let raw_rgba8_data = image.into_rgba8().into_raw();
+            let raw_rgba8_data = dynamic_image_to_rgba8_raw(image);
             return Ok(Resource::Image(
                 kind,
                 width,
@@ -516,4 +516,48 @@ pub(crate) fn parse_image_bytes(
         "Could not parse image ({} bytes): image-crate error: {image_err}; svg fallback error: {svg_err}",
         bytes.len()
     ))
+}
+
+fn dynamic_image_to_rgba8_raw(image: image::DynamicImage) -> Vec<u8> {
+    match image {
+        image::DynamicImage::ImageRgba8(img) => img.into_raw(),
+        image::DynamicImage::ImageRgb8(img) => {
+            let (width, height) = img.dimensions();
+            let src = img.into_raw();
+            let mut dst = vec![0u8; (width as usize) * (height as usize) * 4];
+            for (pixel, rgb) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<3>().0)
+            {
+                *pixel = [rgb[0], rgb[1], rgb[2], 255];
+            }
+            dst
+        }
+        image::DynamicImage::ImageLuma8(img) => {
+            let (width, height) = img.dimensions();
+            let src = img.into_raw();
+            let mut dst = vec![0u8; (width as usize) * (height as usize) * 4];
+            for (pixel, &y) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&src) {
+                *pixel = [y, y, y, 255];
+            }
+            dst
+        }
+        image::DynamicImage::ImageLumaA8(img) => {
+            let (width, height) = img.dimensions();
+            let src = img.into_raw();
+            let mut dst = vec![0u8; (width as usize) * (height as usize) * 4];
+            for (pixel, la) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<2>().0)
+            {
+                *pixel = [la[0], la[0], la[0], la[1]];
+            }
+            dst
+        }
+        other => other.into_rgba8().into_raw(),
+    }
 }

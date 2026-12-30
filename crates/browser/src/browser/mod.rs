@@ -401,15 +401,16 @@ impl BrowserServices {
         &self,
         id: TabId,
     ) -> Result<TabClose, TabCloseError> {
-        let permit = self
-            .tab(id)
-            .map_err(TabCloseError::Browser)?
+        let tab = self.tab(id).map_err(TabCloseError::Browser)?;
+        let permit = tab
             .prompt_to_unload(renderer::FrameId::MAIN)
             .await
             .map_err(TabCloseError::UnloadCheck)?;
         if permit.is_none() {
             return Ok(TabClose::Canceled);
         }
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close
+        let _ = tab.unload(renderer::FrameId::MAIN).await;
         self.close_tab(id).await.map_err(TabCloseError::Browser)?;
         Ok(TabClose::Closed)
     }

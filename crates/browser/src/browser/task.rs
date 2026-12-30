@@ -47,6 +47,8 @@ struct TabRecord {
     user_context: UserContextId,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
     group: BrowsingContextGroupId,
+    // https://html.spec.whatwg.org/multipage/browsers.html#cross-origin-opener-policies
+    coop: renderer::protocol::CrossOriginOpenerPolicy,
     opener: Option<TabId>,
     opener_frame: Option<renderer::FrameId>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener — "opener = null" clears what the page reads; the opener can still navigate, message and close the window
@@ -73,6 +75,7 @@ impl TabRecord {
             task: None,
             user_context,
             group,
+            coop: renderer::protocol::CrossOriginOpenerPolicy::UnsafeNone,
             opener: None,
             opener_frame: None,
             opener_disowned: false,
@@ -731,10 +734,28 @@ impl TabRegistry {
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
     pub(crate) fn window_opener(&self, id: TabId) -> Option<TabId> {
-        self.lock()
-            .get(&id)
-            .filter(|record| !record.opener_disowned)
-            .and_then(|record| record.opener)
+        let records = self.lock();
+        let record = records.get(&id)?;
+        if record.opener_disowned {
+            return None;
+        }
+        let opener_id = record.opener?;
+        let opener = records.get(&opener_id)?;
+        (opener.is_live() && opener.group == record.group).then_some(opener_id)
+    }
+
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-closed
+    pub(crate) fn is_window_closed(&self, caller: TabId, target: TabId) -> bool {
+        let records = self.lock();
+        let Some(target_record) = records.get(&target) else {
+            return true;
+        };
+        if !target_record.is_live() {
+            return true;
+        }
+        records
+            .get(&caller)
+            .is_some_and(|caller_record| caller_record.group != target_record.group)
     }
 
     pub(crate) fn disown_opener(&self, id: TabId) {
@@ -1357,22 +1378,57 @@ impl TabRegistry {
             .map_or_else(|| BrowsingContextGroupId::new(0), |record| record.group)
     }
 
+    // https://html.spec.whatwg.org/multipage/browsers.html#cross-origin-opener-policies
+    pub(crate) fn coop(&self, tab: TabId) -> renderer::protocol::CrossOriginOpenerPolicy {
+        self.lock().get(&tab).map_or(
+            renderer::protocol::CrossOriginOpenerPolicy::UnsafeNone,
+            |record| record.coop,
+        )
+    }
+
+    pub(crate) fn set_coop(&self, tab: TabId, coop: renderer::protocol::CrossOriginOpenerPolicy) {
+        if let Some(record) = self.lock().get_mut(&tab) {
+            record.coop = coop;
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context — an auxiliary popup is appended to its opener's browsing context group, so the two share an agent cluster.
     pub(crate) fn join_browsing_context_group(
         &self,
         tab: TabId,
         opener: TabId,
     ) -> Result<(), RegistryError> {
-        let group = {
+        let inherited = {
             let records = self.lock();
-            records.get(&opener).map(|record| record.group)
+            records
+                .get(&opener)
+                .map(|record| (record.group, record.coop))
         };
-        let Some(group) = group else {
+        let Some((group, coop)) = inherited else {
             return Ok(());
         };
         let mut records = self.lock();
-        record_mut(&mut records, tab)?.group = group;
+        let record = record_mut(&mut records, tab)?;
+        record.group = group;
+        record.coop = coop;
         Ok(())
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#obtain-browsing-context-navigation
+    pub(crate) fn swap_browsing_context_group(
+        &self,
+        tab: TabId,
+    ) -> Result<BrowsingContextGroupId, RegistryError> {
+        let group = BrowsingContextGroupId::new(
+            self.next_group
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        let mut records = self.lock();
+        let record = record_mut(&mut records, tab)?;
+        record.group = group;
+        record.opener_disowned = true;
+        record.names = TabNames::default();
+        Ok(group)
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-closable

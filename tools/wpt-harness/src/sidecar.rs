@@ -265,7 +265,7 @@ fn read_head(reader: &mut impl BufRead, request: &WireRequest) -> Result<Respons
             content_length = value.trim().parse::<u64>().ok();
         }
         headers
-            .append(&name, value.as_bytes().to_vec())
+            .append_response(&name, value.as_bytes().to_vec())
             .map_err(|_| transport("sidecar sent an invalid header"))?;
     }
     let framing = if request.method.as_str() == "HEAD" || matches!(status, 100..=199 | 204 | 304) {
@@ -347,9 +347,12 @@ fn read_line(reader: &mut impl BufRead) -> Result<String, NetError> {
 
 fn split_header(line: &[u8]) -> Option<(String, String)> {
     let colon = line.iter().position(|byte| *byte == b':')?;
-    let name = String::from_utf8_lossy(&line[..colon]).trim().to_owned();
+    // https://httpwg.org/specs/rfc9110.html#whitespace
+    let name = String::from_utf8_lossy(&line[..colon])
+        .trim_matches([' ', '\t'])
+        .to_owned();
     let value = String::from_utf8_lossy(&line[colon + 1..])
-        .trim()
+        .trim_matches([' ', '\t'])
         .to_owned();
     (!name.is_empty()).then_some((name, value))
 }

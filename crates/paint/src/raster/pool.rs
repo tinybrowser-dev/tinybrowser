@@ -1,4 +1,7 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use vello_cpu::Pixmap;
 
 use crate::raster::damage::{BinnedScene, PixelRect};
 use crate::raster::vello::VelloWorker;
@@ -18,6 +21,7 @@ pub(crate) struct BandResult {
 pub(crate) struct SharedFrame {
     pub(crate) scene: Arc<Scene>,
     pub(crate) binned: Arc<BinnedScene>,
+    pub(crate) images: HashMap<u64, Arc<Pixmap>>,
     pub(crate) omit_background: bool,
 }
 
@@ -133,6 +137,7 @@ mod native {
                 .render_region(
                     &round.frame.scene,
                     Some(&round.frame.binned),
+                    Some(&round.frame.images),
                     task.render_rect,
                     round.frame.omit_background,
                 )
@@ -211,6 +216,7 @@ mod native {
                     .render_region(
                         &frame.scene,
                         Some(&frame.binned),
+                        Some(&frame.images),
                         task.render_rect,
                         frame.omit_background,
                     )
@@ -248,6 +254,7 @@ mod wasm {
                     .render_region(
                         &frame.scene,
                         Some(&frame.binned),
+                        Some(&frame.images),
                         task.render_rect,
                         frame.omit_background,
                     )

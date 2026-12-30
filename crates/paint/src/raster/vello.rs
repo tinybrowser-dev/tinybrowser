@@ -60,10 +60,40 @@ impl VelloWorker {
         }
     }
 
+    pub(crate) fn prepare_scene_images(&mut self, scene: &Scene) -> HashMap<u64, Arc<Pixmap>> {
+        let mut prepared = HashMap::new();
+        self.collect_scene_images(scene, &mut prepared);
+        prepared
+    }
+
+    fn collect_scene_images(&mut self, scene: &Scene, prepared: &mut HashMap<u64, Arc<Pixmap>>) {
+        for cmd in scene.commands() {
+            let (Command::Fill { brush: paint, .. }
+            | Command::Stroke { brush: paint, .. }
+            | Command::GlyphRun { brush: paint, .. }) = cmd
+            else {
+                continue;
+            };
+            match paint {
+                Paint::Image(img) => {
+                    let id = img.image.data.id();
+                    prepared
+                        .entry(id)
+                        .or_insert_with(|| self.get_or_convert_image(&img.image, None));
+                }
+                Paint::Pattern(pattern) => {
+                    self.collect_scene_images(pattern.scene(), prepared);
+                }
+                Paint::Solid(_) | Paint::Gradient(_) => {}
+            }
+        }
+    }
+
     pub(crate) fn render_region(
         &mut self,
         scene: &Scene,
         binned: Option<&BinnedScene>,
+        shared_images: Option<&HashMap<u64, Arc<Pixmap>>>,
         render_rect: PixelRect,
         omit_background: bool,
     ) -> &[u8] {
@@ -104,7 +134,14 @@ impl VelloWorker {
 
         let offset = Affine::translate((-f64::from(render_rect.x), -f64::from(render_rect.y)));
         let cull_rect = render_rect.to_rect();
-        self.replay_commands(&mut ctx, scene, binned, offset, Some(cull_rect));
+        self.replay_commands(
+            &mut ctx,
+            scene,
+            binned,
+            shared_images,
+            offset,
+            Some(cull_rect),
+        );
         ctx.flush();
 
         let pixmap_needs_new = self
@@ -150,6 +187,7 @@ impl VelloWorker {
         ctx: &mut RenderContext,
         scene: &Scene,
         binned: Option<&BinnedScene>,
+        shared_images: Option<&HashMap<u64, Arc<Pixmap>>>,
         offset: Affine,
         cull_rect: Option<Rect>,
     ) {
@@ -277,7 +315,7 @@ impl VelloWorker {
                     ctx.set_aliasing_threshold(aliasing_threshold(*anti_aliasing));
                     ctx.set_transform(shifted);
                     ctx.set_fill_rule(*style);
-                    self.set_paint(ctx, brush, shifted, *brush_transform);
+                    self.set_paint(ctx, brush, shared_images, shifted, *brush_transform);
                     if let Some(rect) = shape.as_rect() {
                         ctx.fill_rect(&rect);
                     } else {
@@ -297,7 +335,7 @@ impl VelloWorker {
                     ctx.set_aliasing_threshold(aliasing_threshold(*anti_aliasing));
                     ctx.set_transform(shifted);
                     ctx.set_stroke(style.clone());
-                    self.set_paint(ctx, brush, shifted, *brush_transform);
+                    self.set_paint(ctx, brush, shared_images, shifted, *brush_transform);
                     ctx.stroke_path(&shape.to_bez_path());
                     ctx.set_aliasing_threshold(None);
                 }
@@ -318,7 +356,7 @@ impl VelloWorker {
                     let shifted = snap_near_upright(offset * *transform);
                     ctx.set_aliasing_threshold(aliasing_threshold(*anti_aliasing));
                     ctx.set_transform(shifted);
-                    self.set_paint(ctx, brush, shifted, None);
+                    self.set_paint(ctx, brush, shared_images, shifted, None);
 
                     let snap = GlyphOriginSnap::new(shifted, *pixel_snap);
                     let hint = pixel_snap.hints();
@@ -413,6 +451,7 @@ impl VelloWorker {
         &mut self,
         ctx: &mut RenderContext,
         paint: &Paint,
+        shared_images: Option<&HashMap<u64, Arc<Pixmap>>>,
         transform: Affine,
         brush_transform: Option<Affine>,
     ) {
@@ -421,7 +460,7 @@ impl VelloWorker {
             Paint::Solid(color) => (PaintType::Solid(*color), bt),
             Paint::Gradient(gradient) => (PaintType::Gradient(gradient.clone()), bt),
             Paint::Image(img) => {
-                let pixmap = self.get_or_convert_image(&img.image);
+                let pixmap = self.get_or_convert_image(&img.image, shared_images);
                 (
                     PaintType::Image(vello_cpu::Image {
                         image: ImageSource::Pixmap(pixmap),
@@ -432,7 +471,7 @@ impl VelloWorker {
             }
             Paint::Pattern(pattern) => {
                 if let Some((pixmap, pixel_transform)) =
-                    self.pattern_pixmap(pattern, transform * bt)
+                    self.pattern_pixmap(pattern, shared_images, transform * bt)
                 {
                     (
                         PaintType::Image(vello_cpu::Image {
@@ -452,8 +491,15 @@ impl VelloWorker {
         ctx.set_paint_transform(paint_transform);
     }
 
-    fn get_or_convert_image(&mut self, image: &ImageData) -> Arc<Pixmap> {
+    fn get_or_convert_image(
+        &mut self,
+        image: &ImageData,
+        shared_images: Option<&HashMap<u64, Arc<Pixmap>>>,
+    ) -> Arc<Pixmap> {
         let id = image.data.id();
+        if let Some(pixmap) = shared_images.and_then(|map| map.get(&id)) {
+            return Arc::clone(pixmap);
+        }
         if let Some((pixmap, used)) = self.image_cache.get_mut(&id) {
             *used = self.frame;
             return pixmap.clone();
@@ -466,6 +512,7 @@ impl VelloWorker {
     fn pattern_pixmap(
         &mut self,
         pattern: &Pattern,
+        shared_images: Option<&HashMap<u64, Arc<Pixmap>>>,
         transform: Affine,
     ) -> Option<(Arc<Pixmap>, Affine)> {
         let tile = pattern.tile();
@@ -483,7 +530,7 @@ impl VelloWorker {
         let mut sub = VelloWorker::new();
         let mut ctx = RenderContext::new(width, height);
         let offset = scale * Affine::translate(-tile.origin().to_vec2());
-        sub.replay_commands(&mut ctx, pattern.scene(), None, offset, None);
+        sub.replay_commands(&mut ctx, pattern.scene(), None, shared_images, offset, None);
         ctx.flush();
         let mut pixmap = Pixmap::new(width, height);
         ctx.render(pixmap.as_mut(), &mut sub.resources);

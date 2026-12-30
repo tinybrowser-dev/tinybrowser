@@ -1882,6 +1882,18 @@ impl JsRealm {
         })
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload
+    pub(crate) fn fire_unload(&self) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                if let Err(error) = events::fire_document_unload(&ctx) {
+                    bindings::host::report_callback_error(&ctx, &error);
+                }
+                Ok(())
+            })
+        })
+    }
+
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     pub(crate) fn fire_dom_content_loaded(&self) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
@@ -3815,10 +3827,12 @@ fn install_window_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
         "__tbStop",
         Func::from(move || {
             if let Some(stop) = stop.upgrade() {
-                stop.borrow()
+                let world = stop.borrow();
+                world
                     .outbox
                     .borrow_mut()
                     .push_back(RealmRequest::StopLoading);
+                world.runtime.wake.notify_one();
             }
         }),
     )?;
@@ -3835,6 +3849,7 @@ fn install_window_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
             ("__tbSetWindowName", 2, wrap_set_window_name),
             ("__tbOwnWindow", 0, wrap_window_own_id),
             ("__tbWindowClosing", 0, wrap_window_closing),
+            ("__tbWindowClosed", 1, wrap_window_is_closed),
             ("__tbWindowOpenerId", 1, wrap_window_opener_id),
         ],
     );
@@ -4084,6 +4099,12 @@ fn window_closing(ctx: Ctx<'_>) -> rquickjs::Result<bool> {
     Ok(bindings::world(&ctx)?.borrow().win().closing.get())
 }
 
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-closed
+fn window_is_closed(ctx: Ctx<'_>, window: u64) -> rquickjs::Result<bool> {
+    let services = bindings::world(&ctx)?.borrow().runtime.services.clone();
+    Ok(services.window_is_closed(crate::protocol::WindowId::new(window)))
+}
+
 // https://html.spec.whatwg.org/multipage/window-object.html#dom-opener
 fn window_opener_id(ctx: Ctx<'_>, window: u64) -> rquickjs::Result<Option<u64>> {
     let world = bindings::world(&ctx)?;
@@ -4130,7 +4151,7 @@ fn install_window_close_host_function(ctx: &Ctx<'_>) -> Result<(), JsError> {
     let close = bindings::RealmWorld::of(ctx);
     bridge::object(ctx)?.set(
         "__tbCloseWindow",
-        Func::from(move |ctx: Ctx<'_>| {
+        Func::from(move || {
             let Some(close) = close.upgrade() else {
                 return;
             };
@@ -4151,10 +4172,7 @@ fn install_window_close_host_function(ctx: &Ctx<'_>) -> Result<(), JsError> {
                 }
                 id
             };
-            // https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload
-            if let Err(error) = crate::js::events::fire_document_unload(&ctx) {
-                crate::js::bindings::host::report_callback_error(&ctx, &error);
-            }
+            // https://html.spec.whatwg.org/multipage/document-sequences.html#close-a-top-level-traversable
             close.borrow().runtime.services.window_close(window);
         }),
     )?;
@@ -5326,6 +5344,7 @@ crate::js::host_fn::host_fn!(wrap_window_name = window_name(ctx, window: u64) ->
 crate::js::host_fn::host_fn!(wrap_set_window_name = set_window_name(ctx, window: u64, name: String) -> try ());
 crate::js::host_fn::host_fn!(wrap_window_own_id = window_own_id(ctx) -> try Option<u64>);
 crate::js::host_fn::host_fn!(wrap_window_closing = window_closing(ctx) -> try bool);
+crate::js::host_fn::host_fn!(wrap_window_is_closed = window_is_closed(ctx, window: u64) -> try bool);
 crate::js::host_fn::host_fn!(wrap_window_opener_id = window_opener_id(ctx, window: u64) -> try Option<u64>);
 
 fn cookie_store_public_suffix(domain: String) -> bool {

@@ -92,7 +92,7 @@ impl Engine {
         // https://w3c.github.io/paint-timing/#mark-paint-timing — no paint timing entry type is exposed by this engine.
         for frame in &documents {
             if let Some(document) = self.frames.get_mut(frame) {
-                document.adopt_js_work();
+                document.finish_rendering_update();
             }
         }
         self.reconcile_frames();

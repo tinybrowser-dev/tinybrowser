@@ -375,20 +375,7 @@ impl Drive {
                 break;
             }
             // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — host commands and service replies are queued tasks; drain every ready one before running a page turn, so a page with continuous work cannot delay a command by a turn.
-            let mut alive = true;
-            while alive {
-                match poll_frame(&mut inbox, &mut kill).await {
-                    Polled::Frame(frame) => match *frame {
-                        Some(frame) => {
-                            alive = route(frame, &mut session, &client, &mut out);
-                        }
-                        None => alive = false,
-                    },
-                    Polled::Killed => alive = false,
-                    Polled::Empty => break,
-                }
-            }
-            if !alive {
+            if !drain_ready_inbox(&mut inbox, &mut kill, &mut session, &client, &mut out).await {
                 break;
             }
             if outbox.is_backlogged() {
@@ -406,7 +393,9 @@ impl Drive {
                 }
                 continue;
             }
-            let pumped = session.pump(Instant::now(), &mut out);
+            let pumped = session.pump(Instant::now(), &mut out, &mut || {
+                inbox.has_pending() || *kill.borrow()
+            });
             if pumped.failed {
                 break;
             }
@@ -434,6 +423,29 @@ impl Drive {
         session.shutdown();
         client.inner.close();
         let _ = broken.send(true);
+    }
+}
+
+async fn drain_ready_inbox(
+    inbox: &mut exchange::Receiver<ToRenderer>,
+    kill: &mut watch::Receiver<bool>,
+    session: &mut Session,
+    client: &EmbeddedClient,
+    out: &mut impl FnMut(FromRenderer) -> bool,
+) -> bool {
+    loop {
+        match poll_frame(inbox, kill).await {
+            Polled::Frame(frame) => match *frame {
+                Some(frame) => {
+                    if !route(frame, session, client, out) {
+                        return false;
+                    }
+                }
+                None => return false,
+            },
+            Polled::Killed => return false,
+            Polled::Empty => return true,
+        }
     }
 }
 

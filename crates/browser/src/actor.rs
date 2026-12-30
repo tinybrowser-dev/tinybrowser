@@ -555,6 +555,7 @@ impl NavigationCommand {
                 reply,
             } => answer(reply, tab.import_history(entries, current_index).await),
             Self::Goto { request, reply } => {
+                drain_renderer_events(tab, server, waiters).await;
                 let _result = reply.send(tab.goto_command(*request).await);
             }
             Self::SettlePageNavigation { navigation, reply } => {
@@ -717,6 +718,10 @@ enum InspectionCommand {
         frame: FrameId,
         reply: ReplySender<Option<UnloadPermit>>,
     },
+    Unload {
+        frame: FrameId,
+        reply: ReplySender<()>,
+    },
     NavigateFrame {
         navigation: NavigationId,
         frame: FrameId,
@@ -741,6 +746,7 @@ impl InspectionCommand {
             TraverseHistory,
             LastNavigationFailed,
             PromptToUnload,
+            Unload,
             NavigateFrame
         )
     }
@@ -1495,6 +1501,12 @@ impl TabHandle {
             .await
     }
 
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close
+    pub(crate) async fn unload(&self, frame: FrameId) -> Result<(), TabError> {
+        self.ask(|reply| Command::Inspect(InspectionCommand::Unload { frame, reply }))
+            .await
+    }
+
     // https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate — the navigation's events carry `navigation`.
     pub async fn navigate_as(
         &self,
@@ -1773,10 +1785,51 @@ impl ReloadCache {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/browsers.html#matching-coop
+fn match_opener_policy_values(
+    doc_coop: renderer::protocol::CrossOriginOpenerPolicy,
+    doc_origin: &url::Origin,
+    resp_coop: renderer::protocol::CrossOriginOpenerPolicy,
+    resp_origin: &url::Origin,
+) -> bool {
+    use renderer::protocol::CrossOriginOpenerPolicy::UnsafeNone;
+    if doc_coop == UnsafeNone && resp_coop == UnsafeNone {
+        return true;
+    }
+    if doc_coop == UnsafeNone || resp_coop == UnsafeNone {
+        return false;
+    }
+    doc_coop == resp_coop && doc_origin == resp_origin
+}
+
+// https://html.spec.whatwg.org/multipage/browsers.html#check-coop-switch
+fn check_coop_switch(
+    is_initial_about_blank: bool,
+    resp_origin: &url::Origin,
+    doc_origin: &url::Origin,
+    resp_coop: renderer::protocol::CrossOriginOpenerPolicy,
+    doc_coop: renderer::protocol::CrossOriginOpenerPolicy,
+) -> bool {
+    use renderer::protocol::CrossOriginOpenerPolicy::{
+        NoopenerAllowPopups, SameOriginAllowPopups, UnsafeNone,
+    };
+    if is_initial_about_blank {
+        if resp_coop == NoopenerAllowPopups {
+            return true;
+        }
+        if matches!(doc_coop, SameOriginAllowPopups | NoopenerAllowPopups)
+            && resp_coop == UnsafeNone
+        {
+            return false;
+        }
+    }
+    !match_opener_policy_values(doc_coop, doc_origin, resp_coop, resp_origin)
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReloadSource {
-    Document,
+    Document(u64),
     // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis#name-reload-navigations
     UserAgent,
 }
@@ -2084,6 +2137,8 @@ struct Tab {
     prompts: Arc<PromptBroker>,
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
     document_origin: url::Origin,
+    // https://html.spec.whatwg.org/multipage/browsers.html#cross-origin-opener-policies
+    document_coop: renderer::protocol::CrossOriginOpenerPolicy,
     // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
     page_state: renderer::PageState,
     // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
@@ -2108,6 +2163,10 @@ struct Tab {
     requested_navigations: HashMap<FrameId, NavigationId>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation
     began_navigations: HashMap<FrameId, NavigationId>,
+    // https://github.com/whatwg/html/issues/11562 — mirrors Engine::frame_nav_gen so stale document reloads do not discard a newer pending navigation.
+    frame_nav_gen: HashMap<FrameId, u64>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
+    stop_generation: u64,
     nav_epoch: u64,
     mount_generation: u64,
     dial_tx: mpsc::UnboundedSender<(u64, Result<NavOutcome, DialFailure>)>,
@@ -2142,6 +2201,7 @@ impl Tab {
         let initial_name = tabs.name(id);
         // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
         let browsing_context_group = tabs.browsing_context_group(id);
+        let document_coop = tabs.coop(id);
         let pending_mount = PendingMount {
             mount: blank_mount(renderer::TabState {
                 id: Some(id.window()),
@@ -2174,6 +2234,7 @@ impl Tab {
             lifecycle,
             prompts: events.prompts,
             document_origin: tab.document_origin,
+            document_coop,
             popup_sandbox: tab.popup_sandbox,
             page_state: renderer::PageState::default(),
             creator_secure_context: tab.creator_secure_context,
@@ -2190,6 +2251,8 @@ impl Tab {
             committing_nav: None,
             requested_navigations: HashMap::new(),
             began_navigations: HashMap::new(),
+            frame_nav_gen: HashMap::new(),
+            stop_generation: 0,
             nav_epoch: 0,
             mount_generation: 0,
             dial_tx,
@@ -2491,9 +2554,9 @@ impl Tab {
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
     async fn goto_command(&mut self, request: GotoRequest) -> Result<GotoOutcome, TabError> {
-        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — the navigation a tab was opened for is its first one, so any other that already began replaced it.
+        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — the navigation a tab was opened for is its first one, so any other that already began or a window.stop() call canceled it.
         if matches!(request.purpose, NavigationPurpose::OpenNewTab { .. })
-            && self.began_navigations.contains_key(&FrameId::MAIN)
+            && (self.began_navigations.contains_key(&FrameId::MAIN) || self.stop_generation > 0)
         {
             return Err(TabError::NavigationCanceled);
         }
@@ -2587,6 +2650,14 @@ impl Tab {
             self.renderer_request(command::PromptToUnload { frame })
                 .await,
         )
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close
+    async fn unload(&mut self, frame: FrameId) -> Result<(), TabError> {
+        if !self.has_live_document() {
+            return Ok(());
+        }
+        self.renderer_request(command::Unload { frame }).await
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -3709,19 +3780,43 @@ impl Tab {
             self.navigation = Navigation::Failed;
             return None;
         };
+        // https://html.spec.whatwg.org/multipage/browsers.html#obtain-browsing-context-navigation
+        let response_coop = outcome
+            .head
+            .source
+            .policy()
+            .effective_coop(secure_context::is_potentially_trustworthy(&final_url));
         // https://wicg.github.io/private-network-access/#integration-with-html
         let address_space = outcome.head.source.policy().address_space;
         let site = Site::for_url(&final_url).unwrap_or_else(|| Site::opaque(self.id));
         // https://w3c.github.io/webappsec-csp/#sandbox
         let csp = outcome.head.source.policy().sandbox;
+        let response_origin = if self.popup_sandbox.union(csp).origin_is_opaque() {
+            url::Origin::new_opaque()
+        } else {
+            web_origin::from_url(&final_url)
+        };
+        let swap_group = check_coop_switch(
+            self.history.main_document_is_initial_about_blank(),
+            &response_origin,
+            &self.document_origin,
+            response_coop,
+            self.document_coop,
+        );
         let previous_csp = self.tabs.main_csp(self.id);
+        let previous_coop = self.document_coop;
         if let Err(error) = self.tabs.reset_main_sandbox(self.id, csp) {
             logging::debug!(target: "browser::tab", "sandbox reset skipped: {error}");
             self.navigation = Navigation::Failed;
             return None;
         }
+        self.tabs.set_coop(self.id, response_coop);
         self.sync_outgoing_name();
-        let state = self.commit_state(&final_url);
+        let mut state = self.commit_state(&final_url);
+        if swap_group {
+            state.name = None;
+            state.auxiliary_with_opener = false;
+        }
         let nested = self.nested_load();
         let commit = self.history_commit(&navigable, &state, document_request, replaces);
         let mut history = self.history.clone();
@@ -3737,6 +3832,10 @@ impl Tab {
             self.navigation = Navigation::Failed;
             return None;
         }
+        if swap_group && !self.apply_coop_group_swap() {
+            self.navigation = Navigation::Failed;
+            return None;
+        }
         let head = ResponseHead {
             history: history.mount_snapshot(nested),
             viewport: Some(self.viewport),
@@ -3744,25 +3843,12 @@ impl Tab {
             bindings: self.bindings_for_mount(),
             ..outcome.head
         };
-        let names = match self.tabs.commit_name(self.id, state.name.as_ref()) {
-            Ok(names) => names,
-            Err(error) => {
-                logging::error!(
-                    target: "browser::tab",
-                    "name commit failed for tab {}: {error}",
-                    self.id
-                );
-                self.navigation = Navigation::Failed;
-                return None;
-            }
-        };
-        let previous_main = self.tabs.main_document(self.id);
         let dnr = outcome.dnr.take();
-        let body = match self
-            .mount_stream(
+        let Some(body) = self
+            .mount_committed_navigation(
                 &site,
                 &final_url,
-                MainSpace::Set(address_space),
+                address_space,
                 Mount {
                     head,
                     tab: state,
@@ -3770,37 +3856,121 @@ impl Tab {
                 },
                 dnr,
                 outcome.body,
+                previous_coop,
+                previous_csp,
+            )
+            .await
+        else {
+            self.navigation = Navigation::Failed;
+            return None;
+        };
+        if !self
+            .finish_committed_navigation(history, response_coop, final_url, response_origin)
+            .await
+        {
+            self.navigation = Navigation::Failed;
+            return None;
+        }
+        Some(body)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mount rollback needs the navigation target, response head, and previous policy state"
+    )]
+    async fn mount_committed_navigation(
+        &mut self,
+        site: &Site,
+        final_url: &Url,
+        address_space: net::AddressSpace,
+        mount: Mount,
+        dnr: Option<Box<DnrDocument>>,
+        body: NavBody,
+        previous_coop: renderer::protocol::CrossOriginOpenerPolicy,
+        previous_csp: renderer::protocol::SandboxFlags,
+    ) -> Option<Vec<u8>> {
+        let names = match self.tabs.commit_name(self.id, mount.tab.name.as_ref()) {
+            Ok(names) => names,
+            Err(error) => {
+                logging::error!(
+                    target: "browser::tab",
+                    "name commit failed for tab {}: {error}",
+                    self.id
+                );
+                return None;
+            }
+        };
+        let previous_main = self.tabs.main_document(self.id);
+        let body = match self
+            .mount_stream(
+                site,
+                final_url,
+                MainSpace::Set(address_space),
+                mount,
+                dnr,
+                body,
             )
             .await
         {
             Ok(body) => body,
             Err(error) => {
                 drop(names);
+                self.tabs.set_coop(self.id, previous_coop);
                 self.restore_failed_mount(previous_main, previous_csp);
                 logging::error!(
                     target: "browser::tab",
                     "navigation mount failed for {}: {error}",
-                    log_url(&final_url)
+                    log_url(final_url)
                 );
                 self.committed_at_open = None;
                 self.prompts.release_prompt_events(self.id);
-                self.navigation = Navigation::Failed;
                 return None;
             }
         };
         names.accept();
+        Some(body)
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsers.html#obtain-browsing-context-navigation
+    fn apply_coop_group_swap(&mut self) -> bool {
+        match self.tabs.swap_browsing_context_group(self.id) {
+            Ok(group) => {
+                self.browsing_context_group = group;
+                self.drop_renderer();
+                true
+            }
+            Err(error) => {
+                logging::error!(
+                    target: "browser::tab",
+                    "browsing context group swap failed for tab {}: {error}",
+                    self.id
+                );
+                false
+            }
+        }
+    }
+
+    async fn finish_committed_navigation(
+        &mut self,
+        history: SessionHistory,
+        response_coop: renderer::protocol::CrossOriginOpenerPolicy,
+        final_url: Url,
+        response_origin: url::Origin,
+    ) -> bool {
         self.history = history;
+        self.frame_nav_gen.clear();
+        self.document_coop = response_coop;
         if let Err(error) = self.advance_document_url(final_url) {
             logging::debug!(target: "browser::tab", "document advance skipped: {error}");
-            self.navigation = Navigation::Failed;
-            return None;
+            return false;
         }
+        self.document_origin = response_origin;
         let title = self.document_title(FrameId::MAIN).await;
         self.history.set_current_title(title.clone());
         if let Err(error) = self.tabs.set_title(self.id, title) {
             logging::debug!(target: "browser::tab", "title update skipped: {error}");
         }
-        Some(body)
+        true
     }
 
     fn restore_failed_mount(
@@ -3853,6 +4023,7 @@ impl Tab {
             pending,
         })
         .await;
+        *self.frame_nav_gen.entry(frame).or_insert(0) += 1;
         self.history
             .begin(frame, url, replace, entry, None, pending);
     }
@@ -3930,13 +4101,10 @@ impl Tab {
             BrowserEvent::HistoryTraversal {
                 deltas,
                 steps_since,
+                navigation_generation,
             } => {
-                self.sync_stale_histories().await;
-                for delta in deltas {
-                    self.record_event(TabEvent::HistoryTraversal { delta: *delta })
-                        .await;
-                }
-                self.traverse_queued(deltas, *steps_since, frame).await;
+                self.handle_history_traversal(frame, deltas, *steps_since, *navigation_generation)
+                    .await;
             }
             BrowserEvent::DocumentOpened => self.handle_document_opened(frame).await,
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
@@ -3977,6 +4145,22 @@ impl Tab {
             | BrowserEvent::WorkerOwnerAdded { .. }
             | BrowserEvent::WorkerStopped { .. } => self.record_worker_event(frame, event).await,
         }
+    }
+
+    async fn handle_history_traversal(
+        &mut self,
+        frame: FrameId,
+        deltas: &[i32],
+        steps_since: u64,
+        navigation_generation: u64,
+    ) {
+        self.sync_stale_histories().await;
+        for delta in deltas {
+            self.record_event(TabEvent::HistoryTraversal { delta: *delta })
+                .await;
+        }
+        self.traverse_queued(deltas, steps_since, frame, navigation_generation)
+            .await;
     }
 
     async fn record_worker_event(&mut self, frame: FrameId, event: &BrowserEvent) {
@@ -4289,6 +4473,7 @@ impl Tab {
         if frame != FrameId::MAIN {
             return;
         }
+        self.stop_generation += 1;
         self.cancel_dial();
         if self.navigation.take_active().is_some() {
             self.navigation = Navigation::Failed;
@@ -4313,11 +4498,11 @@ impl Tab {
         let Some(state) = self.renderer_document_state().await else {
             return;
         };
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps — the load handler can change the URL of the document, so the URL to compare is the one from before the handler ran, which the event carries.
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps — the load handler or a same-document history traversal can change the URL of the document without replacing it, so either the event URL or the live document URL matches the current document.
         let matches = if self.navigation.is_active() {
             url == expected.as_str()
         } else {
-            same_document(&expected, url)
+            same_document(&expected, url) || same_document(&expected, &state.url)
         };
         if state.ready_state != renderer::ReadyState::Complete || !matches {
             return;
@@ -4354,10 +4539,12 @@ impl Tab {
         self.discard_frame_history(frame, history);
         self.requested_navigations.remove(&frame);
         self.began_navigations.remove(&frame);
+        self.frame_nav_gen.remove(&frame);
         for info in &detached {
             self.discard_frame_history(info.id, history);
             self.requested_navigations.remove(&info.id);
             self.began_navigations.remove(&info.id);
+            self.frame_nav_gen.remove(&info.id);
         }
         self.record_event(TabEvent::FrameDetached {
             frame,
@@ -4553,14 +4740,26 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — a step that keeps every document finishes before the next one, a step that loads one gives way to the steps queued after it.
-    async fn traverse_queued(&mut self, deltas: &[i32], steps_since: u64, caller: FrameId) {
+    async fn traverse_queued(
+        &mut self,
+        deltas: &[i32],
+        steps_since: u64,
+        caller: FrameId,
+        navigation_generation: u64,
+    ) {
         let mut loading_step = None;
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#sync-navigation-steps-queue-jumping-examples — the first traversal counts from the step it was queued in, although synchronous navigations moved past it.
         let mut origin = Some(self.history.current_step().saturating_sub(steps_since));
         for delta in deltas {
             if *delta == 0 {
                 self.traverse_loading(loading_step.take(), caller).await;
-                let _result = self.traverse(HistoryStep::Delta(0), caller).await;
+                let _result = self
+                    .traverse(
+                        HistoryStep::Delta(0),
+                        caller,
+                        ReloadSource::Document(navigation_generation),
+                    )
+                    .await;
                 continue;
             }
             let from = origin
@@ -4588,7 +4787,12 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
-    async fn traverse(&mut self, step: HistoryStep, caller: FrameId) -> Result<(), TabError> {
+    async fn traverse(
+        &mut self,
+        step: HistoryStep,
+        caller: FrameId,
+        reload_source: ReloadSource,
+    ) -> Result<(), TabError> {
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-go
         if step == HistoryStep::Delta(0) {
             if caller == FrameId::MAIN {
@@ -4599,7 +4803,7 @@ impl Tab {
                     NavigationId::mint(),
                     caller,
                     ReloadCache::Revalidate,
-                    ReloadSource::Document,
+                    reload_source,
                 )
                 .await;
         }
@@ -4800,7 +5004,7 @@ impl Tab {
     ) -> Option<NavigationInitiator> {
         let initiator = self.history_initiator(entry)?;
         Some(match source {
-            ReloadSource::Document => NavigationInitiator {
+            ReloadSource::Document(_) => NavigationInitiator {
                 client: self.document_origin.clone(),
                 ..initiator
             },
@@ -4852,6 +5056,16 @@ impl Tab {
             });
             return Ok(());
         }
+        let generation = match source {
+            ReloadSource::Document(generation) => {
+                // https://github.com/whatwg/html/issues/11562 — drop a document reload superseded by a later navigation in this frame.
+                if self.frame_nav_gen.get(&frame).copied().unwrap_or(0) != generation {
+                    return Ok(());
+                }
+                Some(generation)
+            }
+            ReloadSource::UserAgent => None,
+        };
         let Some(entry) = self.history.active_entry(frame) else {
             return Ok(());
         };
@@ -4866,11 +5080,7 @@ impl Tab {
         ) else {
             return Ok(());
         };
-        self.history.discard_pending(frame);
-        // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
-        self.record_navigation_began(navigation, frame, url.to_string())
-            .await;
-        let _result = self
+        let applied = self
             .renderer_request(command::HistoryTraverseFrame {
                 frame,
                 entry,
@@ -4879,9 +5089,17 @@ impl Tab {
                 step: renderer::FrameHistoryStep::Reload {
                     cache: cache.mode(),
                     resource: self.history.request(entry).resource,
+                    generation,
                 },
             })
-            .await;
+            .await
+            .unwrap_or(false);
+        if applied {
+            self.history.discard_pending(frame);
+            // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+            self.record_navigation_began(navigation, frame, url.to_string())
+                .await;
+        }
         Ok(())
     }
 
@@ -5423,6 +5641,9 @@ impl InspectionCommand {
             Self::PromptToUnload { frame, reply } => {
                 let _result = reply.send(tab.prompt_to_unload(frame).await);
             }
+            Self::Unload { frame, reply } => {
+                let _result = reply.send(tab.unload(frame).await);
+            }
             Self::NavigateFrame {
                 navigation,
                 frame,
@@ -5451,7 +5672,9 @@ impl InspectionCommand {
                 let _result = reply.send(Ok(tab.history.snapshot()));
             }
             Self::TraverseHistory { step, reply } => {
-                let result = tab.traverse(step, FrameId::MAIN).await;
+                let result = tab
+                    .traverse(step, FrameId::MAIN, ReloadSource::UserAgent)
+                    .await;
                 let _result = reply.send(result);
             }
             Self::LastNavigationFailed { reply } => {
