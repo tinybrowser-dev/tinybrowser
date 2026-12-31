@@ -381,7 +381,11 @@ fn blit_region(
                 .iter_mut()
                 .zip(src_row.as_chunks::<4>().0)
             {
-                *dst = over_white(*src);
+                *dst = match src[3] {
+                    u8::MAX => *src,
+                    0 => [u8::MAX; 4],
+                    _ => over_white(*src),
+                };
             }
         }
     }
