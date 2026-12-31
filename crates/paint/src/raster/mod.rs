@@ -200,6 +200,15 @@ impl Rasterizer {
                 }
             } else {
                 for &dirty_rect in &dirty_rects {
+                    if !new_binned.has_commands_in_rect(dirty_rect) {
+                        fill_rect_solid(
+                            &mut self.pixels,
+                            width,
+                            dirty_rect,
+                            if omit_background { 0 } else { u8::MAX },
+                        );
+                        continue;
+                    }
                     let render_rect = new_binned.expand_for_filters(dirty_rect);
                     let src = self.worker.render_region(
                         &new_scene,
@@ -343,6 +352,15 @@ fn split_tasks_for_threads(
     tasks
 }
 
+fn fill_rect_solid(dst_pixels: &mut [u8], dst_width: u32, rect: PixelRect, byte: u8) {
+    let dst_stride = (dst_width as usize) * 4;
+    let row_bytes = (rect.width as usize) * 4;
+    for row in 0..rect.height as usize {
+        let start = (rect.y as usize + row) * dst_stride + (rect.x as usize) * 4;
+        dst_pixels[start..start + row_bytes].fill(byte);
+    }
+}
+
 fn blit_region(
     dst_pixels: &mut [u8],
     dst_width: u32,
@@ -381,7 +399,11 @@ fn blit_region(
                 .iter_mut()
                 .zip(src_row.as_chunks::<4>().0)
             {
-                *dst = over_white(*src);
+                *dst = match src[3] {
+                    u8::MAX => *src,
+                    0 => [u8::MAX; 4],
+                    _ => over_white(*src),
+                };
             }
         }
     }

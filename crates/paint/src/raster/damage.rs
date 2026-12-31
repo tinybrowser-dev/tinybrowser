@@ -450,6 +450,23 @@ impl BinnedScene {
         &self.tile_cmds[start..end]
     }
 
+    pub(crate) fn has_commands_in_rect(&self, rect: PixelRect) -> bool {
+        let x0 = (rect.x / TILE_W).min(self.cols.saturating_sub(1));
+        let y0 = (rect.y / TILE_H).min(self.rows.saturating_sub(1));
+        let x1 = (rect.right().saturating_sub(1) / TILE_W).min(self.cols.saturating_sub(1));
+        let y1 = (rect.bottom().saturating_sub(1) / TILE_H).min(self.rows.saturating_sub(1));
+        for ty in y0..=y1 {
+            let row = (ty * self.cols) as usize;
+            for tx in x0..=x1 {
+                let idx = row + tx as usize;
+                if self.tile_complex[idx] || !self.tile_commands(idx).is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty — a change behind a backdrop-filter invalidates the tiles covered by that backdrop-filter.
     pub(crate) fn propagate_backdrop_damage(&self, dirty: &mut [bool]) {
         for region in &self.backdrop_regions {
@@ -686,8 +703,17 @@ fn command_bbox(cmd: &Command) -> Rect {
                 GlyphStyle::Fill(_) => 0.0,
                 GlyphStyle::Stroke(stroke) => stroke.width,
             };
-            let pad = f64::from(font_size.max(1.0)) * 2.0 + stroke_pad;
-            let local = Rect::new(min_x - pad, min_y - pad, max_x + pad, max_y + pad);
+            let fs = f64::from(font_size.max(1.0));
+            let pad_left = fs * 0.5 + stroke_pad;
+            let pad_right = fs * 1.25 + stroke_pad;
+            let pad_top = fs * 1.25 + stroke_pad;
+            let pad_bottom = fs * 0.5 + stroke_pad;
+            let local = Rect::new(
+                min_x - pad_left,
+                min_y - pad_top,
+                max_x + pad_right,
+                max_y + pad_bottom,
+            );
             let combined = glyph_transform.map_or(*transform, |gt| *transform * gt);
             combined.transform_rect_bbox(local).inflate(2.0, 2.0)
         }

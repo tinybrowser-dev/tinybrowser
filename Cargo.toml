@@ -272,6 +272,8 @@ opt-level = 2
 # Page rasterization runs through `vello_cpu` and `vello_common`'s SIMD strip
 # and fine-rasterizer pipelines; optimize them for speed so 720p60 stays
 # within budget.
+[profile.release.package.paint]
+opt-level = "s"
 [profile.release.package.vello_cpu]
 opt-level = 3
 [profile.release.package.vello_common]

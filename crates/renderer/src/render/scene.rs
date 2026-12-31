@@ -97,7 +97,10 @@ impl ScenePainter {
             sub_documents,
         );
         let scroll = base.as_ref().viewport_scroll();
-        let scroll_px = (scroll.x * target.scale, scroll.y * target.scale);
+        let scroll_px = (
+            (scroll.x * target.scale).round(),
+            (scroll.y * target.scale).round(),
+        );
         self.paint_seq = self.paint_seq.wrapping_add(1);
         Ok(self.rasterizer.rasterize(
             scene,
