@@ -450,6 +450,23 @@ impl BinnedScene {
         &self.tile_cmds[start..end]
     }
 
+    pub(crate) fn has_commands_in_rect(&self, rect: PixelRect) -> bool {
+        let x0 = (rect.x / TILE_W).min(self.cols.saturating_sub(1));
+        let y0 = (rect.y / TILE_H).min(self.rows.saturating_sub(1));
+        let x1 = (rect.right().saturating_sub(1) / TILE_W).min(self.cols.saturating_sub(1));
+        let y1 = (rect.bottom().saturating_sub(1) / TILE_H).min(self.rows.saturating_sub(1));
+        for ty in y0..=y1 {
+            let row = (ty * self.cols) as usize;
+            for tx in x0..=x1 {
+                let idx = row + tx as usize;
+                if self.tile_complex[idx] || !self.tile_commands(idx).is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty — a change behind a backdrop-filter invalidates the tiles covered by that backdrop-filter.
     pub(crate) fn propagate_backdrop_damage(&self, dirty: &mut [bool]) {
         for region in &self.backdrop_regions {
