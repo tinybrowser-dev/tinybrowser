@@ -273,7 +273,7 @@ opt-level = 2
 # and fine-rasterizer pipelines; optimize them for speed so 720p60 stays
 # within budget.
 [profile.release.package.paint]
-opt-level = 2
+opt-level = "s"
 [profile.release.package.vello_cpu]
 opt-level = 3
 [profile.release.package.vello_common]
