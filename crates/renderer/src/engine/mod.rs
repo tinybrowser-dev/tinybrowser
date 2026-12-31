@@ -2167,52 +2167,14 @@ impl Engine {
             .resolve_action_origin(origin, offset, pointer_id)
     }
 
-    pub fn screenshot_frame(
-        &mut self,
-        frame: FrameId,
-        request: &crate::ScreenshotRequest,
-    ) -> Result<Vec<u8>, TabError> {
-        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
-        self.prepare_render_opportunity();
-        if request.render.clip.is_some() {
-            let image = self.paint_frame(frame, &request.render)?;
-            return crate::render::encode_screenshot(&image, request.format).map_err(|error| {
-                TabError::Render {
-                    message: error.to_string(),
-                }
-            });
-        }
-        let (css_width, css_height) =
-            capture_sides(request.render.viewport_width, request.render.viewport_height)?;
-        let (width, height) = {
-            let document = self
-                .frames
-                .get(&frame)
-                .ok_or(TabError::UnknownFrame { frame: frame.get() })?;
-            Viewport::new(css_width, css_height, document.viewport.device_scale_factor)
-                .physical_size()
-        };
-        let generation = self.paint_generation_for(frame);
-        if let (Some(cache), Some(current_gen)) =
-            (self.screenshot_cache.as_ref(), generation.as_ref())
-            && cache.frame == frame
-            && cache.width == width
-            && cache.height == height
-            && cache.omit_background == request.render.omit_background
-            && cache.format == request.format
-            && &cache.generation == current_gen
-        {
-            return Ok(cache.bytes.clone());
-        }
-        let (output, _) = self.paint_frame_incremental(frame, &request.render)?;
-        let current_seq = self.scene.paint_seq();
-        let generation = self.paint_generation_for(frame);
-        let rgba = self.scene.pixels();
-        let mut jpeg_cache = self.screenshot_cache.take().and_then(|c| {
-            let prev_seq = c.paint_seq;
-            c.jpeg_cache.map(|rc| (rc, prev_seq))
-        });
-        let (bytes, next_jpeg_cache) = match request.format {
+    fn encode_screenshot_bytes(
+        rgba: &[u8],
+        output: &::paint::RasterOutput,
+        format: crate::protocol::ScreenshotFormat,
+        current_seq: u64,
+        mut jpeg_cache: Option<(jpeg::RowCache, u64)>,
+    ) -> Result<(Vec<u8>, Option<jpeg::RowCache>), TabError> {
+        match format {
             crate::protocol::ScreenshotFormat::Jpeg { quality } => {
                 let opts = crate::render::screenshot_jpeg_options(quality);
                 let reused = if let Some((mut rc, prev_seq)) = jpeg_cache
@@ -2244,7 +2206,7 @@ impl Engine {
                     None
                 };
                 if let Some(pair) = reused {
-                    pair
+                    Ok(pair)
                 } else {
                     let b =
                         jpeg::encode(rgba, output.width, output.height, opts).ok_or_else(|| {
@@ -2252,7 +2214,7 @@ impl Engine {
                                 message: crate::render::RenderError::Encode.to_string(),
                             }
                         })?;
-                    (b, None)
+                    Ok((b, None))
                 }
             }
             other => {
@@ -2260,9 +2222,60 @@ impl Engine {
                     .map_err(|error| TabError::Render {
                         message: error.to_string(),
                     })?;
-                (b, None)
+                Ok((b, None))
             }
+        }
+    }
+
+    pub fn screenshot_frame(
+        &mut self,
+        frame: FrameId,
+        request: &crate::ScreenshotRequest,
+    ) -> Result<Vec<u8>, TabError> {
+        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
+        self.prepare_render_opportunity();
+        if request.render.clip.is_some() {
+            let image = self.paint_frame(frame, &request.render)?;
+            return crate::render::encode_screenshot(&image, request.format).map_err(|error| {
+                TabError::Render {
+                    message: error.to_string(),
+                }
+            });
+        }
+        let (css_width, css_height) = capture_sides(
+            request.render.viewport_width,
+            request.render.viewport_height,
+        )?;
+        let (width, height) = {
+            let document = self
+                .frames
+                .get(&frame)
+                .ok_or(TabError::UnknownFrame { frame: frame.get() })?;
+            Viewport::new(css_width, css_height, document.viewport.device_scale_factor)
+                .physical_size()
         };
+        let generation = self.paint_generation_for(frame);
+        if let (Some(cache), Some(current_gen)) =
+            (self.screenshot_cache.as_ref(), generation.as_ref())
+            && cache.frame == frame
+            && cache.width == width
+            && cache.height == height
+            && cache.omit_background == request.render.omit_background
+            && cache.format == request.format
+            && &cache.generation == current_gen
+        {
+            return Ok(cache.bytes.clone());
+        }
+        let (output, _) = self.paint_frame_incremental(frame, &request.render)?;
+        let current_seq = self.scene.paint_seq();
+        let generation = self.paint_generation_for(frame);
+        let rgba = self.scene.pixels();
+        let jpeg_cache = self.screenshot_cache.take().and_then(|c| {
+            let prev_seq = c.paint_seq;
+            c.jpeg_cache.map(|rc| (rc, prev_seq))
+        });
+        let (bytes, next_jpeg_cache) =
+            Self::encode_screenshot_bytes(rgba, &output, request.format, current_seq, jpeg_cache)?;
         if let Some(current_gen) = generation {
             self.screenshot_cache = Some(ScreenshotCache {
                 frame,

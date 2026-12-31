@@ -975,6 +975,7 @@ impl<'doc> DocumentMutator<'doc> {
                     element.store_value(value.clone(), dirtiness);
                 }
             });
+        self.doc.doc.bump_geometry_generation();
         self.doc.mark_ancestors_dirty(node_id);
     }
 
