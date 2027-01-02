@@ -11,6 +11,7 @@ pub mod module;
 pub mod object;
 pub mod promise;
 pub mod proxy;
+mod script;
 mod string;
 mod symbol;
 
@@ -24,6 +25,7 @@ pub use module::{Module, WriteOptions, WriteOptionsEndianness};
 pub use object::{Filter, Object};
 pub use promise::Promise;
 pub use proxy::Proxy;
+pub use script::Script;
 pub use string::{CString, CStringEncoding, String, Utf8, Wtf8};
 pub use symbol::Symbol;
 

@@ -24794,6 +24794,23 @@ static __exception int json_next_token(JSParseState *s)
     return -1;
 }
 
+/* Note: all the fields are already sealed except length */
+static int seal_template_obj(JSContext *ctx, JSValue obj)
+{
+    JSObject *p;
+    JSShapeProperty *prs;
+
+    p = JS_VALUE_GET_OBJ(obj);
+    prs = find_own_property1(p, JS_ATOM_length);
+    if (prs) {
+        if (js_update_property_flags(ctx, p, &prs,
+                                     prs->flags & ~(JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE)))
+            return -1;
+    }
+    p->extensible = false;
+    return 0;
+}
+
 #ifndef QJS_DISABLE_PARSER
 
 /* only used for ':' and '=>', 'let' or 'function' look-ahead. *pp is
@@ -25672,23 +25689,6 @@ static void pop_break_entry(JSFunctionDef *fd);
 static JSExportEntry *add_export_entry(JSParseState *s, JSModuleDef *m,
                                        JSAtom local_name, JSAtom export_name,
                                        JSExportTypeEnum export_type);
-
-/* Note: all the fields are already sealed except length */
-static int seal_template_obj(JSContext *ctx, JSValue obj)
-{
-    JSObject *p;
-    JSShapeProperty *prs;
-
-    p = JS_VALUE_GET_OBJ(obj);
-    prs = find_own_property1(p, JS_ATOM_length);
-    if (prs) {
-        if (js_update_property_flags(ctx, p, &prs,
-                                     prs->flags & ~(JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE)))
-            return -1;
-    }
-    p->extensible = false;
-    return 0;
-}
 
 static __exception int js_parse_template(JSParseState *s, int call, int *argc)
 {
@@ -39814,7 +39814,9 @@ typedef enum BCTagEnum {
     BC_TAG_SYMBOL,
 } BCTagEnum;
 
-#define BC_VERSION 34
+#define BC_VERSION 35
+/* set in the version byte of bytecode written by JS_WriteScript */
+#define BC_VERSION_DETACHED 0x80
 
 typedef struct BCWriterState {
     JSContext *ctx;
@@ -39824,6 +39826,7 @@ typedef struct BCWriterState {
     bool allow_reference;
     bool allow_source;
     bool allow_debug;
+    bool is_detached; /* leave the source and the file name to the reader */
     uint32_t first_atom;
     uint32_t *atom_to_idx;
     int atom_to_idx_size;
@@ -40172,7 +40175,8 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
         goto fail;
 
     if (s->allow_debug) {
-        bc_put_atom(s, b->filename);
+        if (!s->is_detached)
+            bc_put_atom(s, b->filename);
         bc_put_leb128(s, b->line_num);
         bc_put_leb128(s, b->col_num);
         bc_put_leb128(s, b->pc2line_len);
@@ -40184,7 +40188,8 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
             if (text != s->source_text) {
                 bc_put_leb128(s, text->pos);
                 bc_put_leb128(s, text->len);
-                dbuf_put(&s->dbuf, text->buf, text->len);
+                if (!s->is_detached)
+                    dbuf_put(&s->dbuf, text->buf, text->len);
                 s->source_text = text;
             }
             bc_put_leb128(s, b->source_pos);
@@ -40197,18 +40202,52 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
     return -1;
 }
 
+static int JS_WriteModuleAttributes(BCWriterState *s, JSValueConst attributes)
+{
+    JSContext *ctx = s->ctx;
+    JSPropertyEnum *tab = NULL;
+    JSValue val;
+    uint32_t len = 0, i;
+    int ret = -1;
+
+    if (JS_IsObject(attributes)) {
+        if (JS_GetOwnPropertyNames(ctx, &tab, &len, attributes,
+                                   JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0)
+            return -1;
+    }
+    bc_put_u8(s, JS_IsObject(attributes));
+    bc_put_leb128(s, len);
+    for(i = 0; i < len; i++) {
+        val = JS_GetProperty(ctx, attributes, tab[i].atom);
+        if (JS_IsException(val))
+            goto done;
+        bc_put_atom(s, tab[i].atom);
+        ret = JS_WriteObjectRec(s, val);
+        JS_FreeValue(ctx, val);
+        if (ret)
+            goto done;
+    }
+    ret = 0;
+done:
+    js_free_prop_enum(ctx, tab, len);
+    return ret;
+}
+
 static int JS_WriteModule(BCWriterState *s, JSValueConst obj)
 {
     JSModuleDef *m = JS_VALUE_GET_PTR(obj);
     int i;
 
     bc_put_u8(s, BC_TAG_MODULE);
-    bc_put_atom(s, m->module_name);
+    if (!s->is_detached)
+        bc_put_atom(s, m->module_name);
 
     bc_put_leb128(s, m->req_module_entries_count);
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
         bc_put_atom(s, rme->module_name);
+        if (JS_WriteModuleAttributes(s, rme->attributes))
+            goto fail;
     }
 
     bc_put_leb128(s, m->export_entries_count);
@@ -40560,7 +40599,7 @@ static int JS_WriteObjectAtoms(BCWriterState *s)
 
     dbuf1 = s->dbuf;
     js_dbuf_init(s->ctx, &s->dbuf);
-    bc_put_u8(s, BC_VERSION);
+    bc_put_u8(s, BC_VERSION | (s->is_detached ? BC_VERSION_DETACHED : 0));
     bc_put_u32(s, 0); // checksum, filled in after serialization
 
     bc_put_leb128(s, s->idx_to_atom_count);
@@ -40600,8 +40639,8 @@ static int JS_WriteObjectAtoms(BCWriterState *s)
     return -1;
 }
 
-uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
-                         int flags, JSSABTab *psab_tab)
+static uint8_t *js_write_object(JSContext *ctx, size_t *psize, JSValueConst obj,
+                                int flags, bool is_detached, JSSABTab *psab_tab)
 {
     BCWriterState ss, *s = &ss;
     uint32_t h;
@@ -40614,6 +40653,7 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     s->allow_reference = ((flags & JS_WRITE_OBJ_REFERENCE) != 0);
     s->allow_source = ((flags & JS_WRITE_OBJ_STRIP_SOURCE) == 0);
     s->allow_debug = ((flags & JS_WRITE_OBJ_STRIP_DEBUG) == 0);
+    s->is_detached = is_detached;
     /* XXX: could use a different version when bytecode is included */
     if (s->allow_bytecode)
         s->first_atom = JS_ATOM_END;
@@ -40654,10 +40694,21 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     return NULL;
 }
 
+uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
+                         int flags, JSSABTab *psab_tab)
+{
+    return js_write_object(ctx, psize, obj, flags, false, psab_tab);
+}
+
 uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj,
                         int flags)
 {
     return JS_WriteObject2(ctx, psize, obj, flags, NULL);
+}
+
+uint8_t *JS_WriteScript(JSContext *ctx, size_t *psize, JSValueConst obj)
+{
+    return js_write_object(ctx, psize, obj, JS_WRITE_OBJ_BYTECODE, true, NULL);
 }
 
 typedef struct BCReaderState {
@@ -40680,6 +40731,10 @@ typedef struct BCReaderState {
     int sab_tab_len;
     int sab_tab_size;
     JSSourceText *source_text; /* last one read */
+    bool is_detached; /* source and filename are not in the buffer */
+    const char *source;
+    size_t source_len;
+    JSAtom filename;
     /* used for JS_DUMP_READ_OBJECT */
     const uint8_t *ptr_last;
     int level;
@@ -41057,14 +41112,24 @@ static int JS_ReadSourceText(BCReaderState *s)
     }
     if (bc_get_leb128(s, &pos) || bc_get_leb128(s, &len))
         return -1;
-    if (len > s->buf_end - s->ptr)
-        return bc_read_error_end(s);
-    text = js_new_source_text(s->ctx, pos, (const char *)s->ptr, len);
-    if (!text)
-        return -1;
-    s->ptr += len;
-    if (s->ptr_last)
-        s->ptr_last += len;  // omit source code hex dump
+    if (s->is_detached) {
+        if (pos > s->source_len || len > s->source_len - pos) {
+            JS_ThrowInternalError(s->ctx, "script does not match its bytecode");
+            return -1;
+        }
+        text = js_new_source_text(s->ctx, pos, s->source + pos, len);
+        if (!text)
+            return -1;
+    } else {
+        if (len > s->buf_end - s->ptr)
+            return bc_read_error_end(s);
+        text = js_new_source_text(s->ctx, pos, (const char *)s->ptr, len);
+        if (!text)
+            return -1;
+        s->ptr += len;
+        if (s->ptr_last)
+            s->ptr_last += len;  // omit source code hex dump
+    }
     js_free_source_text(s->ctx->rt, s->source_text);
     s->source_text = text;
     return 0;
@@ -41262,7 +41327,9 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
 
     /* read optional debug information */
     bc_read_trace(s, "debug {\n");
-    if (bc_get_atom(s, &b->filename))
+    if (s->is_detached)
+        b->filename = JS_DupAtom(ctx, s->filename);
+    else if (bc_get_atom(s, &b->filename))
         goto fail;
     if (bc_get_leb128_int(s, &b->line_num))
         goto fail;
@@ -41314,6 +41381,41 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     return JS_EXCEPTION;
 }
 
+static JSValue JS_ReadModuleAttributes(BCReaderState *s)
+{
+    JSContext *ctx = s->ctx;
+    JSValue attributes, val;
+    JSAtom key;
+    uint32_t len, i;
+    uint8_t is_object;
+    int ret;
+
+    if (bc_get_u8(s, &is_object) || bc_get_leb128(s, &len))
+        return JS_EXCEPTION;
+    if (!is_object)
+        return JS_UNDEFINED;
+    attributes = JS_NewObjectProto(ctx, JS_NULL);
+    if (JS_IsException(attributes))
+        return JS_EXCEPTION;
+    for(i = 0; i < len; i++) {
+        if (bc_get_atom(s, &key))
+            goto fail;
+        val = JS_ReadObjectRec(s);
+        if (JS_IsException(val)) {
+            JS_FreeAtom(ctx, key);
+            goto fail;
+        }
+        ret = JS_DefinePropertyValue(ctx, attributes, key, val, JS_PROP_C_W_E);
+        JS_FreeAtom(ctx, key);
+        if (ret < 0)
+            goto fail;
+    }
+    return attributes;
+ fail:
+    JS_FreeValue(ctx, attributes);
+    return JS_EXCEPTION;
+}
+
 static JSValue JS_ReadModule(BCReaderState *s)
 {
     JSContext *ctx = s->ctx;
@@ -41323,7 +41425,9 @@ static JSValue JS_ReadModule(BCReaderState *s)
     int i;
     uint8_t v8;
 
-    if (bc_get_atom(s, &module_name))
+    if (s->is_detached)
+        module_name = JS_DupAtom(ctx, s->filename);
+    else if (bc_get_atom(s, &module_name))
         goto fail;
 #ifdef ENABLE_DUMPS // JS_DUMP_READ_OBJECT
     if (check_dump_flag(s->ctx->rt, JS_DUMP_READ_OBJECT)) {
@@ -41349,6 +41453,14 @@ static JSValue JS_ReadModule(BCReaderState *s)
             rme->attributes = JS_UNDEFINED;
             if (bc_get_atom(s, &rme->module_name))
                 goto fail;
+            rme->attributes = JS_ReadModuleAttributes(s);
+            if (JS_IsException(rme->attributes)) {
+                rme->attributes = JS_UNDEFINED;
+                goto fail;
+            }
+            // the host resolves the imports, see JS_EVAL_FLAG_UNRESOLVED_MODULE
+            if (s->is_detached)
+                continue;
             // Resolves a module either from the cache or by requesting
             // it from the module loader. From cache is not ideal because
             // the module may not be the one it was a time of serialization
@@ -41516,7 +41628,8 @@ static JSValue JS_ReadArray(BCReaderState *s, int tag)
             if (ret < 0)
                 goto fail;
         }
-        JS_PreventExtensions(ctx, obj);
+        if (seal_template_obj(ctx, obj))
+            goto fail;
     }
     return obj;
  fail:
@@ -41878,7 +41991,7 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
 
 static int JS_ReadObjectAtoms(BCReaderState *s)
 {
-    uint8_t v8, type;
+    uint8_t v8, type, version;
     JSString *p;
     uint32_t h;
     int i;
@@ -41886,9 +41999,10 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
 
     if (bc_get_u8(s, &v8))
         return -1;
-    if (v8 != BC_VERSION) {
+    version = BC_VERSION | (s->is_detached ? BC_VERSION_DETACHED : 0);
+    if (v8 != version) {
         JS_ThrowSyntaxError(s->ctx, "invalid version (%d expected=%d)",
-                            v8, BC_VERSION);
+                            v8, version);
         return -1;
     }
     if (bc_get_u32(s, &h))
@@ -41959,19 +42073,18 @@ static void bc_reader_free(BCReaderState *s)
     }
     js_free(s->ctx, s->objects);
     js_free_source_text(s->ctx->rt, s->source_text);
+    JS_FreeAtom(s->ctx, s->filename);
 }
 
-JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
-                       int flags, JSSABTab *psab_tab)
+static JSValue js_read_object(BCReaderState *s, const uint8_t *buf, size_t buf_len,
+                              int flags, JSSABTab *psab_tab)
 {
-    BCReaderState ss, *s = &ss;
+    JSContext *ctx = s->ctx;
     JSValue obj;
 
     ctx->binary_object_count += 1;
     ctx->binary_object_size += buf_len;
 
-    memset(s, 0, sizeof(*s));
-    s->ctx = ctx;
     s->buf_start = buf;
     s->buf_end = buf + buf_len;
     s->ptr = buf;
@@ -41998,10 +42111,36 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     return obj;
 }
 
+JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                       int flags, JSSABTab *psab_tab)
+{
+    BCReaderState ss, *s = &ss;
+
+    memset(s, 0, sizeof(*s));
+    s->ctx = ctx;
+    return js_read_object(s, buf, buf_len, flags, psab_tab);
+}
+
 JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                       int flags)
 {
     return JS_ReadObject2(ctx, buf, buf_len, flags, NULL);
+}
+
+JSValue JS_ReadScript(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                      const char *source, size_t source_len, const char *filename)
+{
+    BCReaderState ss, *s = &ss;
+
+    memset(s, 0, sizeof(*s));
+    s->ctx = ctx;
+    s->is_detached = true;
+    s->source = source;
+    s->source_len = source_len;
+    s->filename = JS_NewAtom(ctx, filename);
+    if (s->filename == JS_ATOM_NULL)
+        return JS_EXCEPTION;
+    return js_read_object(s, buf, buf_len, JS_READ_OBJ_BYTECODE, NULL);
 }
 
 /*******************************************************************/

@@ -366,18 +366,49 @@ impl<'js> Module<'js, Declared> {
 
         let module_val = unsafe { ctx.eval_raw(source, name.as_c_str(), flag as i32)? };
         let module_val = unsafe { ctx.handle_exception(module_val)? };
-        debug_assert_eq!(qjs::JS_TAG_MODULE, unsafe {
-            qjs::JS_VALUE_GET_TAG(module_val)
-        });
+        unsafe { Self::from_owned_value(ctx, module_val) }
+    }
+
+    /// The bytecode of the module, without its source and name.
+    ///
+    /// The bytecode names the imports of the module but does not contain them.
+    pub fn to_bytecode(&self) -> Result<Vec<u8>> {
+        let value = qjs::JS_MKPTR(qjs::JS_TAG_MODULE, self.ptr.as_ptr().cast());
+        unsafe { super::script::write_bytecode(&self.ctx, value) }
+    }
+
+    /// Declare a module that was saved with [`Module::to_bytecode`], without evaluating it.
+    ///
+    /// # Safety
+    ///
+    /// The same as for [`Script::from_bytecode`](crate::Script::from_bytecode).
+    pub unsafe fn from_bytecode(
+        ctx: Ctx<'js>,
+        bytecode: &[u8],
+        source: &str,
+        name: &str,
+    ) -> Result<Module<'js, Declared>> {
+        let name = CString::new(name)?;
+        let value = unsafe { super::script::read_bytecode(&ctx, bytecode, source, &name)? };
+        unsafe { Self::from_owned_value(ctx, value) }
+    }
+
+    /// # Safety
+    /// `value` must be an owned module of `ctx`.
+    unsafe fn from_owned_value(
+        ctx: Ctx<'js>,
+        value: qjs::JSValue,
+    ) -> Result<Module<'js, Declared>> {
+        debug_assert_eq!(qjs::JS_TAG_MODULE, unsafe { qjs::JS_VALUE_GET_TAG(value) });
         let module_ptr = unsafe {
-            NonNull::new(qjs::JS_VALUE_GET_PTR(module_val).cast()).ok_or_else(|| {
-                qjs::JS_FreeValue(ctx.as_ptr(), module_val);
+            NonNull::new(qjs::JS_VALUE_GET_PTR(value).cast()).ok_or_else(|| {
+                qjs::JS_FreeValue(ctx.as_ptr(), value);
                 Error::Unknown
             })?
         };
         // The module is owned by the context's module list; the value only
         // holds an extra reference that we must release.
-        unsafe { qjs::JS_FreeValue(ctx.as_ptr(), module_val) };
+        unsafe { qjs::JS_FreeValue(ctx.as_ptr(), value) };
         unsafe { Ok(Module::from_ptr(ctx, module_ptr)) }
     }
 
@@ -478,17 +509,7 @@ impl<'js> Module<'js, Declared> {
             qjs::JS_ReadObject(ctx.as_ptr(), bytes.as_ptr(), bytes.len() as _, flags as i32)
         };
         let module = ctx.handle_exception(module)?;
-        debug_assert_eq!(qjs::JS_TAG_MODULE, unsafe { qjs::JS_VALUE_GET_TAG(module) });
-        let module_ptr = unsafe {
-            NonNull::new(qjs::JS_VALUE_GET_PTR(module).cast()).ok_or_else(|| {
-                qjs::JS_FreeValue(ctx.as_ptr(), module);
-                Error::Unknown
-            })?
-        };
-        // The module is owned by the context's module list; the value only
-        // holds an extra reference that we must release.
-        unsafe { qjs::JS_FreeValue(ctx.as_ptr(), module) };
-        unsafe { Ok(Module::from_ptr(ctx, module_ptr)) }
+        unsafe { Self::from_owned_value(ctx, module) }
     }
 
     /// Load a module from a raw module loading function.

@@ -1461,6 +1461,15 @@ JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst o
 JS_EXTERN JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags);
 JS_EXTERN JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                                  int flags, JSSABTab *psab_tab);
+/* Bytecode of a script or module compiled with JS_EVAL_FLAG_COMPILE_ONLY,
+   without its source text and file name. JS_ReadScript takes them from the
+   caller and leaves the imports of a module unresolved, like
+   JS_EVAL_FLAG_UNRESOLVED_MODULE. The source must be the one that was compiled.
+   IMPORTANT: don't pass untrusted bytecode to JS_ReadScript */
+JS_EXTERN uint8_t *JS_WriteScript(JSContext *ctx, size_t *psize, JSValueConst obj);
+JS_EXTERN JSValue JS_ReadScript(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                                const char *source, size_t source_len,
+                                const char *filename);
 /* instantiate and evaluate a bytecode function. Only used when
    reading a script or module with JS_ReadObject() */
 JS_EXTERN JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj);

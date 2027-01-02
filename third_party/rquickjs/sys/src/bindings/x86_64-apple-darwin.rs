@@ -1842,6 +1842,19 @@ unsafe extern "C" {
     ) -> JSValue;
 }
 unsafe extern "C" {
+    pub fn JS_WriteScript(ctx: *mut JSContext, psize: *mut size_t, obj: JSValue) -> *mut u8;
+}
+unsafe extern "C" {
+    pub fn JS_ReadScript(
+        ctx: *mut JSContext,
+        buf: *const u8,
+        buf_len: size_t,
+        source: *const ::core::ffi::c_char,
+        source_len: size_t,
+        filename: *const ::core::ffi::c_char,
+    ) -> JSValue;
+}
+unsafe extern "C" {
     pub fn JS_EvalFunction(ctx: *mut JSContext, fun_obj: JSValue) -> JSValue;
 }
 unsafe extern "C" {

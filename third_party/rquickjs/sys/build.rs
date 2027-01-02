@@ -1,6 +1,8 @@
 #![allow(clippy::uninlined_format_args)]
 use std::{
+    collections::hash_map::DefaultHasher,
     env, fs,
+    hash::Hasher,
     path::{Path, PathBuf},
     process::{self},
 };
@@ -216,6 +218,11 @@ fn main() {
         atom_constants(&fs::read_to_string(src_dir.join("quickjs-atom.h")).unwrap()),
     )
     .unwrap();
+    fs::write(
+        out_dir.join("bytecode_id.rs"),
+        bytecode_id(source_files.iter().chain(header_files.iter()).map(|file| src_dir.join(file))),
+    )
+    .unwrap();
     println!("cargo:rerun-if-changed=quickjs.bind.h");
     fs::copy("quickjs.bind.h", out_dir.join("quickjs.bind.h")).expect("Unable to copy source");
 
@@ -263,6 +270,19 @@ fn main() {
     if !has_atomic64 && target_os == "linux" {
         println!("cargo:rustc-link-lib=atomic");
     }
+}
+
+/// Any change to the engine, its target or its pointer size may change its bytecode.
+fn bytecode_id(sources: impl Iterator<Item = PathBuf>) -> String {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(env::var("TARGET").unwrap().as_bytes());
+    for source in sources {
+        hasher.write(&fs::read(source).unwrap());
+    }
+    format!(
+        "/// Bytecode is only valid in a build with the same identifier.\npub const BYTECODE_ID: u64 = {:#018x};\n",
+        hasher.finish()
+    )
 }
 
 fn atom_constants(header: &str) -> String {

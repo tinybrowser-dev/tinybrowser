@@ -18,6 +18,7 @@ pub const SIZE_T_ERROR: &str =
 
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 include!(concat!(env!("OUT_DIR"), "/atoms.rs"));
+include!(concat!(env!("OUT_DIR"), "/bytecode_id.rs"));
 
 #[cfg(not(feature = "bindgen"))]
 include!(concat!("bindings/", bindings_env!("TARGET"), ".rs"));
