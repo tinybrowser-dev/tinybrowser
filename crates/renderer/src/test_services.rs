@@ -7,8 +7,8 @@ use url::Url;
 
 use crate::protocol::{
     BrowsingContextHost, ClientId, DialCancellation, DialCompletion, DialFailure, DialRequest,
-    ExecutionTarget, FrameId, MessagingHost, NetworkHost, ServiceWorkerHost, ServiceWorkerOutcome,
-    StorageChange, StorageError, StorageHost, StorageKind,
+    ExecutionTarget, FrameId, MessagingHost, NetworkHost, ScriptCacheHost, ScriptKey, ScriptLookup,
+    ServiceWorkerHost, ServiceWorkerOutcome, StorageChange, StorageError, StorageHost, StorageKind,
 };
 use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 
@@ -171,10 +171,20 @@ pub(crate) struct NullServices {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ServiceWorkerHostEvent {
-    ScriptLoaded { worker: u64, loaded: bool },
-    InstallFinished { worker: u64, success: bool },
-    ActivateFinished { worker: u64 },
-    Stopped { worker: u64 },
+    ScriptLoaded {
+        worker: u64,
+        loaded: Result<(), service_workers::JobError>,
+    },
+    InstallFinished {
+        worker: u64,
+        success: bool,
+    },
+    ActivateFinished {
+        worker: u64,
+    },
+    Stopped {
+        worker: u64,
+    },
 }
 
 impl NullServices {
@@ -265,10 +275,12 @@ impl NetworkHost for NullServices {
         Box::new(|| {})
     }
 
+    fn end_renderer(&self) {}
+
     fn dial_blocking(
         &self,
         request: DialRequest,
-        timeout: std::time::Duration,
+        limit: Option<std::time::Duration>,
     ) -> Result<crate::protocol::DialOutcome, DialFailure> {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         let cancel = self.start_dial(
@@ -277,7 +289,11 @@ impl NetworkHost for NullServices {
                 let _ = send.send(outcome);
             }),
         );
-        if let Ok(outcome) = receive.recv_timeout(timeout) {
+        let settled = match limit {
+            Some(limit) => receive.recv_timeout(limit).ok(),
+            None => receive.recv().ok(),
+        };
+        if let Some(outcome) = settled {
             outcome
         } else {
             cancel();
@@ -304,10 +320,6 @@ impl NetworkHost for NullServices {
         completion: crate::protocol::UploadCompletion,
     ) {
         crate::protocol::NoNetwork.send_upload(upload, part, completion);
-    }
-
-    fn dial_sync(&self, request: DialRequest) -> Result<crate::protocol::DialOutcome, DialFailure> {
-        crate::protocol::NoNetwork.dial_sync(request)
     }
 }
 
@@ -558,6 +570,14 @@ impl BrowsingContextHost for NullServices {
     }
 }
 
+impl ScriptCacheHost for NullServices {
+    fn cached_script(&self, _key: &ScriptKey) -> ScriptLookup {
+        ScriptLookup::Unavailable
+    }
+
+    fn cache_script(&self, _key: &ScriptKey, _bytecode: Vec<u8>) {}
+}
+
 impl MessagingHost for NullServices {
     fn broadcast_post(
         &self,
@@ -660,7 +680,11 @@ impl ServiceWorkerHost for NullServices {
     ) {
     }
 
-    fn service_worker_script_loaded(&self, worker: u64, loaded: bool) {
+    fn service_worker_script_loaded(
+        &self,
+        worker: u64,
+        loaded: Result<(), service_workers::JobError>,
+    ) {
         self.service_worker_events
             .lock()
             .push(ServiceWorkerHostEvent::ScriptLoaded { worker, loaded });

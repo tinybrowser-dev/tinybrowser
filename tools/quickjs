@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# The in-tree QuickJS and rquickjs (third_party/rquickjs).
+#
+#   tools/quickjs test      QuickJS's C API and JS tests under ASan and UBSan,
+#                           stale generated headers, and the rquickjs tests
+#   tools/quickjs codegen   rebuild the bytecode headers of the built-ins that
+#                           are written in JS; run it after a bytecode change
+#
+# test262 runs through tools/wpt/cli.py.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RQUICKJS="$ROOT/third_party/rquickjs"
+QUICKJS="$RQUICKJS/sys/quickjs"
+ENGINE=(quickjs.c quickjs-libc.c quickjs-wasm.c libregexp.c libunicode.c dtoa.c)
+BUILTINS=(array-fromasync iterator-zip iterator-zip-keyed)
+SANITIZE=(-fsanitize=address,undefined -fno-sanitize-recover=all)
+
+OUT="$(mktemp -d)"
+trap 'rm -rf "$OUT"' EXIT
+cd "$QUICKJS"
+
+compile_engine() {
+  local dir="$1" file pid
+  local pids=()
+  shift
+  mkdir -p "$dir"
+  for file in "${ENGINE[@]}"; do
+    "${CC:-cc}" -g -O1 -w -D_GNU_SOURCE -I"$QUICKJS" "$@" -c "$file" -o "$dir/${file%.c}.o" &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do wait "$pid"; done
+}
+
+link() {
+  local dir="$1" program="$2" source="$3"
+  shift 3
+  "${CC:-cc}" -g -O1 -w -D_GNU_SOURCE -I"$QUICKJS" "$@" -o "$dir/$program" "$source" \
+    "$dir"/*.o -lm -lpthread -ldl
+}
+
+generate() {
+  local dir="$1" name
+  compile_engine "$OUT/plain"
+  link "$OUT/plain" qjsc qjsc.c
+  for name in "${BUILTINS[@]}"; do
+    "$OUT/plain/qjsc" -C -ss -o "$dir/builtin-$name.h" "builtin-$name.js"
+  done
+}
+
+check_generated() {
+  local name status=0
+  generate "$OUT"
+  for name in "${BUILTINS[@]}"; do
+    if ! cmp -s "$OUT/builtin-$name.h" "builtin-$name.h"; then
+      echo "builtin-$name.h is stale: run tools/quickjs codegen" >&2
+      status=1
+    fi
+  done
+  return "$status"
+}
+
+check_saved_bytecode() {
+  "$OUT/plain/qjsc" -e -o "$OUT/function_source.c" tests/function_source.js
+  link "$OUT/sanitized" function_source "$OUT/function_source.c" "${SANITIZE[@]}"
+  "$OUT/sanitized/function_source"
+}
+
+test_engine() {
+  check_generated
+  compile_engine "$OUT/sanitized" "${SANITIZE[@]}"
+  link "$OUT/sanitized" api-test api-test.c "${SANITIZE[@]}"
+  link "$OUT/sanitized" run-test262 run-test262.c "${SANITIZE[@]}"
+  "$OUT/sanitized/api-test"
+  "$OUT/sanitized/run-test262" -c tests.conf
+  check_saved_bytecode
+}
+
+test_bindings() {
+  cd "$RQUICKJS"
+  cargo test --locked -p rquickjs-core --features std,loader,futures
+  cargo test --locked -p rquickjs -p rquickjs-macro --features rquickjs/macro,rquickjs/loader,rquickjs/futures
+}
+
+case "${1:-}" in
+  test)
+    test_bindings &
+    bindings="$!"
+    test_engine
+    wait "$bindings"
+    ;;
+  codegen)
+    generate "$QUICKJS"
+    ;;
+  *)
+    echo "usage: tools/quickjs test|codegen" >&2
+    exit 2
+    ;;
+esac

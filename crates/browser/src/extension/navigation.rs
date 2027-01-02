@@ -150,7 +150,9 @@ impl NavigationState {
                     frame: self.details(tab, *frame, timestamp, process_id),
                 }]
             }
-            TabEvent::NavigationFailed(failure) => {
+            TabEvent::NavigationFailed {
+                reason: failure, ..
+            } => {
                 self.ensure_main(tab, "about:blank");
                 if let Some(document) = self
                     .tabs
@@ -204,7 +206,7 @@ impl NavigationState {
                 }
                 Vec::new()
             }
-            TabEvent::Navigated => {
+            TabEvent::Navigated { .. } => {
                 let url = main_url.unwrap_or("about:blank").to_owned();
                 let document_id = match self
                     .tabs

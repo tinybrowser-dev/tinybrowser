@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use browser::{
-    Browser, BrowserConfig, BrowserError, BrowserHandle, BrowserOptions, EmbeddedCarrier, Profile,
-    ProfilePersistence, RendererCallPolicy, TabError, TabEvent, TabHandle, TransportFactory,
-    UserContextId,
+    Browser, BrowserConfig, BrowserError, BrowserHandle, BrowserOptions, Profile,
+    ProfilePersistence, RendererCallPolicy, RendererOptions, TabError, TabEvent, TabHandle,
+    TransportFactory, UserContextId,
 };
 use renderer::{FrameId, RemoteValue};
 use serde_json::Value;
@@ -42,6 +42,15 @@ const POLL: &str =
 
 const REPORT_BINDING: &str = "__tinybrowser_report";
 
+const CRASHTEST_LOAD_BINDING: &str = "__tinybrowser_crashtest_load";
+
+const CRASHTEST_LOAD_SCRIPT: &str = "addEventListener('load', () => {
+  if (!document.documentElement?.classList.contains('test-wait')) __tinybrowser_crashtest_load('');
+}, { once: true });";
+
+// https://web-platform-tests.org/writing-tests/crashtest.html — a page that loads itself again after every load may never be seen between two loads, so its second finished load ends the test.
+const CRASHTEST_LOADS: u8 = 2;
+
 // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
 const SCREENSHOT_FRAMES: u32 = 3;
 
@@ -49,7 +58,7 @@ const IDLE_POLL: Duration = Duration::from_micros(200);
 
 const MAX_SLEEP: Duration = Duration::from_millis(50);
 
-// https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.shutdown_timeout — a session owns an OS thread, a renderer carrier, and a blocking pool; teardown bounds each phase so one abandoned task cannot outlive the worker. The browser bounds its own close below this, so this is the last resort and the pool's shutdown gets the same bound.
+// https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.shutdown_timeout — a session owns an OS thread, its renderer threads, and a blocking pool; teardown bounds each phase so one abandoned task cannot outlive the worker. The browser bounds its own close below this, so this is the last resort and the pool's shutdown gets the same bound.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub use wpt_report::Status;
@@ -172,11 +181,11 @@ impl Session {
                     },
                     persistence: ProfilePersistence::memory(),
                     transport: browser::TransportConfig::Custom(factory),
-                    carrier: Arc::new(
-                        EmbeddedCarrier::new()
-                            .with_turn_budget(turn_budget)
-                            .with_expose_gc(true),
-                    ),
+                    renderer: RendererOptions {
+                        turn_budget,
+                        expose_gc: true,
+                        prompt_handler: None,
+                    },
                     permission_request: None,
                     extension_test: false,
                 })
@@ -484,13 +493,13 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
         while let Ok(event) = events.try_recv() {
             match event {
                 TabEvent::Load => return Ok(()),
-                TabEvent::NavigationFailed(failure) => {
-                    return Err(Failure::Infra(format!("navigation failed: {failure:?}")));
+                TabEvent::NavigationFailed { reason, .. } => {
+                    return Err(Failure::Infra(format!("navigation failed: {reason:?}")));
                 }
                 TabEvent::Crashed => {
                     return Err(Failure::Error("the tab crashed during navigation".into()));
                 }
-                TabEvent::Navigated
+                TabEvent::Navigated { .. }
                 | TabEvent::SameDocumentNavigation { .. }
                 | TabEvent::NavigationStarted { .. }
                 | TabEvent::HistoryUpdated { .. }
@@ -535,7 +544,7 @@ fn drain_reported_result(
 ) {
     while let Ok(event) = events.try_recv() {
         match event {
-            TabEvent::Navigated | TabEvent::DocumentCommitted { .. } => {
+            TabEvent::Navigated { .. } | TabEvent::DocumentCommitted { .. } => {
                 *last_report = None;
             }
             TabEvent::Binding {
@@ -597,10 +606,26 @@ async fn run_testharness(tab: &TabHandle, run: &Run) -> Result<Completed, Failur
 
 // https://web-platform-tests.org/writing-tests/crashtest.html — a crashtest completes once the load event has fired and the root element no longer carries `test-wait`; the harness then plays two rendering updates, also when the page never becomes idle. third_party/wpt/tools/wptrunner/wptrunner/executors/test-wait.js is the reference.
 async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure> {
+    let mut events = tab.subscribe().map_err(Failure::Tab)?;
+    run.within(tab.add_binding(
+        CRASHTEST_LOAD_BINDING,
+        browser::ScriptInstallTiming::OnlyNextDocument,
+    ))
+    .await?;
+    run.within(tab.add_init_script(
+        CRASHTEST_LOAD_SCRIPT.to_owned(),
+        browser::ScriptInstallTiming::OnlyNextDocument,
+    ))
+    .await?;
     open(tab, run).await?;
+    let mut finished_loads = 0_u8;
     let mut rendered = false;
     let mut updates_left = 2_u8;
     loop {
+        finished_loads = finished_loads.saturating_add(drain_finished_loads(&mut events));
+        if finished_loads >= CRASHTEST_LOADS {
+            return Ok(crashtest_passed());
+        }
         let schedule = context_schedule(tab, run).await?;
         let loaded = run
             .within(tab.evaluate_text(FrameId::MAIN, "String(document.readyState === 'complete')"))
@@ -636,6 +661,17 @@ async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure>
             advance_crashtest_deadline(run, schedule).await?;
         }
     }
+}
+
+fn drain_finished_loads(events: &mut tokio::sync::mpsc::Receiver<TabEvent>) -> u8 {
+    let mut loads = 0_u8;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, TabEvent::Binding { frame: FrameId::MAIN, name, .. } if name == CRASHTEST_LOAD_BINDING)
+        {
+            loads = loads.saturating_add(1);
+        }
+    }
+    loads
 }
 
 // https://web-platform-tests.org/writing-tests/crashtest.html — while the test is not complete, a frame or timer deadline is progress; no deadline means the page is stuck.

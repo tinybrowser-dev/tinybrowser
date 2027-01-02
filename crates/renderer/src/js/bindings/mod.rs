@@ -91,7 +91,7 @@ use node::{compare_node_position, create_node};
 pub(super) use parsing::{JsDomParser, JsImplementation, JsXmlSerializer};
 pub(crate) use performance::{
     PendingTimings, ResourceTiming, install as install_timings, queue_navigation_timing_entry,
-    queue_resource_timing,
+    queue_resource_timing, replace_navigation_timing_entry,
 };
 pub(super) use range::{JsRange, JsStaticRange};
 pub(crate) use scheduler::install as install_scheduler;
@@ -290,7 +290,9 @@ pub(crate) fn throw_dom(ctx: &Ctx<'_>, name: &str, message: &str) -> rquickjs::E
 // https://dom.spec.whatwg.org/#dom-domerror
 pub(crate) fn throw_dom_error(ctx: &Ctx<'_>, err: TreeError) -> rquickjs::Error {
     match err {
-        TreeError::Hierarchy => throw_dom(ctx, "HierarchyRequestError", &err.to_string()),
+        TreeError::Hierarchy | TreeError::TooDeep => {
+            throw_dom(ctx, "HierarchyRequestError", &err.to_string())
+        }
         TreeError::NotFound => throw_dom(ctx, "NotFoundError", &err.to_string()),
         TreeError::Stale => Exception::throw_type(ctx, &err.to_string()),
     }

@@ -2244,7 +2244,7 @@ fn prepare_classic_script_inner(
         External,
         Module,
     }
-    let kind = {
+    let (kind, module_fallback) = {
         let world = world(ctx)?;
         let world = world.borrow();
         let Some(parsed) = world.document(id) else {
@@ -2256,7 +2256,9 @@ fn prepare_classic_script_inner(
         if !crate::dom::tree::is_connected(parsed.base(), id) {
             return Ok(());
         }
-        match crate::js::script_at(&world, id) {
+        let script = crate::js::script_at(&world, id);
+        let module_fallback = crate::js::is_module_fallback(&world, id, script.as_ref());
+        let kind = match script {
             Some(crate::js::Script::Classic(crate::js::ScriptElementSource::Inline {
                 source,
                 line,
@@ -2267,7 +2269,8 @@ fn prepare_classic_script_inner(
             // https://html.spec.whatwg.org/multipage/scripting.html#attr-script-type-module
             Some(crate::js::Script::Module(_) | crate::js::Script::ImportMap(_)) => Kind::Module,
             _ => return Ok(()),
-        }
+        };
+        (kind, module_fallback)
     };
     // https://html.spec.whatwg.org/multipage/scripting.html#parser-inserted
     world(ctx)?.borrow_mut().clear_parser_inserted(id);
@@ -2276,7 +2279,7 @@ fn prepare_classic_script_inner(
     }
     let owner = world_for_node(ctx, id)?;
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
-    if !owner.borrow().scripting_enabled_for(id) {
+    if !owner.borrow().scripting_enabled_for(id) || module_fallback {
         if let Some(mut parsed) = owner.borrow().document_mut(id) {
             parsed.document.mark_script_started(id);
         }

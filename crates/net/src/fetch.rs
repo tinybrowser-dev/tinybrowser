@@ -847,7 +847,7 @@ impl RequestCache {
 
 enumerated::enumerated! {
     // https://fetch.spec.whatwg.org/#concept-request-mode
-    #[derive(serde::Serialize, serde::Deserialize)]
+    #[derive(Hash, serde::Serialize, serde::Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub CorsMode {
         NoCors => "no-cors",
@@ -876,7 +876,7 @@ impl CorsMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CorsRequest {
     // https://fetch.spec.whatwg.org/#concept-request-mode
     pub mode: CorsMode,
@@ -887,7 +887,7 @@ pub struct CorsRequest {
 }
 
 // https://fetch.spec.whatwg.org/#concept-request-mode
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RequestPolicy {
     Fetch(CorsRequest),
     // https://w3c.github.io/beacon/#sec-sendBeacon-method

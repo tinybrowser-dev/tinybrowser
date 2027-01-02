@@ -78,6 +78,7 @@ impl ToggleState {
 pub enum TreeError {
     Stale,
     Hierarchy,
+    TooDeep,
     NotFound,
 }
 
@@ -86,6 +87,7 @@ impl std::fmt::Display for TreeError {
         match self {
             Self::Stale => f.write_str("stale node handle"),
             Self::Hierarchy => f.write_str("hierarchy or content model forbids this operation"),
+            Self::TooDeep => f.write_str("the tree would be nested too deeply"),
             Self::NotFound => f.write_str("target has no parent to insert beside"),
         }
     }

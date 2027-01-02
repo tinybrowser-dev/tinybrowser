@@ -4,9 +4,11 @@ use std::sync::Arc;
 use webstorage::StoragePersistence;
 
 use crate::extension::ExtensionState;
+use crate::script_cache::{MemoryScriptCache, ScriptCache};
 use crate::storage::{CookieStore, StorageAreas};
 
 pub(crate) trait ProfileStorage: Send + Sync {
+    fn script_cache(&self) -> Arc<dyn ScriptCache>;
     fn load_cookies(&self, cookies: &CookieStore) -> io::Result<()>;
     fn save_cookies(&self, cookies: &CookieStore) -> io::Result<()>;
     fn load_local_storage(&self, storage: &StorageAreas) -> io::Result<()>;
@@ -138,6 +140,10 @@ pub(crate) fn indexed_db_persistence(
 pub(crate) struct MemoryProfileStorage;
 
 impl ProfileStorage for MemoryProfileStorage {
+    fn script_cache(&self) -> Arc<dyn ScriptCache> {
+        Arc::new(MemoryScriptCache::default())
+    }
+
     fn load_cookies(&self, cookies: &CookieStore) -> io::Result<()> {
         cookies.import_loaded(Vec::new());
         Ok(())

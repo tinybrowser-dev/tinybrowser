@@ -1,3 +1,4 @@
+mod script_cache;
 mod sqlite;
 
 use rt::SyncMutex;
@@ -6,7 +7,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, MutexGuard};
+use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::extension::store::StoredExtension;
@@ -15,6 +16,7 @@ use crate::native::extension_state::PersistentExtension;
 use crate::native::private_fs;
 use crate::profile::store::ProfileStorage;
 use crate::profile::{Profile, ProfilePersistence, ProfileSource};
+use crate::script_cache::ScriptCache;
 use crate::storage::{CookieStore, StorageAreas};
 
 const EXTENSIONS_VERSION: &str = "tinybrowser-extensions-v2";
@@ -26,7 +28,7 @@ static EXTENSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static OPEN_PROFILES: LazyLock<SyncMutex<HashSet<PathBuf>>> =
     LazyLock::new(|| SyncMutex::new(HashSet::new()));
 
-fn open_profiles() -> MutexGuard<'static, HashSet<PathBuf>> {
+fn open_profiles() -> rt::SyncMutexGuard<'static, HashSet<PathBuf>> {
     OPEN_PROFILES.lock()
 }
 
@@ -78,6 +80,10 @@ impl ProfilePersistence {
 }
 
 impl ProfileStorage for ProfileStore {
+    fn script_cache(&self) -> Arc<dyn ScriptCache> {
+        Arc::new(script_cache::FileScriptCache::new(self.root()))
+    }
+
     fn load_cookies(&self, cookies: &CookieStore) -> io::Result<()> {
         ProfileStore::load_cookies(self, cookies)
     }
@@ -214,7 +220,7 @@ impl ProfileStore {
         Ok(())
     }
 
-    fn lock_extensions(&self) -> MutexGuard<'_, ()> {
+    fn lock_extensions(&self) -> rt::SyncMutexGuard<'_, ()> {
         self.extensions_lock.lock()
     }
 

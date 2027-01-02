@@ -5962,6 +5962,27 @@ pub mod page {
         }
     }
 
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-crash>
+    #[derive(Clone)]
+    pub struct CrashParams {}
+
+    impl crate::FromValue for CrashParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let _ = crate::as_object(value)?;
+            Ok(Self {})
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-crash>
+    #[derive(Clone)]
+    pub struct CrashResult {}
+
+    impl crate::ToValue for CrashResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld>
     #[derive(Clone)]
     pub struct CreateIsolatedWorldParams {
@@ -7229,6 +7250,8 @@ pub mod page {
         BringToFront(BringToFrontParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot>
         CaptureScreenshot(CaptureScreenshotParams),
+        /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-crash>
+        Crash(CrashParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld>
         CreateIsolatedWorld(CreateIsolatedWorldParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-disable>
@@ -7280,6 +7303,7 @@ pub mod page {
                 }
                 "bringToFront" => params_of(params).map(Self::BringToFront),
                 "captureScreenshot" => params_of(params).map(Self::CaptureScreenshot),
+                "crash" => params_of(params).map(Self::Crash),
                 "createIsolatedWorld" => params_of(params).map(Self::CreateIsolatedWorld),
                 "disable" => params_of(params).map(Self::Disable),
                 "enable" => params_of(params).map(Self::Enable),
@@ -10418,6 +10442,11 @@ impl Method for page::BringToFrontParams {
 impl Method for page::CaptureScreenshotParams {
     const NAME: &'static str = "Page.captureScreenshot";
     type Result = page::CaptureScreenshotResult;
+}
+
+impl Method for page::CrashParams {
+    const NAME: &'static str = "Page.crash";
+    type Result = page::CrashResult;
 }
 
 impl Method for page::CreateIsolatedWorldParams {

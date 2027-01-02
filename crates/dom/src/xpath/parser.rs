@@ -121,9 +121,14 @@ pub struct Step {
     pub predicates: Vec<Expr>,
 }
 
+// https://gitlab.gnome.org/GNOME/libxml2/-/blob/master/xpath.c — XPATH_MAX_RECURSION_DEPTH, where a nested expression counts as 10 levels
+const MAX_RECURSION_DEPTH: usize = 5000;
+const NESTED_EXPRESSION_LEVELS: usize = 10;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -153,14 +158,27 @@ impl Parser {
         }
     }
 
+    fn deepen(&mut self, levels: usize) -> Result<(), XPathError> {
+        self.depth += levels;
+        if self.depth > MAX_RECURSION_DEPTH {
+            return Err(XPathError::Syntax("expression nests too deeply".into()));
+        }
+        Ok(())
+    }
+
     fn parse_expr(&mut self) -> Result<Expr, XPathError> {
-        self.parse_or()
+        let outer = self.depth;
+        self.deepen(NESTED_EXPRESSION_LEVELS)?;
+        let expr = self.parse_or()?;
+        self.depth = outer;
+        Ok(expr)
     }
 
     fn parse_or(&mut self) -> Result<Expr, XPathError> {
         let mut expr = self.parse_and()?;
         while self.peek() == Some(&Token::Or) {
             self.pos += 1;
+            self.deepen(1)?;
             let rhs = self.parse_and()?;
             expr = Expr::Or(Box::new(expr), Box::new(rhs));
         }
@@ -171,6 +189,7 @@ impl Parser {
         let mut expr = self.parse_equality()?;
         while self.peek() == Some(&Token::And) {
             self.pos += 1;
+            self.deepen(1)?;
             let rhs = self.parse_equality()?;
             expr = Expr::And(Box::new(expr), Box::new(rhs));
         }
@@ -186,6 +205,7 @@ impl Parser {
                 _ => break,
             };
             self.pos += 1;
+            self.deepen(1)?;
             let rhs = self.parse_relational()?;
             expr = Expr::Binary(op, Box::new(expr), Box::new(rhs));
         }
@@ -203,6 +223,7 @@ impl Parser {
                 _ => break,
             };
             self.pos += 1;
+            self.deepen(1)?;
             let rhs = self.parse_additive()?;
             expr = Expr::Binary(op, Box::new(expr), Box::new(rhs));
         }
@@ -218,6 +239,7 @@ impl Parser {
                 _ => break,
             };
             self.pos += 1;
+            self.deepen(1)?;
             let rhs = self.parse_multiplicative()?;
             expr = Expr::Binary(op, Box::new(expr), Box::new(rhs));
         }
@@ -234,6 +256,7 @@ impl Parser {
                 _ => break,
             };
             self.pos += 1;
+            self.deepen(1)?;
             let rhs = self.parse_unary()?;
             expr = Expr::Binary(op, Box::new(expr), Box::new(rhs));
         }
@@ -243,6 +266,7 @@ impl Parser {
     fn parse_unary(&mut self) -> Result<Expr, XPathError> {
         if self.peek() == Some(&Token::Minus) {
             self.pos += 1;
+            self.deepen(1)?;
             return Ok(Expr::Neg(Box::new(self.parse_unary()?)));
         }
         self.parse_union()
@@ -252,6 +276,7 @@ impl Parser {
         let mut expr = self.parse_path()?;
         while self.peek() == Some(&Token::Pipe) {
             self.pos += 1;
+            self.deepen(1)?;
             let rhs = self.parse_path()?;
             expr = Expr::Union(Box::new(expr), Box::new(rhs));
         }
@@ -520,7 +545,11 @@ pub fn parse_expr(src: &str) -> Result<Expr, XPathError> {
     if tokens.is_empty() {
         return Err(XPathError::Syntax("empty XPath expression".into()));
     }
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let expr = parser.parse_expr()?;
     if parser.pos < parser.tokens.len() {
         return Err(XPathError::Syntax(format!(

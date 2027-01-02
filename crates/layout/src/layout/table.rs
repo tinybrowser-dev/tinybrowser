@@ -24,7 +24,7 @@ use servo_style::{
 use style_traits::values::specified::AllowedNumericType;
 use taffy::{
     CalcHandle, DetailedGridInfo, LayoutPartialTree as _, ResolveOrZero, TrackSizingFunction,
-    compute_block_layout, style_helpers,
+    compute_block_layout, compute_grid_layout, style_helpers,
 };
 
 use thin_vec::ThinVec;
@@ -54,6 +54,7 @@ pub struct TableCaption {
 pub struct TableContext {
     pub style: taffy::Style<Atom>,
     pub wrapper_style: taffy::Style<Atom>,
+    pub layout_mode: TableLayout,
     pub captions: Vec<TableCaption>,
     pub grid_layout: AtomicRefCell<Option<taffy::Layout>>,
     pub wrapper_size: AtomicRefCell<Option<taffy::Size<f32>>>,
@@ -473,6 +474,11 @@ pub(crate) fn build_table_context(
         TableContext {
             style,
             wrapper_style,
+            layout_mode: if is_fixed {
+                TableLayout::Fixed
+            } else {
+                TableLayout::Auto
+            },
             captions,
             grid_layout: AtomicRefCell::new(None),
             wrapper_size: AtomicRefCell::new(None),
@@ -1041,7 +1047,7 @@ impl taffy::LayoutPartialTree for TableWrapperTree<'_, '_> {
                 doc: self.doc,
                 ctx: self.ctx.clone(),
             };
-            return taffy::compute_grid_layout(&mut grid, node_id, inputs);
+            return layout_table_grid(&mut grid, node_id, inputs);
         }
         if self.caption(node_id).is_some() {
             return self.doc.compute_child_layout(node_id, inputs);
@@ -1073,6 +1079,52 @@ impl taffy::LayoutBlockContainer for TableWrapperTree<'_, '_> {
                 .map_or(&self.ctx.style, |caption| &caption.style)
         }
     }
+}
+
+// https://drafts.csswg.org/css-tables-3/#computing-the-table-width
+pub(crate) fn layout_table_grid(
+    table: &mut TableTreeWrapper<'_, '_>,
+    table_node_id: taffy::NodeId,
+    inputs: taffy::LayoutInput,
+) -> taffy::LayoutOutput {
+    let has_set_width =
+        inputs.known_dimensions.width.is_some() || !table.ctx.style.size.width.is_auto();
+    if table.ctx.layout_mode == TableLayout::Fixed || !has_set_width {
+        return compute_grid_layout(table, table_node_id, inputs);
+    }
+    let smallest = compute_grid_layout(
+        table,
+        table_node_id,
+        taffy::LayoutInput {
+            run_mode: taffy::RunMode::ComputeSize,
+            sizing_mode: taffy::SizingMode::ContentSize,
+            axis: taffy::RequestedAxis::Horizontal,
+            known_dimensions: taffy::Size::NONE,
+            known_dimensions_are_definite: taffy::Size {
+                width: false,
+                height: false,
+            },
+            parent_size: inputs.parent_size,
+            available_space: taffy::Size {
+                width: taffy::AvailableSpace::MinContent,
+                height: taffy::AvailableSpace::MaxContent,
+            },
+            vertical_margins_are_collapsible: taffy::Line::FALSE,
+        },
+    )
+    .size
+    .width;
+    let mut inputs = inputs;
+    if let Some(width) = inputs.known_dimensions.width {
+        inputs.known_dimensions.width = Some(width.max(smallest));
+    } else {
+        let grid = compute_grid_layout(table, table_node_id, inputs);
+        if grid.size.width >= smallest {
+            return grid;
+        }
+        inputs.known_dimensions.width = Some(smallest);
+    }
+    compute_grid_layout(table, table_node_id, inputs)
 }
 
 // https://drafts.csswg.org/css-tables-3/#table-wrapper-box

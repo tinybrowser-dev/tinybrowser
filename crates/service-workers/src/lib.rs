@@ -513,7 +513,7 @@ impl Registry {
     }
 
     // https://w3c.github.io/ServiceWorker/#update-algorithm — steps 8, 15-17 for the fetch and evaluation result.
-    pub fn script_loaded(&mut self, job: JobId, loaded: bool) {
+    pub fn script_loaded(&mut self, job: JobId, loaded: Result<(), JobError>) {
         let Some(mut running) = self.take_running(job) else {
             return;
         };
@@ -532,7 +532,7 @@ impl Registry {
                 return;
             }
         };
-        if !loaded {
+        if let Err(error) = loaded {
             // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8.2
             if let Some(worker) = running.worker {
                 self.set_worker_state(worker, WorkerState::Redundant);
@@ -540,10 +540,7 @@ impl Registry {
             if !had_newest {
                 self.registrations.remove(&key);
             }
-            self.actions.push_back(Action::Rejected {
-                job,
-                error: JobError::Type,
-            });
+            self.actions.push_back(Action::Rejected { job, error });
             self.finish(job);
             return;
         }

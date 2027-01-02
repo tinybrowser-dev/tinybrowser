@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use dom::NodeId;
-use rt::SyncMutex;
+use rt::RendererMutex;
 
 use crate::StyleThreading;
 use servo_style::animation::AnimationSetKey;
@@ -28,7 +28,7 @@ use servo_style::{
     shared_lock::StylesheetGuards,
     stylist::RuleInclusion,
     thread_state::ThreadState,
-    traversal::{DomTraversal, recalc_style_at, resolve_style},
+    traversal::{DomTraversal, clear_descendant_data, recalc_style_at, resolve_style},
     traversal_flags::TraversalFlags,
 };
 
@@ -37,7 +37,10 @@ use style::driver::script_animations::CompositeOrder;
 use style::{AnimationDriver, node_for_opaque};
 use style::{PresentationalHints, StyleNode, StyleView};
 
-static PARALLEL_TRAVERSAL_LOCK: SyncMutex<()> = SyncMutex::new(());
+static PARALLEL_TRAVERSAL_LOCK: RendererMutex<()> = RendererMutex::new(());
+
+// https://docs.rs/rayon/latest/rayon/struct.ThreadPool.html#method.install — rayon resumes a style thread's panic on the renderer thread that started the traversal.
+static STYLE_THREADS: std::sync::Once = std::sync::Once::new();
 
 impl crate::document::DocMut<'_> {
     pub fn resolve_stylist(&mut self, now: f64) {
@@ -178,6 +181,11 @@ impl crate::document::DocMut<'_> {
             let mut traverser = RecalcStyle::new(context, style_images);
             let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
             let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
+            if let Some(pool) = rayon_pool {
+                STYLE_THREADS.call_once(|| {
+                    pool.broadcast(|_| rt::contain_panics_on_this_thread());
+                });
+            }
             servo_style::driver::traverse_dom(&traverser, token, rayon_pool);
             RestyledNodes {
                 nodes_needing_style_image_flush: std::mem::take(
@@ -471,11 +479,14 @@ impl RegisteredSpeculativePainters for RegisteredPaintersImpl {
     }
 }
 
+// https://github.com/WebKit/WebKit/blob/main/Source/WebCore/page/SettingsBase.h — defaultMaximumRenderTreeDepth: an element below this flat-tree depth gets no style and no box.
+const MAX_RENDERED_DEPTH: usize = 512;
+
 pub struct RecalcStyle<'a> {
     context: SharedStyleContext<'a>,
     style_images: &'a crate::layout::box_tree::StyleImageTable,
-    nodes_needing_style_image_flush: SyncMutex<Vec<NodeId>>,
-    newly_hidden_nodes: SyncMutex<Vec<NodeId>>,
+    nodes_needing_style_image_flush: RendererMutex<Vec<NodeId>>,
+    newly_hidden_nodes: RendererMutex<Vec<NodeId>>,
 }
 
 impl<'a> RecalcStyle<'a> {
@@ -487,8 +498,8 @@ impl<'a> RecalcStyle<'a> {
         RecalcStyle {
             context,
             style_images,
-            nodes_needing_style_image_flush: SyncMutex::new(Vec::new()),
-            newly_hidden_nodes: SyncMutex::new(Vec::new()),
+            nodes_needing_style_image_flush: RendererMutex::new(Vec::new()),
+            newly_hidden_nodes: RendererMutex::new(Vec::new()),
         }
     }
 }
@@ -509,7 +520,19 @@ impl<'dom> DomTraversal<StyleNode<'dom>> for RecalcStyle<'_> {
             let mut data = unsafe { el.ensure_data() };
             let was_displayed =
                 data.styles.get_primary().is_some() && !data.styles.is_display_none();
-            recalc_style_at(self, context, el, &mut data, note_child);
+            if context.thread_local.current_dom_depth < MAX_RENDERED_DEPTH {
+                recalc_style_at(self, context, el, &mut data, note_child);
+            } else {
+                recalc_style_at(self, context, el, &mut data, |_| {});
+                #[expect(
+                    unsafe_code,
+                    reason = "Stylo clear_descendant_data requires unsafe inside style traversal"
+                )]
+                // SAFETY: no child was noted, so no other worker thread visits this subtree.
+                unsafe {
+                    clear_descendant_data(el);
+                }
+            }
             style::driver::script_animations::apply_to_pseudo_elements(el, &mut data, context);
 
             if was_displayed && data.styles.is_display_none() {
@@ -572,8 +595,8 @@ fn sync_pseudo_element_styles(
     el: StyleNode<'_>,
     data: &servo_style::data::ElementData,
     style_images: &crate::layout::box_tree::StyleImageTable,
-    nodes_needing_style_image_flush: &SyncMutex<Vec<NodeId>>,
-    newly_hidden_nodes: &SyncMutex<Vec<NodeId>>,
+    nodes_needing_style_image_flush: &RendererMutex<Vec<NodeId>>,
+    newly_hidden_nodes: &RendererMutex<Vec<NodeId>>,
 ) {
     let Some(styles) = el.styles() else {
         return;

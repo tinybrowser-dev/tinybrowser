@@ -19,7 +19,8 @@ tinybrowser is experimental:
   shows current coverage.
 - JavaScript runs on QuickJS-ng with no JIT, so JS-heavy pages are slower than
   on V8.
-- There is no out-of-process iframe isolation yet, and OS sandboxing is not
+- One browser is one OS process, so sites inside it are not walled off from each
+  other. Run one browser per user. The sandbox around it is Linux only and not
   battle-tested.
 - Rendering is headless, one-shot screenshots only.
 

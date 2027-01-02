@@ -1,4 +1,5 @@
 use rt::SyncMutex;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
@@ -78,6 +79,9 @@ pub type PermissionRequestHandler = dyn Fn(PermissionRequest) -> bool + Send + S
 const RECEIVING_END_DOES_NOT_EXIST: &str =
     "Could not establish connection. Receiving end does not exist.";
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/renderer/api/messaging/one_time_message_handler.cc
+const MESSAGE_PORT_CLOSED: &str = "The message port closed before a response was received.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExtensionContextKind {
     Document,
@@ -107,15 +111,15 @@ pub(crate) struct ExtensionCaller {
 struct PendingMessage {
     extension: ExtensionId,
     source: RendererAssignmentId,
-    remaining: usize,
-    reply: PendingReply,
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-onMessage — unknown until every receiver got the message, while a receiver on another thread may already answer.
+    receivers: Option<usize>,
+    declined: usize,
 }
 
-// https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage — a tab message settles the awaiting API promise, not a runtime message listener.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PendingReply {
-    Runtime,
-    Api,
+impl PendingMessage {
+    fn is_declined_by_all(&self) -> bool {
+        self.receivers == Some(self.declined)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1723,22 +1727,53 @@ impl ExtensionApi {
             message,
             sender: self.sender(caller),
         });
-        let delivered = self
+        self.expect_response(caller, request_id);
+        let receivers = self
             .hub
             .broadcast_in_tab(caller.extension, tab, frame, &event);
-        if delivered == 0 {
-            return ExtensionApiReply::error(RECEIVING_END_DOES_NOT_EXIST);
-        }
+        self.message_delivered(request_id, receivers)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-onMessage — recorded before the message leaves, because a receiver on another thread may answer before the delivery returns.
+    fn expect_response(&self, caller: &ExtensionCaller, request_id: u64) {
         self.messages.lock().insert(
             request_id,
             PendingMessage {
                 extension: caller.extension,
                 source: caller.assignment,
-                remaining: delivered,
-                reply: PendingReply::Api,
+                receivers: None,
+                declined: 0,
             },
         );
+    }
+
+    fn message_delivered(&self, request_id: u64, receivers: usize) -> ExtensionApiReply {
+        if receivers == 0 {
+            self.messages.lock().remove(&request_id);
+            return ExtensionApiReply::error(RECEIVING_END_DOES_NOT_EXIST);
+        }
+        self.update_message(request_id, |pending| pending.receivers = Some(receivers));
         ExtensionApiReply::Pending(request_id)
+    }
+
+    // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-onMessage — the port closes without a response once every receiver declined.
+    fn update_message(&self, request_id: u64, update: impl FnOnce(&mut PendingMessage)) {
+        let declined = {
+            let mut messages = self.messages.lock();
+            let Entry::Occupied(mut pending) = messages.entry(request_id) else {
+                return;
+            };
+            update(pending.get_mut());
+            pending.get().is_declined_by_all().then(|| pending.remove())
+        };
+        if let Some(pending) = declined {
+            self.respond(
+                pending.extension,
+                pending.source,
+                request_id,
+                ExtensionApiReply::error(MESSAGE_PORT_CLOSED),
+            );
+        }
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/tabs#method-connect — the source port reaches the content scripts of the addressed tab.
@@ -2426,21 +2461,10 @@ impl ExtensionApi {
             message,
             sender: self.sender(caller),
         });
-        let delivered =
+        self.expect_response(caller, request_id);
+        let receivers =
             self.broadcast_to_extension_contexts(caller.extension, Some(caller.assignment), &event);
-        if delivered == 0 {
-            return ExtensionApiReply::error(RECEIVING_END_DOES_NOT_EXIST);
-        }
-        self.messages.lock().insert(
-            request_id,
-            PendingMessage {
-                extension: caller.extension,
-                source: caller.assignment,
-                remaining: delivered,
-                reply: PendingReply::Runtime,
-            },
-        );
-        ExtensionApiReply::Pending(request_id)
+        self.message_delivered(request_id, receivers)
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#type-onMessage — the first listener to answer settles the sender, and every listener that declines brings the port one step closer to closing.
@@ -2451,64 +2475,25 @@ impl ExtensionApi {
         response: Option<StructuredValue>,
         handled: bool,
     ) -> ExtensionApiReply {
-        let mut messages = self.messages.lock();
-        let Some(pending) = messages.get_mut(&request_id) else {
-            return ExtensionApiReply::Value(StructuredValue::Null);
+        let answered = {
+            let mut messages = self.messages.lock();
+            let Entry::Occupied(pending) = messages.entry(request_id) else {
+                return ExtensionApiReply::Value(StructuredValue::Null);
+            };
+            if pending.get().extension != caller.extension {
+                return ExtensionApiReply::error("Extension context invalidated.");
+            }
+            handled.then(|| pending.remove())
         };
-        if pending.extension != caller.extension {
-            return ExtensionApiReply::error("Extension context invalidated.");
-        }
-        let reply = pending.reply;
-        let extension = pending.extension;
-        let source = pending.source;
-        if handled {
-            messages.remove(&request_id);
-            drop(messages);
-            match reply {
-                PendingReply::Runtime => {
-                    let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::MessageResponse {
-                        request_id,
-                        response,
-                        error: None,
-                    });
-                    let _delivered =
-                        self.broadcast(caller.extension, Some(caller.assignment), &event);
-                }
-                PendingReply::Api => {
-                    let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::ApiResponse {
-                        request_id,
-                        response,
-                        error: None,
-                    });
-                    let _delivered = self.hub.deliver_to(extension, source, &event);
-                }
-            }
+        if let Some(pending) = answered {
+            self.respond(
+                pending.extension,
+                pending.source,
+                request_id,
+                ExtensionApiReply::Value(response.unwrap_or(StructuredValue::Null)),
+            );
         } else {
-            pending.remaining = pending.remaining.saturating_sub(1);
-            if pending.remaining == 0 {
-                messages.remove(&request_id);
-                drop(messages);
-                let error = "The message port closed before a response was received.".to_owned();
-                match reply {
-                    PendingReply::Runtime => {
-                        let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::MessageResponse {
-                            request_id,
-                            response: None,
-                            error: Some(error),
-                        });
-                        let _delivered =
-                            self.broadcast(caller.extension, Some(caller.assignment), &event);
-                    }
-                    PendingReply::Api => {
-                        let event = ExtensionApiEvent::Runtime(RuntimeApiEvent::ApiResponse {
-                            request_id,
-                            response: None,
-                            error: Some(error),
-                        });
-                        let _delivered = self.hub.deliver_to(extension, source, &event);
-                    }
-                }
-            }
+            self.update_message(request_id, |pending| pending.declined += 1);
         }
         ExtensionApiReply::Value(StructuredValue::Null)
     }

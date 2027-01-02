@@ -13,7 +13,7 @@ impl NavigableUrl {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — UA-defined navigable scheme set
     pub fn from_url(url: Url) -> Result<Self, Url> {
         if supported_navigation_scheme(&url) {
-            Ok(Self(url))
+            Ok(Self(net::without_fragment_directive(url)))
         } else {
             Err(url)
         }

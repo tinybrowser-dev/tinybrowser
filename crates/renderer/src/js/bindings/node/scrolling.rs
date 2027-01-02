@@ -403,6 +403,7 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
                 wrap_host_element_scroll_position
             ),
             ("__tb_scroll_element", 4, wrap_host_scroll_element),
+            ("__tbScrollByUser", 3, wrap_scroll_by_user),
         ],
     );
     Ok(())
@@ -479,6 +480,31 @@ fn host_scroll_element<'js>(
     scroll_promise(&ctx, started.into_iter().collect())
 }
 
+// https://drafts.csswg.org/css-overflow-3/#smooth-scrolling — scroll-behavior does not apply to scrolling by the user
+fn scroll_by_user<'js>(ctx: Ctx<'js>, element: Value<'js>, x: f64, y: f64) -> bool {
+    let Some(id) = host_node_id(&ctx, &element) else {
+        return false;
+    };
+    let Some(world) = active_world(&ctx, id) else {
+        return false;
+    };
+    let world = world.borrow();
+    let scrolled = {
+        let Some(mut parsed) = world.document_mut(id) else {
+            return false;
+        };
+        let mut document = parsed.base_mut();
+        document.resolve_if_needed(world.runtime.animation_seconds());
+        document.scroll_by_user(id, x, y)
+    };
+    if scrolled {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data
+        world.doc_mut().scroll_restore = None;
+    }
+    scrolled
+}
+
+crate::js::host_fn::host_fn!(wrap_scroll_by_user = scroll_by_user(ctx, element: Value<'js>, x: f64, y: f64) -> bool);
 crate::js::host_fn::host_fn!(wrap_viewport_scroll_offset = viewport_scroll_offset(ctx, ) -> Vec<f64>);
 crate::js::host_fn::host_fn!(wrap_scroll_viewport = scroll_viewport(ctx, x: f64, y: f64, behavior: Value<'js>) -> try Promise<'js>);
 crate::js::host_fn::host_fn!(wrap_host_element_scroll_position = host_element_scroll_position(ctx, element: Value<'js>, vertical: bool) -> f64);

@@ -6,7 +6,8 @@ lists its subcommands: `run in-process`, `run webdriver`, `run test262`,
 
 It needs a dev-shell Python, so call it through `nix develop --command`. Every
 run builds the wpt-profile binary with cargo. Use `--binary PATH` to run a
-prebuilt binary as-is.
+prebuilt browser as-is, or `--runner-binary PATH` for a prebuilt in-process
+runner (`run in-process`, `run test262`).
 
 ```sh
 nix develop --command python3 tools/wpt/cli.py run in-process dom/nodes --jobs 8
@@ -52,8 +53,8 @@ yet. On this machine the 53,640 test262 files take ~27 s wall across 12 jobs
 ## In-process lane
 
 `run in-process` is the testharness, crashtest, and reftest lane. Each file
-runs through the real `crates/browser` in the harness process, with an embedded
-renderer carrier and no WebDriver or renderer child. Navigation goes through
+runs through the real `crates/browser` in the harness process, without
+WebDriver. Navigation goes through
 the browser's fetch pipeline, so cookies, CSP, SRI, ORB, redirects, history,
 popups, storage events, and BroadcastChannel are the shipped implementations.
 `tools/wpt-harness/src/services.rs` only answers transport requests from the

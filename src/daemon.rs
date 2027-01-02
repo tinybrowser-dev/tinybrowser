@@ -4,14 +4,12 @@ use std::io::{self, BufRead as _, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use browser::{
-    Browser, BrowserError, BrowserHandle, BrowserOpenError, BrowserOptions, ProcessCarrier,
-    ProcessCarrierOptions, Profile, ProfileName, ProfilePersistence, TabError, UserContextId,
-    private_fs,
+    Browser, BrowserError, BrowserHandle, BrowserOpenError, BrowserOptions, Profile, ProfileName,
+    ProfilePersistence, RendererOptions, TabError, UserContextId, private_fs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -218,8 +216,10 @@ pub(crate) enum DaemonError {
     Open(#[from] BrowserOpenError),
     #[error("bind failed")]
     Bind(#[source] io::Error),
-    #[error("renderer failed to start")]
-    Renderer(#[source] io::Error),
+    #[error(
+        "the browser sandbox could not start (pass --no-sandbox only inside an already-isolated container)"
+    )]
+    Sandbox(#[source] io::Error),
     #[error("create tab failed")]
     CreateTab(#[source] BrowserError),
     #[error("load initial page failed")]
@@ -341,12 +341,13 @@ async fn serve_inner(
         port,
         sandbox,
         fonts,
-        renderer_env,
         extensions,
         extension_grant,
         extension_test,
         ..
     } = config;
+    sandbox.engage().map_err(DaemonError::Sandbox)?;
+    browser::install_font_config(fonts);
     let profile = config.profile.clone();
     let runtime = profile_runtime_dir(profile.name(), &data_home);
     private_fs::create_dir(&runtime)?;
@@ -374,22 +375,15 @@ async fn serve_inner(
         addr.port()
     );
     let signals = ShutdownSignals::register()?;
-    let log_level = config.log_level;
     let transport = config.native_transport();
     let browser = Browser::new(BrowserOptions {
         persistence: ProfilePersistence::directory(data_home.clone()),
         config,
         transport,
-        carrier: Arc::new(ProcessCarrier::new(ProcessCarrierOptions {
-            sandbox,
-            fonts,
-            env: renderer_env,
-            log_level,
-        })),
+        renderer: RendererOptions::default(),
         permission_request: None,
         extension_test,
     })?;
-    browser.handle().warm_spare_renderer();
     browser
         .handle()
         .install_debugger_transport(cdp::debugger_transport(browser.handle().clone()));
@@ -409,11 +403,6 @@ async fn start_serving(
     handshake: &mut Option<HandshakeChannel>,
     signals: ShutdownSignals,
 ) -> Result<(), DaemonError> {
-    browser
-        .handle()
-        .ensure_renderer_ready()
-        .await
-        .map_err(DaemonError::Renderer)?;
     let initial = browser
         .handle()
         .create_tab(&UserContextId::default_context())

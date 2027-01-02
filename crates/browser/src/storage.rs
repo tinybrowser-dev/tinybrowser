@@ -3,7 +3,7 @@
 
 use rt::SyncMutex;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 
 use net::{
     Cookie, CookieFilter, CookieJar, CookieOp, DirectCookie, InitiatorKind, MethodSafety,
@@ -192,7 +192,7 @@ impl CookieStore {
         Arc::clone(&self.jar)
     }
 
-    fn lock(&self) -> MutexGuard<'_, CookieJar> {
+    fn lock(&self) -> rt::SyncMutexGuard<'_, CookieJar> {
         self.jar.lock()
     }
 

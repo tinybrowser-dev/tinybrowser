@@ -5,7 +5,6 @@ mod assignment;
 mod automation;
 mod broadcast;
 mod browser;
-mod carrier;
 mod config;
 mod context;
 mod download;
@@ -24,7 +23,7 @@ mod network;
 mod profile;
 mod prompt;
 mod renderer_session;
-mod sandbox;
+mod script_cache;
 mod service_worker;
 mod site;
 mod storage;
@@ -50,7 +49,6 @@ pub use browser::{
     Browser, BrowserError, BrowserHandle, BrowserLifecycleEvent, BrowserOpenError, BrowserOptions,
     ExtensionServiceWorker, NewTabOptions, ReseedRandomError, TabClose, TabCloseError,
 };
-pub use carrier::{RendererCarrier, RendererLink};
 pub use config::{
     BrowserConfig, ServiceWorkerIdleTimeout, TransportOnlyOption, ZeroServiceWorkerIdleTimeout,
 };
@@ -80,13 +78,11 @@ pub use intercept::{
     NetworkRequestId, ResourceType, UrlPattern, extract_auth_challenges, now_millis,
     wildcard_matches,
 };
-pub use link::embedded::EmbeddedCarrier;
+pub use link::thread::RendererOptions;
 pub use link::{DEFAULT_RENDERER_REQUEST_TIMEOUT, RendererCallPolicy, ZeroRendererRequestTimeout};
-pub use manager::{RendererState, SpawnError};
 #[cfg(not(target_family = "wasm"))]
 pub use native::{
-    ExtensionProfile, NativeOptions, ProcessCarrier, ProcessCarrierOptions, child,
-    extension_requirements, private_fs, read_unpacked_extension,
+    ExtensionProfile, NativeOptions, extension_requirements, private_fs, read_unpacked_extension,
 };
 pub use navigable::NavigableUrl;
 pub use net::{
@@ -119,9 +115,8 @@ pub use renderer::{
     ScreencastFrame, ScreencastMetadata, ScreencastOptions, ScreenshotClip, ScreenshotFormat,
     ScreenshotRequest, ScriptFailure, ScriptInstallTiming, ScriptSource, SerializedOrigin,
     StackFrame, TabError, TimeZone, Viewport, WorkerId, WorkerOwner, WorkerStart,
-    is_structurally_valid_language_tag,
+    install_font_config, is_structurally_valid_language_tag,
 };
-pub use sandbox::RendererSandbox;
 pub use service_workers::{
     JobError as ServiceWorkerError, RegisterInput, RegistrationSnapshot,
     UpdateViaCache as ServiceWorkerUpdateViaCache, WorkerType as ServiceWorkerType,

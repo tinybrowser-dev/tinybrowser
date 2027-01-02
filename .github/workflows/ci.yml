@@ -69,7 +69,7 @@ jobs:
           while IFS= read -r f; do
             [[ -z "$f" ]] && continue
             case "$f" in
-              crates/*|src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|rust-toolchain.toml|third_party/*|tools/check|tools/asan-cc|tools/lsan.supp|tools/playwright/*|tools/wpt/*|tools/wpt-fast/*|tools/wpt-harness/*|tools/wpt-report/*|tools/binary-path|clippy.toml|deny.toml|.github/actions/*|.github/workflows/ci.yml)
+              crates/*|src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|rust-toolchain.toml|third_party/*|tools/check|tools/quickjs|tools/asan-cc|tools/lsan.supp|tools/playwright/*|tools/wpt/*|tools/wpt-fast/*|tools/wpt-harness/*|tools/wpt-report/*|tools/binary-path|clippy.toml|deny.toml|.github/actions/*|.github/workflows/ci.yml)
                 engine=true
                 ;;
             esac
@@ -259,6 +259,24 @@ jobs:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
         run: cargo test --workspace
+
+  quickjs:
+    name: quickjs & rquickjs tests
+    needs: [changes]
+    if: ${{ needs.changes.outputs.engine == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-env
+        with:
+          cache: quickjs
+          lockfile: third_party/rquickjs/Cargo.lock
+      - name: Tests
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+          RUSTC_WRAPPER: "sccache"
+        run: tools/check quickjs
 
   check-cross:
     name: cross-compile (wasm, android)

@@ -14,7 +14,22 @@ pub fn render_svg_tree(scene: &mut impl PaintScene, svg: &usvg::Tree, transform:
     render_group(scene, svg.root(), transform, &mut PatternCache::default());
 }
 
-type PatternCache = HashMap<(usize, u32), Pattern>;
+// https://www.w3.org/TR/SVG2/pservers.html#Patterns — SVG sets no limit; painting a pattern paints the patterns in its tile first, one stack level each
+const MAX_NESTED_PATTERNS: usize = 32;
+
+#[derive(Clone)]
+struct ConvertedPattern {
+    pattern: Pattern,
+    // https://www.w3.org/TR/SVG2/pservers.html#Patterns — how many patterns nest in this one, itself included
+    nesting: usize,
+}
+
+#[derive(Default)]
+struct PatternCache {
+    converted: HashMap<(usize, u32), ConvertedPattern>,
+    open: usize,
+    deepest: usize,
+}
 
 fn render_group<S: PaintScene>(
     scene: &mut S,
@@ -540,15 +555,23 @@ fn to_brush(
                 * Affine::translate((f64::from(rect.x()), f64::from(rect.y())));
             let alpha = opacity.get();
             let key = (Arc::as_ptr(pattern) as usize, alpha.to_bits());
-            let pattern = if let Some(converted) = patterns.get(&key) {
+            let transparent = (Paint::Solid(Color::TRANSPARENT), Affine::IDENTITY);
+            if patterns.open == MAX_NESTED_PATTERNS {
+                return transparent;
+            }
+            let converted = if let Some(converted) = patterns.converted.get(&key) {
                 converted.clone()
             } else {
                 let tile = Rect::new(0.0, 0.0, f64::from(rect.width()), f64::from(rect.height()));
                 let converted = to_pattern(pattern, tile, alpha, patterns);
-                patterns.insert(key, converted.clone());
+                patterns.converted.insert(key, converted.clone());
                 converted
             };
-            (Paint::Pattern(pattern), transform)
+            if patterns.open + converted.nesting > MAX_NESTED_PATTERNS {
+                return transparent;
+            }
+            patterns.deepest = patterns.deepest.max(converted.nesting);
+            (Paint::Pattern(converted.pattern), transform)
         }
     }
 }
@@ -558,7 +581,9 @@ fn to_pattern(
     tile: Rect,
     alpha: f32,
     patterns: &mut PatternCache,
-) -> Pattern {
+) -> ConvertedPattern {
+    let outer_deepest = std::mem::take(&mut patterns.deepest);
+    patterns.open += 1;
     let mut scene = Scene::new();
     if alpha < 1.0 {
         scene.push_layer(
@@ -575,7 +600,12 @@ fn to_pattern(
     if alpha < 1.0 {
         scene.pop_layer();
     }
-    Pattern::new(scene, tile)
+    patterns.open -= 1;
+    let nesting = std::mem::replace(&mut patterns.deepest, outer_deepest) + 1;
+    ConvertedPattern {
+        pattern: Pattern::new(scene, tile),
+        nesting,
+    }
 }
 
 fn to_extend(spread_method: usvg::SpreadMethod) -> Extend {
@@ -607,58 +637,12 @@ fn draw_error_placeholder<S: PaintScene>(scene: &mut S, node: &usvg::Node, trans
 }
 
 fn decode_raw_raster_image(img: &usvg::ImageKind) -> Result<image::RgbaImage, image::ImageError> {
-    let (data, format) = match img {
-        usvg::ImageKind::JPEG(data) => (data, image::ImageFormat::Jpeg),
-        usvg::ImageKind::PNG(data) => (data, image::ImageFormat::Png),
-        usvg::ImageKind::GIF(data) => (data, image::ImageFormat::Gif),
-        usvg::ImageKind::WEBP(data) => (data, image::ImageFormat::WebP),
+    match img {
+        usvg::ImageKind::JPEG(data)
+        | usvg::ImageKind::PNG(data)
+        | usvg::ImageKind::GIF(data)
+        | usvg::ImageKind::WEBP(data) => layout::raster_image::decode_rgba(data),
         usvg::ImageKind::SVG(_) => unreachable!(),
-    };
-    let dyn_image = image::load_from_memory_with_format(data, format)?;
-    Ok(dynamic_image_to_rgba8(dyn_image))
-}
-
-fn dynamic_image_to_rgba8(dyn_image: image::DynamicImage) -> image::RgbaImage {
-    match dyn_image {
-        image::DynamicImage::ImageRgba8(img) => img,
-        image::DynamicImage::ImageRgb8(img) => {
-            let (width, height) = img.dimensions();
-            let src = img.into_raw();
-            let mut dst = vec![0u8; (width as usize) * (height as usize) * 4];
-            for (pixel, rgb) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<3>().0)
-            {
-                *pixel = [rgb[0], rgb[1], rgb[2], 255];
-            }
-            image::RgbaImage::from_raw(width, height, dst).expect("rgb8 to rgba8 length")
-        }
-        image::DynamicImage::ImageLuma8(img) => {
-            let (width, height) = img.dimensions();
-            let src = img.into_raw();
-            let mut dst = vec![0u8; (width as usize) * (height as usize) * 4];
-            for (pixel, &y) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&src) {
-                *pixel = [y, y, y, 255];
-            }
-            image::RgbaImage::from_raw(width, height, dst).expect("luma8 to rgba8 length")
-        }
-        image::DynamicImage::ImageLumaA8(img) => {
-            let (width, height) = img.dimensions();
-            let src = img.into_raw();
-            let mut dst = vec![0u8; (width as usize) * (height as usize) * 4];
-            for (pixel, la) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<2>().0)
-            {
-                *pixel = [la[0], la[0], la[0], la[1]];
-            }
-            image::RgbaImage::from_raw(width, height, dst).expect("luma_a8 to rgba8 length")
-        }
-        other => other.into_rgba8(),
     }
 }
 

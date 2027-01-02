@@ -13,7 +13,7 @@ import {
 
 // https://w3c.github.io/webdriver/#perform-actions
 {
-  const { atan, cos, sin, tan, round, abs, PI } = __tbMath;
+  const { abs } = __tbMath;
   const uploadPaths = host.slots('input upload paths');
   const pointerStates = new __tbPrivateMap();
   const pointerIds = [];
@@ -79,40 +79,20 @@ import {
   };
   // https://w3c.github.io/uievents/#dom-mouseevent-buttons
   const buttonBit = button => button === 1 ? 4 : button === 2 ? 2 : 1 << button;
-  // https://w3c.github.io/pointerevents/#converting-between-tiltx-tilty-and-altitudeangle-azimuthangle
-  const tiltOf = (altitude, azimuth) => {
-    let tx = 0, ty = 0;
-    if (altitude === 0) {
-      const quarter = PI / 2;
-      if (azimuth === 0 || azimuth === 2 * PI) tx = quarter;
-      else if (azimuth === quarter) ty = quarter;
-      else if (azimuth === PI) tx = -quarter;
-      else if (azimuth === 3 * quarter) ty = -quarter;
-      else if (azimuth < quarter) { tx = quarter; ty = quarter; }
-      else if (azimuth < PI) { tx = -quarter; ty = quarter; }
-      else if (azimuth < 3 * quarter) { tx = -quarter; ty = -quarter; }
-      else { tx = quarter; ty = -quarter; }
-    } else if (altitude !== PI / 2) {
-      tx = atan(cos(azimuth) / tan(altitude));
-      ty = atan(sin(azimuth) / tan(altitude));
-    }
-    return [round(tx * 180 / PI), round(ty * 180 / PI)];
-  };
   // https://drafts.csswg.org/cssom-view/#dom-mouseevent-screenx — a frame's client coordinates are its own, its screen coordinates the top-level ones
   const screenPoint = item =>
     item.screenX === undefined ? null : { screenX: item.screenX, screenY: item.screenY };
   // https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerdown-action
   const pointerProps = (state, item) => {
-    const altitude = item.altitudeAngle === undefined ? PI / 2 : item.altitudeAngle;
-    const azimuth = item.azimuthAngle === undefined ? 0 : item.azimuthAngle;
-    const tilt = tiltOf(altitude, azimuth);
     return {
       width: item.width === undefined ? 1 : item.width,
       height: item.height === undefined ? 1 : item.height,
-      pressure: item.pressure === undefined ? (state.buttons ? 0.5 : 0) : item.pressure,
+      // https://w3c.github.io/pointerevents/#dom-pointerevent-pressure — Chromium reports 0 while no button is down
+      pressure: state.buttons ? (item.pressure === undefined ? 0.5 : item.pressure) : 0,
       tangentialPressure: item.tangentialPressure || 0,
       twist: item.twist || 0,
-      tiltX: tilt[0], tiltY: tilt[1], altitudeAngle: altitude, azimuthAngle: azimuth,
+      tiltX: item.tiltX, tiltY: item.tiltY,
+      altitudeAngle: item.altitudeAngle, azimuthAngle: item.azimuthAngle,
       ...screenPoint(item),
     };
   };
@@ -501,14 +481,13 @@ import {
       // https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerup-action
       if (!(state.buttons & buttonBit(button))) return;
       const detail = item.clickCount || state.clicks || 1;
+      state.buttons &= ~buttonBit(button);
       const extra = Object.assign(pointerProps(state, item), {
         button: button, detail: detail, modifiers: item.modifiers,
       });
-      state.buttons &= ~buttonBit(button);
       if (button === 0) state.selecting = null;
       const pressed = state.pressed.indexOf(button);
       if (pressed !== -1) state.pressed.splice(pressed, 1);
-      extra.pressure = item.pressure === undefined ? 0 : item.pressure;
       clearActive();
       activate(state);
       processPendingCapture(state, extra);
@@ -1407,23 +1386,7 @@ import {
     }
   };
   // https://drafts.csswg.org/cssom-view/#scrolling-events — answers whether no box of this frame could take the scroll
-  const scrollFrom = (node, dx, dy) => {
-    for (let current = node; current && current.nodeType === 1; current = current.parentElement) {
-      if (current === document.documentElement || current === document.body) break;
-      const canScrollY = dy !== 0 && current.scrollHeight > current.clientHeight;
-      const canScrollX = dx !== 0 && current.scrollWidth > current.clientWidth;
-      if ((canScrollY || canScrollX) && typeof current.scrollBy === 'function') {
-        const beforeX = current.scrollLeft;
-        const beforeY = current.scrollTop;
-        current.scrollBy(dx, dy);
-        if (current.scrollLeft !== beforeX || current.scrollTop !== beforeY) return false;
-      }
-    }
-    const beforeX = globalThis.scrollX;
-    const beforeY = globalThis.scrollY;
-    globalThis.scrollBy(dx, dy);
-    return globalThis.scrollX === beforeX && globalThis.scrollY === beforeY;
-  };
+  const scrollFrom = (node, dx, dy) => !host.__tbScrollByUser(node, dx, dy);
   const wheelItem = item => {
     const x = item.x || 0;
     const y = item.y || 0;

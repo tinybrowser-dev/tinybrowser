@@ -23,6 +23,7 @@ mod intl;
 pub(crate) mod lazy_load;
 pub(crate) mod modules;
 mod runtime;
+mod script_cache;
 mod shims;
 mod stack;
 pub(crate) mod stack_trace;
@@ -1080,13 +1081,15 @@ impl JsRealm {
         filename: &str,
         report_filename: &str,
     ) -> Result<(), JsError> {
+        let services = self.world.borrow().runtime.services.clone();
         self.enter_script_url(filename, || {
             self.with_budget(None, MicrotaskCheckpoint::Perform, || {
                 self.context.with(|ctx| {
-                    let mut options = EvalOptions::default();
-                    options.strict = false;
-                    options.filename = Some(filename.into());
-                    match ctx.eval_with_options::<Value, _>(source, options) {
+                    let run = || {
+                        script_cache::compile_classic(&ctx, &*services, source, filename)?
+                            .eval::<Value>()
+                    };
+                    match run() {
                         Ok(_) => Ok(()),
                         Err(error) => {
                             report_script_error(&ctx, &error, base_line, report_filename);
@@ -1104,13 +1107,15 @@ impl JsRealm {
         source: &str,
         filename: &str,
     ) -> Result<(), WorkerScriptError> {
+        let services = self.world.borrow().runtime.services.clone();
         let outcome = self.enter_script_url(filename, || {
             self.with_budget(None, MicrotaskCheckpoint::Perform, || {
                 self.context.with(|ctx| {
-                    let mut options = EvalOptions::default();
-                    options.strict = false;
-                    options.filename = Some(filename.into());
-                    match ctx.eval_with_options::<Value, _>(source, options) {
+                    let run = || {
+                        script_cache::compile_classic(&ctx, &*services, source, filename)?
+                            .eval::<Value>()
+                    };
+                    match run() {
                         Ok(_) => Ok(None),
                         Err(error) if !error.is_exception() => {
                             report_script_error(&ctx, &error, 0, filename);
@@ -1768,6 +1773,14 @@ impl JsRealm {
                 bindings::queue_navigation_timing_entry(&ctx)?;
                 Ok(())
             })
+        })
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+    pub(crate) fn replace_navigation_timing_entry(&self) -> Result<(), JsError> {
+        self.context.with(|ctx| {
+            bindings::replace_navigation_timing_entry(&ctx)?;
+            Ok(())
         })
     }
 
@@ -3651,6 +3664,7 @@ fn install_history_host_functions(
                 ));
             }
             let next = Url::parse(&url)
+                .map(net::without_fragment_directive)
                 .map_err(|_| bindings::throw_dom(&ctx, "SecurityError", "Invalid history URL"))?;
             let Some(update_world) = update_world.upgrade() else {
                 return Ok::<(), rquickjs::Error>(());
@@ -3666,17 +3680,18 @@ fn install_history_host_functions(
             world.queue_scroll_report();
             let handling = {
                 let mut doc = world.doc_mut();
-                doc.document_url = next;
+                doc.document_url = next.clone();
                 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
                 let handling = doc.history_handling(handling);
                 doc.history.apply(Some(state.clone()), handling);
                 handling
             };
+            world.sync_base_url();
             world
                 .outbox
                 .borrow_mut()
                 .push_back(RealmRequest::HistoryPush {
-                    url,
+                    url: next.into(),
                     state: Some(state),
                     handling,
                 });
@@ -4389,20 +4404,48 @@ pub(crate) fn script_at(world: &World, id: crate::dom::tree::NodeId) -> Option<S
             line: parsed.script_lines.get(&id).copied().unwrap_or(0),
         },
     };
-    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
     let typ = crate::dom::tree::attr(base, id, "type");
     let language = crate::dom::tree::attr(base, id, "language");
+    Some(match script_type(typ, language)? {
+        ScriptType::Module => Script::Module(source),
+        ScriptType::ImportMap => Script::ImportMap(source),
+        ScriptType::Classic => Script::Classic(source),
+    })
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#attr-script-nomodule
+pub(crate) fn is_module_fallback(
+    world: &World,
+    id: crate::dom::tree::NodeId,
+    script: Option<&Script>,
+) -> bool {
+    matches!(script, Some(Script::Classic(_)))
+        && world
+            .document(id)
+            .is_some_and(|parsed| crate::dom::tree::attr(parsed.base(), id, "nomodule").is_some())
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#concept-script-type
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScriptType {
+    Classic,
+    Module,
+    ImportMap,
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+pub(crate) fn script_type(typ: Option<&str>, language: Option<&str>) -> Option<ScriptType> {
     let type_string = match (typ, language) {
         (Some(""), _) | (None, Some("") | None) => "text/javascript".to_owned(),
         (Some(typ), _) => typ.to_owned(),
         (None, Some(language)) => format!("text/{language}"),
     };
     if type_string.eq_ignore_ascii_case("module") {
-        Some(Script::Module(source))
+        Some(ScriptType::Module)
     } else if type_string.eq_ignore_ascii_case("importmap") {
-        Some(Script::ImportMap(source))
+        Some(ScriptType::ImportMap)
     } else if javascript_mime_essence(type_string.trim_ascii()) {
-        Some(Script::Classic(source))
+        Some(ScriptType::Classic)
     } else {
         None
     }
@@ -4802,15 +4845,10 @@ fn dial_imported_script(
     dial.referrer_policy = doc.policy.referrer_policy.unwrap_or_default();
     drop(doc);
     dial.timeout = net::RequestTimeout::At(Duration::from_secs(30));
-    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension import is answered from the installed package on the host thread, without a network round trip.
-    let outcome = if parsed.scheme() == web_origin::EXTENSION_SCHEME {
-        world.runtime.services.dial_sync(dial)
-    } else {
-        world
-            .runtime
-            .services
-            .dial_blocking(dial, Duration::from_secs(30))
-    };
+    let outcome = world
+        .runtime
+        .services
+        .dial_blocking(dial, Some(Duration::from_secs(30)));
     let Ok(outcome) = outcome else {
         return Ok(None);
     };
@@ -4893,7 +4931,7 @@ fn sync_page_fetch(world: &World, request: SyncPageFetch) -> Option<SyncFetchLis
         net::RequestTimeout::At(Duration::from_millis(u64::from(timeout)))
     };
     dial.referrer_policy = referrer_policy;
-    let outcome = world.runtime.services.dial_sync(dial);
+    let outcome = world.runtime.services.dial_blocking(dial, None);
     match outcome {
         // https://fetch.spec.whatwg.org/#concept-response-header-list
         Ok(outcome) => {
@@ -5423,6 +5461,12 @@ fn apply_pointer_props(
     }
     if let Some(v) = props.twist {
         item.set("twist", v)?;
+    }
+    if let Some(v) = props.tilt_x {
+        item.set("tiltX", v)?;
+    }
+    if let Some(v) = props.tilt_y {
+        item.set("tiltY", v)?;
     }
     if let Some(v) = props.altitude_angle {
         item.set("altitudeAngle", v)?;

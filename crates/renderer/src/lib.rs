@@ -61,7 +61,7 @@ pub use engine::{
     DEFAULT_VIEWPORT, Engine, EngineGroup, Override, ScriptInstallTiming, decode_data_url,
     decode_data_url_bounded,
 };
-pub use fonts::{FontConfig, Fonts, font_config, install_font_config, preload_system_fonts};
+pub use fonts::{FontConfig, Fonts, font_config, install_font_config};
 pub use history_url::can_have_url_rewritten;
 pub use locale::is_structurally_valid_language_tag;
 pub use render::{FrameDelta, RgbaImage, RgbaPatch};
@@ -104,19 +104,22 @@ pub use protocol::{
     LocalWindowScripts, MAX_HISTORY_STATE_BYTES, MAX_HISTORY_STEPS, MAX_HISTORY_URL_BYTES,
     MAX_RESPONSE_BODY_BYTES, MAX_SCROLL_REGIONS, MainNavigationHistory, MediaFeature,
     MediaFeatureValue, MediaKeyword, MediaMatch, MessagingHost, Modifiers, Mount, NameChange,
-    NavigationPayload, NavigationSource, NestedHistory, NestedLoad, NestedNavigable, NetworkHost,
-    NoExtensionHost, NodeFlag, NodeFlags, OpenedWindow, OpenerPolicy, OrientationType, PageState,
-    PersistedState, PointerActionProps, PolicyContainer, PostedMessage, PromptKind, PromptOutcome,
-    ReferrerRequest, RenderRequest, RendererEvent, RequestCache, RequestInitiator, RequestPolicy,
-    ResolvedActionOrigin, ResourceLimit, ResponseBody, ResponseHead, ResponseSource,
-    STORAGE_QUOTA_BYTES, SandboxFlags, ScreenOrientation, ScreencastFormat, ScreencastFrame,
-    ScreencastMetadata, ScreencastOptions, ScreenshotClip, ScreenshotFormat, ScreenshotRequest,
-    ScriptCookie, ScriptFailure, ScriptSource, ScrollPositionData, ScrollRestoration,
-    SerializedOrigin, ServiceWorkerClient, ServiceWorkerHost, ServiceWorkerOutcome, StackFrame,
-    StorageChange, StorageError, StorageHost, StorageKey, StorageKind, StreamId, TabError,
-    TabState, TargetName, TargetOrigin, TimeZone, TimerId, TreeStep, UnloadCheck, UploadCompletion,
-    UploadId, UploadPart, Viewport, WebSocketEvent, WebSocketId, WebSocketOpenRequest,
-    WebSocketPayload, WebSocketTarget, WindowId, WorkerId, WorkerOwner, WorkerStart,
+    NavigationPayload, NavigationSource, NavigationType, NestedHistory, NestedLoad,
+    NestedNavigable, NetworkHost, NoExtensionHost, NodeFlag, NodeFlags, OpenedWindow, OpenerPolicy,
+    OrientationType, PageState, PersistedState, PointerActionProps, PolicyContainer, PostedMessage,
+    PromptKind, PromptOutcome, QueuedTraversal, ReferrerRequest, RenderRequest, RendererEvent,
+    RequestCache, RequestInitiator, RequestPolicy, ResolvedActionOrigin, ResourceLimit,
+    ResponseBody, ResponseHead, ResponseSource, STORAGE_QUOTA_BYTES, SandboxFlags,
+    ScreenOrientation, ScreencastFormat, ScreencastFrame, ScreencastMetadata, ScreencastOptions,
+    ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptCacheHost, ScriptCookie,
+    ScriptFailure, ScriptKey, ScriptKind, ScriptLookup, ScriptSource, ScrollPositionData,
+    ScrollRestoration, SerializedOrigin, ServiceWorkerClient, ServiceWorkerHost,
+    ServiceWorkerOutcome, StackFrame, StorageChange, StorageError, StorageHost, StorageKey,
+    StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin, TimeZone, TimerId,
+    TreeStep, UnloadCheck, UploadCompletion, UploadId, UploadPart, Viewport, WebSocketEvent,
+    WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget, WindowId, WorkerId,
+    WorkerOwner, WorkerStart,
 };
 pub use remote::RemoteValue;
+pub use rquickjs::qjs::BYTECODE_ID as SCRIPT_BYTECODE_ID;
 pub use storage::PendingStorageEvent;

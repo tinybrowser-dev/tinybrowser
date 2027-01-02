@@ -14,12 +14,14 @@ impl Document {
             state,
             persisted,
             nested,
+            navigation_type,
         } = restore;
         let world = self.world.borrow();
         let mut doc = world.doc_mut();
         doc.history.state.clone_from(state);
         doc.parsed_frames.nested.clone_from(nested);
         doc.history.restoration = persisted.restoration;
+        doc.navigation_type = *navigation_type;
         doc.scroll_restore = match persisted.restoration {
             ScrollRestoration::Auto => persisted.scroll.clone(),
             ScrollRestoration::Manual => None,

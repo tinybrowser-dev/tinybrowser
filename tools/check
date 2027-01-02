@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 usage() {
-  echo "usage: tools/check [clippy|lint|deny|build|asan [crate...]|asan-units|asan-browser|asan-browser-1|asan-browser-2|valgrind [crate...]]" >&2
+  echo "usage: tools/check [clippy|lint|deny|build|asan [crate...]|asan-units|asan-browser|asan-browser-1|asan-browser-2|quickjs|valgrind [crate...]]" >&2
   exit 2
 }
 
@@ -492,6 +492,9 @@ case "${1:-clippy}" in
     ;;
   asan-browser-2)
     asan_browser_second_shard
+    ;;
+  quickjs)
+    run_tool tools/quickjs test
     ;;
   valgrind)
     shift

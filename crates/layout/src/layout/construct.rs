@@ -188,7 +188,7 @@ fn push_children_and_pseudos(
     }
     layout_children.extend(node.flat_children(tree).filter(|child_id| {
         let child_node = &tree[*child_id];
-        child_node.data.kind() != NodeKind::Comment
+        child_node.data.kind() != NodeKind::Comment && !child_node.is_unstyled_element(styles)
     }));
     if let Some(after) = styles.after(node.id) {
         layout_children.push(after);
@@ -276,6 +276,7 @@ fn push_hoisted_children_and_pseudos(
     for child_id in children {
         let child = &doc.nodes[child_id];
         if child.data.kind() == NodeKind::Comment
+            || child.is_unstyled_element(&doc.styles)
             || child.is_collapsible_whitespace_node(doc.nodes, &doc.styles)
         {
             continue;
@@ -298,7 +299,9 @@ fn push_non_whitespace_children_and_pseudos(
     }
     layout_children.extend(node.flat_children(tree).filter(|child_id| {
         let child_node = &tree[*child_id];
-        !child_node.is_whitespace_node() && child_node.data.kind() != NodeKind::Comment
+        !child_node.is_whitespace_node()
+            && child_node.data.kind() != NodeKind::Comment
+            && !child_node.is_unstyled_element(styles)
     }));
     if let Some(after) = styles.after(node.id) {
         layout_children.push(after);
@@ -869,6 +872,7 @@ fn collect_complex_layout_children(
         let is_whitespace_node = doc.nodes[child_id].is_whitespace_node();
 
         if child_node_kind == NodeKind::Comment
+            || doc.nodes[child_id].is_unstyled_element(&doc.styles)
             || (child_flow == ChildFlow::FlexOrGrid && is_whitespace_node)
         {
         } else if display_inside == DisplayInside::Contents {

@@ -39,7 +39,9 @@ impl BaseDocument {
 }
 
 impl DocMut<'_> {
-    pub(crate) fn media_matches(&mut self, media: &str) -> bool {
+    // https://drafts.csswg.org/mediaqueries-5/#mq-syntax
+    #[must_use]
+    pub fn media_matches(&mut self, media: &str) -> bool {
         self.parse_media_attribute(media).matches(self)
     }
 }

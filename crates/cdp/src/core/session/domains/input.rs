@@ -44,7 +44,19 @@ async fn mouse_event(
         cdp::MouseButton::Back => 3,
         cdp::MouseButton::Forward => 4,
     };
+    let pointer = match params.pointer_type {
+        None | Some(cdp::DispatchMouseEventPointerType::Mouse) => MOUSE,
+        Some(cdp::DispatchMouseEventPointerType::Pen) => PEN,
+    };
     let props = PointerActionProps {
+        pressure: params.force,
+        tangential_pressure: params.tangential_pressure,
+        twist: params
+            .twist
+            .map(|twist| unsigned(twist, "twist").map(f64::from))
+            .transpose()?,
+        tilt_x: params.tilt_x,
+        tilt_y: params.tilt_y,
         modifiers: modifiers(params.modifiers)?,
         ..PointerActionProps::default()
     };
@@ -57,24 +69,24 @@ async fn mouse_event(
             delta_y: params.delta_y.unwrap_or(0.0),
         },
         cdp::DispatchMouseEventType::MousePressed => InputEvent::PointerDown {
-            id: MOUSE.to_owned(),
-            pointer_type: Some(MOUSE.to_owned()),
+            id: pointer.to_owned(),
+            pointer_type: Some(pointer.to_owned()),
             button,
             at: Some([params.x, params.y]),
             click_count,
             props,
         },
         cdp::DispatchMouseEventType::MouseReleased => InputEvent::PointerUp {
-            id: MOUSE.to_owned(),
-            pointer_type: Some(MOUSE.to_owned()),
+            id: pointer.to_owned(),
+            pointer_type: Some(pointer.to_owned()),
             button,
             at: Some([params.x, params.y]),
             click_count,
             props,
         },
         cdp::DispatchMouseEventType::MouseMoved => InputEvent::PointerMove {
-            id: MOUSE.to_owned(),
-            pointer_type: Some(MOUSE.to_owned()),
+            id: pointer.to_owned(),
+            pointer_type: Some(pointer.to_owned()),
             x: params.x,
             y: params.y,
             props,
@@ -100,6 +112,7 @@ fn integer_coordinate(value: i64, name: &str) -> Result<f64, DispatchError> {
 }
 
 const MOUSE: &str = "mouse";
+const PEN: &str = "pen";
 const TOUCH: &str = "touch";
 const KEYBOARD: &str = "keyboard";
 

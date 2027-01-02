@@ -64,6 +64,23 @@ pub(crate) fn queue_resource_timing(ctx: &Ctx<'_>, entry: ResourceTiming) -> Res
     Ok(())
 }
 
+// https://w3c.github.io/navigation-timing/#sec-PerformanceNavigationTiming
+fn describe_navigation<'js>(ctx: &Ctx<'js>, bridge: &Object<'js>) -> Result<()> {
+    let world = world(ctx)?;
+    let world = world.borrow();
+    bridge.set("__tbNavigationURL", world.doc().document_url.as_str())?;
+    bridge.set("__tbNavigationType", world.doc().navigation_type.as_str())
+}
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object — the document that takes over the window of the initial about:blank has its own navigation timing
+pub(crate) fn replace_navigation_timing_entry(ctx: &Ctx<'_>) -> Result<()> {
+    describe_navigation(ctx, &crate::js::bridge::object(ctx)?)?;
+    match evaluated_host_function(ctx, "__tbReplaceNavigationTiming")? {
+        Some(replace) => replace.call(()),
+        None => Ok(()),
+    }
+}
+
 // https://w3c.github.io/navigation-timing/#marking-navigation-timing
 pub(crate) fn queue_navigation_timing_entry(ctx: &Ctx<'_>) -> Result<()> {
     let world = world(ctx)?;
@@ -131,6 +148,6 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, bridge: &Object<'js>) -> Result<()> {
         "__tbTimeOrigin",
         world.runtime.wall_millis() - world.hr_now(),
     )?;
-    // https://w3c.github.io/navigation-timing/#sec-PerformanceNavigationTiming
-    bridge.set("__tbNavigationURL", world.doc().document_url.as_str())
+    drop(world);
+    describe_navigation(ctx, bridge)
 }

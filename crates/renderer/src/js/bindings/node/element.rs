@@ -13,8 +13,7 @@ use super::super::{
 };
 use super::forms::fixup_controls_on_insert;
 use super::offset::cssom_round;
-use crate::dom::adoption::materialize_children;
-use crate::dom::custom_element_registry::Registries;
+use crate::dom::adoption::materialize_fragment_for;
 use crate::js::bindings::focus::focus_container;
 use layout::LayoutNodeExt;
 use std::collections::HashSet;
@@ -152,7 +151,7 @@ pub(super) fn replace_with_markup(
     let Some(mut parsed) = world.document_mut(container) else {
         return Err(Exception::throw_type(ctx, "no document"));
     };
-    let replacement = materialize_children(&mut parsed.doc_mut(), &snapshots, Registries::Copy)
+    let replacement = materialize_fragment_for(&mut parsed.doc_mut(), container, &snapshots)
         .map_err(|err| throw_dom_error(ctx, err))?;
     let added = fragment_children(parsed.doc(), replacement);
     let iframes = replace_all_journaled(&mut parsed.view_mut(), container, added.clone());
@@ -479,7 +478,7 @@ fn insert_html_unsafe(
     let Some(mut parsed) = world.document_mut(point.container) else {
         return Err(Exception::throw_type(ctx, "no document"));
     };
-    let replacement = materialize_children(&mut parsed.doc_mut(), &snapshots, Registries::Copy)
+    let replacement = materialize_fragment_for(&mut parsed.doc_mut(), point.container, &snapshots)
         .map_err(|err| throw_dom_error(ctx, err))?;
     let added = fragment_children(parsed.doc(), replacement);
     // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
@@ -2701,7 +2700,7 @@ impl JsNode {
         let Some(mut parsed) = world.document_mut(element) else {
             return Err(Exception::throw_type(&ctx, "no document"));
         };
-        let fragment = materialize_children(&mut parsed.doc_mut(), &snapshots, Registries::Copy)
+        let fragment = materialize_fragment_for(&mut parsed.doc_mut(), element, &snapshots)
             .map_err(|err| throw_dom_error(&ctx, err))?;
         let moved = fragment_children(parsed.doc(), fragment);
         match position.as_str() {
@@ -2773,7 +2772,7 @@ impl JsNode {
         let Some(mut parsed) = world.document_mut(element) else {
             return Err(Exception::throw_type(ctx, "no document"));
         };
-        let replacement = materialize_children(&mut parsed.doc_mut(), &snapshots, Registries::Copy)
+        let replacement = materialize_fragment_for(&mut parsed.doc_mut(), parent, &snapshots)
             .map_err(|err| throw_dom_error(ctx, err))?;
         drop(parsed);
         drop(world);

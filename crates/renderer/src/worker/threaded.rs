@@ -2,10 +2,11 @@
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 
 use super::{
-    BusyGuard, CreatedWorker, InlineStart, QueuedCommand, WorkerDirectory, WorkerThreadState,
+    BusyGuard, CommandSender, CreatedWorker, InlineStart, QueuedCommand, WorkerDirectory,
+    WorkerThreadState,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +21,11 @@ impl WorkerHosting {
     pub const PLATFORM: Self = Self::Threads;
     #[cfg(target_family = "wasm")]
     pub const PLATFORM: Self = Self::Cooperative;
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — the page's event loop runs a cooperative worker, so a command for the worker has to wake that loop.
+    pub(super) const fn shares_the_page_event_loop(self) -> bool {
+        matches!(self, Self::Cooperative)
+    }
 
     // https://fetch.spec.whatwg.org/#synchronous-flag — cooperative hosting runs every worker on the one thread that also answers the host, so a synchronous network call would wait for the thread that must settle it.
     #[must_use]
@@ -39,7 +45,7 @@ impl WorkerHosting {
 pub(super) fn spawn_hosted(
     directory: &Arc<WorkerDirectory>,
     created: CreatedWorker,
-    commands_tx: Sender<QueuedCommand>,
+    commands_tx: CommandSender,
     received: Receiver<QueuedCommand>,
     state: WorkerThreadState,
     startup_guard: BusyGuard,
@@ -74,16 +80,18 @@ pub(super) fn spawn_hosted(
 mod native {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
+
+    use service_workers::JobError;
 
     use crate::js::{FrameRuntime, SharedJsRuntime};
     use crate::protocol::DialRequest;
 
     use super::super::{
-        BusyGuard, CreatedWorker, InitialScript, LoadedScript, PendingFetchGuard, QueuedCommand,
-        Worker, WorkerCommand, WorkerDirectory, WorkerId, WorkerThreadState, encode_deadline,
-        finish_dialed_script, finish_worker_thread, prepare_worker_script,
+        BusyGuard, CommandSender, CreatedWorker, InitialScript, LoadedScript, PendingFetchGuard,
+        QueuedCommand, Worker, WorkerCommand, WorkerDirectory, WorkerId, WorkerThreadState,
+        encode_deadline, finish_dialed_script, finish_worker_thread, prepare_worker_script,
         report_service_worker_script_loaded, report_worker_load_failure, signal_worker_started,
         signal_worker_stopped,
     };
@@ -110,10 +118,20 @@ mod native {
         }
     }
 
+    struct EndRendererOnPanic(Arc<dyn crate::protocol::BrowserServices>);
+
+    impl Drop for EndRendererOnPanic {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.end_renderer();
+            }
+        }
+    }
+
     pub(super) fn spawn_thread(
         directory: &Arc<WorkerDirectory>,
         created: CreatedWorker,
-        commands_tx: Sender<QueuedCommand>,
+        commands_tx: CommandSender,
         received: Receiver<QueuedCommand>,
         state: WorkerThreadState,
         startup_guard: BusyGuard,
@@ -124,6 +142,8 @@ mod native {
         let spawned = std::thread::Builder::new()
             .name(format!("tinybrowser-worker-{}", created.id.get()))
             .spawn(move || {
+                rt::contain_panics_on_this_thread();
+                let _renderer = EndRendererOnPanic(Arc::clone(&dir.runtime.services));
                 run_worker(
                     &created,
                     &dir,
@@ -145,28 +165,26 @@ mod native {
         created: &CreatedWorker,
         runtime: &FrameRuntime,
         dial: DialRequest,
-        commands_tx: &Sender<QueuedCommand>,
+        commands_tx: &CommandSender,
         commands: &Receiver<QueuedCommand>,
         state: &WorkerThreadState,
         startup_guard: BusyGuard,
-    ) -> Option<(Result<LoadedScript, ()>, Vec<WorkerCommand>, BusyGuard)> {
+    ) -> Option<(
+        Result<LoadedScript, JobError>,
+        Vec<WorkerCommand>,
+        BusyGuard,
+    )> {
         if state.terminate.load(Ordering::Acquire) {
             return None;
         }
         let _pending = PendingFetchGuard::acquire(&state.pending_fetches);
         let tx = commands_tx.clone();
-        let active = Arc::clone(&state.active);
-        let wake = Arc::clone(&state.wake);
         let cancel = runtime.services.start_dial(
             dial,
             Box::new(move |outcome| {
-                let queued = QueuedCommand {
-                    command: WorkerCommand::ScriptLoaded {
-                        outcome: outcome.ok().map(Box::new),
-                    },
-                    guard: BusyGuard::acquire(&active, &wake),
-                };
-                let _ = tx.send(queued);
+                let _ = tx.send(WorkerCommand::ScriptLoaded {
+                    outcome: outcome.ok().map(Box::new),
+                });
             }),
         );
         drop(startup_guard);
@@ -177,7 +195,7 @@ mod native {
             if remaining.is_zero() {
                 cancel();
                 return Some((
-                    Err(()),
+                    Err(JobError::Type),
                     deferred,
                     BusyGuard::acquire(&state.active, &state.wake),
                 ));
@@ -202,7 +220,7 @@ mod native {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     cancel();
                     return Some((
-                        Err(()),
+                        Err(JobError::Type),
                         deferred,
                         BusyGuard::acquire(&state.active, &state.wake),
                     ));
@@ -225,7 +243,7 @@ mod native {
     fn run_worker(
         created: &CreatedWorker,
         directory: &Arc<WorkerDirectory>,
-        commands_tx: Sender<QueuedCommand>,
+        commands_tx: CommandSender,
         commands: &Receiver<QueuedCommand>,
         state: &WorkerThreadState,
         startup_guard: BusyGuard,
@@ -258,21 +276,19 @@ mod native {
             finish_worker_thread(directory, state, service_worker);
             return;
         }
-        let Ok(loaded) = loaded else {
-            if !report_service_worker_script_loaded(created, &runtime, false) {
-                report_worker_load_failure(created, &runtime);
-            }
-            finish_worker_thread(directory, state, service_worker);
-            return;
-        };
-        let Ok(mut worker) =
+        let started = loaded.and_then(|loaded| {
             Worker::from_loaded(created, loaded, &runtime, &js_runtime, commands_tx, state)
-        else {
-            if !report_service_worker_script_loaded(created, &runtime, false) {
-                report_worker_load_failure(created, &runtime);
+                .map_err(|()| JobError::Type)
+        });
+        let mut worker = match started {
+            Ok(worker) => worker,
+            Err(error) => {
+                if !report_service_worker_script_loaded(created, &runtime, Err(error)) {
+                    report_worker_load_failure(created, &runtime);
+                }
+                finish_worker_thread(directory, state, service_worker);
+                return;
             }
-            finish_worker_thread(directory, state, service_worker);
-            return;
         };
         let realm = created
             .service_worker
@@ -283,8 +299,12 @@ mod native {
         drain_until_idle(&mut worker, &state.terminate);
         if created.service_worker.is_some() {
             // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8 — a script that fails to evaluate never reaches the install event.
-            let loaded = !worker.is_closed() && !state.terminate.load(Ordering::Acquire);
-            report_service_worker_script_loaded(created, &runtime, loaded);
+            let running = !worker.is_closed() && !state.terminate.load(Ordering::Acquire);
+            report_service_worker_script_loaded(
+                created,
+                &runtime,
+                running.then_some(()).ok_or(JobError::Type),
+            );
         }
         worker.settle_waiters();
         for command in deferred {

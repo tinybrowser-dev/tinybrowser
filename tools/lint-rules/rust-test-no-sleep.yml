@@ -18,7 +18,7 @@ ignores:
   - crates/net/tests/net/send_loopback.rs
   - crates/rt/src/local.rs
   - crates/browser/src/link.rs
-  - crates/browser/src/link/embedded.rs
+  - crates/browser/src/link/thread.rs
   - crates/renderer/src/engine/mod.rs
   - crates/renderer/src/engine/rendering.rs
   - tests/browser/fixture.rs
@@ -38,7 +38,7 @@ metadata:
     crates/net/tests/net/send_loopback.rs: "fake servers and proxies stall on purpose so the client's timeout fires"
     crates/rt/src/local.rs: "the test checks timer order against the real monotonic clock, so real time has to pass"
     crates/browser/src/link.rs: "fake body producers and kill threads stall on purpose so the wait, not its bound, is what returns"
-    crates/browser/src/link/embedded.rs: "waits out the service-worker idle timer and lets a busy script start before the tab closes"
+    crates/browser/src/link/thread.rs: "waits out the service-worker idle timer and lets a busy script start before the tab closes"
     crates/renderer/src/engine/mod.rs: "CSS animation events and the worker-event window need real time to pass"
     crates/renderer/src/engine/rendering.rs: "an animation frame timestamp is sampled on the real clock"
     tests/browser/fixture.rs: "the fake server paces a configured response delay and the CLI reap loop must kill on timeout"

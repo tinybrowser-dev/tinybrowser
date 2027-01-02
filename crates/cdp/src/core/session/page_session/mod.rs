@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::future::{Future as _, poll_fn};
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Instant;
 
@@ -63,7 +63,7 @@ impl PageSession {
         }
     }
 
-    pub(super) fn state(&self) -> MutexGuard<'_, PageState> {
+    pub(super) fn state(&self) -> rt::SyncMutexGuard<'_, PageState> {
         self.state.lock()
     }
 

@@ -6,7 +6,8 @@ mod threaded;
 
 pub use threaded::WorkerHosting;
 
-use rt::SyncMutex;
+use rt::RendererMutex;
+use service_workers::JobError;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
@@ -351,7 +352,7 @@ fn signal_worker_stopped(directory: &WorkerDirectory, worker: WorkerId) {
 fn report_service_worker_script_loaded(
     created: &CreatedWorker,
     runtime: &FrameRuntime,
-    loaded: bool,
+    loaded: Result<(), JobError>,
 ) -> bool {
     let Some(service_worker) = &created.service_worker else {
         return false;
@@ -502,6 +503,31 @@ struct QueuedCommand {
     guard: BusyGuard,
 }
 
+#[derive(Clone)]
+struct CommandSender {
+    queue: Sender<QueuedCommand>,
+    active: Arc<AtomicUsize>,
+    wake: Arc<tokio::sync::Notify>,
+    hosting: WorkerHosting,
+}
+
+impl CommandSender {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-task
+    fn send(&self, command: WorkerCommand) -> bool {
+        let queued = QueuedCommand {
+            command,
+            guard: BusyGuard::acquire(&self.active, &self.wake),
+        };
+        if self.queue.send(queued).is_err() {
+            return false;
+        }
+        if self.hosting.shares_the_page_event_loop() {
+            self.wake.notify_one();
+        }
+        true
+    }
+}
+
 struct WorkerThreadState {
     // https://html.spec.whatwg.org/multipage/workers.html#terminate-a-worker
     terminate: Arc<AtomicBool>,
@@ -519,8 +545,8 @@ pub(crate) struct WorkerDirectory {
     // https://tc39.es/ecma262/#sec-local-time-zone-adjustment
     time_zone: TimeZoneCell,
     hosting: WorkerHosting,
-    workers: SyncMutex<BTreeMap<WorkerId, WorkerHandle>>,
-    pending_inline: SyncMutex<VecDeque<InlineStart>>,
+    workers: RendererMutex<BTreeMap<WorkerId, WorkerHandle>>,
+    pending_inline: RendererMutex<VecDeque<InlineStart>>,
 }
 
 impl WorkerDirectory {
@@ -533,8 +559,8 @@ impl WorkerDirectory {
             runtime,
             time_zone,
             hosting,
-            workers: SyncMutex::new(BTreeMap::new()),
-            pending_inline: SyncMutex::new(VecDeque::new()),
+            workers: RendererMutex::new(BTreeMap::new()),
+            pending_inline: RendererMutex::new(VecDeque::new()),
         }
     }
 
@@ -590,7 +616,7 @@ impl WorkerDirectory {
         if let Some(service_worker) = &created.service_worker {
             self.runtime
                 .services
-                .service_worker_script_loaded(service_worker.worker, false);
+                .service_worker_script_loaded(service_worker.worker, Err(JobError::Type));
             return;
         }
         let request = if created.shared {
@@ -610,8 +636,7 @@ impl WorkerDirectory {
         // https://html.spec.whatwg.org/multipage/workers.html#dom-worker — UA cap matching Firefox dom.workers.maxPerDomain
         const MAX_WORKERS: usize = 512;
         let id = created.id;
-        let (commands, received) = std::sync::mpsc::channel();
-        let commands_tx = commands.clone();
+        let (queue, received) = std::sync::mpsc::channel();
         let blob_scope = self.runtime.next_blob_scope.fetch_add(1, Ordering::Relaxed);
         let state = WorkerThreadState {
             terminate: Arc::new(AtomicBool::new(false)),
@@ -622,15 +647,20 @@ impl WorkerDirectory {
             wake: Arc::clone(&self.runtime.wake),
             blob_scope,
         };
+        let commands = CommandSender {
+            queue,
+            active: Arc::clone(&state.active),
+            wake: Arc::clone(&state.wake),
+            hosting: self.hosting,
+        };
         let handle = WorkerHandle {
             origin: created.worker_origin.clone(),
-            commands,
+            commands: commands.clone(),
             terminate: Arc::clone(&state.terminate),
             active: Arc::clone(&state.active),
             closed: Arc::clone(&state.closed),
             pending_fetches: Arc::clone(&state.pending_fetches),
             next_deadline_nanos: Arc::clone(&state.next_deadline_nanos),
-            wake: Arc::clone(&self.runtime.wake),
             services: Arc::clone(&self.runtime.services),
             blob_scope,
             closed_local: false,
@@ -647,7 +677,7 @@ impl WorkerDirectory {
         }
 
         let startup_guard = BusyGuard::acquire(&state.active, &state.wake);
-        threaded::spawn_hosted(self, created, commands_tx, received, state, startup_guard);
+        threaded::spawn_hosted(self, created, commands, received, state, startup_guard);
         id
     }
 
@@ -706,13 +736,12 @@ impl WorkerDirectory {
 
 pub(crate) struct WorkerHandle {
     origin: url::Origin,
-    commands: Sender<QueuedCommand>,
+    commands: CommandSender,
     terminate: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     pending_fetches: Arc<AtomicUsize>,
     next_deadline_nanos: Arc<AtomicU64>,
-    wake: Arc<tokio::sync::Notify>,
     services: Arc<dyn crate::BrowserServices>,
     blob_scope: u64,
     closed_local: bool,
@@ -724,14 +753,7 @@ impl WorkerHandle {
     }
 
     fn send(&mut self, command: WorkerCommand) -> bool {
-        if self.is_closed() {
-            return false;
-        }
-        let queued = QueuedCommand {
-            command,
-            guard: BusyGuard::acquire(&self.active, &self.wake),
-        };
-        self.commands.send(queued).is_ok()
+        !self.is_closed() && self.commands.send(command)
     }
 
     // https://tc39.es/ecma262/#sec-math.random
@@ -809,11 +831,7 @@ impl WorkerHandle {
         self.terminate.store(true, Ordering::Release);
         self.next_deadline_nanos
             .store(NO_DEADLINE, Ordering::Release);
-        let queued = QueuedCommand {
-            command: WorkerCommand::Terminate,
-            guard: BusyGuard::acquire(&self.active, &self.wake),
-        };
-        let _ = self.commands.send(queued);
+        let _ = self.commands.send(WorkerCommand::Terminate);
         (!self.closed.load(Ordering::Acquire)).then_some(self.blob_scope)
     }
 }
@@ -847,7 +865,7 @@ fn finish_worker_thread(
 pub(crate) struct InlineStart {
     created: CreatedWorker,
     commands: Receiver<QueuedCommand>,
-    commands_tx: Sender<QueuedCommand>,
+    commands_tx: CommandSender,
     state: WorkerThreadState,
     startup_guard: BusyGuard,
 }
@@ -864,7 +882,7 @@ pub(crate) struct InlineWorker {
     created: CreatedWorker,
     service_worker: Option<u64>,
     commands: Receiver<QueuedCommand>,
-    commands_tx: Sender<QueuedCommand>,
+    commands_tx: CommandSender,
     state: WorkerThreadState,
     runtime: FrameRuntime,
     js_runtime: SharedJsRuntime,
@@ -1011,7 +1029,7 @@ impl InlineWorker {
             self.cancel_script_dial();
             self.deadline = None;
             self.pending_script = None;
-            self.report_script_failure();
+            self.report_script_failure(JobError::Type);
             self.finish();
             return true;
         }
@@ -1022,18 +1040,12 @@ impl InlineWorker {
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
     fn start_script_dial(&mut self, dial: DialRequest) {
         let commands = self.commands_tx.clone();
-        let active = Arc::clone(&self.state.active);
-        let wake = Arc::clone(&self.state.wake);
         let cancel = self.runtime.services.start_dial(
             dial,
             Box::new(move |outcome| {
-                let queued = QueuedCommand {
-                    command: WorkerCommand::ScriptLoaded {
-                        outcome: outcome.ok().map(Box::new),
-                    },
-                    guard: BusyGuard::acquire(&active, &wake),
-                };
-                let _ = commands.send(queued);
+                let _ = commands.send(WorkerCommand::ScriptLoaded {
+                    outcome: outcome.ok().map(Box::new),
+                });
             }),
         );
         self.dial = Some(cancel);
@@ -1049,15 +1061,15 @@ impl InlineWorker {
         }
     }
 
-    fn report_script_failure(&self) {
-        if !report_service_worker_script_loaded(&self.created, &self.runtime, false) {
+    fn report_script_failure(&self, error: JobError) {
+        if !report_service_worker_script_loaded(&self.created, &self.runtime, Err(error)) {
             report_worker_load_failure(&self.created, &self.runtime);
         }
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
-    fn begin_running(&mut self, loaded: Result<LoadedScript, ()>) {
-        let Ok(worker) = loaded.and_then(|loaded| {
+    fn begin_running(&mut self, loaded: Result<LoadedScript, JobError>) {
+        let started = loaded.and_then(|loaded| {
             Worker::from_loaded(
                 &self.created,
                 loaded,
@@ -1066,10 +1078,15 @@ impl InlineWorker {
                 self.commands_tx.clone(),
                 &self.state,
             )
-        }) else {
-            self.report_script_failure();
-            self.finish();
-            return;
+            .map_err(|()| JobError::Type)
+        });
+        let worker = match started {
+            Ok(worker) => worker,
+            Err(error) => {
+                self.report_script_failure(error);
+                self.finish();
+                return;
+            }
         };
         if self.created.service_worker.is_none() {
             signal_worker_started(&self.directory, &self.created);
@@ -1124,9 +1141,13 @@ impl InlineWorker {
             && matches!(&self.phase, InlinePhase::Running(worker) if worker.script.is_none())
         {
             // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8 — a script that fails to evaluate never reaches the install event.
-            let loaded = matches!(&self.phase, InlinePhase::Running(worker) if !worker.is_closed())
+            let running = matches!(&self.phase, InlinePhase::Running(worker) if !worker.is_closed())
                 && !self.state.terminate.load(Ordering::Acquire);
-            report_service_worker_script_loaded(&self.created, &self.runtime, loaded);
+            report_service_worker_script_loaded(
+                &self.created,
+                &self.runtime,
+                running.then_some(()).ok_or(JobError::Type),
+            );
             self.script_reported = true;
         }
         if finished {
@@ -1192,7 +1213,7 @@ struct LoadedScript {
 }
 
 enum InitialScript {
-    Ready(Result<LoadedScript, ()>),
+    Ready(Result<LoadedScript, JobError>),
     Dial(Box<DialRequest>),
 }
 
@@ -1268,9 +1289,7 @@ struct Worker {
     tasks: crate::task_queue::TaskQueue<WorkerTask>,
     timers: TimerQueue<PageTimerId>,
     js_timers: HashMap<PageTimerId, TimerId>,
-    commands: Sender<QueuedCommand>,
-    active: Arc<AtomicUsize>,
-    wake: Arc<tokio::sync::Notify>,
+    commands: CommandSender,
     pending_fetches: Arc<AtomicUsize>,
     fetches: HashMap<JsFetchId, (DialCancellation, PendingFetchGuard)>,
     // https://fetch.spec.whatwg.org/#concept-body-stream
@@ -1342,7 +1361,7 @@ impl Worker {
         loaded: LoadedScript,
         runtime: &FrameRuntime,
         js_runtime: &SharedJsRuntime,
-        commands: Sender<QueuedCommand>,
+        commands: CommandSender,
         state: &WorkerThreadState,
     ) -> Result<Self, ()> {
         let id = created.id;
@@ -1409,8 +1428,6 @@ impl Worker {
             timers: TimerQueue::default(),
             js_timers: HashMap::new(),
             commands,
-            active: Arc::clone(&state.active),
-            wake: Arc::clone(&state.wake),
             pending_fetches: Arc::clone(&state.pending_fetches),
             fetches: HashMap::new(),
             bodies: BodyStreams::default(),
@@ -2120,52 +2137,38 @@ impl Worker {
         dial.delivery = fetch.options.delivery;
         dial.csp = Some(Box::new(gate));
         let commands = self.commands.clone();
-        let active = Arc::clone(&self.active);
-        let wake = Arc::clone(&self.wake);
         let pending = PendingFetchGuard::acquire(&self.pending_fetches);
         let upload = dial.upload;
         let cancel = self.world.borrow().runtime.services.start_dial(
             dial,
             Box::new(move |outcome| {
                 // https://fetch.spec.whatwg.org/#concept-network-error
-                let queued = QueuedCommand {
-                    command: WorkerCommand::FetchDone {
-                        js_id,
-                        outcome: outcome.ok().map(Box::new),
-                    },
-                    guard: BusyGuard::acquire(&active, &wake),
-                };
-                let _ = commands.send(queued);
+                let _ = commands.send(WorkerCommand::FetchDone {
+                    js_id,
+                    outcome: outcome.ok().map(Box::new),
+                });
             }),
         );
         self.fetches.insert(js_id, (cancel, pending));
         // https://fetch.spec.whatwg.org/#concept-request-transmit-body
         if let Some(upload) = upload {
-            let _ = self.commands.send(QueuedCommand {
-                command: WorkerCommand::Body(BodyEvent::Upload {
-                    upload,
-                    wants_more: true,
-                }),
-                guard: BusyGuard::acquire(&self.active, &self.wake),
-            });
+            let _ = self.commands.send(WorkerCommand::Body(BodyEvent::Upload {
+                upload,
+                wants_more: true,
+            }));
         }
     }
 
     // https://fetch.spec.whatwg.org/#concept-http-network-fetch
     fn start_body_read(&mut self, stream: crate::protocol::StreamId) {
         let commands = self.commands.clone();
-        let active = Arc::clone(&self.active);
-        let wake = Arc::clone(&self.wake);
         let pending = PendingFetchGuard::acquire(&self.pending_fetches);
         let services = Arc::clone(&self.world.borrow().runtime.services);
         self.bodies.read(
             &*services,
             stream,
             Box::new(move |read| {
-                let _ = commands.send(QueuedCommand {
-                    command: WorkerCommand::Body(BodyEvent::Read { stream, read }),
-                    guard: BusyGuard::acquire(&active, &wake),
-                });
+                let _ = commands.send(WorkerCommand::Body(BodyEvent::Read { stream, read }));
                 drop(pending);
             }),
         );
@@ -2174,17 +2177,15 @@ impl Worker {
     // https://fetch.spec.whatwg.org/#concept-request-transmit-body
     fn send_upload(&self, upload: crate::protocol::UploadId, part: crate::protocol::UploadPart) {
         let commands = self.commands.clone();
-        let active = Arc::clone(&self.active);
-        let wake = Arc::clone(&self.wake);
         let services = Arc::clone(&self.world.borrow().runtime.services);
         services.send_upload(
             upload,
             part,
             Box::new(move |wants_more| {
-                let _ = commands.send(QueuedCommand {
-                    command: WorkerCommand::Body(BodyEvent::Upload { upload, wants_more }),
-                    guard: BusyGuard::acquire(&active, &wake),
-                });
+                let _ = commands.send(WorkerCommand::Body(BodyEvent::Upload {
+                    upload,
+                    wants_more,
+                }));
             }),
         );
     }
@@ -2243,7 +2244,7 @@ fn prepare_worker_script(created: &CreatedWorker) -> InitialScript {
             created.url.scheme(),
             "http" | "https" | web_origin::EXTENSION_SCHEME
         ) {
-            return InitialScript::Ready(Err(()));
+            return InitialScript::Ready(Err(JobError::Type));
         }
         return InitialScript::Dial(Box::new(script_dial_request(
             created,
@@ -2254,7 +2255,7 @@ fn prepare_worker_script(created: &CreatedWorker) -> InitialScript {
     }
     if created.url.scheme() == "data" {
         let Some((_, body)) = crate::engine::decode_data_url_bounded(created.url.as_str()) else {
-            return InitialScript::Ready(Err(()));
+            return InitialScript::Ready(Err(JobError::Type));
         };
         // https://infra.spec.whatwg.org/#utf-8-decode
         return InitialScript::Ready(Ok(LoadedScript {
@@ -2273,14 +2274,14 @@ fn prepare_worker_script(created: &CreatedWorker) -> InitialScript {
                 embedder_policy: None,
                 csp: created.policy.csp.clone(),
             })),
-            None => InitialScript::Ready(Err(())),
+            None => InitialScript::Ready(Err(JobError::Type)),
         };
     }
     if !matches!(
         created.url.scheme(),
         "http" | "https" | web_origin::EXTENSION_SCHEME
     ) {
-        return InitialScript::Ready(Err(()));
+        return InitialScript::Ready(Err(JobError::Type));
     }
     InitialScript::Dial(Box::new(script_dial_request(
         created,
@@ -2314,10 +2315,14 @@ fn script_dial_request(created: &CreatedWorker, policy: RequestPolicy) -> DialRe
 fn finish_dialed_script(
     created: &CreatedWorker,
     outcome: Option<DialOutcome>,
-) -> Result<LoadedScript, ()> {
-    let outcome = outcome.ok_or(())?;
+) -> Result<LoadedScript, JobError> {
+    let outcome = outcome.ok_or(JobError::Type)?;
+    // https://w3c.github.io/ServiceWorker/#update-algorithm — a service worker script may not be behind a redirect; Chromium reports that as a SecurityError, as WPT expects
+    if created.service_worker.is_some() && outcome.redirect_count > 0 {
+        return Err(JobError::Security);
+    }
     if !(200..300).contains(&outcome.status) {
-        return Err(());
+        return Err(JobError::Type);
     }
     if created.module {
         return Ok(LoadedScript {
@@ -2331,12 +2336,12 @@ fn finish_dialed_script(
     }
     // https://html.spec.whatwg.org/multipage/workers.html#fetch-a-classic-worker-script
     if web_origin::from_url(&outcome.final_url) != created.origin {
-        return Err(());
+        return Err(JobError::Type);
     }
     if let Some(content_type) = &outcome.content_type
         && !crate::sniff::extract_mime_type(content_type).is_some_and(|mime| mime.is_javascript())
     {
-        return Err(());
+        return Err(JobError::Type);
     }
     match outcome.body {
         crate::protocol::ResponseBody::Bytes(body) => Ok(LoadedScript {
@@ -2349,7 +2354,7 @@ fn finish_dialed_script(
             csp: response_csp(&outcome.headers),
         }),
         crate::protocol::ResponseBody::Streamed(_) | crate::protocol::ResponseBody::Undecodable => {
-            Err(())
+            Err(JobError::Type)
         }
     }
 }

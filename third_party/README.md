@@ -1,8 +1,8 @@
 # third_party
 
-Submodules for living forks we rebase; vendored copies for small frozen
-deltas; snapshots for test input. Only the forks and vendored crates
-ship in the binary.
+Submodules for living forks we rebase; our own JS engine; vendored copies
+for small frozen deltas; snapshots for test input. Only the forks, the JS
+engine and the vendored crates ship in the binary.
 
 ## Linked worktrees
 
@@ -12,8 +12,8 @@ run:
 
     tools/worktree-init
 
-It initializes html5ever, stylo, vello, rquickjs, and rquickjs's nested
-sys/quickjs with the canonical checkout's clones as git alternates: the
+It initializes html5ever, stylo, and vello with the canonical
+checkout's clones as git alternates: the
 worktree keeps its own checkouts and refs, while immutable objects are
 read from the canonical store. It also sets
 `submodule.third_party/wpt.update=none` in that worktree's config, so a
@@ -29,8 +29,6 @@ which clones each submodule's object store again.
 
 ## Forks (submodules, ship in binary)
 
-- rquickjs + QuickJS-NG at third_party/rquickjs (nested sys/quickjs).
-  [patch.crates-io] paths; own workspace, excluded from ours.
 - html5ever at third_party/html5ever, branch master.
   [patch.crates-io] html5ever, xml5ever, markup5ever, tendril and web_atoms.
   They share types, so all of them come from the fork.
@@ -44,13 +42,31 @@ which clones each submodule's object store again.
   excluded from ours.
 - Update: pull upstream in the submodule, push the fork branch, bump
   the pointer here. Check pins with git submodule status. Fresh clones
-  (canonical checkout): git submodule update --init --recursive.
+  (canonical checkout): git submodule update --init.
 - Patch scope: keep fork changes small and self-contained so pulling from
   upstream stays easy. Track larger upstream or feature gaps as GitHub issues;
   `git log upstream/<branch>..HEAD` is the live patch list.
 - Conflicts: upstream wins — take upstream's shape and re-apply our patch
   on top. The fork carries fixes upstream has not taken yet, not a competing
   design.
+
+## JS engine (ours, ships in binary)
+
+- QuickJS and its Rust bindings at third_party/rquickjs (the C code is in
+  sys/quickjs). [patch.crates-io] paths; own workspace and Cargo.lock,
+  excluded from ours.
+- We own this code and do not sync it with upstream. Change it in place.
+  Its history up to the move is on the `vendored-2027-01` branches of
+  tinybrowser-dev/rquickjs (d918222, upstream 8d6028f) and
+  tinybrowser-dev/quickjs (d9e9545, upstream fb0deb2).
+- Left out of the copy: the qjs shell, napi tests, fuzzers, examples, docs,
+  packaging, and the wasm32-unknown-unknown libc.
+- `tools/quickjs test` (`tools/check quickjs`) runs its tests.
+  `tools/quickjs codegen` rebuilds the bytecode headers of the built-ins
+  written in JS after a bytecode change.
+- Atom constants come from quickjs-atom.h at build time. The other bundled
+  bindings in sys/src/bindings are per target; declare a new C function once,
+  in sys/src/lib.rs.
 
 ## Vendored crates (ship in binary)
 

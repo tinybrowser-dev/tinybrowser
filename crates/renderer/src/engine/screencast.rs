@@ -21,8 +21,7 @@ pub(crate) struct Screencast {
     awaiting_ack: bool,
     painted: Option<PaintGeneration>,
     last_emitted_seq: Option<u64>,
-    last_jpeg_seq: Option<u64>,
-    jpeg_cache: Option<jpeg::RowCache>,
+    jpeg: crate::render::JpegFrames,
     last_pixels: Option<crate::RgbaImage>,
     frames: VecDeque<ScreencastFrame>,
 }
@@ -37,8 +36,7 @@ impl Screencast {
             awaiting_ack: false,
             painted: None,
             last_emitted_seq: None,
-            last_jpeg_seq: None,
-            jpeg_cache: None,
+            jpeg: crate::render::JpegFrames::new(),
             last_pixels: None,
             frames: VecDeque::new(),
         }
@@ -308,52 +306,25 @@ fn encode_screencast_frame(
 ) -> Result<Vec<u8>, TabError> {
     match format {
         ScreencastFormat::Jpeg { quality } => {
-            let jpeg_opts = crate::render::screenshot_jpeg_options(quality);
-            let scaled = scaled_image.is_some();
             let (width, height, rgba) = match &scaled_image {
                 Some(img) => (img.width, img.height, img.data.as_slice()),
                 None => (output.width, output.height, scene.pixels()),
             };
-            let consecutive_jpeg = state
-                .last_jpeg_seq
-                .is_some_and(|prev| prev.wrapping_add(1) == current_seq);
-            let encoded = if let Some(cache) = state
-                .jpeg_cache
-                .as_mut()
-                .filter(|c| c.matches(width, height, jpeg_opts))
-            {
-                if !scaled
-                    && consecutive_jpeg
-                    && !output.full_frame
-                    && output.scroll_dx == 0
-                    && output.scroll_dy == 0
-                {
-                    let dirty_y: Vec<(u32, u32)> = output
-                        .dirty_rects
-                        .iter()
-                        .map(|r| (r.y, r.bottom()))
-                        .collect();
-                    cache.encode_dirty_bands(rgba, &dirty_y).map(<[u8]>::to_vec)
-                } else {
-                    cache.encode_reusing(rgba).map(<[u8]>::to_vec)
-                }
-            } else if let Some(cache) = jpeg::RowCache::encode(rgba, width, height, jpeg_opts) {
-                let bytes = cache.bytes().to_vec();
-                state.jpeg_cache = Some(cache);
-                Some(bytes)
-            } else {
-                None
-            };
-            let data = if let Some(bytes) = encoded {
-                state.last_jpeg_seq = Some(current_seq);
-                bytes
-            } else {
-                state.jpeg_cache = None;
-                state.last_jpeg_seq = None;
-                jpeg::encode(rgba, width, height, jpeg_opts).ok_or_else(|| TabError::Render {
-                    message: crate::render::RenderError::Encode.to_string(),
-                })?
-            };
+            let data = state
+                .jpeg
+                .encode(
+                    &crate::render::PaintedFrame {
+                        rgba,
+                        width,
+                        height,
+                        paint_seq: current_seq,
+                        unscaled: scaled_image.is_none().then_some(output),
+                    },
+                    quality,
+                )
+                .map_err(|error| TabError::Render {
+                    message: error.to_string(),
+                })?;
             state.last_pixels = None;
             Ok(data)
         }

@@ -64,7 +64,7 @@ impl CredentialsMode {
 
 enumerated::enumerated! {
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cors-settings-attributes
-    #[derive(serde::Serialize, serde::Deserialize)]
+    #[derive(Hash, serde::Serialize, serde::Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub CrossOrigin {
         Anonymous => "anonymous",
@@ -145,7 +145,7 @@ impl Filtering {
 
 enumerated::enumerated! {
     // https://fetch.spec.whatwg.org/#concept-request-redirect-mode
-    #[derive(Default, serde::Serialize, serde::Deserialize)]
+    #[derive(Default, Hash, serde::Serialize, serde::Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub RedirectMode {
         #[default]

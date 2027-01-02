@@ -35,7 +35,7 @@ pub(crate) async fn wait_interactive(
             Ok(Some(TabEvent::SameDocumentNavigation { frame: ready, .. })) if ready == frame => {
                 return Ok(());
             }
-            Ok(Some(TabEvent::NavigationFailed(_))) if frame == FrameId::MAIN => {
+            Ok(Some(TabEvent::NavigationFailed { .. })) if frame == FrameId::MAIN => {
                 return Err(ReadinessError::Failed);
             }
             Ok(Some(_)) => {}

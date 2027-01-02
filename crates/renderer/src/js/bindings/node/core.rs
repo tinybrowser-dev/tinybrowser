@@ -23,9 +23,10 @@ use crate::js::world::World;
 use crate::dom::equality;
 use crate::dom::insertion::{
     InsertedNode, InsertionStep, MoveTarget, Replacement, classify_inserted,
-    collect_html_insertion_steps, ensure_can_move, ensure_document_content_model, ensure_no_cycle,
-    ensure_parented, fragment_children, iframe_containers_in_subtrees, insert_parsed, move_parsed,
-    replace_all_journaled, replace_all_with_node, replace_parsed, unlink_journaled,
+    collect_html_insertion_steps, ensure_can_contain, ensure_can_move,
+    ensure_document_content_model, ensure_parented, fragment_children,
+    iframe_containers_in_subtrees, insert_parsed, move_parsed, replace_all_journaled,
+    replace_all_with_node, replace_parsed, unlink_journaled,
 };
 use crate::dom::tree::{
     NodeId, Sibling, ancestor_chain, child_ids, is_connected, is_element, is_html_element, root_of,
@@ -1729,7 +1730,7 @@ pub(super) fn insertion_excluding_children(
             .document(parent)
             .ok_or_else(|| Exception::throw_type(ctx, "stale parent"))?;
         let base = parsed.base();
-        ensure_no_cycle(base, parent, node).map_err(|error| throw_dom_error(ctx, error))?;
+        ensure_can_contain(base, parent, node).map_err(|error| throw_dom_error(ctx, error))?;
         if let Some(reference) = reference {
             ensure_parented(base, parent, reference)
                 .map_err(|error| throw_dom_error(ctx, error))?;
@@ -2135,7 +2136,7 @@ fn ensure_insertion_point(
         return Err(Exception::throw_type(ctx, "no document"));
     };
     let base = parsed.base();
-    ensure_no_cycle(base, parent, node).map_err(|error| throw_dom_error(ctx, error))?;
+    ensure_can_contain(base, parent, node).map_err(|error| throw_dom_error(ctx, error))?;
     match reference {
         Some(reference) => {
             ensure_parented(base, parent, reference).map_err(|error| throw_dom_error(ctx, error))

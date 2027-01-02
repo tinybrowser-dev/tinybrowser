@@ -1408,3 +1408,81 @@ fn a_step_and_enter_in_a_field_fire_beforeinput() {
         json!("beforeinput:insertLineBreak: change submit")
     );
 }
+
+const WHEEL: &[u8] = b"<!doctype html><style>\
+    html, #box { scroll-behavior: smooth }\
+    body { margin: 0; height: 9000px }\
+    div { height: 200px }\
+    p { margin: 0; height: 3000px }\
+    </style>\
+    <div id=box style='overflow: auto'><p></p></div>\
+    <div id=hidden style='overflow: hidden'><p></p></div>\
+    <script>document.getElementById('box').scrollBy = () => { throw new Error('page code ran'); };</script>";
+
+// https://drafts.csswg.org/css-overflow-3/#smooth-scrolling
+// https://drafts.csswg.org/css-overflow-3/#valdef-overflow-hidden
+#[test]
+fn the_wheel_scrolls_at_once_and_only_what_a_user_can_scroll() {
+    let mut page = Page::open("tinybrowser-wheel", WHEEL);
+    let mut wheel = |y: u32| {
+        for _ in 0..4 {
+            page.input(
+                "Input.dispatchMouseEvent",
+                &json!({"type": "mouseWheel", "x": 50, "y": y, "deltaX": 0, "deltaY": 10}),
+            );
+        }
+        page.evaluate("[document.getElementById('box').scrollTop, document.getElementById('hidden').scrollTop, scrollY]")
+    };
+    assert_eq!(wheel(100), json!([40, 0, 0]));
+    assert_eq!(wheel(300), json!([40, 0, 40]));
+}
+
+const PEN: &[u8] = b"<!doctype html><body style='height: 500px'><script>\
+    globalThis.log = [];\
+    for (const type of ['pointermove', 'pointerdown', 'pointerup']) addEventListener(type, event => log.push([\
+        event.pointerType, event.tiltX, event.tiltY, event.twist, event.pressure, event.tangentialPressure,\
+        event.altitudeAngle.toFixed(3), event.azimuthAngle.toFixed(3),\
+    ]));\
+    </script>";
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchMouseEvent
+// https://w3c.github.io/pointerevents/#converting-between-tiltx-tilty-and-altitudeangle-azimuthangle
+#[test]
+fn a_pen_reports_its_tilt_twist_and_pressure() {
+    let mut page = Page::open("tinybrowser-pen", PEN);
+    for (kind, button) in [
+        ("mouseMoved", "none"),
+        ("mousePressed", "left"),
+        ("mouseReleased", "left"),
+    ] {
+        page.input(
+            "Input.dispatchMouseEvent",
+            &json!({
+                "type": kind, "x": 50, "y": 50, "button": button, "clickCount": 1, "pointerType": "pen",
+                "tiltX": 30, "tiltY": -20, "twist": 45, "force": 0.75, "tangentialPressure": 0.25,
+            }),
+        );
+    }
+    let sample = |pressure: Value| json!(["pen", 30, -20, 45, pressure, 0.25, "0.972", "5.721"]);
+    assert_eq!(
+        page.evaluate("log"),
+        json!([
+            sample(Value::from(0)),
+            sample(Value::from(0.75)),
+            sample(Value::from(0))
+        ])
+    );
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate
+#[test]
+fn a_script_run_as_a_user_gesture_has_user_activation() {
+    let mut page = Page::open("tinybrowser-user-gesture", b"<!doctype html>");
+    let active = "navigator.userActivation.isActive";
+    assert_eq!(page.evaluate(active), json!(false));
+    let reply = page.call(
+        "Runtime.evaluate",
+        &json!({"expression": active, "userGesture": true, "returnByValue": true}),
+    );
+    assert_eq!(reply["result"]["value"], json!(true), "{reply}");
+}

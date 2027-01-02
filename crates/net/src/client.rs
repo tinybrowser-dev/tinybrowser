@@ -1,8 +1,8 @@
 use rt::SyncMutex;
 use std::borrow::Cow;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,7 @@ pub struct AgentOptions {
     pub max_redirects: u32,
     pub clock: Clock,
     pub cookie_jar: Option<Arc<SyncMutex<CookieJar>>>,
+    pub cache_cleared: Option<crate::cache::CacheCleared>,
 }
 
 impl std::fmt::Debug for AgentOptions {
@@ -60,6 +61,7 @@ impl Default for AgentOptions {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             clock: Clock::default(),
             cookie_jar: None,
+            cache_cleared: None,
         }
     }
 }
@@ -132,7 +134,7 @@ impl Agent {
             jar: options
                 .cookie_jar
                 .unwrap_or_else(|| Arc::new(SyncMutex::new(CookieJar::default()))),
-            cache: Arc::new(HttpCache::new(clock.clone())),
+            cache: Arc::new(HttpCache::new(clock.clone(), options.cache_cleared)),
             clock,
             timeout_global: options.timeout_global,
             timeout_per_call: options.timeout_per_call,
@@ -163,7 +165,7 @@ impl Agent {
         &self.clock
     }
 
-    fn jar(&self) -> MutexGuard<'_, CookieJar> {
+    fn jar(&self) -> rt::SyncMutexGuard<'_, CookieJar> {
         self.jar.lock()
     }
 

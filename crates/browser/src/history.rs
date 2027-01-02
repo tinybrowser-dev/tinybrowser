@@ -9,7 +9,7 @@ use renderer::HistorySnapshot as RendererHistorySnapshot;
 use renderer::{
     DocumentRequest, DocumentRestore, FrameId, HistoryHandling, JointHistory, JointHistorySnapshot,
     MAX_HISTORY_STATE_BYTES, MAX_HISTORY_STEPS, MAX_HISTORY_URL_BYTES, MAX_SCROLL_REGIONS,
-    NestedLoad, NestedNavigable,
+    NavigationType, NestedNavigable,
 };
 use url::Url;
 
@@ -86,7 +86,7 @@ pub(crate) enum Commit {
 pub(crate) struct TraversalTarget {
     pub(crate) entry: EntryId,
     pub(crate) step: u64,
-    pub(crate) nested: NestedLoad,
+    pub(crate) navigation_type: NavigationType,
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state
@@ -360,20 +360,23 @@ impl SessionHistory {
         frame: FrameId,
         entry: EntryId,
         target_step: u64,
-        nested: NestedLoad,
+        navigation_type: NavigationType,
     ) -> Option<RendererHistorySnapshot> {
         self.locate(entry)?;
         Some(RendererHistorySnapshot {
             joint: self.joint_snapshot_at(target_step),
-            restore: self.restore_of(frame, Some(entry), target_step, nested),
+            restore: self.restore_of(frame, Some(entry), target_step, navigation_type),
         })
     }
 
-    pub(crate) fn mount_snapshot(&self, nested: NestedLoad) -> RendererHistorySnapshot {
+    pub(crate) fn mount_snapshot(
+        &self,
+        navigation_type: NavigationType,
+    ) -> RendererHistorySnapshot {
         let entry = self.active_entry(FrameId::MAIN);
         RendererHistorySnapshot {
             joint: self.joint_snapshot(),
-            restore: self.restore_of(FrameId::MAIN, entry, self.current_step, nested),
+            restore: self.restore_of(FrameId::MAIN, entry, self.current_step, navigation_type),
         }
     }
 
@@ -383,8 +386,9 @@ impl SessionHistory {
         frame: FrameId,
         entry: Option<EntryId>,
         step: u64,
-        load: NestedLoad,
+        navigation_type: NavigationType,
     ) -> DocumentRestore {
+        let (load, nested_type) = navigation_type.nested();
         let document = entry
             .and_then(|id| self.locate(id))
             .map(|entry| entry.document);
@@ -403,7 +407,7 @@ impl SessionHistory {
                     entry,
                     url: self.entry_url(entry)?.to_string(),
                     load,
-                    restore: self.restore_of(*navigable, Some(entry), step, load),
+                    restore: self.restore_of(*navigable, Some(entry), step, nested_type),
                 })
             })
             .collect();
@@ -411,6 +415,7 @@ impl SessionHistory {
             state: self.state_of(entry),
             persisted: self.persisted_of(entry),
             nested,
+            navigation_type,
         }
     }
 

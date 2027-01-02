@@ -465,14 +465,14 @@ fn origin_element(origin: &Value) -> Result<String, InvalidArgument> {
 // https://w3c.github.io/webdriver/#dfn-process-a-pointer-up-or-pointer-down-action
 fn pointer_props(item: Properties<'_>) -> Result<PointerActionProps, InvalidArgument> {
     const ANY_SIZE: RangeInclusive<f64> = 0.0..=f64::MAX;
-    item.integer_in("tiltX", -90..=90)?;
-    item.integer_in("tiltY", -90..=90)?;
     Ok(PointerActionProps {
         width: item.number_in("width", ANY_SIZE)?,
         height: item.number_in("height", ANY_SIZE)?,
         pressure: item.number_in("pressure", 0.0..=1.0)?,
         tangential_pressure: item.number_in("tangentialPressure", -1.0..=1.0)?,
         twist: item.integer_in("twist", 0..=359)?.map(f64::from),
+        tilt_x: item.integer_in("tiltX", -90..=90)?.map(f64::from),
+        tilt_y: item.integer_in("tiltY", -90..=90)?.map(f64::from),
         altitude_angle: item.number_in("altitudeAngle", 0.0..=std::f64::consts::FRAC_PI_2)?,
         azimuth_angle: item.number_in("azimuthAngle", 0.0..=std::f64::consts::TAU)?,
         modifiers: browser::Modifiers::empty(),

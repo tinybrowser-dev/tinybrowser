@@ -601,7 +601,12 @@ fn declare_module<'js>(
     let bytes: Vec<u8> = source.into();
     let decoded = String::from_utf8_lossy(&bytes);
     let source = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
-    let module = Module::declare(ctx.clone(), name, source.as_bytes().to_vec());
+    let services = super::bindings::world(ctx)?
+        .borrow()
+        .runtime
+        .services
+        .clone();
+    let module = super::script_cache::compile_module(ctx, &*services, source, name);
     if let (Some(world), Some(previous)) = (world, previous) {
         let world = world.borrow();
         let mut doc = world.doc_mut();
@@ -1246,7 +1251,7 @@ fn load_module_dialing<'js>(ctx: &Ctx<'js>, key: &ModuleKey) -> Result<Module<'j
         .borrow()
         .runtime
         .services
-        .dial_blocking(request, Duration::from_secs(30))
+        .dial_blocking(request, Some(Duration::from_secs(30)))
         .map_err(|_| Error::new_loading(name.as_str()))?;
     record_worker_script_response(&world_rc, name.as_str(), &outcome.headers);
     let final_url = &outcome.final_url;

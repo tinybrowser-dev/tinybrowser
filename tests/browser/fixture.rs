@@ -547,41 +547,19 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
     std::path::Path::new("/proc").join(pid.to_string()).exists()
 }
 
-pub(crate) fn renderer_children(daemon: u32) -> Vec<u32> {
-    let mut children = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return children;
+// https://man7.org/linux/man-pages/man5/proc_pid_comm.5.html — the kernel keeps the first 15 bytes of a thread's name.
+pub(crate) fn renderer_threads(daemon: u32) -> Vec<u32> {
+    let Ok(threads) = std::fs::read_dir(format!("/proc/{daemon}/task")) else {
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
-            continue;
-        };
-        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
-            continue;
-        };
-        if !cmdline
-            .split(|byte| *byte == 0)
-            .any(|arg| arg == b"--renderer")
-        {
-            continue;
-        }
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        let Some((_, after_comm)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        if after_comm
-            .split_whitespace()
-            .nth(1)
-            .and_then(|ppid| ppid.parse::<u32>().ok())
-            == Some(daemon)
-        {
-            children.push(pid);
-        }
-    }
-    children
+    threads
+        .flatten()
+        .filter(|thread| {
+            std::fs::read_to_string(thread.path().join("comm"))
+                .is_ok_and(|name| name.trim_end() == "tinybrowser-ren")
+        })
+        .filter_map(|thread| thread.file_name().to_str()?.parse().ok())
+        .collect()
 }
 
 pub(crate) fn request_target(head: &str) -> Option<&str> {
@@ -869,6 +847,7 @@ impl Fixture {
             .args(args)
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .env("XDG_DATA_HOME", &self.data)
+            .env("XDG_CONFIG_HOME", &self.data)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -921,6 +900,7 @@ impl Fixture {
             .args(extra)
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .env("XDG_DATA_HOME", &self.data)
+            .env("XDG_CONFIG_HOME", &self.data)
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())

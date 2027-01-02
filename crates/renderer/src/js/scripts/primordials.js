@@ -19,7 +19,7 @@ export const __tbMathFloor = Math.floor;
 export const __tbMathTrunc = Math.trunc;
 export const __tbMath = Object.assign(Object.create(null), {
   atan: Math.atan, cos: Math.cos, sin: Math.sin, tan: Math.tan, round: Math.round, abs: Math.abs,
-  floor: Math.floor, random: Math.random, PI: Math.PI,
+  floor: Math.floor, random: Math.random, PI: Math.PI, atan2: Math.atan2, sqrt: Math.sqrt,
 });
 export const __tbDateNow = Date.now;
 export const __tbMaxSafeInteger = Number.MAX_SAFE_INTEGER;

@@ -47,5 +47,4 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/tinybrowser-dev/html5ever",
-    "https://github.com/tinybrowser-dev/rquickjs",
 ]

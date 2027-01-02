@@ -20,6 +20,7 @@ use crate::network::{
     UnsupportedTransportOption,
 };
 use crate::profile::store::{ProfileStorage, indexed_db_persistence, local_storage_persistence};
+use crate::script_cache::{MemoryScriptCache, ScriptCache};
 use crate::storage::{CookieStore, SessionStorage, StorageAreas};
 
 // https://w3c.github.io/webdriver-bidi/#type-browser-UserContext
@@ -162,7 +163,7 @@ impl ContextInitScripts {
             .map(|(_, source)| Arc::clone(source))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<renderer::InitScript>> {
+    fn lock(&self) -> rt::SyncMutexGuard<'_, Vec<renderer::InitScript>> {
         self.scripts.lock()
     }
 }
@@ -261,6 +262,13 @@ pub(crate) struct PartitionServices {
     pub(crate) extensions: Arc<ExtensionApi>,
     // https://w3c.github.io/ServiceWorker/#service-worker-registration-concept — registrations belong to a storage partition, not a renderer.
     pub(crate) service_workers: Arc<crate::service_worker::ServiceWorkerBroker>,
+    pub(crate) script_cache: Arc<dyn ScriptCache>,
+}
+
+// https://w3c.github.io/webappsec-clear-site-data/#clear-cache — "cache" also covers script caches
+fn clear_scripts_with(script_cache: &Arc<dyn ScriptCache>) -> net::CacheCleared {
+    let script_cache = Arc::clone(script_cache);
+    Arc::new(move |partition| script_cache.clear_partition(&partition.to_string()))
 }
 
 struct StoragePartition {
@@ -321,6 +329,8 @@ impl BrowserContext {
         );
         let mut default_options = network_options.clone();
         default_options.cookie_jar = Some(cookies.jar());
+        let script_cache = store.script_cache();
+        default_options.cache_cleared = Some(clear_scripts_with(&script_cache));
         let default_transport = transport.build(&TransportOverrides::default());
         let extensions = Arc::new(ExtensionRegistry::open(
             Arc::clone(&store),
@@ -397,6 +407,7 @@ impl BrowserContext {
                     downloads: Arc::clone(&downloads),
                     extensions: extension_api,
                     service_workers,
+                    script_cache,
                 },
             }),
             ephemeral: SyncRwLock::new(HashMap::new()),
@@ -435,6 +446,8 @@ impl BrowserContext {
         let mut agent_options = self.base_network.clone();
         agent_options.identity = identity.clone();
         agent_options.cookie_jar = Some(cookies.jar());
+        let script_cache: Arc<dyn ScriptCache> = Arc::new(MemoryScriptCache::default());
+        agent_options.cache_cleared = Some(clear_scripts_with(&script_cache));
         let transport = self.transport.build(&options.transport);
         let emulation = Arc::new(ContextEmulation::new(
             id.clone(),
@@ -472,6 +485,7 @@ impl BrowserContext {
                             self.service_worker_idle_timeout,
                         ),
                     ),
+                    script_cache,
                 },
             }),
         );
@@ -683,7 +697,7 @@ impl BrowserContext {
     pub(crate) fn install_service_worker_hosts(
         self: &Arc<Self>,
         context: &UserContextId,
-        renderers: std::sync::Weak<crate::manager::RendererProcessManager>,
+        renderers: std::sync::Weak<crate::manager::RendererManager>,
     ) {
         let Some(partition) = self.partition(context) else {
             return;
@@ -856,6 +870,8 @@ impl BrowserContext {
     pub(crate) fn clear_cache(&self, context: &UserContextId) {
         if let Some(partition) = self.partition(context) {
             partition.network.clear_cache();
+            // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/browsing_data/browsing_data_remover_impl.cc — clearing the cache clears compiled scripts too
+            partition.services.script_cache.clear();
         }
     }
 

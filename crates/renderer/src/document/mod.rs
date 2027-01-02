@@ -20,8 +20,9 @@ use crate::js::{
 use crate::messaging::{DocumentId, SharedHandle};
 use crate::protocol::TargetOrigin;
 use crate::protocol::{
-    BrowserEvent, BrowserServices, DialOutcome, DialRequest, FrameId, Mount, RendererEvent,
-    ResponseBody, ResponseHead, ScriptFailure, StreamId, TabError, TimerId, Viewport,
+    BrowserEvent, BrowserServices, DialOutcome, DialRequest, FrameId, Mount, QueuedTraversal,
+    RendererEvent, ResponseBody, ResponseHead, ScriptFailure, StreamId, TabError, TimerId,
+    Viewport,
 };
 
 use self::dials::DialLedger;
@@ -43,6 +44,7 @@ mod modules;
 pub(crate) mod parser;
 mod persisted;
 mod rendering;
+mod speculation;
 mod state;
 
 pub(crate) use crate::js::ScriptValue;
@@ -336,10 +338,8 @@ pub(crate) enum DialContext {
         id: u64,
         destination: Option<net::csp::Destination>,
     },
-    // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
-    PreloadStylesheet {
-        key: SubresourceKey,
-    },
+    // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing — no element asked for the response yet
+    Speculative,
     // https://w3c.github.io/webappsec-csp/#report-violation
     CspReport,
 }
@@ -499,7 +499,7 @@ struct FrameCommit {
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue
 pub(crate) struct QueuedTraversals {
-    pub(crate) deltas: Vec<i32>,
+    pub(crate) traversals: Vec<QueuedTraversal>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-current-session-history-step — when the first of them was queued.
     pub(crate) step: u64,
 }
@@ -787,9 +787,7 @@ pub(crate) struct Document {
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
     fetched_link_sheets: Vec<crate::dom::tree::NodeId>,
     // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
-    preloaded_stylesheets: HashSet<SubresourceKey>,
-    failed_preloads: HashSet<SubresourceKey>,
-    in_flight_preloads: HashMap<SubresourceKey, Vec<(DocumentResourceRequest, LoadDelayGuard)>>,
+    speculation: Option<speculation::SpeculativeSettings>,
     // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
     modulepreload_links: HashMap<crate::dom::tree::NodeId, String>,
     modulepreload_candidates: HashSet<crate::dom::tree::NodeId>,
@@ -884,12 +882,17 @@ enum DeferredModule {
     Failed(crate::dom::tree::NodeId),
 }
 
-enum DeferredScriptStep {
-    Waiting,
+// https://html.spec.whatwg.org/multipage/scripting.html#concept-script-result
+enum ModuleScriptResult {
     Ready(crate::js::modules::ModuleKey),
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
     ErrorToRethrow(crate::js::modules::ModuleKey),
-    Failed,
+    Null,
+}
+
+enum DeferredScriptStep {
+    Waiting,
+    Settled(ModuleScriptResult),
     // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element — a parser-inserted script that is not a module (an external import map).
     Dynamic,
     Skip,
@@ -1223,9 +1226,7 @@ impl Document {
             connected_images: HashSet::new(),
             link_sheet_requests: HashMap::new(),
             fetched_link_sheets: Vec::new(),
-            preloaded_stylesheets: HashSet::new(),
-            failed_preloads: HashSet::new(),
-            in_flight_preloads: HashMap::new(),
+            speculation: None,
             modulepreload_links: HashMap::new(),
             modulepreload_candidates: HashSet::new(),
             modulepreload_pending_roots: Vec::new(),
@@ -1622,18 +1623,27 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
-    pub(in crate::document) fn queue_traversal(&mut self, delta: i32, step: u64) {
+    pub(in crate::document) fn queue_traversal(&mut self, traversal: QueuedTraversal, step: u64) {
         self.frame_traversals
             .get_or_insert_with(|| QueuedTraversals {
-                deltas: Vec::new(),
+                traversals: Vec::new(),
                 step,
             })
-            .deltas
-            .push(delta);
+            .traversals
+            .push(traversal);
     }
 
     pub(crate) fn take_frame_traversals(&mut self) -> Option<QueuedTraversals> {
         self.frame_traversals.take()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — the queue belongs to the traversable, so a traversal outlives the frame that asked for it.
+    pub(crate) fn take_traversals_on_removal(&mut self) -> Option<QueuedTraversals> {
+        let unread = self.world.borrow().queued_traversals();
+        for (traversal, step) in unread {
+            self.queue_traversal(traversal, step);
+        }
+        self.take_frame_traversals()
     }
 
     pub(crate) fn take_stream_publish(&mut self) -> Option<bool> {
@@ -1712,7 +1722,15 @@ impl Document {
                 .headers
                 .push(("Upgrade-Insecure-Requests".to_owned(), "1".to_owned()));
         }
-        self.dials.queue(dial, &self.load_delay);
+        if let Some((id, completed)) = self.dials.queue(dial, &self.load_delay) {
+            self.queue_finished_dial(id, completed);
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#stop-the-speculative-html-parser
+    fn end_speculation(&mut self) {
+        self.speculation = None;
+        self.dials.end_speculation();
     }
 
     // https://url.spec.whatwg.org/#concept-url-host
@@ -1964,6 +1982,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
     fn commit_document_url(&mut self, url: Url, origin: Option<url::Origin>) {
+        let url = net::without_fragment_directive(url);
         let new_origin = origin.clone().unwrap_or_else(|| web_origin::from_url(&url));
         let frame = self.frame;
         let previous = self.world.borrow().doc().origin.clone();
@@ -1999,8 +2018,9 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
     pub(crate) fn navigate_fragment(&mut self, url: &Url, replace: bool) {
         self.report_scroll();
-        let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(url, replace);
-        self.finish_fragment_navigation(&old_url, url, handling);
+        let url = net::without_fragment_directive(url.clone());
+        let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(&url, replace);
+        self.finish_fragment_navigation(&old_url, &url, handling);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
         self.fire_js(|js| {
             let state = js.restore_history(None)?;
@@ -2061,6 +2081,7 @@ impl Document {
                 (doc.origin.clone(), Rc::clone(&doc.domain))
             };
             self.set_document_url(url, Some(origin));
+            self.world.borrow().sync_base_url();
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
             self.world.borrow().doc_mut().domain = domain;
         }
@@ -3230,7 +3251,7 @@ impl Document {
                 .is_some()
                 && self::parser::network_open(&self.world, document)
             {
-                self.preload_pending_stylesheets(document);
+                self.scan_ahead(document);
             }
             return;
         }
@@ -3613,9 +3634,7 @@ impl Document {
         self.frame_loads = FrameLoads::default();
         self.resource_requests.clear();
         self.subresource_bytes.clear();
-        self.preloaded_stylesheets.clear();
-        self.failed_preloads.clear();
-        self.in_flight_preloads.clear();
+        self.end_speculation();
         self.style_policies.clear();
         self.deferred_image_events.clear();
         self.csp.clear_pending_events();
@@ -3789,8 +3808,11 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object — init scripts run once per document, also when the window stays.
     fn enter_reused_window(&mut self) -> bool {
-        if self.js.get().is_none() {
+        let Some(js) = self.js.get() else {
             return false;
+        };
+        if js.replace_navigation_timing_entry().is_err() {
+            self.record_event(RendererEvent::ScriptFailed);
         }
         self.init_scripts_deferred = true;
         self.bind_realm_document();
@@ -4386,6 +4408,20 @@ impl Document {
         blocked
     }
 
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+    fn register_import_map(&mut self, id: crate::dom::tree::NodeId, source: &str, base: &Url) {
+        let violations = self.inline_script_violations(source, id);
+        if !violations.is_empty() {
+            self.fire_csp_violations(id, &violations);
+        }
+        if net::csp::blocks(&violations) {
+            return;
+        }
+        if let Ok(map) = crate::js::modules::ImportMap::parse(source, base) {
+            self.world.borrow().doc_mut().import_map.merge(map);
+        }
+    }
+
     fn run_scripts_inner(&mut self) -> bool {
         let mut parse_base = self.fallback_base_url();
         let mut base_seen = false;
@@ -4428,6 +4464,9 @@ impl Document {
             self.adopt_pending_frames_before_node(Some(id));
             self.deliver_mutations();
             let script = crate::js::script_at(&self.world.borrow(), id);
+            if crate::js::is_module_fallback(&self.world.borrow(), id, script.as_ref()) {
+                continue;
+            }
             match script {
                 Some(crate::js::Script::Classic(crate::js::ScriptElementSource::Inline {
                     source,
@@ -4470,17 +4509,7 @@ impl Document {
                     source,
                     ..
                 })) => {
-                    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
-                    let violations = self.inline_script_violations(&source, id);
-                    if !violations.is_empty() {
-                        self.fire_csp_violations(id, &violations);
-                    }
-                    if net::csp::blocks(&violations) {
-                        continue;
-                    }
-                    if let Ok(map) = crate::js::modules::ImportMap::parse(&source, &parse_base) {
-                        self.world.borrow().doc_mut().import_map.merge(map);
-                    }
+                    self.register_import_map(id, &source, &parse_base);
                 }
                 Some(crate::js::Script::ImportMap(crate::js::ScriptElementSource::Src(..))) => {
                     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
@@ -4537,29 +4566,15 @@ impl Document {
             self.world.borrow().doc_mut().state.pending_blocking_script = Some(id);
         }
         self.world.borrow().block_rendering_on_script(id);
-        let options = self.world.borrow().subresource_options(id);
-        let mut dial = QueuedDial::new(
+        let dial = self.element_script_dial(
             DialContext::ClassicScript {
                 element: id,
                 run,
                 blob,
             },
-            crate::protocol::RequestPolicy::ClassicScript {
-                crossorigin: crate::protocol::cross_origin(options.crossorigin),
-            },
             &url,
-            &self.dial_initiator(),
+            id,
         );
-        dial.req.referrer = crate::protocol::ReferrerRequest::Client {
-            url: self.referrer_url(),
-        };
-        dial.req.referrer_policy = options
-            .referrer_policy
-            .map(crate::protocol::referrer_policy)
-            .or(self.world.borrow().doc().policy.referrer_policy)
-            .unwrap_or_default();
-        dial.req.csp = Some(Box::new(self.redirect_gate(net::csp::Destination::Script)));
-        dial.req.integrity = self.script_integrity(id);
         self.queue_dial(dial);
         blocking
     }
@@ -4799,7 +4814,6 @@ impl Document {
             end: self.performance_now_at(ended),
         };
         let redirected = outcome.final_url != req.url;
-        // https://cookiestore.spec.whatwg.org/#process-cookie-changes
         let cookies_stored = outcome.cookies_stored;
         let request_origin = match &req.initiator {
             net::SerializedOrigin::Tuple(origin) => origin.clone(),
@@ -4843,17 +4857,18 @@ impl Document {
                     );
                 }
             }
-            DialContext::PreloadStylesheet { key } => {
-                let cors_clean = req.policy.cors().mode == net::cors::RequestMode::Cors;
-                self.finish_preload_stylesheet(key, &outcome, redirected, cors_clean, timing);
-            }
-            DialContext::CspReport => {}
+            DialContext::CspReport | DialContext::Speculative => {}
         }
         if cookies_stored {
-            self.world.borrow().notify_cookie_changes();
-            self.fire_js(crate::js::JsRealm::process_cookie_changes);
+            self.announce_cookie_changes();
         }
         self.adopt_js_work();
+    }
+
+    // https://cookiestore.spec.whatwg.org/#process-cookie-changes
+    fn announce_cookie_changes(&mut self) {
+        self.world.borrow().notify_cookie_changes();
+        self.fire_js(crate::js::JsRealm::process_cookie_changes);
     }
 
     #[expect(
@@ -4940,10 +4955,24 @@ impl Document {
             self.fire_js(|js| js.fire_node_error(element));
             return;
         };
-        self.with_neutralized_document(element, |this| {
-            this.eval_classic(&source, Some(element), 1, &filename);
+        self.at_insertion_point(|this| {
+            this.with_neutralized_document(element, |this| {
+                this.eval_classic(&source, Some(element), 1, &filename);
+            });
         });
         self.fire_js(|js| js.fire_node_load(element));
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-pending-parsing-blocking-scripts — "Let the insertion point be just before the next input character."
+    fn at_insertion_point(&mut self, operation: impl FnOnce(&mut Self)) {
+        let document = self.world.borrow().main_document_id();
+        if let Some(document) = document {
+            self::parser::begin_insertion_point(&self.world, document);
+        }
+        operation(self);
+        if let Some(document) = document {
+            self::parser::end_insertion_point(&self.world, document);
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#fetch-a-classic-script
@@ -5468,8 +5497,7 @@ impl Document {
                     self.load_error_document(&fail.url);
                 }
             }
-            DialContext::CspReport => {}
-            DialContext::PreloadStylesheet { key } => self.fail_preload_stylesheet(key),
+            DialContext::CspReport | DialContext::Speculative => {}
             DialContext::DocumentResource { id, .. } => {
                 if let Some(request) = self.resource_requests.remove(id) {
                     self.fail_document_resource(request);
@@ -5895,7 +5923,9 @@ impl Document {
             let filename = self.url.as_str().to_owned();
             // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
             if self.world.borrow().is_main_document_node(element) {
-                self.eval_classic(&source, Some(element), line, &filename);
+                self.at_insertion_point(|this| {
+                    this.eval_classic(&source, Some(element), line, &filename);
+                });
             }
             self.resume_scripts();
             return;
@@ -5958,45 +5988,11 @@ impl Document {
                         self.queue_dynamic_script(element, run, None);
                         continue;
                     }
-                    DeferredScriptStep::Ready(key) => {
+                    DeferredScriptStep::Settled(result) => {
                         self.deferred_modules
                             .retain(|module| module.element() != element);
                         self.pop_deferred_parser_script();
-                        if self.element_in_document(element) {
-                            self.eval_deferred_module(element, &key);
-                        }
-                        continue;
-                    }
-                    DeferredScriptStep::ErrorToRethrow(key) => {
-                        self.deferred_modules
-                            .retain(|module| module.element() != element);
-                        self.pop_deferred_parser_script();
-                        if self.element_in_document(element) {
-                            self.record_event(RendererEvent::ScriptFailed);
-                            self.report_module_error(&key);
-                            // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                            if self.module_script_from_external_file(element) {
-                                self.tasks.push(
-                                    crate::task_queue::TaskSource::DomManipulation,
-                                    crate::document::Task::NodeLoad(element),
-                                );
-                            }
-                        }
-                        self.adopt_js_work();
-                        continue;
-                    }
-                    DeferredScriptStep::Failed => {
-                        self.deferred_modules
-                            .retain(|module| module.element() != element);
-                        self.record_event(RendererEvent::ScriptFailed);
-                        if self.element_in_document(element) {
-                            self.tasks.push(
-                                crate::task_queue::TaskSource::DomManipulation,
-                                crate::document::Task::NodeError(element),
-                            );
-                        }
-                        self.adopt_js_work();
-                        self.pop_deferred_parser_script();
+                        self.execute_module_script(element, &result);
                         continue;
                     }
                 }
@@ -6060,12 +6056,14 @@ impl Document {
         {
             None => DeferredScriptStep::Skip,
             Some(DeferredModule::Waiting { .. }) => DeferredScriptStep::Waiting,
-            Some(DeferredModule::Ready { key, .. }) => DeferredScriptStep::Ready(key.clone()),
+            Some(DeferredModule::Ready { key, .. }) => {
+                DeferredScriptStep::Settled(ModuleScriptResult::Ready(key.clone()))
+            }
             Some(DeferredModule::ErrorToRethrow { key, .. }) => {
-                DeferredScriptStep::ErrorToRethrow(key.clone())
+                DeferredScriptStep::Settled(ModuleScriptResult::ErrorToRethrow(key.clone()))
             }
             Some(DeferredModule::Blocked(_) | DeferredModule::Failed(_)) => {
-                DeferredScriptStep::Failed
+                DeferredScriptStep::Settled(ModuleScriptResult::Null)
             }
         }
     }
@@ -6192,7 +6190,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-an-inline-module-script-graph
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-script-tree
-    fn prepare_deferred_module(
+    pub(super) fn prepare_deferred_module(
         &mut self,
         element: crate::dom::tree::NodeId,
         source: &crate::js::ScriptElementSource,
@@ -6221,13 +6219,7 @@ impl Document {
                     self.deferred_modules.push(DeferredModule::Failed(element));
                     return;
                 };
-                let base_url = self
-                    .world
-                    .borrow()
-                    .doc()
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| self.url.clone());
+                let base_url = self.base_url();
                 self.deferred_modules
                     .push(DeferredModule::Waiting { element });
                 let inputs = self.with_module_root(Some(element), |this| {
@@ -6295,48 +6287,55 @@ impl Document {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
+    fn execute_module_script(
+        &mut self,
+        element: crate::dom::tree::NodeId,
+        result: &ModuleScriptResult,
+    ) {
+        if !self.element_in_document(element) {
+            return;
+        }
+        let external = self.module_script_from_external_file(element);
+        match result {
+            ModuleScriptResult::Null => {
+                self.record_event(RendererEvent::ScriptFailed);
+                self.fire_js(|js| js.fire_node_error(element));
+                self.adopt_js_work();
+                return;
+            }
+            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+            ModuleScriptResult::ErrorToRethrow(key) => {
+                self.record_event(RendererEvent::ScriptFailed);
+                self.report_module_error(key);
+            }
+            ModuleScriptResult::Ready(key) => self.run_module_script(element, key),
+        }
+        if external {
+            self.fire_js(|js| js.fire_node_load(element));
+        }
+        self.adopt_js_work();
+    }
+
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
-    fn eval_deferred_module(
+    fn run_module_script(
         &mut self,
         element: crate::dom::tree::NodeId,
         key: &crate::js::modules::ModuleKey,
     ) {
-        let external = self.module_script_from_external_file(element);
         match self.with_neutralized_document(element, |this| this.eval_module_script(element, key))
         {
-            // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
-            Err(crate::js::ModuleEvalError::Link) => {
+            Ok(()) => {}
+            Err(crate::js::ModuleEvalError::Link | crate::js::ModuleEvalError::Runtime) => {
                 self.record_event(RendererEvent::ScriptFailed);
-                // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                if external {
-                    self.fire_js(|js| js.fire_node_load(element));
-                }
-            }
-            Err(crate::js::ModuleEvalError::Runtime) => {
-                self.record_event(RendererEvent::ScriptFailed);
-                // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                if external {
-                    self.fire_js(|js| js.fire_node_load(element));
-                }
-            }
-            // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-            Ok(()) => {
-                if external {
-                    self.fire_js(|js| js.fire_node_load(element));
-                }
             }
             Err(crate::js::ModuleEvalError::Pending) => {
-                // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                if external {
-                    self.fire_js(|js| js.fire_node_load(element));
-                }
                 self.pending_module_evals.push(PendingModuleEval {
                     element,
                     key: key.clone(),
                 });
             }
         }
-        self.adopt_js_work();
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
@@ -6491,6 +6490,7 @@ impl Document {
         self.complete_ready_state();
         self.attempt_scroll_restore(crate::scroll_position::RestoreAttempt::Final);
         self.load_fired = true;
+        self.end_speculation();
         self.arm_refresh();
         self.record_event(RendererEvent::Browser(BrowserEvent::Load {
             url: self.url.to_string(),
@@ -6588,215 +6588,6 @@ impl Document {
         );
         if request.destination == Some(net::csp::Destination::StyleSheet) {
             self.stylesheet_delivered(request.key.url.as_str(), request.node);
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
-    fn blocking_script_foreign_depth(&self) -> Option<usize> {
-        let world = self.world.borrow();
-        let blocking = world.doc().state.pending_blocking_script?;
-        world
-            .with_main_document(|parsed| {
-                let base = parsed.base();
-                if !crate::dom::tree::is_connected(base, blocking) {
-                    return None;
-                }
-                let mut depth = 0_usize;
-                let mut current = base.get_node(blocking).and_then(|node| node.parent);
-                while let Some(ancestor) = current {
-                    let Some(node) = base.get_node(ancestor) else {
-                        break;
-                    };
-                    if let Some(el) = node.element_data()
-                        && matches!(el.name.local.as_ref(), "svg" | "math")
-                    {
-                        depth += 1;
-                    }
-                    current = node.parent;
-                }
-                Some(depth)
-            })
-            .flatten()
-    }
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
-    fn preload_pending_stylesheets(&mut self, document: u32) {
-        let Some(foreign_depth) = self.blocking_script_foreign_depth() else {
-            return;
-        };
-        let candidates = self::parser::scan_preloads(&self.world, document, foreign_depth);
-        if candidates.is_empty() {
-            return;
-        }
-        let (env_type, encoding, has_base_url) = {
-            let world = self.world.borrow();
-            let env_type = world
-                .with_main_document(|parsed| stylesheet_env_type(parsed.base()))
-                .unwrap_or_else(|| "screen".to_owned());
-            (
-                env_type,
-                world.main_character_set(),
-                world.doc().base_url.is_some(),
-            )
-        };
-        for candidate in candidates {
-            if !media_list_type_matches(candidate.media.as_deref(), &env_type) {
-                continue;
-            }
-            let base = if has_base_url {
-                self.base_url()
-            } else if let Some(base_href) = candidate.base_href.as_deref() {
-                ::dom::encoding_parse_url(base_href, &self.url, encoding)
-                    .unwrap_or_else(|| self.base_url())
-            } else {
-                self.base_url()
-            };
-            let Some(url) = ::dom::encoding_parse_url(&candidate.href, &base, encoding) else {
-                continue;
-            };
-            if !matches!(url.scheme(), "http" | "https") {
-                continue;
-            }
-            let crossorigin = candidate
-                .crossorigin
-                .as_deref()
-                .map(::dom::request::CorsSetting::parse);
-            let key = (url.clone(), crossorigin);
-            if self.subresource_bytes.get(&key).is_some()
-                || !self.preloaded_stylesheets.insert(key.clone())
-            {
-                continue;
-            }
-            // https://w3c.github.io/webappsec-csp/#should-block-request — skip preloading when any CSP rule triggers so the real element handles reporting and blocking.
-            if !self
-                .subresource_violations(&url, net::csp::Destination::StyleSheet)
-                .is_empty()
-            {
-                continue;
-            }
-            let (policy, _) = subresource_request(
-                ::dom::request::RequestKind::Stylesheet,
-                crate::protocol::cross_origin(crossorigin),
-            );
-            let req_policy = candidate
-                .referrer_policy
-                .as_deref()
-                .and_then(::dom::request::ReferrerPolicy::parse);
-            let (referrer, referrer_policy) = self.document_resource_referrer(None, req_policy);
-            let mut dial = QueuedDial::new(
-                DialContext::PreloadStylesheet { key: key.clone() },
-                policy,
-                &url,
-                &self.dial_initiator(),
-            );
-            dial.req.referrer = referrer;
-            dial.req.referrer_policy = referrer_policy;
-            dial.req.csp = Some(Box::new(
-                self.redirect_gate(net::csp::Destination::StyleSheet),
-            ));
-            self.in_flight_preloads.insert(key, Vec::new());
-            self.queue_dial(dial);
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
-    fn finish_preload_stylesheet(
-        &mut self,
-        key: SubresourceKey,
-        outcome: &DialOutcome,
-        redirected: bool,
-        cors_clean: bool,
-        timing: DialTiming,
-    ) {
-        let waiters = self.in_flight_preloads.remove(&key).unwrap_or_default();
-        let blocked = redirected
-            && self.response_url_blocked(
-                &outcome.final_url,
-                &key.0,
-                net::csp::Destination::StyleSheet,
-                None,
-            );
-        let body = match &outcome.body {
-            crate::protocol::ResponseBody::Bytes(body) => Some(body.as_slice()),
-            crate::protocol::ResponseBody::Undecodable
-            | crate::protocol::ResponseBody::Streamed(_) => None,
-        };
-        if !blocked {
-            self.queue_resource_timing(
-                &key.0,
-                outcome,
-                "link",
-                timing,
-                body.map_or(0, |body| body.len() as u64),
-            );
-        }
-        let succeeded = !blocked && (200..300).contains(&outcome.status) && body.is_some();
-        if !succeeded {
-            if waiters.is_empty() {
-                self.failed_preloads.insert(key);
-            } else {
-                for (request, _delay) in waiters {
-                    self.fail_document_resource(request);
-                }
-            }
-            return;
-        }
-        let origin_clean = cors_clean || !outcome.crossed_origin;
-        // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
-        let inherited = self
-            .world
-            .borrow()
-            .doc()
-            .policy
-            .referrer_policy
-            .unwrap_or_default();
-        let policy = net::ReferrerPolicy::from_header(
-            outcome
-                .headers
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case("referrer-policy"))
-                .map(|(_, value)| value.as_str()),
-        )
-        .unwrap_or(inherited);
-        self.style_policies
-            .insert(outcome.final_url.to_string(), policy);
-        if key.0 != outcome.final_url {
-            self.style_policies.insert(key.0.to_string(), policy);
-        }
-        let shared = ::dom::request::Bytes::from(body.unwrap_or_default().to_vec());
-        let charset = outcome
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .and_then(|(_, value)| crate::sniff::charset_from_content_type(value));
-        let delivered = DeliveredSubresource {
-            bytes: shared,
-            charset,
-            final_url: outcome.final_url.clone(),
-            origin_clean,
-        };
-        self.subresource_bytes.insert(key, delivered.clone());
-        for (request, _delay) in waiters {
-            if self.link_sheet_request_superseded(&request) {
-                self.fail_document_resource(request);
-            } else {
-                self.deliver_held_subresource(
-                    HeldSubresource::Delivered(delivered.clone()),
-                    request,
-                );
-            }
-        }
-    }
-
-    fn fail_preload_stylesheet(&mut self, key: &SubresourceKey) {
-        if let Some(waiters) = self.in_flight_preloads.remove(key) {
-            if waiters.is_empty() {
-                self.failed_preloads.insert(key.clone());
-            } else {
-                for (request, _delay) in waiters {
-                    self.fail_document_resource(request);
-                }
-            }
         }
     }
 
@@ -6898,17 +6689,6 @@ impl Document {
         if let Some(held) = held {
             self.deliver_held_subresource(held, request);
             return;
-        }
-        if destination == Some(net::csp::Destination::StyleSheet) && incoming.integrity.is_none() {
-            let preload_key = (incoming.url.clone(), incoming.crossorigin);
-            if self.failed_preloads.remove(&preload_key) {
-                self.fail_document_resource(request);
-                return;
-            }
-            if let Some(waiters) = self.in_flight_preloads.get_mut(&preload_key) {
-                waiters.push((request, self.load_delay.guard()));
-                return;
-            }
         }
         let (referrer, referrer_policy) = self
             .document_resource_referrer(incoming.style_sheet.clone(), request.key.referrer_policy);

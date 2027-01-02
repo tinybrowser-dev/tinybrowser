@@ -1,8 +1,8 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use browser::{
-    BrowserHandle, DomReply, DomRequest, FrameId, FrameInfo, GotoOutcome, TabError, TabEvent,
-    TabHandle, TabId, UserContextId,
+    BrowserHandle, DomReply, DomRequest, FrameId, FrameInfo, GotoOutcome, NavigationId, TabError,
+    TabEvent, TabHandle, TabId, UserContextId,
 };
 use cdp_protocol as protocol;
 use serde_json::Value;
@@ -356,45 +356,44 @@ pub(crate) fn requested_frame(
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigate
+#[derive(Default)]
 pub(crate) struct AwaitedNavigation {
-    pub(crate) navigation: Option<browser::NavigationId>,
     pub(crate) error_text: Option<&'static str>,
     pub(crate) is_download: bool,
 }
 
-pub(crate) async fn wait_for_navigation_with_id(
+impl AwaitedNavigation {
+    fn failed(error_text: &'static str) -> Self {
+        Self {
+            error_text: Some(error_text),
+            is_download: false,
+        }
+    }
+}
+
+pub(crate) async fn wait_for_navigation(
     mut events: mpsc::Receiver<TabEvent>,
-    duration: Duration,
+    awaited: NavigationId,
+    timeout: Duration,
 ) -> AwaitedNavigation {
-    let deadline = Instant::now() + duration;
-    let mut nav_id = None;
-    let mut is_download = false;
+    let mut began = false;
     let navigation = async {
-        loop {
-            match events.recv().await {
-                Some(
-                    TabEvent::NavigationBegan {
-                        navigation,
-                        frame: FrameId::MAIN,
-                        ..
-                    }
-                    | TabEvent::NavigationRequested { navigation, .. }
-                    | TabEvent::DocumentCommitted { navigation, .. },
-                ) => {
-                    if nav_id.is_none() {
-                        nav_id = Some(navigation);
-                    }
+        while let Some(event) = events.recv().await {
+            match event {
+                TabEvent::NavigationBegan { navigation, .. } if navigation == awaited => {
+                    began = true;
                 }
-                Some(TabEvent::Navigated) => return None,
-                Some(TabEvent::NavigationBecameDownload {
-                    frame: FrameId::MAIN,
-                    ..
-                }) => {
-                    is_download = true;
-                    return Some("net::ERR_ABORTED");
+                TabEvent::Navigated { navigation } if navigation == awaited => {
+                    return AwaitedNavigation::default();
                 }
-                Some(TabEvent::NavigationFailed(reason)) => {
-                    return Some(match reason {
+                TabEvent::NavigationBecameDownload { navigation, .. } if navigation == awaited => {
+                    return AwaitedNavigation {
+                        error_text: Some("net::ERR_ABORTED"),
+                        is_download: true,
+                    };
+                }
+                TabEvent::NavigationFailed { navigation, reason } if navigation == awaited => {
+                    return AwaitedNavigation::failed(match reason {
                         browser::NavigationFailure::Aborted => "net::ERR_ABORTED",
                         browser::NavigationFailure::ConnectionRefused => {
                             "net::ERR_CONNECTION_REFUSED"
@@ -405,38 +404,38 @@ pub(crate) async fn wait_for_navigation_with_id(
                         browser::NavigationFailure::Failed => "net::ERR_FAILED",
                     });
                 }
-                Some(_) => {}
-                None => return Some("net::ERR_ABORTED"),
+                // https://html.spec.whatwg.org/multipage/browsing-the-web.html#set-the-ongoing-navigation — a tab has one ongoing navigation, so another one's request or commit means it replaced this one
+                TabEvent::NavigationRequested { navigation, .. }
+                | TabEvent::Navigated { navigation }
+                    if began && navigation != awaited =>
+                {
+                    return AwaitedNavigation::failed("net::ERR_ABORTED");
+                }
+                _ => {}
             }
         }
+        AwaitedNavigation::failed("net::ERR_ABORTED")
     };
-    let error_text = tokio::select! {
-        biased;
-        result = navigation => result,
-        () = rt::sleep_until(deadline) => Some("net::ERR_TIMED_OUT"),
-    };
-    AwaitedNavigation {
-        navigation: nav_id,
-        error_text,
-        is_download,
+    rt::timeout(timeout, navigation)
+        .await
+        .unwrap_or_else(|_| AwaitedNavigation::failed("net::ERR_TIMED_OUT"))
+}
+
+pub(crate) async fn open_url(tab: &TabHandle, url: &str) -> Result<(), DispatchError> {
+    if url.is_empty() {
+        return tab
+            .load_html("<!doctype html><title></title>")
+            .await
+            .map_err(|error| DispatchError::Failed(error.to_string()));
     }
+    goto(tab, url, None).await.map(|_outcome| ())
 }
 
-pub(crate) async fn open_url(tab: &TabHandle, url: &str) -> Result<GotoOutcome, DispatchError> {
-    open_url_with_referrer(tab, url, None).await
-}
-
-pub(crate) async fn open_url_with_referrer(
+pub(crate) async fn goto(
     tab: &TabHandle,
     url: &str,
     referrer: Option<&str>,
 ) -> Result<GotoOutcome, DispatchError> {
-    if url.is_empty() {
-        tab.load_html("<!doctype html><title></title>")
-            .await
-            .map_err(|error| DispatchError::Failed(error.to_string()))?;
-        return Ok(GotoOutcome::CrossDocument);
-    }
     tab.goto_with_referrer(url, referrer)
         .await
         .map_err(|error| match error {

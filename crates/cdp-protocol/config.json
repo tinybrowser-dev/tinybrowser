@@ -85,6 +85,7 @@
     "Page.addScriptToEvaluateOnNewDocument",
     "Page.bringToFront",
     "Page.captureScreenshot",
+    "Page.crash",
     "Page.createIsolatedWorld",
     "Page.disable",
     "Page.enable",

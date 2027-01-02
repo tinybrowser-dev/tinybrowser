@@ -48,7 +48,7 @@ impl Job {
     fn destroys_context_of(&self, frame: FrameId) -> bool {
         match self {
             Self::Event {
-                event: TabEvent::Navigated,
+                event: TabEvent::Navigated { .. },
                 ..
             } => true,
             Self::Event {
@@ -436,7 +436,7 @@ impl PageState {
 
     fn handle_tab_event(&mut self, event: TabEvent, timestamp: f64) {
         match event {
-            TabEvent::Navigated => self.begin_navigation(timestamp),
+            TabEvent::Navigated { .. } => self.begin_navigation(timestamp),
             TabEvent::SameDocumentNavigation {
                 frame: FrameId::MAIN,
                 url,

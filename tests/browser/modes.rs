@@ -7,7 +7,6 @@ fn version_short_circuits_anywhere() {
         &["daemon", "start", "--profile=default", "-v"][..],
         &["daemon", "-V"],
         &["extension", "--version"],
-        &["--renderer", "--version"],
         &["daemon", "serve", "--port=0", "-V"],
         &["daemon", "stop", "-v"],
     ] {
@@ -82,7 +81,6 @@ fn help_documents_root_and_subcommands() {
                     "\n  extension  Install, list, and uninstall Chrome Web Store extensions",
                     "Workflow:",
                     "tinybrowser daemon start",
-                    "--renderer",
                 ],
                 &[],
             ),
@@ -240,7 +238,6 @@ fn repeated_single_value_flags_are_rejected() {
         &["daemon", "serve", "--profile=a", "--profile=b"],
         &["daemon", "serve", "--port=1", "--port=2"],
         &["daemon", "serve", "--no-sandbox", "--no-sandbox"],
-        &["--renderer", "--renderer"],
     ] {
         let output = fixture.run_cli(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -332,47 +329,6 @@ fn help_wins_over_an_unreadable_tls_ca() {
 }
 
 #[test]
-fn renderer_rejects_daemon_flags_and_commands_in_either_order() {
-    let fixture = Fixture::new("tinybrowser-renderer-flag-conflict");
-    for args in [
-        &["--renderer", "daemon"][..],
-        &["daemon", "--renderer"],
-        &["daemon", "start", "--renderer"],
-        &["daemon", "serve", "--renderer"],
-        &["extension", "--renderer"],
-        &["--renderer", "--profile=default"],
-        &["--profile=default", "--renderer"],
-        &["--renderer", "--port=9"],
-        &["--port=9", "--renderer"],
-        &["--renderer", "--resolve=*.test=127.0.0.1"],
-        &["--resolve=*.test=127.0.0.1", "--renderer"],
-        &["--renderer", "--proxy=http://127.0.0.1:1"],
-        &["--proxy=http://127.0.0.1:1", "--renderer"],
-        &["--renderer", "--tls-ca=/missing"],
-        &["--tls-ca=/missing", "--renderer"],
-    ] {
-        let output = fixture.run_cli(args);
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
-        let err = String::from_utf8_lossy(&output.stderr);
-        assert!(err.contains("unexpected argument"), "{args:?}: {err}");
-    }
-}
-
-#[test]
-fn log_file_flag_names_the_log_file() {
-    let fixture = Fixture::new("tinybrowser-log-file");
-    let path = fixture.data().join("explicit.log");
-    let output = fixture.run_cli(&[
-        "--log-file",
-        path.to_str().expect("utf-8 path"),
-        "--renderer",
-    ]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let logged = std::fs::read_to_string(&path).expect("log file created");
-    assert!(logged.contains("INFO renderer ready"), "{logged}");
-}
-
-#[test]
 fn no_sandbox_rejects_inline_value() {
     let fixture = Fixture::new("tinybrowser-no-sandbox-value");
     let output = fixture.run_cli(&["daemon", "serve", "--no-sandbox=true"]);
@@ -394,7 +350,7 @@ fn proc_seccomp_mode(pid: u32) -> Option<u32> {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn renderer_processes_run_with_seccomp_by_default() {
+fn the_browser_runs_with_seccomp_by_default() {
     let mut fixture = Fixture::new("tinybrowser-seccomp-default");
     let daemon_pid = fixture.spawn_daemon();
     let mut client = fixture.connect();
@@ -403,26 +359,16 @@ fn renderer_processes_run_with_seccomp_by_default() {
         "data:text/html,<p>sandbox</p>",
         std::time::Duration::from_secs(10),
     );
-    let modes = || -> Vec<Option<u32>> {
-        crate::fixture::renderer_children(daemon_pid)
-            .into_iter()
-            .map(proc_seccomp_mode)
-            .collect()
-    };
-    let after_load = modes();
-    assert!(
-        after_load.contains(&Some(2)),
-        "the renderer that loaded the page must run in seccomp filter mode: {after_load:?}"
+    assert_eq!(
+        proc_seccomp_mode(daemon_pid),
+        Some(2),
+        "the browser must run in seccomp filter mode"
     );
-    crate::fixture::poll_until("every renderer in seccomp filter mode", || {
-        let modes = modes();
-        (!modes.is_empty() && modes.iter().all(|mode| *mode == Some(2))).then_some(())
-    });
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn no_sandbox_disables_renderer_seccomp_and_logs_warning() {
+fn no_sandbox_disables_seccomp_and_logs_a_warning() {
     let mut fixture = Fixture::new("tinybrowser-seccomp-disabled");
     let log_path = fixture.data().join("no-sandbox.log");
     let daemon_pid = fixture.spawn_daemon_args(
@@ -439,33 +385,18 @@ fn no_sandbox_disables_renderer_seccomp_and_logs_warning() {
         "data:text/html,<p>nosandbox</p>",
         std::time::Duration::from_secs(10),
     );
-    let children = crate::fixture::poll_until("renderer children", || {
-        let pids = crate::fixture::renderer_children(daemon_pid);
-        (!pids.is_empty()).then_some(pids)
-    });
-    for pid in children {
-        assert_eq!(
-            proc_seccomp_mode(pid),
-            Some(0),
-            "--no-sandbox renderer pid {pid} must not engage seccomp"
-        );
-    }
+    assert_eq!(
+        proc_seccomp_mode(daemon_pid),
+        Some(0),
+        "--no-sandbox must leave the browser unfiltered"
+    );
     drop(client);
-    let logged = crate::fixture::poll_until("sandbox warning logs", || {
-        let text = std::fs::read_to_string(&log_path).ok()?;
-        (text.contains("WARN browser::sandbox renderer OS sandbox disabled via --no-sandbox")
-            && text
-                .contains("WARN renderer::sandbox renderer OS sandbox disabled via --no-sandbox"))
-        .then_some(text)
+    crate::fixture::poll_until("the sandbox warning", || {
+        std::fs::read_to_string(&log_path)
+            .ok()?
+            .contains("WARN sandbox browser sandbox disabled via --no-sandbox")
+            .then_some(())
     });
-    assert!(
-        logged.contains("WARN browser::sandbox renderer OS sandbox disabled via --no-sandbox"),
-        "{logged}"
-    );
-    assert!(
-        logged.contains("WARN renderer::sandbox renderer OS sandbox disabled via --no-sandbox"),
-        "{logged}"
-    );
 }
 
 #[test]

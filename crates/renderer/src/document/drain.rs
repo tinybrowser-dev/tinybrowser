@@ -5,11 +5,11 @@ use url::Url;
 use super::modules::{ModuleContinuation, ModuleRoot};
 use super::state::DocumentBody;
 use super::{
-    CompletedDial, DialContext, Document, FailedDial, FrameBody, MAX_PENDING_JS_FETCHES,
+    CompletedDial, DialContext, DialId, Document, FailedDial, FrameBody, MAX_PENDING_JS_FETCHES,
     QueuedDial, Task,
 };
 use crate::body_streams::BodyEvent;
-use crate::document::dials::AdoptedDials;
+use crate::document::dials::{AdoptedDials, Settlement};
 use crate::dom::tree::NodeId;
 use crate::js::world::DocumentLifecycle;
 use crate::js::{JsFetchId, RealmRequest};
@@ -27,6 +27,7 @@ impl Document {
         if self.install_pending_frame_response() {
             return !self.stop.is_set();
         }
+        self.resume_held_dials();
         self.adopt_dial_completions();
         while let Some(id) = self.due_timer() {
             self.tasks.push(TaskSource::Timer, Task::Timer(id));
@@ -110,6 +111,9 @@ impl Document {
         if !self.tasks.is_empty() || self.frame_loads.has_event() || self.dials.has_queued() {
             return true;
         }
+        if self.dials.has_held() && !self.has_ongoing_traversal() {
+            return true;
+        }
         if self.frame_traversals.is_some() || self.world.borrow().has_frame_navigations() {
             return true;
         }
@@ -171,18 +175,58 @@ impl Document {
     fn adopt_dial_completions(&mut self) {
         let AdoptedDials { settled, abandoned } = self.dials.adopt();
         for (id, completed) in settled {
-            match completed {
-                Ok(done) => self.tasks.push(
-                    TaskSource::Networking,
-                    Task::DialFinished(id, Box::new(done)),
-                ),
-                Err(fail) => self
-                    .tasks
-                    .push(TaskSource::Networking, Task::DialFailed(id, fail)),
-            }
+            self.queue_finished_dial(id, completed);
         }
         for completed in abandoned {
             self.abandon_dial(completed);
+        }
+    }
+
+    pub(super) fn queue_finished_dial(
+        &mut self,
+        id: DialId,
+        completed: Result<CompletedDial, Box<FailedDial>>,
+    ) {
+        let task = match completed {
+            Ok(done) => Task::DialFinished(id, Box::new(done)),
+            Err(fail) => Task::DialFailed(id, fail),
+        };
+        self.tasks.push(TaskSource::Networking, task);
+    }
+
+    fn has_ongoing_traversal(&self) -> bool {
+        self.shared.lock().history.has_ongoing_traversal()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
+    fn resume_held_dials(&mut self) {
+        if self.dials.has_held() && !self.has_ongoing_traversal() {
+            for (id, completed) in self.dials.take_held() {
+                self.queue_finished_dial(id, completed);
+            }
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — a traversal sets the ongoing navigation, which cancels a navigation that did not commit yet, so a finished one waits until the browser applied the traversal.
+    fn run_dial(&mut self, id: DialId, completed: Result<CompletedDial, Box<FailedDial>>) {
+        let context = match &completed {
+            Ok(done) => &done.context,
+            Err(fail) => &fail.context,
+        };
+        if matches!(context, DialContext::FrameLoad { .. }) && self.has_ongoing_traversal() {
+            self.dials.hold(id, completed);
+            return;
+        }
+        let cookies_stored = matches!(&completed, Ok(done) if done.outcome.cookies_stored);
+        match self.dials.settle(id, completed) {
+            Settlement::Abandoned(completed) => self.abandon_dial(completed),
+            Settlement::Delivered(Ok(done)) => self.finish_dial(done),
+            Settlement::Delivered(Err(fail)) => self.fail_dial(&fail),
+            Settlement::Speculative => {
+                if cookies_stored {
+                    self.announce_cookie_changes();
+                }
+            }
         }
     }
 
@@ -511,18 +555,8 @@ impl Document {
     fn run_task(&mut self, task: Task) {
         match task {
             Task::Timer(id) => self.run_timer_task(id),
-            Task::DialFinished(id, done) => {
-                if self.dials.settle(id) {
-                    self.finish_dial(*done);
-                } else {
-                    self.abandon_dial(Ok(*done));
-                }
-            }
-            Task::DialFailed(id, fail) => {
-                if self.dials.settle(id) {
-                    self.fail_dial(&fail);
-                }
-            }
+            Task::DialFinished(id, done) => self.run_dial(id, Ok(*done)),
+            Task::DialFailed(id, fail) => self.run_dial(id, Err(fail)),
             Task::FragmentHashChange { old_url, url } => {
                 self.fire_fragment_hash_change(&old_url, &url);
             }
@@ -721,7 +755,9 @@ impl Document {
                 handling,
             } => self.apply_fragment_navigation(&old_url, &url, handling),
             RealmRequest::Record(event) => self.record_event(RendererEvent::Browser(*event)),
-            RealmRequest::HistoryTraverse { delta, step } => self.queue_traversal(delta, step),
+            RealmRequest::HistoryTraverse { traversal, step } => {
+                self.queue_traversal(traversal, step);
+            }
             RealmRequest::StopLoading => self.stop_loading(),
             RealmRequest::CspViolation(Some(target), violations) => {
                 self.fire_csp_violations(target, &violations);
@@ -945,7 +981,11 @@ impl Document {
         }
         if let crate::js::Script::Module(source) = script {
             // https://html.spec.whatwg.org/multipage/scripting.html#attr-script-type-module
-            self.start_dynamic_module(element, source);
+            if run == crate::js::world::ScriptRunMode::WhenDocumentFinishedParsing {
+                self.prepare_deferred_module(element, &source);
+            } else {
+                self.start_dynamic_module(element, source);
+            }
             return;
         }
         let crate::js::Script::Classic(crate::js::ScriptElementSource::Src(src, blob)) = script
@@ -972,25 +1012,11 @@ impl Document {
             self.reject_script(element, run);
             return;
         }
-        let options = self.world.borrow().subresource_options(element);
-        let mut dial = QueuedDial::new(
+        let dial = self.element_script_dial(
             DialContext::ClassicScript { element, run, blob },
-            crate::protocol::RequestPolicy::ClassicScript {
-                crossorigin: crate::protocol::cross_origin(options.crossorigin),
-            },
             &url,
-            &self.dial_initiator(),
+            element,
         );
-        dial.req.referrer = crate::protocol::ReferrerRequest::Client {
-            url: self.referrer_url(),
-        };
-        dial.req.referrer_policy = options
-            .referrer_policy
-            .map(crate::protocol::referrer_policy)
-            .or(self.world.borrow().doc().policy.referrer_policy)
-            .unwrap_or_default();
-        dial.req.csp = Some(Box::new(self.redirect_gate(net::csp::Destination::Script)));
-        dial.req.integrity = self.script_integrity(element);
         // https://html.spec.whatwg.org/multipage/parsing.html#the-end
         self.queue_dial(dial);
     }
@@ -1057,13 +1083,7 @@ impl Document {
                         .push(TaskSource::DomManipulation, Task::NodeError(element));
                     return;
                 };
-                let base_url = self
-                    .world
-                    .borrow()
-                    .doc()
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| self.url.clone());
+                let base_url = self.base_url();
                 let inputs = self.with_module_root(Some(element), |this| {
                     crate::js::modules::module_fetch_inputs(&this.world.borrow(), name.as_str())
                 });

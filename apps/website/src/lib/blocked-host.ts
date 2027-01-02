@@ -2,7 +2,8 @@ export function isBlockedHost(target: URL): boolean {
   if (target.port !== "" && target.port !== "80" && target.port !== "443") {
     return true
   }
-  const host = target.hostname.toLowerCase()
+  // https://url.spec.whatwg.org/#concept-domain — a trailing dot names the same host
+  const host = target.hostname.toLowerCase().replace(/\.+$/, "")
   if (
     host === "localhost" ||
     host.endsWith(".localhost") ||
@@ -20,10 +21,8 @@ export function isBlockedHost(target: URL): boolean {
       inner === "::" ||
       inner.startsWith("fc") ||
       inner.startsWith("fd") ||
-      inner.startsWith("fe8") ||
-      inner.startsWith("fe9") ||
-      inner.startsWith("fea") ||
-      inner.startsWith("feb") ||
+      // https://www.rfc-editor.org/rfc/rfc4291#section-2.4 — fe80::/10 is link-local and fec0::/10 is site-local
+      /^fe[89a-f]/.test(inner) ||
       inner.startsWith("ff") ||
       inner.startsWith("::ffff:")
     ) {

@@ -95,7 +95,7 @@ pub struct ClientMessage {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScriptLoaded {
     pub worker: u64,
-    pub loaded: bool,
+    pub loaded: Result<(), service_workers::JobError>,
 }
 
 // https://w3c.github.io/ServiceWorker/#installation-algorithm — steps 10-21

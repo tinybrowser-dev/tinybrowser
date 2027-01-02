@@ -277,7 +277,14 @@ pub const fn available() -> bool {
 #[derive(Clone, Copy, Default)]
 pub struct Spawner;
 
+pub struct SpawnerGuard;
+
 impl Spawner {
+    #[must_use]
+    pub const fn enter(&self) -> SpawnerGuard {
+        SpawnerGuard
+    }
+
     #[must_use]
     pub fn capture() -> Option<Self> {
         Some(Self)
@@ -437,41 +444,7 @@ where
     Ok(spawn_local(event_loop()))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EventLoopId;
-
-impl EventLoopId {
-    #[must_use]
-    pub const fn current() -> Self {
-        Self
-    }
-}
-
-pub struct BlockingReceiver<T>(Arc<SyncMutex<Option<T>>>);
-
-pub fn blocking_reply<T: Send + 'static>() -> (impl FnOnce(T) + Send + 'static, BlockingReceiver<T>)
-{
-    let slot = Arc::new(SyncMutex::new(None));
-    let receiver = BlockingReceiver(Arc::clone(&slot));
-    (move |value| *slot.lock() = Some(value), receiver)
-}
-
-impl<T> BlockingReceiver<T> {
-    // https://fetch.spec.whatwg.org/#synchronous-flag — the only thread cannot wait for itself, so a reply that has not arrived yet never will.
-    #[must_use]
-    pub fn wait(self, _limit: Duration) -> Option<T> {
-        self.0.lock().take()
-    }
-}
-
-pub fn block_on_until<F: Future>(
-    future: F,
-    _deadline: Option<Instant>,
-    cancelled: impl Fn() -> bool,
-) -> Option<F::Output> {
-    if cancelled() {
-        return None;
-    }
+pub fn block_on_until<F: Future>(future: F, _deadline: Option<Instant>) -> Option<F::Output> {
     block_on(future).ok()
 }
 

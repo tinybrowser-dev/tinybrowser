@@ -547,29 +547,6 @@ pub(crate) struct Notifier<Out: Direction> {
     tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
 }
 
-pub(crate) struct Responder<Out: Direction> {
-    tx: Sender<Frame<Out::Call, Out::Reply, Out::Notice>>,
-}
-
-impl<Out: Direction> Clone for Responder<Out> {
-    fn clone(&self) -> Self {
-        Self {
-            tx: self.tx.clone(),
-        }
-    }
-}
-
-impl<Out: Direction> Responder<Out> {
-    pub(crate) async fn reply(
-        &self,
-        id: RequestId,
-        body: Out::Reply,
-        queue: Queue,
-    ) -> Result<(), Error> {
-        self.tx.send(Frame::Reply { id, body }, queue).await
-    }
-}
-
 impl<Out: Direction> Clone for Notifier<Out> {
     fn clone(&self) -> Self {
         Self {
@@ -604,12 +581,6 @@ impl<Out: Direction, In: Direction> Server<Out, In> {
 
     pub(crate) fn notifier(&self) -> Notifier<Out> {
         Notifier {
-            tx: self.tx.clone(),
-        }
-    }
-
-    pub(crate) fn responder(&self) -> Responder<Out> {
-        Responder {
             tx: self.tx.clone(),
         }
     }

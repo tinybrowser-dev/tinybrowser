@@ -614,11 +614,6 @@ impl DocMut<'_> {
         Some((ancestors, list))
     }
 
-    #[must_use]
-    pub fn stylesheet_rule_count(&self, node_id: NodeId, path: &[usize]) -> Option<usize> {
-        self.cssom_rule_count(self.node_cssom_sheet.get(&node_id).copied()?, path)
-    }
-
     // https://drafts.csswg.org/cssom/#dom-cssimportrule-stylesheet
     pub fn cssom_import_sheet(&mut self, sheet_id: u64, path: &[usize]) -> Option<u64> {
         let record = self.cssom_sheets.get(&sheet_id)?;
@@ -949,11 +944,6 @@ impl DocMut<'_> {
         <servo_style::properties::LonghandId as servo_style::properties::IndexedId>::COUNT
     }
 
-    #[must_use]
-    pub fn stylesheet_rule_info(&self, node_id: NodeId, path: &[usize]) -> Option<CssRuleInfo> {
-        self.cssom_rule_info(self.node_cssom_sheet.get(&node_id).copied()?, path)
-    }
-
     // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
     pub fn cssom_font_face_id(
         &mut self,
@@ -970,21 +960,6 @@ impl DocMut<'_> {
             rule
         };
         Some(self.font_face_id(&rule, sheet_id))
-    }
-
-    pub fn stylesheet_insert_rule(
-        &mut self,
-        node_id: NodeId,
-        path: &[usize],
-        rule: &str,
-        index: usize,
-    ) -> Result<usize, CssomError> {
-        let sheet_id = self
-            .node_cssom_sheet
-            .get(&node_id)
-            .copied()
-            .ok_or(CssomError::NotFound)?;
-        self.cssom_insert_rule(sheet_id, path, rule, index)
     }
 
     #[expect(
@@ -1106,20 +1081,6 @@ impl DocMut<'_> {
         Ok(index)
     }
 
-    pub fn stylesheet_delete_rule(
-        &mut self,
-        node_id: NodeId,
-        path: &[usize],
-        index: usize,
-    ) -> Result<(), CssomError> {
-        let sheet_id = self
-            .node_cssom_sheet
-            .get(&node_id)
-            .copied()
-            .ok_or(CssomError::NotFound)?;
-        self.cssom_delete_rule(sheet_id, path, index)
-    }
-
     pub fn cssom_delete_rule(
         &mut self,
         sheet_id: u64,
@@ -1207,54 +1168,6 @@ impl DocMut<'_> {
         Some((sheet, ancestors, changed_rule, target, live))
     }
 
-    #[must_use]
-    pub fn stylesheet_rule_style_css_text(
-        &self,
-        node_id: NodeId,
-        path: &[usize],
-    ) -> Option<String> {
-        self.cssom_rule_style_css_text(self.node_cssom_sheet.get(&node_id).copied()?, path)
-    }
-
-    #[must_use]
-    pub fn stylesheet_rule_style_property_names(
-        &self,
-        node_id: NodeId,
-        path: &[usize],
-    ) -> Option<Vec<String>> {
-        self.cssom_rule_style_property_names(self.node_cssom_sheet.get(&node_id).copied()?, path)
-    }
-
-    #[must_use]
-    pub fn stylesheet_rule_style_get_property(
-        &self,
-        node_id: NodeId,
-        path: &[usize],
-        property: &str,
-    ) -> Option<(String, bool)> {
-        self.cssom_rule_style_get_property(
-            self.node_cssom_sheet.get(&node_id).copied()?,
-            path,
-            property,
-        )
-    }
-
-    pub fn stylesheet_rule_style_set_property(
-        &mut self,
-        node_id: NodeId,
-        path: &[usize],
-        property: &str,
-        value: &str,
-        important: bool,
-    ) -> Result<(), CssomError> {
-        let sheet_id = self
-            .node_cssom_sheet
-            .get(&node_id)
-            .copied()
-            .ok_or(CssomError::NotFound)?;
-        self.cssom_rule_style_set_property(sheet_id, path, property, value, important)
-    }
-
     pub fn cssom_rule_style_set_property(
         &mut self,
         sheet_id: u64,
@@ -1335,20 +1248,6 @@ impl DocMut<'_> {
         drop(guard);
         self.dirty_sheet_shadows(sheet_id);
         Ok(())
-    }
-
-    pub fn stylesheet_rule_style_remove_property(
-        &mut self,
-        node_id: NodeId,
-        path: &[usize],
-        property: &str,
-    ) -> Result<String, CssomError> {
-        let sheet_id = self
-            .node_cssom_sheet
-            .get(&node_id)
-            .copied()
-            .ok_or(CssomError::NotFound)?;
-        self.cssom_rule_style_remove_property(sheet_id, path, property)
     }
 
     pub fn cssom_rule_style_remove_property(
@@ -1667,20 +1566,6 @@ impl DocMut<'_> {
         drop(guard);
         self.dirty_sheet_shadows(sheet_id);
         Ok(())
-    }
-
-    pub fn stylesheet_rule_style_set_css_text(
-        &mut self,
-        node_id: NodeId,
-        path: &[usize],
-        css: &str,
-    ) -> Result<(), CssomError> {
-        let sheet_id = self
-            .node_cssom_sheet
-            .get(&node_id)
-            .copied()
-            .ok_or(CssomError::NotFound)?;
-        self.cssom_rule_style_set_css_text(sheet_id, path, css)
     }
 
     pub fn cssom_rule_style_set_css_text(

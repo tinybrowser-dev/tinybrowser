@@ -1733,7 +1733,7 @@ async fn forward_nav_tab_event(
             tab.document_url(FrameId::MAIN).await.unwrap_or_default(),
             NavStage::Loaded,
         ),
-        TabEvent::NavigationFailed(_) => (
+        TabEvent::NavigationFailed { .. } => (
             FrameId::MAIN,
             tab.document_url(FrameId::MAIN).await.unwrap_or_default(),
             NavStage::Failed,
@@ -1741,7 +1741,7 @@ async fn forward_nav_tab_event(
         TabEvent::FrameNavigated { frame, url, .. } => (frame, url, NavStage::Committed),
         TabEvent::FrameDomContentLoaded { frame, url } => (frame, url, NavStage::DomContentLoaded),
         TabEvent::FrameLoad { frame, url } => (frame, url, NavStage::Loaded),
-        TabEvent::Navigated
+        TabEvent::Navigated { .. }
         | TabEvent::FrameAttached { .. }
         | TabEvent::FrameDetached { .. }
         | TabEvent::Console { .. }
@@ -1788,7 +1788,7 @@ fn enqueue_log(log_tx: &mpsc::UnboundedSender<log::LogJob>, job: log::LogJob) {
 // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted — the realm events wait on the new document, which may be blocked in a user prompt, so the commit goes first.
 fn committed_frame(event: &TabEvent) -> Option<FrameId> {
     match event {
-        TabEvent::Navigated => Some(FrameId::MAIN),
+        TabEvent::Navigated { .. } => Some(FrameId::MAIN),
         TabEvent::FrameNavigated { frame, .. } => Some(*frame),
         _ => None,
     }
@@ -1805,11 +1805,11 @@ async fn forward_tab_event(
     match event {
         event @ (TabEvent::NavigationBegan { .. }
         | TabEvent::DocumentCommitted { .. }
-        | TabEvent::Navigated
+        | TabEvent::Navigated { .. }
         | TabEvent::SameDocumentNavigation { .. }
         | TabEvent::DomContentLoaded
         | TabEvent::Load
-        | TabEvent::NavigationFailed(_)
+        | TabEvent::NavigationFailed { .. }
         | TabEvent::FrameNavigated { .. }
         | TabEvent::FrameDomContentLoaded { .. }
         | TabEvent::FrameLoad { .. }

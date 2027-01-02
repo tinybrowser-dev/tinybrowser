@@ -470,8 +470,9 @@ Runs WPT testharness and crashtest files in-process.
   -h, --help        show this help
 
 PATH is relative to the WPT root, such as dom/nodes or dom/events/foo.html.
-Tests come from MANIFEST.json, which `cli.py manifest` builds and stamps;
-reftests and generated worker wrappers are not selected.";
+Tests come from MANIFEST.json, which `cli.py manifest` builds and stamps.
+Testharness tests, crash tests, and reftests run here. Files that only define
+workers, and tests that need a WebDriver, run in the webdriver lane.";
 
 fn path_arg(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<PathBuf, String> {
     args.next()

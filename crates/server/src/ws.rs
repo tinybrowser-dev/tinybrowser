@@ -118,7 +118,7 @@ impl SocketTasks {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, JoinSet<()>> {
+    fn lock(&self) -> rt::SyncMutexGuard<'_, JoinSet<()>> {
         self.tasks.lock()
     }
 }

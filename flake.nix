@@ -30,9 +30,8 @@
       };
       rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
       mbxPackage = mbx.packages.${system}.mbx;
-      # Pinned nightly (rust-toolchain.toml): `[profile.release] rustflags`
-      # (unwind tables off) and `.cargo/config.toml`'s in-tree std both need a
-      # nightly toolchain with `rust-src`.
+      # Pinned nightly (rust-toolchain.toml): `.cargo/config.toml`'s in-tree
+      # std needs a nightly toolchain with `rust-src`.
       runtimeLibs = pkgs.lib.makeLibraryPath [
         pkgs.openssl
         pkgs.stdenv.cc.cc

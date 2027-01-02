@@ -232,9 +232,10 @@ impl Document {
         let rendered_node =
             |id: crate::dom::tree::NodeId| base.get_node(id).is_some() && rendered(id);
         let state = &world.doc().state;
-        // https://html.spec.whatwg.org/multipage/dom.html#unblock-rendering — a script leaves the set when it executes or is disconnected.
+        // https://html.spec.whatwg.org/multipage/dom.html#unblock-rendering — a script leaves the set when it executes, is disconnected, or loses its "render" blocking token.
         let blocking_script = |id: crate::dom::tree::NodeId| {
             state.render_blocking_scripts.contains(&id)
+                && has_render_blocking_token(base, id)
                 && base
                     .get_node(id)
                     .is_some_and(|node| node.flags.is_in_document())

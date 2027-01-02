@@ -3369,6 +3369,47 @@ const RENDER_HTML = `<!doctype html>
 </script>
 </body>`;
 
+const NESTED_INPUT = readFileSync(
+  fileURLToPath(new URL("../../../tests/browser/nested_input.js", import.meta.url)),
+  "utf8",
+);
+
+// https://infra.spec.whatwg.org/#algorithm-limits
+describe("live Wasm nested input", () => {
+  test.each([
+    ["scripts", 300],
+    ["styles", 20_000],
+    ["quadratic", 1000],
+    ["markup", 40],
+    ["boxes", 50],
+    ["drawings", 100],
+  ])("nested %s cannot overflow the stack", async (group, levels) => {
+    await withBrowser(async (browser) => {
+      const context = await browser.createUserContext();
+      const tab = await context.createTab();
+      await tab.setContent("<!doctype html><body>", "http://nested.test/");
+      await tab.evaluate(`${NESTED_INPUT};0`);
+      const names: string[] = JSON.parse(
+        await tab.evaluate(`JSON.stringify(nestedInputs("${group}"))`),
+      );
+      expect(names.length).toBeGreaterThan(0);
+      for (const name of names) {
+        await tab.evaluate(
+          `globalThis.outcome = "pending";
+           feedNestedInput("${group}", "${name}", ${levels}).then((value) => { outcome = value; });
+           0`,
+        );
+        await stepUntil(tab, "outcome", (value) => value !== "pending", 20_000);
+        if (group === "boxes" || group === "drawings") {
+          await tab.captureScreenshot({ width: 400, height: 200 });
+        }
+      }
+      await tab.close();
+      await context.close();
+    });
+  }, 120_000);
+});
+
 describe("live Wasm memory", () => {
   test("rendering in a fresh context and disposing it returns the memory", async () => {
     const memories: WebAssembly.Memory[] = [];

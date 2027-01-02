@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use crate::fixture::{
-    Fixture, TestServer, attach, attach_target, create_target, evaluate, ok, pid_alive,
-    renderer_children, start_daemon,
+    Fixture, TestServer, attach, attach_target, create_target, evaluate, ok, renderer_threads,
+    start_daemon,
 };
 use serde_json::{Value, json};
 
@@ -49,22 +49,11 @@ fn daemon_pid(fixture: &Fixture) -> u32 {
     u32::try_from(fixture.wait_json()["pid"].as_u64().expect("daemon pid")).expect("pid")
 }
 
-fn wait_for_renderers(daemon: u32, expect_empty: bool, timeout: Duration) {
-    test_support::wait_until(
-        &format!(
-            "the renderer children to be {}",
-            if expect_empty { "absent" } else { "present" }
-        ),
-        timeout,
-        || (renderer_children(daemon).is_empty() == expect_empty).then_some(()),
-    );
-}
-
 fn wait_for_renderer_count(daemon: u32, expected: usize, timeout: Duration) {
     test_support::wait_until(
         &format!("the renderer count to reach {expected}"),
         timeout,
-        || (renderer_children(daemon).len() == expected).then_some(()),
+        || (renderer_threads(daemon).len() == expected).then_some(()),
     );
 }
 
@@ -468,59 +457,27 @@ fn serve_page(title: &'static str) -> (u16, TestServer) {
 }
 
 #[test]
-fn blank_targets_stay_virtual_and_idle_processes_collapse_to_one_spare() {
+fn blank_targets_stay_virtual_and_a_closed_tab_ends_its_renderer() {
     let mut fixture = Fixture::new("tinybrowser-renderer");
     fixture.spawn_daemon();
     let _ = fixture.wait_json();
     let mut client = fixture.connect();
     let daemon = daemon_pid(&fixture);
-    wait_for_renderers(daemon, false, Duration::from_secs(5));
-    let initial_targets = target_ids(&mut client);
-    assert_eq!(
-        initial_targets.len(),
-        1,
-        "daemon starts with one initial tab"
-    );
-    let before = renderer_children(daemon).len();
-
     let created = create(&mut client);
-    std::thread::sleep(Duration::from_millis(100));
     assert_eq!(
-        renderer_children(daemon).len(),
-        before,
-        "creating a blank target must not consume the spare"
+        target_ids(&mut client).len(),
+        2,
+        "the initial tab and the created one"
+    );
+    assert!(
+        renderer_threads(daemon).is_empty(),
+        "a blank target needs no renderer"
     );
 
     assert_eq!(eval(&mut client, &created, "2+2").unwrap(), "4");
-    wait_for_renderer_count(daemon, before + 1, Duration::from_secs(5));
+    assert_eq!(renderer_threads(daemon).len(), 1);
     close(&mut client, &created);
-    wait_for_renderer_count(daemon, before, Duration::from_secs(5));
-
-    close(&mut client, &initial_targets[0]);
-    wait_for_renderer_count(daemon, before, Duration::from_secs(5));
-}
-
-#[test]
-fn renderers_exit_when_the_daemon_is_killed() {
-    let mut fixture = Fixture::new("tinybrowser-renderer");
-    fixture.spawn_daemon();
-    let _ = fixture.wait_json();
-    let daemon = daemon_pid(&fixture);
-    wait_for_renderers(daemon, false, Duration::from_secs(5));
-    let renderers = renderer_children(daemon);
-    assert!(!renderers.is_empty(), "initial tab must have a renderer");
-
-    let killed = std::process::Command::new("kill")
-        .args(["-9", &daemon.to_string()])
-        .status()
-        .expect("kill");
-    assert!(killed.success(), "SIGKILL daemon");
-
-    test_support::wait_until(
-        "the renderers to exit with their daemon",
-        Duration::from_secs(5),
-        || (!renderers.iter().any(|pid| pid_alive(*pid))).then_some(()),
-    );
+    wait_for_renderer_count(daemon, 0, Duration::from_secs(5));
 }
 
 #[test]
@@ -530,14 +487,16 @@ fn log_level_reaches_the_daemon_file() {
     let _ = fixture.wait_json();
     let mut client = fixture.connect();
     let created = create(&mut client);
+    assert_eq!(eval(&mut client, &created, "2+2").unwrap(), "4");
 
     let path = fixture.data().join("tinybrowser/logs/default.log");
     test_support::wait_until(
-        "the daemon log to record the renderer ready",
+        "the daemon log to record the renderer",
         Duration::from_secs(5),
         || {
             let read = std::fs::read_to_string(&path).ok()?;
-            (read.contains(" DEBUG daemon ") && read.contains(" INFO renderer ready")).then_some(())
+            (read.contains(" DEBUG daemon ") && read.contains(" DEBUG browser::renderers "))
+                .then_some(())
         },
     );
     close(&mut client, &created);
@@ -577,7 +536,7 @@ fn set_and_assert_timezone(client: &mut cdp::Client, target: &str, session: &str
 // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks
 // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
 #[test]
-fn same_site_tabs_share_one_renderer_with_isolated_groups_and_timezones() {
+fn related_tabs_share_a_renderer_and_unrelated_tabs_of_the_site_do_not() {
     let server = TestServer::start(
         vec![(
             "/",
@@ -592,7 +551,6 @@ fn same_site_tabs_share_one_renderer_with_isolated_groups_and_timezones() {
     fixture.spawn_daemon();
     let _ = fixture.wait_json();
     let daemon = daemon_pid(&fixture);
-    wait_for_renderer_count(daemon, 1, Duration::from_secs(5));
     let mut client = fixture.connect();
     let first = create(&mut client);
     let first_session = attach_target(&mut client, &first);
@@ -601,7 +559,7 @@ fn same_site_tabs_share_one_renderer_with_isolated_groups_and_timezones() {
         .expect("enable");
     navigate(&mut client, &first_session, &url);
     wait_for_url(&mut client, &first, &url, "the first page to load");
-    wait_for_renderer_count(daemon, 2, Duration::from_secs(5));
+    wait_for_renderer_count(daemon, 1, Duration::from_secs(5));
 
     let known = target_ids(&mut client);
     assert_eq!(
@@ -619,7 +577,11 @@ fn same_site_tabs_share_one_renderer_with_isolated_groups_and_timezones() {
             .find(|id| !known.contains(id))
     });
     wait_for_url(&mut client, &popup, &url, "the popup to load");
-    assert_eq!(renderer_children(daemon).len(), 2);
+    assert_eq!(
+        renderer_threads(daemon).len(),
+        1,
+        "a popup shares its opener's renderer"
+    );
     assert_eq!(
         eval(&mut client, &first, "window.marker = 41").unwrap(),
         "41"
@@ -637,9 +599,9 @@ fn same_site_tabs_share_one_renderer_with_isolated_groups_and_timezones() {
     navigate(&mut client, &second_session, &url);
     wait_for_url(&mut client, &second, &url, "the second page to load");
     assert_eq!(
-        renderer_children(daemon).len(),
+        renderer_threads(daemon).len(),
         2,
-        "independent same-site tabs share one renderer process"
+        "an unrelated tab of the same site gets its own renderer"
     );
     assert_eq!(
         eval(&mut client, &second, "typeof window.marker").unwrap(),
@@ -663,7 +625,95 @@ fn same_site_tabs_share_one_renderer_with_isolated_groups_and_timezones() {
     assert_eq!(eval(&mut client, &second, "2+2").unwrap(), "4");
     close(&mut client, &popup);
     close(&mut client, &second);
-    wait_for_renderer_count(daemon, 1, Duration::from_secs(5));
+    wait_for_renderer_count(daemon, 0, Duration::from_secs(5));
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-formalism
+#[test]
+fn a_busy_tab_never_blocks_an_unrelated_tab_of_its_site() {
+    let (port, _server) = serve_page("site");
+    let (fixture, mut client) = start_daemon("tinybrowser-renderer-busy-site", &[]);
+    let url = format!("http://127.0.0.1:{port}/");
+    let idle = create_target(&mut client, &url);
+    let busy = create_target(&mut client, &url);
+    for target in [&idle, &busy] {
+        wait_for_url(&mut client, target, &url, "the page to load");
+    }
+
+    let endpoint = fixture.endpoint();
+    let runner = std::thread::spawn(move || {
+        let mut runner = cdp::Client::connect(endpoint).expect("runner connect");
+        eval(
+            &mut runner,
+            &busy,
+            "for (const end = performance.now() + 1500; performance.now() < end;) {} 7",
+        )
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    assert_eq!(eval(&mut client, &idle, "2+2").unwrap(), "4");
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "a busy tab froze another tab of its site: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(runner.join().expect("runner").unwrap(), "7");
+}
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-top-level-traversable
+#[test]
+fn closing_a_tab_while_its_cross_site_frame_loads_keeps_its_neighbor_alive() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/neighbor",
+                ok("text/html", b"<!doctype html><script>self.marker = 41</script>"),
+            ),
+            (
+                "/embedder",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script>addEventListener('message', () => { self.busy = true });\
+                      const frame = document.createElement('iframe');\
+                      frame.src = `http://frame.test:${location.port}/busy`;\
+                      document.documentElement.append(frame);</script>",
+                ),
+            ),
+            (
+                "/busy",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script>let count = 0; setInterval(() => {\
+                      const script = document.createElement('script');\
+                      script.src = '/script?' + count++; document.head.append(script); }, 0);\
+                      parent.postMessage('busy', '*');</script>",
+                ),
+            ),
+            ("/script", ok("text/javascript", b"")),
+        ],
+        None,
+    );
+    let port = server.address().port();
+    let (_fixture, mut client) = start_daemon(
+        "tinybrowser-renderer-closed-neighbor",
+        &["--resolve", "*.test=127.0.0.1"],
+    );
+    let neighbor = create_target(&mut client, &format!("http://page.test:{port}/neighbor"));
+    test_support::wait_until("the neighbor to load", Duration::from_secs(5), || {
+        (eval(&mut client, &neighbor, "self.marker").ok()? == "41").then_some(())
+    });
+    for round in 0..10 {
+        let embedder = create_target(&mut client, &format!("http://page.test:{port}/embedder"));
+        test_support::wait_until("the frame to load scripts", Duration::from_secs(5), || {
+            (eval(&mut client, &embedder, "self.busy").ok()? == "true").then_some(())
+        });
+        close(&mut client, &embedder);
+        assert_eq!(
+            eval(&mut client, &neighbor, "self.marker"),
+            Ok("41".to_owned()),
+            "round {round}"
+        );
+    }
 }
 
 // https://tc39.es/ecma262/#sec-agents

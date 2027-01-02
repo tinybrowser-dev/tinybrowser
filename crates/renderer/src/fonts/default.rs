@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use super::{FontConfig, Fonts, install_builtin_fallback};
 
 pub(super) fn system() -> Fonts {
@@ -25,9 +23,4 @@ pub(super) fn font_config() -> &'static FontConfig {
         user_dirs: Vec::new(),
     };
     &DEFAULT
-}
-
-pub(super) fn preload_system_fonts() -> Vec<PathBuf> {
-    let _ = Fonts::system();
-    Vec::new()
 }

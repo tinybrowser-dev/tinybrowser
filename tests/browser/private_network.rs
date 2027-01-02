@@ -2,7 +2,7 @@ use serde_json::json;
 
 use crate::fixture::{
     Fixture, PIXEL, TestServer, attach, evaluate, ok, open_page, poll_until, redirect,
-    redirect_status, renderer_children, server,
+    redirect_status, renderer_threads, server,
 };
 
 // https://wicg.github.io/private-network-access/#integration-with-fetch
@@ -101,7 +101,7 @@ fn a_same_site_redirect_to_loopback_hands_off_to_the_browser() {
     let daemon =
         u32::try_from(fixture.wait_json()["pid"].as_u64().expect("daemon pid")).expect("pid");
     let initial = poll_until("the first renderer", || {
-        renderer_children(daemon).first().copied()
+        renderer_threads(daemon).first().copied()
     });
     let secret = local.wait("/secret");
     assert!(
@@ -115,8 +115,8 @@ fn a_same_site_redirect_to_loopback_hands_off_to_the_browser() {
     });
     assert_eq!(href, json!(local_url));
     poll_until("a renderer swap", || {
-        let now = renderer_children(daemon);
-        now.iter().any(|pid| *pid != initial).then_some(())
+        let now = renderer_threads(daemon);
+        now.iter().any(|thread| *thread != initial).then_some(())
     });
 }
 

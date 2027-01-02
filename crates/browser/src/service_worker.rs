@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 use ::extensions::{ExtensionApiEvent, ExtensionId};
@@ -40,14 +40,14 @@ pub(crate) trait RendererHosts: Send + Sync {
 // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a worker is hosted by a renderer the browser chooses, never by a client's renderer.
 pub(crate) struct BrowserRendererHosts {
     browser: std::sync::Weak<crate::context::BrowserContext>,
-    renderers: std::sync::Weak<crate::manager::RendererProcessManager>,
+    renderers: std::sync::Weak<crate::manager::RendererManager>,
     user_context: crate::context::UserContextId,
 }
 
 impl BrowserRendererHosts {
     pub(crate) fn new(
         browser: std::sync::Weak<crate::context::BrowserContext>,
-        renderers: std::sync::Weak<crate::manager::RendererProcessManager>,
+        renderers: std::sync::Weak<crate::manager::RendererManager>,
         user_context: crate::context::UserContextId,
     ) -> Self {
         Self {
@@ -81,15 +81,17 @@ impl RendererHosts for BrowserRendererHosts {
                 .service_worker_partition(&user_context)
                 .ok_or_else(|| io::Error::other("user context is closed"))?;
             renderers
-                .acquire(
-                    crate::assignment::AssignmentClient::ServiceWorker { space },
-                    user_context,
-                    site,
-                    // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a worker assignment holds no browsing context group.
-                    crate::manager::RendererGroup::ServiceWorker,
+                .acquire(crate::manager::AssignmentRequest {
+                    client: crate::assignment::AssignmentClient::ServiceWorker { space },
+                    lock: crate::link::RendererLock {
+                        user_context,
+                        site,
+                        // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a worker assignment holds no browsing context group.
+                        group: crate::manager::RendererGroup::ServiceWorker,
+                    },
                     network,
                     partition,
-                )
+                })
                 .await
         })
     }
@@ -655,7 +657,8 @@ impl State {
             .iter()
             .find_map(|(job, local)| (*local == worker).then_some(*job))
         {
-            self.registry.script_loaded(JobId::new(job), false);
+            self.registry
+                .script_loaded(JobId::new(job), Err(JobError::Type));
         }
         self.held.remove(&worker);
         self.pending.remove(&worker);
@@ -961,7 +964,7 @@ impl ServiceWorkerBroker {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> rt::SyncMutexGuard<'_, State> {
         self.state.lock()
     }
 
@@ -2088,7 +2091,12 @@ impl ServiceWorkerBroker {
     }
 
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
-    pub(crate) fn script_loaded(self: &Arc<Self>, worker: u64, loaded: bool, caller: RendererId) {
+    pub(crate) fn script_loaded(
+        self: &Arc<Self>,
+        worker: u64,
+        loaded: Result<(), JobError>,
+        caller: RendererId,
+    ) {
         self.enter(|state| {
             state.starting_ids.remove(&worker);
             if state
@@ -2105,7 +2113,7 @@ impl ServiceWorkerBroker {
             {
                 state.registry.script_loaded(JobId::new(job), loaded);
             }
-            if loaded {
+            if loaded.is_ok() {
                 state.registry.worker_started(worker);
                 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a job's queued tasks wait for install and onInstalled, so only an already registered worker flushes on start.
                 if !state.job_workers.values().any(|local| *local == worker) {

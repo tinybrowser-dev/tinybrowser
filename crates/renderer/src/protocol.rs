@@ -479,6 +479,14 @@ impl HyperlinkDownload {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedTraversal {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — the browser names it again when it applied the traversal.
+    pub id: u64,
+    pub delta: i32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BrowserEvent {
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
@@ -544,7 +552,7 @@ pub enum BrowserEvent {
     },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — the traversals one task asked for travel together, so the browser can tell which loads the later ones replace.
     HistoryTraversal {
-        deltas: Vec<i32>,
+        traversals: Vec<QueuedTraversal>,
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#sync-navigation-steps-queue-jumping-examples — the synchronous navigations this renderer finished after the first of these was queued.
         steps_since: u64,
         // https://github.com/whatwg/html/issues/11562 — the frame's navigation generation when these traversals were queued.
@@ -1324,19 +1332,16 @@ fn cross_origin_opener_policy(headers: &[(String, String)]) -> CrossOriginOpener
     }
 }
 
-// https://html.spec.whatwg.org/multipage/browsers.html#cross-origin-embedder-policies
+// https://html.spec.whatwg.org/multipage/browsers.html#obtain-an-embedder-policy
 #[must_use]
 pub fn cross_origin_embedder_policy(headers: &[(String, String)]) -> CrossOriginEmbedderPolicy {
     let Some(value) = net::combined_header_in(headers, "cross-origin-embedder-policy") else {
         return CrossOriginEmbedderPolicy::UnsafeNone;
     };
-    let value = value.trim();
-    if value.eq_ignore_ascii_case("require-corp") {
-        CrossOriginEmbedderPolicy::RequireCorp
-    } else if value.eq_ignore_ascii_case("credentialless") {
-        CrossOriginEmbedderPolicy::Credentialless
-    } else {
-        CrossOriginEmbedderPolicy::UnsafeNone
+    match structured_field_item_token(&value) {
+        Some("require-corp") => CrossOriginEmbedderPolicy::RequireCorp,
+        Some("credentialless") => CrossOriginEmbedderPolicy::Credentialless,
+        _ => CrossOriginEmbedderPolicy::UnsafeNone,
     }
 }
 
@@ -1592,6 +1597,36 @@ pub struct DocumentRestore {
     pub state: Option<String>,
     pub persisted: PersistedState,
     pub nested: Vec<NestedNavigable>,
+    pub navigation_type: NavigationType,
+}
+
+// https://w3c.github.io/navigation-timing/#dom-navigationtimingtype
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NavigationType {
+    #[default]
+    Navigate,
+    Reload,
+    BackForward,
+}
+
+impl NavigationType {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Navigate => "navigate",
+            Self::Reload => "reload",
+            Self::BackForward => "back_forward",
+        }
+    }
+
+    // https://github.com/whatwg/html/issues/12872 — a traversal loads the entry the iframe showed, and a reload loads its attributes again, as in Chromium.
+    #[must_use]
+    pub fn nested(self) -> (NestedLoad, Self) {
+        match self {
+            Self::Navigate | Self::Reload => (NestedLoad::Attributes, Self::Navigate),
+            Self::BackForward => (NestedLoad::Entry, Self::BackForward),
+        }
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
@@ -1605,7 +1640,7 @@ pub struct NestedNavigable {
     pub restore: DocumentRestore,
 }
 
-// https://github.com/whatwg/html/issues/12872 — a traversal loads the entry the iframe showed, and a reload loads its attributes again, as in Chromium.
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NestedLoad {
     Entry,
@@ -2098,10 +2133,13 @@ pub trait NetworkHost: Send + Sync + 'static {
         false
     }
 
+    fn end_renderer(&self);
+
+    // https://xhr.spec.whatwg.org/#the-send( — a synchronous request holds the page until it settles; without a limit only the request's own timeout ends it.
     fn dial_blocking(
         &self,
         request: DialRequest,
-        timeout: std::time::Duration,
+        limit: Option<std::time::Duration>,
     ) -> Result<DialOutcome, DialFailure>;
 
     // https://fetch.spec.whatwg.org/#concept-http-network-fetch — a chunk may take arbitrarily long to arrive, so the wait never blocks the event loop.
@@ -2111,9 +2149,6 @@ pub trait NetworkHost: Send + Sync + 'static {
 
     // https://fetch.spec.whatwg.org/#concept-request-transmit-body
     fn send_upload(&self, upload: UploadId, part: UploadPart, completion: UploadCompletion);
-
-    // https://xhr.spec.whatwg.org/#the-send(
-    fn dial_sync(&self, request: DialRequest) -> Result<DialOutcome, DialFailure>;
 
     // https://websockets.spec.whatwg.org/#concept-websocket-establish
     fn websocket_open(&self, request: WebSocketOpenRequest) -> bool {
@@ -2150,10 +2185,12 @@ impl NetworkHost for NoNetwork {
         rt::Clock::default()
     }
 
+    fn end_renderer(&self) {}
+
     fn dial_blocking(
         &self,
         _request: DialRequest,
-        _timeout: std::time::Duration,
+        _limit: Option<std::time::Duration>,
     ) -> Result<DialOutcome, DialFailure> {
         Err(DialFailure::Connect)
     }
@@ -2166,11 +2203,6 @@ impl NetworkHost for NoNetwork {
 
     fn send_upload(&self, _upload: UploadId, _part: UploadPart, completion: UploadCompletion) {
         completion(false);
-    }
-
-    // https://xhr.spec.whatwg.org/#the-send(
-    fn dial_sync(&self, _request: DialRequest) -> Result<DialOutcome, DialFailure> {
-        Err(DialFailure::Connect)
     }
 }
 
@@ -2646,6 +2678,54 @@ impl BrowsingContextHost for NoBrowsingContextHost {
     fn window_post_message(&self, _window: WindowId, _message: PostedMessage) {}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScriptKind {
+    Classic,
+    Module,
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/code_cache/generated_code_cache.cc — an entry is named by the content of the script, so it can never be used for another source
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ScriptKey {
+    kind: ScriptKind,
+    source_digest: [u8; 32],
+}
+
+impl ScriptKey {
+    #[must_use]
+    pub fn new(kind: ScriptKind, source: &str) -> Self {
+        use sha2::Digest as _;
+        Self {
+            kind,
+            source_digest: sha2::Sha256::digest(source.as_bytes()).into(),
+        }
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> ScriptKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub fn source_digest(&self) -> &[u8; 32] {
+        &self.source_digest
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScriptLookup {
+    Hit(#[serde(with = "net::wire_bytes::vec_u8")] Vec<u8>),
+    Miss,
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/code_cache_host_impl.cc — a renderer that is not locked to a site has no code cache
+    Unavailable,
+}
+
+pub trait ScriptCacheHost: Send + Sync + 'static {
+    fn cached_script(&self, key: &ScriptKey) -> ScriptLookup;
+
+    fn cache_script(&self, key: &ScriptKey, bytecode: Vec<u8>);
+}
+
 pub trait MessagingHost: Send + Sync + 'static {
     fn broadcast_post(&self, origin: &StorageKey, name: &str, payload: &str, channel: u64);
 }
@@ -2759,7 +2839,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     fn post_client_message(&self, worker: u64, client: &ClientId, data: &str, ports: &[String]);
 
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
-    fn service_worker_script_loaded(&self, worker: u64, loaded: bool);
+    fn service_worker_script_loaded(&self, worker: u64, loaded: Result<(), JobError>);
 
     // https://w3c.github.io/ServiceWorker/#installation-algorithm — steps 10-21
     fn service_worker_install_finished(&self, worker: u64, success: bool);
@@ -2895,7 +2975,13 @@ pub struct PostedMessage {
 }
 
 pub trait BrowserServices:
-    NetworkHost + StorageHost + BrowsingContextHost + MessagingHost + ExtensionHost + ServiceWorkerHost
+    NetworkHost
+    + StorageHost
+    + BrowsingContextHost
+    + MessagingHost
+    + ExtensionHost
+    + ServiceWorkerHost
+    + ScriptCacheHost
 {
 }
 
@@ -2906,6 +2992,7 @@ impl<T> BrowserServices for T where
         + MessagingHost
         + ExtensionHost
         + ServiceWorkerHost
+        + ScriptCacheHost
 {
 }
 
@@ -2958,6 +3045,8 @@ pub struct PointerActionProps {
     pub pressure: Option<f64>,
     pub tangential_pressure: Option<f64>,
     pub twist: Option<f64>,
+    pub tilt_x: Option<f64>,
+    pub tilt_y: Option<f64>,
     pub altitude_angle: Option<f64>,
     pub azimuth_angle: Option<f64>,
     pub modifiers: Modifiers,

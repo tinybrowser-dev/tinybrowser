@@ -1,14 +1,11 @@
 pub mod browsing;
 pub mod messaging;
-pub mod network;
+pub mod script_cache;
 pub mod storage;
 pub mod websocket;
 pub mod worker;
 
-use renderer::{
-    BodyPart, DialFailure, DialOutcome, ExecutionTarget, FrameId, StorageChange, StorageError,
-    WindowId,
-};
+use renderer::{ExecutionTarget, FrameId, StorageChange, StorageError, WindowId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +13,6 @@ use super::payload::{self, ReplyMismatch};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServiceCall {
-    Network(NetworkCall),
     Storage(StorageCall),
     BrowsingContext(BrowsingContextCall),
     Messaging(MessagingCall),
@@ -24,6 +20,7 @@ pub enum ServiceCall {
     Extension(Extension),
     ContentScripts(ContentScripts),
     ServiceWorker(ServiceWorkerCall),
+    ScriptCache(ScriptCacheCall),
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api — the caller context and frame name the extension identity, which the browser validates.
@@ -39,15 +36,6 @@ pub struct Extension {
 pub struct ContentScripts {
     pub frame: FrameId,
     pub url: url::Url,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum NetworkCall {
-    Dial(network::Dial),
-    CancelDial(network::CancelDial),
-    ReadBody(network::ReadBody),
-    CancelStream(network::CancelStream),
-    SendUpload(network::SendUpload),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,6 +76,13 @@ pub enum BrowsingContextCall {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MessagingCall {
     BroadcastPost(messaging::BroadcastPost),
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/public/mojom/loader/code_cache.mojom
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ScriptCacheCall {
+    Load(script_cache::Load),
+    Store(script_cache::Store),
 }
 
 // https://websockets.spec.whatwg.org/#the-websocket-interface
@@ -145,15 +140,6 @@ macro_rules! service_requests {
     };
 }
 
-service_requests!(network in NetworkCall as Network {
-    Dial => Result<DialOutcome, DialFailure>,
-    CancelDial => (),
-    ReadBody => Result<BodyPart, DialFailure>,
-    CancelStream => (),
-    // https://fetch.spec.whatwg.org/#concept-request-transmit-body — false once the network reads no more of the body.
-    SendUpload => bool,
-});
-
 service_requests!(storage in StorageCall as Storage {
     Get => Option<String>,
     Keys => Vec<String>,
@@ -190,6 +176,11 @@ service_requests!(browsing in BrowsingContextCall as BrowsingContext {
 
 service_requests!(messaging in MessagingCall as Messaging {
     BroadcastPost => (),
+});
+
+service_requests!(script_cache in ScriptCacheCall as ScriptCache {
+    Load => renderer::ScriptLookup,
+    Store => (),
 });
 
 service_requests!(websocket in WebSocketCall as WebSocket {
