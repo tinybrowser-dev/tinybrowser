@@ -32,6 +32,8 @@ await page.goto("https://example.com")
 console.log(await page.title())
 ```
 
+A working connection says nothing about the web APIs a page needs. If a test depends on a certain DOM or CSS feature, run it in Chromium too, and look the feature up on the [Web Platform Tests dashboard](https://tinybrowser.ericc.ch/wpt/).
+
 ### Selenium (WebDriver Classic / BiDi)
 
 Point any WebDriver client at `http://127.0.0.1:<port>` (`POST /session` for Classic, `ws://127.0.0.1:<port>/session` for BiDi).
