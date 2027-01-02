@@ -40,14 +40,14 @@ pub(crate) trait RendererHosts: Send + Sync {
 // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a worker is hosted by a renderer the browser chooses, never by a client's renderer.
 pub(crate) struct BrowserRendererHosts {
     browser: std::sync::Weak<crate::context::BrowserContext>,
-    renderers: std::sync::Weak<crate::manager::RendererProcessManager>,
+    renderers: std::sync::Weak<crate::manager::RendererManager>,
     user_context: crate::context::UserContextId,
 }
 
 impl BrowserRendererHosts {
     pub(crate) fn new(
         browser: std::sync::Weak<crate::context::BrowserContext>,
-        renderers: std::sync::Weak<crate::manager::RendererProcessManager>,
+        renderers: std::sync::Weak<crate::manager::RendererManager>,
         user_context: crate::context::UserContextId,
     ) -> Self {
         Self {
@@ -81,15 +81,17 @@ impl RendererHosts for BrowserRendererHosts {
                 .service_worker_partition(&user_context)
                 .ok_or_else(|| io::Error::other("user context is closed"))?;
             renderers
-                .acquire(
-                    crate::assignment::AssignmentClient::ServiceWorker { space },
-                    user_context,
-                    site,
-                    // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a worker assignment holds no browsing context group.
-                    crate::manager::RendererGroup::ServiceWorker,
+                .acquire(crate::manager::AssignmentRequest {
+                    client: crate::assignment::AssignmentClient::ServiceWorker { space },
+                    lock: crate::link::RendererLock {
+                        user_context,
+                        site,
+                        // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a worker assignment holds no browsing context group.
+                        group: crate::manager::RendererGroup::ServiceWorker,
+                    },
                     network,
                     partition,
-                )
+                })
                 .await
         })
     }

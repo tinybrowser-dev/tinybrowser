@@ -61,7 +61,7 @@ pub use engine::{
     DEFAULT_VIEWPORT, Engine, EngineGroup, Override, ScriptInstallTiming, decode_data_url,
     decode_data_url_bounded,
 };
-pub use fonts::{FontConfig, Fonts, font_config, install_font_config, preload_system_fonts};
+pub use fonts::{FontConfig, Fonts, font_config, install_font_config};
 pub use history_url::can_have_url_rewritten;
 pub use locale::is_structurally_valid_language_tag;
 pub use render::{FrameDelta, RgbaImage, RgbaPatch};

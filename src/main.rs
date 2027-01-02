@@ -3,6 +3,7 @@
 mod cli;
 mod daemon;
 mod extension;
+mod sandbox;
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -11,7 +12,7 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use browser::Profile;
-use cli::{LogConfig, Mode, RendererConfig, ServeConfig, StartConfig};
+use cli::{LogConfig, Mode, ServeConfig, StartConfig};
 use daemon::{DaemonStatus, Readiness};
 
 fn main() -> ExitCode {
@@ -40,7 +41,6 @@ fn run(mode: Mode, raw_args: &[OsString], handshake: Option<daemon::HandshakeCha
         Mode::Start(config) => start(&config, raw_args),
         Mode::Stop { profile } => stop(&profile),
         Mode::Status { profile } => status(&profile),
-        Mode::Renderer(config) => renderer(&config),
         Mode::Extension(mode) => extension(mode),
     }
 }
@@ -124,22 +124,6 @@ fn status(profile: &Profile) -> ExitCode {
             ExitCode::from(1)
         }
     }
-}
-
-fn renderer(config: &RendererConfig) -> ExitCode {
-    if let Err(error) = install_logger(&config.log, None) {
-        report(&error);
-        return ExitCode::from(2);
-    }
-    let code = match browser::child::serve(config.sandbox, config.fonts.clone()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            logging::error!(target: "renderer", "{}", error_chain(&error));
-            ExitCode::from(1)
-        }
-    };
-    flush_logs();
-    code
 }
 
 fn extension(mode: cli::ExtensionMode) -> ExitCode {

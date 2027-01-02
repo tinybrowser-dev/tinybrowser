@@ -1,417 +1,108 @@
-use rt::SyncMutex;
-use std::collections::{HashMap, VecDeque};
-use std::future::Future;
 use std::io;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use renderer::{DialCancellation, DialCompletion, DialFailure, DialRequest, Stop};
-use tokio::sync::{Notify, watch};
+use tokio::sync::Notify;
 
-use crate::carrier::{FRAME_CAPACITY, RendererCarrier, RendererLink};
-use crate::exchange::{self, Frame, Queue, RequestId};
+use super::{KillSwitch, Uplink};
+use crate::exchange;
 use crate::prompt::PromptHandler;
-use crate::renderer_session::{HostClient, ServiceCompletion, Session, SyncServiceHost};
-use crate::wire::{
-    BrowserCall, FromRenderer, NetworkCall, RendererAssignmentId, RendererNotice, ServiceCall,
-    ServicePayload, ToRenderer,
-    service::{network, websocket},
-};
+use crate::renderer_session::{HostClient, Session, SessionSetup};
+use crate::wire::ToRenderer;
 
-// https://html.spec.whatwg.org/multipage/browsers.html#top-level-browsing-context — a page runs the same Rust DOM and layout code on an embedded renderer thread as in the renderer process, whose main thread gets the platform default stack, so this thread reserves the same amount: deep document walks and serializations recurse past a smaller one.
-const EMBEDDED_RENDERER_STACK_BYTES: usize = 8 * 1024 * 1024;
+// https://html.spec.whatwg.org/multipage/browsers.html#top-level-browsing-context — deep DOM and layout walks recurse past Rust's 2 MiB default thread stack, so a renderer thread reserves the platform main-thread stack size.
+const RENDERER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-pub struct EmbeddedCarrier {
-    prompt_handler: Option<Arc<PromptHandler>>,
-    turn_budget: std::time::Duration,
-    expose_gc: bool,
+#[derive(Clone)]
+pub struct RendererOptions {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a host that drives the clock must regain control between page turns.
+    pub turn_budget: std::time::Duration,
+    // https://testutils.spec.whatwg.org/#the-testutils-namespace — test harnesses opt in to exposing `globalThis.gc` so WPT GC crash tests invoke QuickJS GC directly.
+    pub expose_gc: bool,
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
+    pub prompt_handler: Option<Arc<PromptHandler>>,
 }
 
-impl Default for EmbeddedCarrier {
+impl Default for RendererOptions {
     fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EmbeddedCarrier {
-    #[must_use]
-    pub const fn new() -> Self {
         Self {
-            prompt_handler: None,
             turn_budget: renderer::TURN_SCRIPT_BUDGET,
             expose_gc: false,
+            prompt_handler: None,
         }
-    }
-
-    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a host that drives the clock must regain control between page turns.
-    #[must_use]
-    pub const fn with_turn_budget(mut self, turn_budget: std::time::Duration) -> Self {
-        self.turn_budget = turn_budget;
-        self
-    }
-
-    // https://testutils.spec.whatwg.org/#the-testutils-namespace — test harnesses opt in to exposing `globalThis.gc` so WPT GC crash tests invoke QuickJS GC directly.
-    #[must_use]
-    pub const fn with_expose_gc(mut self, expose_gc: bool) -> Self {
-        self.expose_gc = expose_gc;
-        self
-    }
-
-    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
-    #[must_use]
-    pub fn with_prompt_handler(mut self, handler: Arc<PromptHandler>) -> Self {
-        self.prompt_handler = Some(handler);
-        self
     }
 }
 
-impl RendererCarrier for EmbeddedCarrier {
-    fn prompt_handler(&self) -> Option<Arc<PromptHandler>> {
-        self.prompt_handler.clone()
-    }
+pub(super) struct RendererThread {
+    pub(super) inbox: exchange::Receiver<ToRenderer>,
+    pub(super) uplink: Uplink,
+    pub(super) host: Arc<dyn HostClient>,
+    pub(super) kill: KillSwitch,
+    pub(super) identity: net::ValidIdentity,
+    pub(super) js_heap_limit: renderer::JsHeapLimit,
+    pub(super) turn_budget: std::time::Duration,
+}
 
-    fn spawn(
-        &self,
-        kill: watch::Receiver<bool>,
-    ) -> Pin<Box<dyn Future<Output = io::Result<RendererLink>> + Send + '_>> {
-        let turn_budget = self.turn_budget;
-        let expose_gc = self.expose_gc;
-        Box::pin(async move {
-            let (to_renderer, to_renderer_rx) = exchange::pair(FRAME_CAPACITY, FRAME_CAPACITY);
-            let (from_renderer_tx, from_renderer) = exchange::pair(FRAME_CAPACITY, FRAME_CAPACITY);
-            let (broken, broken_rx) = watch::channel(false);
-            let (services, services_rx) = tokio::sync::oneshot::channel();
-            let stop = Arc::new(Stop::new());
-            // https://fetch.spec.whatwg.org/#concept-stream — a renderer reads a body synchronously, so native gives it its own thread while the browser keeps streaming.
-            let task = rt::spawn_event_loop(
-                "tinybrowser-renderer",
-                EMBEDDED_RENDERER_STACK_BYTES,
-                move || {
-                    Drive {
-                        inbox: to_renderer_rx,
-                        from_renderer: from_renderer_tx,
-                        services: services_rx,
-                        stop,
-                        wake: Arc::new(Notify::new()),
-                        kill,
-                        broken,
-                        turn_budget,
-                        expose_gc,
-                    }
-                    .run()
-                },
-            )?;
-            Ok(RendererLink {
-                to_renderer,
-                from_renderer,
-                broken: broken_rx,
-                tasks: vec![task],
-                services: Some(services),
-            })
-        })
+struct KillOnExit(KillSwitch);
+
+impl Drop for KillOnExit {
+    fn drop(&mut self) {
+        self.0.trigger();
     }
 }
 
-struct EmbeddedClient {
-    inner: Arc<ClientInner>,
-    expose_gc: bool,
-}
-
-type Pending = Box<dyn FnOnce(Result<ServicePayload, exchange::Error>) + Send + 'static>;
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — one page turn can queue more frames than the link holds, so the overflow waits here in order and the session runs no further page turn until the browser has drained it.
-struct Outbox {
-    link: exchange::Sender<FromRenderer>,
-    backlog: SyncMutex<VecDeque<FromRenderer>>,
-    wake: Arc<Notify>,
-}
-
-impl Outbox {
-    fn new(link: exchange::Sender<FromRenderer>, wake: Arc<Notify>) -> Self {
-        Self {
-            link,
-            backlog: SyncMutex::new(VecDeque::new()),
-            wake,
-        }
-    }
-
-    fn send(&self, frame: FromRenderer) -> Result<(), exchange::Error> {
-        let mut backlog = self.backlog.lock();
-        if self.link.is_closed() {
-            return Err(exchange::Error::Closed);
-        }
-        let overflow = if backlog.is_empty() {
-            self.link.try_send_or_back(frame, Queue::Data)?
-        } else {
-            Some(frame)
-        };
-        if let Some(frame) = overflow {
-            backlog.push_back(frame);
-            self.wake.notify_one();
-        }
-        Ok(())
-    }
-
-    fn is_backlogged(&self) -> bool {
-        !self.backlog.lock().is_empty()
-    }
-
-    async fn drain(&self) -> Result<(), exchange::Error> {
-        while self.is_backlogged() {
-            let permit = self.link.reserve(Queue::Data).await?;
-            let mut backlog = self.backlog.lock();
-            if let Some(frame) = backlog.pop_front() {
-                permit.send(frame);
-            }
-        }
-        Ok(())
-    }
-}
-
-struct ClientInner {
-    outbox: Arc<Outbox>,
-    services: Arc<dyn SyncServiceHost>,
-    pending: SyncMutex<HashMap<RequestId, Pending>>,
-    next: AtomicU64,
-    session_loop: rt::EventLoopId,
-}
-
-impl ClientInner {
-    fn deliver(&self, id: RequestId, body: ServicePayload) {
-        if let Some(callback) = self.pending.lock().remove(&id) {
-            callback(Ok(body));
-        }
-    }
-
-    fn close(&self) {
-        let waiting: Vec<Pending> = self
-            .pending
-            .lock()
-            .drain()
-            .map(|(_, callback)| callback)
-            .collect();
-        for callback in waiting {
-            callback(Err(exchange::Error::Closed));
-        }
-    }
-
-    fn send_with(
-        &self,
-        assignment: RendererAssignmentId,
-        call: ServiceCall,
-        callback: Pending,
-    ) -> Option<RequestId> {
-        let id = RequestId::new(self.next.fetch_add(1, Ordering::Relaxed));
-        self.pending.lock().insert(id, callback);
-        if self
-            .outbox
-            .send(Frame::Call {
-                id,
-                body: BrowserCall { assignment, call },
-            })
-            .is_err()
-        {
-            if let Some(callback) = self.pending.lock().remove(&id) {
-                callback(Err(exchange::Error::Closed));
-            }
-            return None;
-        }
-        Some(id)
-    }
-}
-
-impl HostClient for EmbeddedClient {
-    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServicePayload> {
-        // https://websockets.spec.whatwg.org/#concept-websocket-establish — the dial spawns on the runtime that owns the network stack, so a worker's synchronous host call must take the renderer's asynchronous service path instead of running the dial on the worker thread.
-        if matches!(call, ServiceCall::WebSocket(_)) {
-            return self
-                .inner
-                .send_with(assignment, call, Box::new(|_| {}))
-                .map(|_| ServicePayload::reply::<websocket::Open>(&()));
-        }
-        self.inner.services.call(assignment, call)
-    }
-
-    fn clock(&self) -> rt::Clock {
-        self.inner.services.clock()
-    }
-
-    fn expose_gc(&self) -> bool {
-        self.expose_gc
-    }
-
-    fn call_with(
-        &self,
-        assignment: RendererAssignmentId,
-        call: ServiceCall,
-        completion: ServiceCompletion,
-    ) {
-        let _sent = self.inner.send_with(
-            assignment,
-            call,
-            Box::new(move |reply| completion(reply.ok())),
-        );
-    }
-
-    fn start_dial(
-        &self,
-        assignment: RendererAssignmentId,
-        request: DialRequest,
-        completion: DialCompletion,
-    ) -> DialCancellation {
-        let id = self.inner.send_with(
-            assignment,
-            ServiceCall::Network(NetworkCall::Dial(network::Dial(Box::new(request)))),
-            Box::new(
-                move |reply| match reply.map(|payload| payload.decode::<network::Dial>()) {
-                    Ok(Ok(Ok(outcome))) => completion(outcome),
-                    Ok(Ok(Err(_))) => completion(Err(DialFailure::Cancelled)),
-                    Ok(Err(_)) | Err(_) => completion(Err(DialFailure::Connect)),
-                },
-            ),
-        );
-        let inner = Arc::clone(&self.inner);
-        Box::new(move || {
-            if let Some(id) = id {
-                let _sent = inner.send_with(
-                    assignment,
-                    ServiceCall::Network(NetworkCall::CancelDial(network::CancelDial { id })),
-                    Box::new(|_| {}),
-                );
-            }
+impl RendererThread {
+    // https://fetch.spec.whatwg.org/#concept-stream — a page may block its thread, so native gives every renderer its own while the browser keeps running.
+    pub(super) fn spawn(self) -> io::Result<rt::JoinHandle<()>> {
+        rt::spawn_event_loop("tinybrowser-renderer", RENDERER_STACK_BYTES, move || {
+            self.run()
         })
     }
 
-    // https://fetch.spec.whatwg.org/#synchronous-flag — the session thread routes dial replies to their completions, so a network blocking dial issued on it can never be settled and fails now instead of waiting out the deadline; a worker thread blocks on its own completion while the session thread keeps routing.
-    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension package is already in memory, so a module worker's blocking import is served from it without a network round trip.
-    fn dial_blocking(
-        &self,
-        assignment: RendererAssignmentId,
-        request: DialRequest,
-        timeout: std::time::Duration,
-    ) -> Result<renderer::DialOutcome, DialFailure> {
-        if rt::EventLoopId::current() == self.inner.session_loop {
-            if request.url.scheme() != crate::extension::EXTENSION_SCHEME {
-                return Err(DialFailure::Connect);
-            }
-            return match self.inner.services.call(
-                assignment,
-                ServiceCall::Network(NetworkCall::Dial(network::Dial(Box::new(request)))),
-            ) {
-                Some(payload) => match payload.decode::<network::Dial>() {
-                    Ok(Ok(outcome)) => outcome,
-                    Ok(Err(_)) => Err(DialFailure::Cancelled),
-                    Err(_) => Err(DialFailure::Connect),
-                },
-                None => Err(DialFailure::Connect),
-            };
-        }
-        let (reply, receiver) = rt::blocking_reply();
-        let cancel = self.start_dial(assignment, request, Box::new(reply));
-        if let Some(outcome) = receiver.wait(timeout) {
-            outcome
-        } else {
-            cancel();
-            Err(DialFailure::Timeout)
-        }
-    }
-}
-
-struct Drive {
-    inbox: exchange::Receiver<ToRenderer>,
-    from_renderer: exchange::Sender<FromRenderer>,
-    services: tokio::sync::oneshot::Receiver<Arc<dyn SyncServiceHost>>,
-    stop: Arc<Stop>,
-    wake: Arc<Notify>,
-    kill: watch::Receiver<bool>,
-    broken: watch::Sender<bool>,
-    turn_budget: std::time::Duration,
-    expose_gc: bool,
-}
-
-impl Drive {
     async fn run(self) {
         let Self {
             mut inbox,
-            from_renderer,
-            services,
-            stop,
-            wake,
-            mut kill,
-            broken,
+            uplink,
+            host,
+            kill,
+            identity,
+            js_heap_limit,
             turn_budget,
-            expose_gc,
         } = self;
-        let Ok(services) = services.await else {
-            let _ = broken.send(true);
-            return;
-        };
-        let outbox = Arc::new(Outbox::new(from_renderer, Arc::clone(&wake)));
-        let client = Arc::new(EmbeddedClient {
-            inner: Arc::new(ClientInner {
-                outbox: Arc::clone(&outbox),
-                services,
-                pending: SyncMutex::new(HashMap::new()),
-                next: AtomicU64::new(1),
-                session_loop: rt::EventLoopId::current(),
-            }),
-            expose_gc,
-        });
-        let mut session = Session::new(
-            Arc::clone(&stop),
-            Arc::clone(&wake),
-            Arc::clone(&client) as Arc<dyn HostClient>,
-            renderer::WorkerHosting::PLATFORM,
-        )
-        .with_turn_budget(turn_budget);
-        let mut out = |message| outbox.send(message).is_ok();
-        let _ready = outbox.send(Frame::Notify(RendererNotice::Ready));
+        let _exit = KillOnExit(kill.clone());
+        let wake = Arc::new(Notify::new());
         // https://w3c.github.io/hr-time/#dfn-monotonic-clock
-        let manual = client.clock().is_manual();
+        let manual = host.clock().is_manual();
+        let mut session = Session::new(SessionSetup {
+            identity,
+            js_heap_limit,
+            turn_budget,
+            stop: Arc::clone(kill.stop()),
+            wake: Arc::clone(&wake),
+            client: host,
+        });
+        let mut out = |frame| uplink.deliver(frame);
         loop {
-            if stop.is_set() || *kill.borrow() {
+            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — host commands are queued tasks; drain every ready one before the next page turn
+            if !drain_ready_inbox(&mut inbox, &kill, &mut session, &mut out).await {
                 break;
-            }
-            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — host commands and service replies are queued tasks; drain every ready one before running a page turn, so a page with continuous work cannot delay a command by a turn.
-            if !drain_ready_inbox(&mut inbox, &mut kill, &mut session, &client, &mut out).await {
-                break;
-            }
-            if outbox.is_backlogged() {
-                let alive = drain_backlog(
-                    &outbox,
-                    &mut inbox,
-                    &mut kill,
-                    &mut session,
-                    &client,
-                    &mut out,
-                )
-                .await;
-                if !alive {
-                    break;
-                }
-                continue;
             }
             let pumped = session.pump(Instant::now(), &mut out, &mut || {
-                inbox.has_pending() || *kill.borrow()
+                inbox.has_pending() || kill.is_triggered()
             });
             if pumped.failed {
                 break;
             }
             if pumped.ran {
-                // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a busy page must yield between slices so timers, host commands and the clock driver run.
+                // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a busy page must yield between slices so timers, host commands and the clock advance
                 tokio::task::yield_now().await;
                 continue;
             }
             let deadline = pumped.next_deadline;
             let alive = tokio::select! {
                 biased;
-                () = wait_signal(&mut kill) => false,
-                received = inbox.recv() => match received {
-                    Some(frame) => route(frame, &mut session, &client, &mut out),
-                    None => false,
-                },
+                () = kill.triggered() => false,
+                received = inbox.recv() => session.handle(received, &mut out),
                 () = wake.notified() => true,
                 () = wait_for_deadline(deadline, manual) => true,
             };
@@ -419,95 +110,32 @@ impl Drive {
                 break;
             }
         }
-        stop.request();
         session.shutdown();
-        client.inner.close();
-        let _ = broken.send(true);
     }
 }
 
 async fn drain_ready_inbox(
     inbox: &mut exchange::Receiver<ToRenderer>,
-    kill: &mut watch::Receiver<bool>,
+    kill: &KillSwitch,
     session: &mut Session,
-    client: &EmbeddedClient,
-    out: &mut impl FnMut(FromRenderer) -> bool,
+    out: &mut impl FnMut(crate::wire::FromRenderer) -> bool,
 ) -> bool {
     loop {
-        match poll_frame(inbox, kill).await {
-            Polled::Frame(frame) => match *frame {
-                Some(frame) => {
-                    if !route(frame, session, client, out) {
-                        return false;
-                    }
+        if kill.is_triggered() {
+            return false;
+        }
+        let received = tokio::select! {
+            biased;
+            received = inbox.recv() => Some(received),
+            () = std::future::ready(()) => None,
+        };
+        match received {
+            Some(frame) => {
+                if !session.handle(frame, out) {
+                    return false;
                 }
-                None => return false,
-            },
-            Polled::Killed => return false,
-            Polled::Empty => return true,
-        }
-    }
-}
-
-async fn drain_backlog(
-    outbox: &Outbox,
-    inbox: &mut exchange::Receiver<ToRenderer>,
-    kill: &mut watch::Receiver<bool>,
-    session: &mut Session,
-    client: &EmbeddedClient,
-    out: &mut impl FnMut(FromRenderer) -> bool,
-) -> bool {
-    tokio::select! {
-        biased;
-        () = wait_signal(kill) => false,
-        drained = outbox.drain() => drained.is_ok(),
-        received = inbox.recv() => match received {
-            Some(frame) => route(frame, session, client, out),
-            None => false,
-        },
-    }
-}
-
-fn route(
-    frame: ToRenderer,
-    session: &mut Session,
-    client: &EmbeddedClient,
-    out: &mut impl FnMut(FromRenderer) -> bool,
-) -> bool {
-    match frame {
-        Frame::Reply { id, body } => {
-            client.inner.deliver(id, body);
-            true
-        }
-        other => session.handle(Some(other), out),
-    }
-}
-
-enum Polled {
-    Frame(Box<Option<ToRenderer>>),
-    Empty,
-    Killed,
-}
-
-async fn poll_frame(
-    inbox: &mut exchange::Receiver<ToRenderer>,
-    kill: &mut watch::Receiver<bool>,
-) -> Polled {
-    tokio::select! {
-        biased;
-        () = wait_signal(kill) => Polled::Killed,
-        received = inbox.recv() => Polled::Frame(Box::new(received)),
-        () = std::future::ready(()) => Polled::Empty,
-    }
-}
-
-async fn wait_signal(signal: &mut watch::Receiver<bool>) {
-    loop {
-        if *signal.borrow_and_update() {
-            return;
-        }
-        if signal.changed().await.is_err() {
-            return;
+            }
+            None => return true,
         }
     }
 }
@@ -532,24 +160,17 @@ mod tests {
     use std::time::Duration;
 
     use renderer::{ExecutionTarget, FrameId, RemoteValue, ScriptSource};
-    use tokio::sync::watch;
     use tokio::task::LocalSet;
 
-    use super::EmbeddedCarrier;
+    use super::RendererOptions;
     use crate::actor::{ExecuteScriptOptions, GotoOutcome, RunUntilJsTrueOptions, TabEvent};
     use crate::browser::{Browser, BrowserOptions};
-    use crate::carrier::{RendererCarrier, RendererLink};
     use crate::config::{BrowserConfig, ServiceWorkerIdleTimeout};
     use crate::context::UserContextId;
-    use crate::exchange::{Frame, Queue, RequestId};
     use crate::link::RendererCallPolicy;
     use crate::network::TransportConfig;
     use crate::profile::{Profile, ProfilePersistence};
     use crate::prompt::{PromptHandler, PromptRequest};
-    use crate::renderer_session::SyncServiceHost;
-    use crate::wire::{
-        Command, RendererAssignmentId, RendererCall, ServiceCall, ServicePayload, ToRenderer,
-    };
 
     const FALLBACK_FONT: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -562,7 +183,7 @@ mod tests {
         }))
     }
 
-    fn open(carrier: Arc<dyn RendererCarrier>) -> Browser {
+    fn open(renderer: RendererOptions) -> Browser {
         Browser::new(BrowserOptions {
             config: BrowserConfig {
                 profile: Profile::default(),
@@ -572,7 +193,7 @@ mod tests {
             },
             persistence: ProfilePersistence::memory(),
             transport: transport(),
-            carrier,
+            renderer,
             permission_request: None,
             extension_test: false,
         })
@@ -667,28 +288,12 @@ mod tests {
         }
     }
 
-    struct NullServices;
-
-    impl SyncServiceHost for NullServices {
-        fn call(
-            &self,
-            _assignment: RendererAssignmentId,
-            _call: ServiceCall,
-        ) -> Option<ServicePayload> {
-            None
-        }
-
-        fn clock(&self) -> rt::Clock {
-            rt::Clock::default()
-        }
-    }
-
     #[tokio::test(flavor = "current_thread")]
-    async fn embedded_carrier_answers_synchronous_host_calls_on_one_thread() {
+    async fn pages_make_synchronous_host_calls_without_blocking_the_browser() {
         run_embedded(
             Duration::from_secs(30),
             async {
-                    let browser = open(Arc::new(EmbeddedCarrier::new()));
+                    let browser = open(RendererOptions::default());
                     let first = open_page(&browser, "https://example.test/a").await;
                     let second = open_page(&browser, "https://example.test/b").await;
 
@@ -745,13 +350,13 @@ mod tests {
                         .expect("sync XHR returns");
                     assert_eq!(
                         string(sync),
-                        "NetworkError",
-                        "a synchronous XHR fails instead of blocking the shared thread"
+                        "ok",
+                        "a synchronous XHR loads while the browser keeps running"
                     );
 
                     browser.close().await.expect("browser closes");
                 },
-            "the embedded carrier deadlocked a synchronous service call",
+            "a synchronous service call deadlocked",
         )
         .await;
     }
@@ -761,7 +366,7 @@ mod tests {
         run_embedded(
             Duration::from_secs(30),
             async {
-                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let browser = open(RendererOptions::default());
                 let tab = open_page(&browser, "https://example.test/a").await;
 
                 tab.execute_script(page(
@@ -879,7 +484,7 @@ mod tests {
             transport: TransportConfig::Custom(Arc::new(|| {
                 Arc::new(WorkerScriptTransport) as Arc<dyn net::Transport>
             })),
-            carrier: Arc::new(EmbeddedCarrier::new()),
+            renderer: RendererOptions::default(),
             permission_request: None,
             extension_test: false,
         })
@@ -888,7 +493,7 @@ mod tests {
 
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model — a worker thread's blocking module and importScripts loads settle through the session thread's reply routing, so each worker reports its message instead of failing its script load.
     #[tokio::test(flavor = "current_thread")]
-    async fn embedded_workers_load_network_scripts_on_worker_threads() {
+    async fn workers_load_network_scripts_on_worker_threads() {
         run_embedded(
             Duration::from_secs(30),
             async {
@@ -959,65 +564,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn kill_breaks_the_embedded_session_and_fails_requests() {
-        run_embedded(
-            Duration::from_secs(10),
-            async {
-                let (kill, kill_rx) = watch::channel(false);
-                let carrier = EmbeddedCarrier::new();
-                let RendererLink {
-                    to_renderer,
-                    mut from_renderer,
-                    mut broken,
-                    tasks,
-                    services,
-                } = carrier.spawn(kill_rx).await.expect("spawn");
-                let installed = services
-                    .expect("embedded carriers install services")
-                    .send(Arc::new(NullServices));
-                assert!(installed.is_ok(), "the session accepts services");
-                let _sent = kill.send(true);
-                for task in tasks {
-                    task.await.expect("the session stops on kill");
-                }
-                while from_renderer.recv().await.is_some() {}
-                let request: ToRenderer = Frame::Call {
-                    id: RequestId::new(1),
-                    body: RendererCall::Command {
-                        assignment: RendererAssignmentId::new(1),
-                        command: Command::ContentSize(crate::wire::command::ContentSize {
-                            frame: FrameId::MAIN,
-                        }),
-                    },
-                };
-                assert!(
-                    to_renderer.try_send(request, Queue::Data).is_err(),
-                    "a killed session cannot accept requests"
-                );
-                loop {
-                    if *broken.borrow_and_update() {
-                        break;
-                    }
-                    if broken.changed().await.is_err() {
-                        break;
-                    }
-                }
-                assert!(
-                    *broken.borrow_and_update(),
-                    "the killed session reports itself broken"
-                );
-            },
-            "kill did not stop the embedded session",
-        )
-        .await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn evaluate_returns_the_javascript_string_coercion() {
         run_embedded(
             Duration::from_secs(60),
             async {
-                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let browser = open(RendererOptions::default());
                 let tab = open_page(&browser, "https://example.test/a").await;
 
                 let cases = [
@@ -1046,17 +597,17 @@ mod tests {
 
                 browser.close().await.expect("browser closes");
             },
-            "evaluate did not answer through the embedded carrier",
+            "evaluate did not answer the caller",
         )
         .await;
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn embedded_render_document_generation_and_fonts() {
+    async fn render_document_generation_and_fonts() {
         run_embedded(
             Duration::from_secs(60),
             async {
-                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let browser = open(RendererOptions::default());
                 let handle = browser.handle();
                 let tab = open_page(&browser, "https://example.test/a").await;
                 let first = tab
@@ -1111,17 +662,16 @@ mod tests {
 
                 handle
                     .register_font(FALLBACK_FONT.to_vec())
-                    .await
                     .expect("the browser registers a fallback font");
                 browser.close().await.expect("browser closes");
             },
-            "the embedded carrier failed render, document generation, or font registration",
+            "render failed, document generation, or font registration",
         )
         .await;
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn embedded_prompt_handler_answers_synchronously() {
+    async fn prompt_handler_answers_synchronously() {
         run_embedded(
             Duration::from_secs(30),
             async {
@@ -1144,9 +694,10 @@ mod tests {
                         answer
                     })
                 };
-                let browser = open(Arc::new(
-                    EmbeddedCarrier::new().with_prompt_handler(handler),
-                ));
+                let browser = open(RendererOptions {
+                    prompt_handler: Some(handler),
+                    ..RendererOptions::default()
+                });
                 let tab = open_page(&browser, "https://example.test/a").await;
 
                 let answer = tab
@@ -1186,7 +737,7 @@ mod tests {
         run_embedded(
             Duration::from_secs(60),
             async {
-                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let browser = open(RendererOptions::default());
                 let tab = browser
                     .handle()
                     .create_tab(&UserContextId::default_context())
@@ -1274,7 +825,7 @@ mod tests {
         run_embedded(
             Duration::from_secs(60),
             async {
-                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let browser = open(RendererOptions::default());
                 let tab = open_page(&browser, "https://example.test/a").await;
                 assert!(
                     tab.run_until_load_timeout(Duration::from_secs(10))
@@ -1413,7 +964,7 @@ mod tests {
                     script_fetches: Arc::clone(&script_fetches),
                 }) as Arc<dyn net::Transport>
             })),
-            carrier: Arc::new(EmbeddedCarrier::new()),
+            renderer: RendererOptions::default(),
             permission_request: None,
             extension_test: false,
         })
@@ -1586,11 +1137,11 @@ mod tests {
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group — independent same-site tabs share one renderer while keeping separate agent clusters, and a popup joins its opener's group.
     #[tokio::test(flavor = "current_thread")]
-    async fn same_site_tabs_share_a_renderer_with_isolated_groups() {
+    async fn a_popup_and_unrelated_tabs_of_one_site_load_and_close() {
         run_embedded(
             Duration::from_secs(60),
             async {
-                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let browser = open(RendererOptions::default());
                 let handle = browser.handle();
                 let first = open_page(&browser, "https://example.test/a").await;
                 let second = open_page(&browser, "https://example.test/b").await;
@@ -1631,7 +1182,7 @@ mod tests {
                 handle.close_tab(third.id()).await.expect("the third tab closes");
                 browser.close().await.expect("browser closes");
             },
-            "same-site tabs did not share a renderer cleanly",
+            "tabs of one site did not load and close",
         )
         .await;
     }
@@ -1642,7 +1193,7 @@ mod tests {
         run_embedded(
             Duration::from_secs(60),
             async {
-                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let browser = open(RendererOptions::default());
                 let handle = browser.handle();
                 let first = open_page(&browser, "https://example.test/a").await;
 

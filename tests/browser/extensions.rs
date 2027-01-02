@@ -8,11 +8,10 @@ use std::time::{Duration, Instant};
 
 use browser::{
     Browser, BrowserConfig, BrowserOptions, ExtensionInstallError, ExtensionInstallSource,
-    FontConfig, GrantedPermissions, InstallLifetime, NativeOptions, ProcessCarrier,
-    ProcessCarrierOptions, Profile, ProfilePersistence, RendererSandbox, TransportConfig,
+    GrantedPermissions, InstallLifetime, NativeOptions, Profile, ProfilePersistence,
+    RendererOptions, TransportConfig,
 };
 use extensions::{ExtensionId, FileMap, MatchPattern, PackagePath, Permission, UnpackedRootPath};
-use logging::Level;
 use serde_json::json;
 
 use crate::fixture::{
@@ -98,12 +97,7 @@ fn try_install_all(
             },
             persistence: ProfilePersistence::directory(fixture.data().to_path_buf()),
             transport: TransportConfig::native(NativeOptions::default()),
-            carrier: Arc::new(ProcessCarrier::new(ProcessCarrierOptions {
-                sandbox: RendererSandbox::Disabled,
-                fonts: FontConfig::default(),
-                env: Vec::new(),
-                log_level: Level::Info,
-            })),
+            renderer: RendererOptions::default(),
             permission_request: None,
             extension_test: false,
         })

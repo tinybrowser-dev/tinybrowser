@@ -59,6 +59,8 @@ impl PageSession {
                     .map_err(|error| DispatchError::Failed(error.to_string()))?;
                 immediate::<cdp::StopLoadingParams>(cdp::StopLoadingResult {})
             }
+            // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-crash
+            cdp::Command::Crash(_) => crash_page(&self.connection.browser, tab),
             cdp::Command::CaptureScreenshot(params) => {
                 let omit_background = self.state().omit_background;
                 immediate::<cdp::CaptureScreenshotParams>(
@@ -613,6 +615,22 @@ fn screencast_options(
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigateToHistoryEntry
+fn crash_page(
+    browser: &browser::BrowserHandle,
+    tab: &browser::TabHandle,
+) -> Result<DispatchResult, DispatchError> {
+    let crashed = browser
+        .crash_tab(tab.id())
+        .map_err(|error| DispatchError::Failed(error.to_string()))?;
+    if crashed {
+        immediate::<cdp::CrashParams>(cdp::CrashResult {})
+    } else {
+        Err(DispatchError::Failed(
+            "The target has no live renderer".to_owned(),
+        ))
+    }
+}
+
 async fn navigate_to_history_entry(
     tab: &TabHandle,
     params: &cdp::NavigateToHistoryEntryParams,

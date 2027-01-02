@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use browser::{
-    Browser, BrowserConfig, BrowserError, BrowserHandle, BrowserOptions, EmbeddedCarrier, Profile,
-    ProfilePersistence, RendererCallPolicy, TabError, TabEvent, TabHandle, TransportFactory,
-    UserContextId,
+    Browser, BrowserConfig, BrowserError, BrowserHandle, BrowserOptions, Profile,
+    ProfilePersistence, RendererCallPolicy, RendererOptions, TabError, TabEvent, TabHandle,
+    TransportFactory, UserContextId,
 };
 use renderer::{FrameId, RemoteValue};
 use serde_json::Value;
@@ -49,7 +49,7 @@ const IDLE_POLL: Duration = Duration::from_micros(200);
 
 const MAX_SLEEP: Duration = Duration::from_millis(50);
 
-// https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.shutdown_timeout — a session owns an OS thread, a renderer carrier, and a blocking pool; teardown bounds each phase so one abandoned task cannot outlive the worker. The browser bounds its own close below this, so this is the last resort and the pool's shutdown gets the same bound.
+// https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.shutdown_timeout — a session owns an OS thread, its renderer threads, and a blocking pool; teardown bounds each phase so one abandoned task cannot outlive the worker. The browser bounds its own close below this, so this is the last resort and the pool's shutdown gets the same bound.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub use wpt_report::Status;
@@ -172,11 +172,11 @@ impl Session {
                     },
                     persistence: ProfilePersistence::memory(),
                     transport: browser::TransportConfig::Custom(factory),
-                    carrier: Arc::new(
-                        EmbeddedCarrier::new()
-                            .with_turn_budget(turn_budget)
-                            .with_expose_gc(true),
-                    ),
+                    renderer: RendererOptions {
+                        turn_budget,
+                        expose_gc: true,
+                        prompt_handler: None,
+                    },
                     permission_request: None,
                     extension_test: false,
                 })

@@ -18,8 +18,8 @@ pub use command::{Command, RendererRequest, ReplyPayload};
 pub use payload::ReplyMismatch;
 use renderer::{ExecutionTarget, FrameId, RendererEvent, StorageKey, StorageKind, WebSocketEvent};
 pub use service::{
-    AssignmentReleased, BrowsingContextCall, MessagingCall, NetworkCall, ScriptCacheCall,
-    ServiceCall, ServicePayload, ServiceRequest, ServiceWorkerCall, StorageCall, WebSocketCall,
+    AssignmentReleased, BrowsingContextCall, MessagingCall, ScriptCacheCall, ServiceCall,
+    ServicePayload, ServiceRequest, ServiceWorkerCall, StorageCall, WebSocketCall,
 };
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -102,7 +102,6 @@ pub enum RendererCall {
     // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_process_host_impl.cc — the browser learns that a pooled renderer is dead from the round trip, not from a notice that a closed link still accepts.
     Assign {
         assignment: RendererAssignmentId,
-        group: RendererGroup,
     },
     Command {
         assignment: RendererAssignmentId,
@@ -115,17 +114,7 @@ pub enum RendererCall {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum HostNotice {
-    // https://wicg.github.io/ua-client-hints/#http-ua-hints
-    Hello {
-        identity: Box<net::ValidIdentity>,
-        js_heap_limit: renderer::JsHeapLimit,
-    },
     Shutdown,
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-    Adopt {
-        assignment: RendererAssignmentId,
-        opener: RendererAssignmentId,
-    },
     Release {
         assignment: RendererAssignmentId,
     },
@@ -177,12 +166,6 @@ pub struct ResponseStart {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BrowserCall {
-    pub assignment: RendererAssignmentId,
-    pub call: ServiceCall,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RendererReply {
     pub assignment: RendererAssignmentId,
     pub reply: ReplyPayload,
@@ -190,10 +173,6 @@ pub struct RendererReply {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum RendererNotice {
-    Ready,
-    StartupFailed {
-        message: String,
-    },
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — one page turn can queue many events; batching them keeps a flood from filling the bounded renderer queue.
     Events {
         assignment: RendererAssignmentId,
@@ -256,7 +235,7 @@ fn event_batches_bounded(
 
 pub(crate) type ToRenderer = Frame<RendererCall, ServicePayload, HostNotice>;
 
-pub(crate) type FromRenderer = Frame<BrowserCall, RendererReply, RendererNotice>;
+pub(crate) type FromRenderer = Frame<std::convert::Infallible, RendererReply, RendererNotice>;
 
 // https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]

@@ -4807,15 +4807,10 @@ fn dial_imported_script(
     dial.referrer_policy = doc.policy.referrer_policy.unwrap_or_default();
     drop(doc);
     dial.timeout = net::RequestTimeout::At(Duration::from_secs(30));
-    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension import is answered from the installed package on the host thread, without a network round trip.
-    let outcome = if parsed.scheme() == web_origin::EXTENSION_SCHEME {
-        world.runtime.services.dial_sync(dial)
-    } else {
-        world
-            .runtime
-            .services
-            .dial_blocking(dial, Duration::from_secs(30))
-    };
+    let outcome = world
+        .runtime
+        .services
+        .dial_blocking(dial, Some(Duration::from_secs(30)));
     let Ok(outcome) = outcome else {
         return Ok(None);
     };
@@ -4898,7 +4893,7 @@ fn sync_page_fetch(world: &World, request: SyncPageFetch) -> Option<SyncFetchLis
         net::RequestTimeout::At(Duration::from_millis(u64::from(timeout)))
     };
     dial.referrer_policy = referrer_policy;
-    let outcome = world.runtime.services.dial_sync(dial);
+    let outcome = world.runtime.services.dial_blocking(dial, None);
     match outcome {
         // https://fetch.spec.whatwg.org/#concept-response-header-list
         Ok(outcome) => {

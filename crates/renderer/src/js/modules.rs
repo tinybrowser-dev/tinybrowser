@@ -1251,7 +1251,7 @@ fn load_module_dialing<'js>(ctx: &Ctx<'js>, key: &ModuleKey) -> Result<Module<'j
         .borrow()
         .runtime
         .services
-        .dial_blocking(request, Duration::from_secs(30))
+        .dial_blocking(request, Some(Duration::from_secs(30)))
         .map_err(|_| Error::new_loading(name.as_str()))?;
     record_worker_script_response(&world_rc, name.as_str(), &outcome.headers);
     let final_url = &outcome.final_url;

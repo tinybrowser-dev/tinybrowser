@@ -1,4 +1,3 @@
-use rt::SyncMutex;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -9,7 +8,7 @@ use renderer::{
     EngineGroup, ExecutionTarget, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
     ExtensionContext, ExtensionHost, FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost,
     ScriptCacheHost, ScriptKey, ScriptLookup, ServiceWorkerHost, ServiceWorkerOutcome, Stop,
-    StorageChange, StorageError, StorageHost, StorageKind, TURN_SCRIPT_BUDGET, TabError,
+    StorageChange, StorageError, StorageHost, StorageKind, TabError,
 };
 use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 use tokio::sync::Notify;
@@ -18,13 +17,11 @@ use url::Url;
 use crate::exchange::{Frame, RequestId};
 use crate::extension::ExtensionApiReplyExt;
 use crate::wire::MAX_BODY_CHUNK_BYTES;
-use crate::wire::service::{
-    self, browsing, messaging, network, script_cache, storage, websocket, worker,
-};
+use crate::wire::service::{self, browsing, messaging, script_cache, storage, websocket, worker};
 use crate::wire::{
-    AssignmentReleased, BrowserCall, Command, FromRenderer, HostNotice, RendererAssignmentId,
-    RendererCall, RendererGroup, RendererNotice, RendererReply, RendererRequest, ReplyMismatch,
-    ReplyPayload, ResponseStart, ServiceCall, ServicePayload, ServiceRequest, ToRenderer, command,
+    AssignmentReleased, Command, FromRenderer, HostNotice, RendererAssignmentId, RendererCall,
+    RendererNotice, RendererReply, RendererRequest, ReplyMismatch, ReplyPayload, ResponseStart,
+    ServiceCall, ServicePayload, ServiceRequest, ToRenderer, command,
 };
 use renderer::{OpenerPolicy, WindowId};
 
@@ -39,7 +36,7 @@ impl crate::exchange::Direction for BrowserToRenderer {
 pub(crate) struct RendererToBrowser;
 
 impl crate::exchange::Direction for RendererToBrowser {
-    type Call = BrowserCall;
+    type Call = std::convert::Infallible;
     type Reply = RendererReply;
     type Notice = RendererNotice;
 }
@@ -60,19 +57,13 @@ pub(crate) struct Pump {
     pub(crate) failed: bool,
 }
 
-pub(crate) type ServiceCompletion = Box<dyn FnOnce(Option<ServicePayload>) + Send + 'static>;
-
 pub(crate) trait HostClient: Send + Sync + 'static {
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServicePayload>;
 
     // https://w3c.github.io/hr-time/#dfn-monotonic-clock
-    fn clock(&self) -> rt::Clock {
-        rt::Clock::default()
-    }
+    fn clock(&self) -> rt::Clock;
 
-    fn expose_gc(&self) -> bool {
-        false
-    }
+    fn expose_gc(&self) -> bool;
 
     fn start_dial(
         &self,
@@ -81,36 +72,29 @@ pub(crate) trait HostClient: Send + Sync + 'static {
         completion: DialCompletion,
     ) -> DialCancellation;
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a call whose answer waits on the network must not block the event loop; None means that the browser is gone.
-    fn call_with(
-        &self,
-        assignment: RendererAssignmentId,
-        call: ServiceCall,
-        completion: ServiceCompletion,
-    );
-
     fn dial_blocking(
         &self,
         assignment: RendererAssignmentId,
         request: DialRequest,
-        timeout: Duration,
-    ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
-        let (reply, receiver) = rt::blocking_reply();
-        let cancel = self.start_dial(assignment, request, Box::new(reply));
-        if let Some(outcome) = receiver.wait(timeout) {
-            outcome
-        } else {
-            cancel();
-            Err(renderer::DialFailure::Timeout)
-        }
-    }
-}
+        limit: Option<Duration>,
+    ) -> Result<renderer::DialOutcome, renderer::DialFailure>;
 
-pub(crate) trait SyncServiceHost: Send + Sync + 'static {
-    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServicePayload>;
+    fn read_body(
+        &self,
+        assignment: RendererAssignmentId,
+        stream: renderer::StreamId,
+        completion: BodyReadCompletion,
+    );
 
-    // https://w3c.github.io/hr-time/#dfn-monotonic-clock
-    fn clock(&self) -> rt::Clock;
+    fn cancel_stream(&self, assignment: RendererAssignmentId, stream: renderer::StreamId);
+
+    fn send_upload(
+        &self,
+        assignment: RendererAssignmentId,
+        upload: renderer::UploadId,
+        part: renderer::UploadPart,
+        completion: renderer::UploadCompletion,
+    );
 }
 
 #[derive(Debug)]
@@ -192,22 +176,13 @@ impl NetworkHost for HostServices {
     fn dial_blocking(
         &self,
         request: DialRequest,
-        timeout: Duration,
+        limit: Option<Duration>,
     ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
-        self.client.dial_blocking(self.assignment, request, timeout)
+        self.client.dial_blocking(self.assignment, request, limit)
     }
 
     fn read_body(&self, stream: renderer::StreamId, completion: BodyReadCompletion) {
-        self.client.call_with(
-            self.assignment,
-            network::ReadBody { id: stream }.into(),
-            Box::new(move |reply| {
-                completion(or_unavailable(
-                    service_reply::<network::ReadBody>(reply),
-                    dial_unavailable,
-                ));
-            }),
-        );
+        self.client.read_body(self.assignment, stream, completion);
     }
 
     fn send_upload(
@@ -216,30 +191,12 @@ impl NetworkHost for HostServices {
         part: renderer::UploadPart,
         completion: renderer::UploadCompletion,
     ) {
-        self.client.call_with(
-            self.assignment,
-            network::SendUpload { id: upload, part }.into(),
-            Box::new(move |reply| {
-                completion(or_unavailable(
-                    service_reply::<network::SendUpload>(reply),
-                    || false,
-                ));
-            }),
-        );
+        self.client
+            .send_upload(self.assignment, upload, part, completion);
     }
 
     fn cancel_stream(&self, stream: renderer::StreamId) {
-        self.send(network::CancelStream { id: stream });
-    }
-
-    fn dial_sync(
-        &self,
-        request: renderer::DialRequest,
-    ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
-        or_unavailable(
-            self.request(network::Dial(Box::new(request))),
-            dial_unavailable,
-        )
+        self.client.cancel_stream(self.assignment, stream);
     }
 
     // https://websockets.spec.whatwg.org/#concept-websocket-establish
@@ -919,14 +876,20 @@ impl ServiceWorkerHost for HostServices {
     }
 }
 
+pub(crate) struct SessionSetup {
+    pub(crate) identity: net::ValidIdentity,
+    pub(crate) js_heap_limit: renderer::JsHeapLimit,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a host that drives the clock pins one script turn's wall-clock budget here.
+    pub(crate) turn_budget: Duration,
+    pub(crate) stop: Arc<Stop>,
+    pub(crate) wake: Arc<Notify>,
+    pub(crate) client: Arc<dyn HostClient>,
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-formalism — one browsing context group on one site, with a JS runtime and a time zone of its own.
 pub(crate) struct Session {
-    // https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-formalism — each browsing context group owns its own JS runtime, timezone, and DOM store inside a shared site renderer.
-    groups: HashMap<RendererGroup, EngineGroup>,
-    engine_groups: HashMap<RendererAssignmentId, RendererGroup>,
-    group_stops: Arc<SyncMutex<HashMap<RendererGroup, Arc<Stop>>>>,
+    group: EngineGroup,
     fonts: renderer::Fonts,
-    worker_hosting: renderer::WorkerHosting,
-    js_heap_limit: renderer::JsHeapLimit,
     engines: BTreeMap<RendererAssignmentId, Engine>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a slice that ran out of time continues with the page it did not reach, so a busy page cannot starve the pages after it.
     resume_at: Option<RendererAssignmentId>,
@@ -942,52 +905,32 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(
-        stop: Arc<Stop>,
-        wake: Arc<Notify>,
-        client: Arc<dyn HostClient>,
-        worker_hosting: renderer::WorkerHosting,
-    ) -> Self {
-        Self::with_group_stops(
+    pub(crate) fn new(setup: SessionSetup) -> Self {
+        let SessionSetup {
+            identity,
+            js_heap_limit,
+            turn_budget,
             stop,
-            Arc::new(SyncMutex::new(HashMap::new())),
             wake,
             client,
-            worker_hosting,
-        )
-    }
-
-    pub(crate) fn with_group_stops(
-        stop: Arc<Stop>,
-        group_stops: Arc<SyncMutex<HashMap<RendererGroup, Arc<Stop>>>>,
-        wake: Arc<Notify>,
-        client: Arc<dyn HostClient>,
-        worker_hosting: renderer::WorkerHosting,
-    ) -> Self {
+        } = setup;
         let fonts = renderer::Fonts::system();
+        let group = EngineGroup::new(&fonts, renderer::WorkerHosting::PLATFORM);
+        group.set_js_heap_limit(js_heap_limit);
         Self {
-            groups: HashMap::new(),
-            engine_groups: HashMap::new(),
-            group_stops,
+            group,
             fonts,
-            worker_hosting,
-            js_heap_limit: renderer::JsHeapLimit::default(),
             engines: BTreeMap::new(),
             resume_at: None,
             quiet_since: None,
             responses: ResponseStreams::default(),
-            identity: net::ValidIdentity::default(),
+            identity,
             generations: HashMap::new(),
             stop,
             wake,
             client,
-            turn_budget: TURN_SCRIPT_BUDGET,
+            turn_budget,
         }
-    }
-
-    pub(crate) fn with_turn_budget(mut self, turn_budget: Duration) -> Self {
-        self.turn_budget = turn_budget;
-        self
     }
 
     pub(crate) fn handle(
@@ -1002,8 +945,8 @@ impl Session {
             Some(Frame::Notify(notice)) => self.handle_notice(notice),
             Some(Frame::Call {
                 id,
-                body: RendererCall::Assign { assignment, group },
-            }) => self.handle_assign(out, id, assignment, group),
+                body: RendererCall::Assign { assignment },
+            }) => self.handle_assign(out, id, assignment),
             Some(Frame::Call {
                 id,
                 body:
@@ -1038,40 +981,19 @@ impl Session {
         out: &mut impl FnMut(FromRenderer) -> bool,
         id: RequestId,
         assignment: RendererAssignmentId,
-        group: RendererGroup,
     ) -> bool {
         self.generations.insert(assignment, 0);
-        self.assign_engine(assignment, group);
+        self.assign_engine(assignment);
         reply_result(out, id, (assignment, Ok(())))
     }
 
     fn handle_notice(&mut self, notice: HostNotice) -> bool {
         match notice {
-            HostNotice::Hello {
-                identity,
-                js_heap_limit,
-            } => {
-                self.identity = *identity;
-                self.js_heap_limit = js_heap_limit;
-                for engine_group in self.groups.values() {
-                    engine_group.set_js_heap_limit(js_heap_limit);
-                }
-                true
-            }
-            HostNotice::Adopt { assignment, opener } => {
-                if let Some(&group) = self.engine_groups.get(&opener) {
-                    self.engine_groups.insert(assignment, group);
-                }
-                true
-            }
             HostNotice::Release { assignment } => {
                 self.responses.release(assignment, &mut self.engines);
                 self.generations.remove(&assignment);
                 if let Some(mut engine) = self.engines.remove(&assignment) {
                     engine.release();
-                }
-                if let Some(group) = self.engine_groups.remove(&assignment) {
-                    self.reclaim_group_if_empty(group);
                 }
                 true
             }
@@ -1237,7 +1159,7 @@ impl Session {
 
     fn collect_when_quiet(&mut self, now: Instant, ran: bool) -> Option<Instant> {
         if ran
-            || !self.groups.values().any(EngineGroup::has_released_realms)
+            || !self.group.has_released_realms()
             || self
                 .engines
                 .values()
@@ -1251,9 +1173,7 @@ impl Session {
             return Some(due);
         }
         self.quiet_since = None;
-        for engine_group in self.groups.values() {
-            engine_group.collect_released_realms();
-        }
+        self.group.collect_released_realms();
         None
     }
 
@@ -1261,8 +1181,6 @@ impl Session {
         for mut engine in std::mem::take(&mut self.engines).into_values() {
             engine.shutdown();
         }
-        self.engine_groups.clear();
-        self.groups.clear();
     }
 
     fn handle_request_end(
@@ -1352,61 +1270,28 @@ impl Session {
         }
     }
 
-    fn assign_engine(&mut self, assignment: RendererAssignmentId, group: RendererGroup) {
+    fn assign_engine(&mut self, assignment: RendererAssignmentId) {
         if self.engines.contains_key(&assignment) {
             return;
         }
-        let engine_group = self.groups.entry(group).or_insert_with(|| {
-            let created = EngineGroup::new(&self.fonts, self.worker_hosting);
-            created.set_js_heap_limit(self.js_heap_limit);
-            created
-        });
-        let stop = {
-            let mut stops = self.group_stops.lock();
-            Arc::clone(stops.entry(group).or_insert_with(|| {
-                let stop = Arc::new(Stop::new());
-                if self.stop.is_set() {
-                    stop.request();
-                }
-                stop
-            }))
-        };
-        let assignment_services = Arc::new(HostServices::new(assignment, Arc::clone(&self.client)));
-        self.engine_groups.insert(assignment, group);
+        let services = Arc::new(HostServices::new(assignment, Arc::clone(&self.client)));
         self.engines.insert(
             assignment,
             Engine::in_group(
-                engine_group,
-                assignment_services,
-                stop,
+                &self.group,
+                services,
+                Arc::clone(&self.stop),
                 Arc::clone(&self.wake),
                 self.identity.clone(),
             ),
         );
     }
 
-    fn reclaim_group_if_empty(&mut self, group: RendererGroup) {
-        if self
-            .engine_groups
-            .values()
-            .any(|candidate| *candidate == group)
-        {
-            return;
-        }
-        self.groups.remove(&group);
-        self.group_stops.lock().remove(&group);
-    }
-
     fn drain_pending_windows(&mut self) {
-        let mut pending = Vec::new();
-        for (&group, engine_group) in &self.groups {
-            for (assignment, engine) in engine_group.take_pending_windows() {
-                pending.push((group, RendererAssignmentId::new(assignment), engine));
-            }
-        }
-        for (group, assignment, engine) in pending {
-            self.engine_groups.insert(assignment, group);
-            self.engines.entry(assignment).or_insert(engine);
+        for (assignment, engine) in self.group.take_pending_windows() {
+            self.engines
+                .entry(RendererAssignmentId::new(assignment))
+                .or_insert(engine);
         }
     }
 

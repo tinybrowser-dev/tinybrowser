@@ -2100,10 +2100,11 @@ pub trait NetworkHost: Send + Sync + 'static {
         false
     }
 
+    // https://xhr.spec.whatwg.org/#the-send( — a synchronous request holds the page until it settles; without a limit only the request's own timeout ends it.
     fn dial_blocking(
         &self,
         request: DialRequest,
-        timeout: std::time::Duration,
+        limit: Option<std::time::Duration>,
     ) -> Result<DialOutcome, DialFailure>;
 
     // https://fetch.spec.whatwg.org/#concept-http-network-fetch — a chunk may take arbitrarily long to arrive, so the wait never blocks the event loop.
@@ -2113,9 +2114,6 @@ pub trait NetworkHost: Send + Sync + 'static {
 
     // https://fetch.spec.whatwg.org/#concept-request-transmit-body
     fn send_upload(&self, upload: UploadId, part: UploadPart, completion: UploadCompletion);
-
-    // https://xhr.spec.whatwg.org/#the-send(
-    fn dial_sync(&self, request: DialRequest) -> Result<DialOutcome, DialFailure>;
 
     // https://websockets.spec.whatwg.org/#concept-websocket-establish
     fn websocket_open(&self, request: WebSocketOpenRequest) -> bool {
@@ -2155,7 +2153,7 @@ impl NetworkHost for NoNetwork {
     fn dial_blocking(
         &self,
         _request: DialRequest,
-        _timeout: std::time::Duration,
+        _limit: Option<std::time::Duration>,
     ) -> Result<DialOutcome, DialFailure> {
         Err(DialFailure::Connect)
     }
@@ -2168,11 +2166,6 @@ impl NetworkHost for NoNetwork {
 
     fn send_upload(&self, _upload: UploadId, _part: UploadPart, completion: UploadCompletion) {
         completion(false);
-    }
-
-    // https://xhr.spec.whatwg.org/#the-send(
-    fn dial_sync(&self, _request: DialRequest) -> Result<DialOutcome, DialFailure> {
-        Err(DialFailure::Connect)
     }
 }
 

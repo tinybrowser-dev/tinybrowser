@@ -80,6 +80,10 @@ pub fn available() -> bool {
 #[derive(Clone)]
 pub struct Spawner(tokio::runtime::Handle);
 
+pub struct SpawnerGuard<'a> {
+    _entered: tokio::runtime::EnterGuard<'a>,
+}
+
 impl Spawner {
     #[must_use]
     pub fn capture() -> Option<Self> {
@@ -93,6 +97,14 @@ impl Spawner {
     {
         JoinHandle {
             inner: self.0.spawn(future),
+        }
+    }
+
+    // https://docs.rs/tokio/latest/tokio/runtime/struct.Handle.html#method.enter
+    #[must_use]
+    pub fn enter(&self) -> SpawnerGuard<'_> {
+        SpawnerGuard {
+            _entered: self.0.enter(),
         }
     }
 }
@@ -168,7 +180,7 @@ where
     Fut: Future<Output = ()>,
 {
     let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
+        .enable_time()
         .build()?;
     let (exited, exit) = tokio::sync::oneshot::channel::<()>();
     std::thread::Builder::new()
@@ -184,38 +196,6 @@ where
     }))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EventLoopId(std::thread::ThreadId);
-
-impl EventLoopId {
-    #[must_use]
-    pub fn current() -> Self {
-        Self(std::thread::current().id())
-    }
-}
-
-pub struct BlockingReceiver<T>(std::sync::mpsc::Receiver<T>);
-
-pub fn blocking_reply<T: Send + 'static>() -> (impl FnOnce(T) + Send + 'static, BlockingReceiver<T>)
-{
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    (
-        move |value| {
-            let _sent = sender.send(value);
-        },
-        BlockingReceiver(receiver),
-    )
-}
-
-impl<T> BlockingReceiver<T> {
-    #[must_use]
-    pub fn wait(self, limit: Duration) -> Option<T> {
-        self.0.recv_timeout(limit).ok()
-    }
-}
-
-const BLOCK_ON_POLL: Duration = Duration::from_millis(2);
-
 struct Unpark(std::thread::Thread);
 
 impl std::task::Wake for Unpark {
@@ -228,16 +208,8 @@ impl std::task::Wake for Unpark {
     }
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a nested block_on on a runtime thread stops that runtime's timer driver, so the bound is wall-clock polling of the deadline and `cancelled`.
 // https://docs.rs/tokio/latest/tokio/task/coop/fn.unconstrained.html — the blocked task's cooperative budget is never replenished here, so the future opts out or it starves on a ready channel.
-pub fn block_on_until<F: Future>(
-    future: F,
-    deadline: Option<Instant>,
-    cancelled: impl Fn() -> bool,
-) -> Option<F::Output> {
-    if cancelled() {
-        return None;
-    }
+pub fn block_on_until<F: Future>(future: F, deadline: Option<Instant>) -> Option<F::Output> {
     let waker = std::task::Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
     let mut context = Context::from_waker(&waker);
     let mut future = std::pin::pin!(tokio::task::coop::unconstrained(future));
@@ -245,18 +217,15 @@ pub fn block_on_until<F: Future>(
         if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
             return Some(value);
         }
-        if cancelled() {
-            return None;
-        }
         let Some(deadline) = deadline else {
-            std::thread::park_timeout(BLOCK_ON_POLL);
+            std::thread::park();
             continue;
         };
         let now = Instant::now();
         if now >= deadline {
             return None;
         }
-        std::thread::park_timeout((deadline - now).min(BLOCK_ON_POLL));
+        std::thread::park_timeout(deadline - now);
     }
 }
 
@@ -277,9 +246,7 @@ mod tests {
                     tokio::task::coop::consume_budget().await;
                 }
                 assert_eq!(
-                    super::block_on_until(receiver.recv(), Some(std::time::Instant::now()), || {
-                        false
-                    }),
+                    super::block_on_until(receiver.recv(), Some(std::time::Instant::now())),
                     Some(Some(7)),
                     "a buffered chunk is ready no matter how much budget the caller spent"
                 );

@@ -5,8 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fixture::{
-    BidiSocket, Fixture, PIXEL, TLS_CA_FLAG, TestServer, archive_extension, base64_decode,
-    bidi_call, bidi_runtime, ok, png_dimensions, poll_until, renderer_children,
+    BidiSocket, Fixture, PIXEL, TLS_CA_FLAG, TestServer, archive_extension, attach, base64_decode,
+    bidi_call, bidi_runtime, ok, png_dimensions, poll_until,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -3505,11 +3505,10 @@ fn renderer_death_fails_a_pending_navigation_and_the_session_recovers() {
         Some("/held"),
     );
     let url = format!("http://{}/", server.address());
-    let (addr, mut fixture) = start_in(
+    let (addr, fixture) = start_in(
         Fixture::new("tinybrowser-webdriver-renderer-death"),
         Vec::new(),
     );
-    let daemon = fixture.children()[0].id();
 
     let id = create_session(&addr);
     let body = json!({"url": url}).to_string();
@@ -3527,15 +3526,21 @@ fn renderer_death_fails_a_pending_navigation_and_the_session_recovers() {
     });
     server.wait("/held");
 
-    let renderers = renderer_children(daemon);
-    assert!(!renderers.is_empty(), "the document has no renderer");
-    for pid in renderers {
-        let killed = Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status()
-            .expect("kill");
-        assert!(killed.success(), "SIGKILL renderer {pid}");
-    }
+    let mut client = fixture.connect();
+    let target = poll_until("the loading tab", || {
+        client
+            .call("Target.getTargets", &json!({}), None)
+            .expect("targets")["targetInfos"]
+            .as_array()?
+            .iter()
+            .find(|info| info["url"] == json!(url))?["targetId"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    let session = attach(&mut client, &target);
+    client
+        .call("Page.crash", &json!({}), Some(&session))
+        .expect("crash");
 
     let (elapsed, reply) = pending.join().expect("pending navigation panicked");
     assert_eq!(reply["value"]["error"], json!("unknown error"), "{reply}");

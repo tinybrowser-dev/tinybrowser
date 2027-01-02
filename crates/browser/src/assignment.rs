@@ -519,6 +519,18 @@ impl AssignmentRegistry {
             .collect()
     }
 
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-crash
+    pub(crate) fn crash_tab(&self, tab: TabId) -> bool {
+        let mut crashed = false;
+        for assignment in self.live.lock().values().filter_map(Weak::upgrade) {
+            if assignment.tab() == Some(tab) && assignment.process.is_alive() {
+                assignment.process.interrupt();
+                crashed = true;
+            }
+        }
+        crashed
+    }
+
     #[must_use]
     pub(crate) fn live_assignment(&self, id: RendererAssignmentId) -> Option<Arc<Assignment>> {
         self.live.lock().get(&id).and_then(Weak::upgrade)

@@ -197,10 +197,6 @@ impl Logger {
         }
     }
 
-    fn log_forwarded(&self, line: &str) {
-        self.sink.emit(Level::Info, format::forwarded(line));
-    }
-
     fn flush(&self) -> FlushOutcome {
         self.sink.flush()
     }
@@ -233,12 +229,6 @@ pub(crate) fn note_dropped_line() {
 pub fn log(level: Level, target: &str, args: fmt::Arguments<'_>) {
     if let Some(logger) = LOGGER.get() {
         logger.log(level, target, args);
-    }
-}
-
-pub fn log_forwarded(line: &str) {
-    if let Some(logger) = LOGGER.get() {
-        logger.log_forwarded(line);
     }
 }
 

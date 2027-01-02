@@ -1,15 +1,11 @@
 pub mod browsing;
 pub mod messaging;
-pub mod network;
 pub mod script_cache;
 pub mod storage;
 pub mod websocket;
 pub mod worker;
 
-use renderer::{
-    BodyPart, DialFailure, DialOutcome, ExecutionTarget, FrameId, StorageChange, StorageError,
-    WindowId,
-};
+use renderer::{ExecutionTarget, FrameId, StorageChange, StorageError, WindowId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +13,6 @@ use super::payload::{self, ReplyMismatch};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServiceCall {
-    Network(NetworkCall),
     Storage(StorageCall),
     BrowsingContext(BrowsingContextCall),
     Messaging(MessagingCall),
@@ -41,15 +36,6 @@ pub struct Extension {
 pub struct ContentScripts {
     pub frame: FrameId,
     pub url: url::Url,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum NetworkCall {
-    Dial(network::Dial),
-    CancelDial(network::CancelDial),
-    ReadBody(network::ReadBody),
-    CancelStream(network::CancelStream),
-    SendUpload(network::SendUpload),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -153,15 +139,6 @@ macro_rules! service_requests {
         )*
     };
 }
-
-service_requests!(network in NetworkCall as Network {
-    Dial => Result<DialOutcome, DialFailure>,
-    CancelDial => (),
-    ReadBody => Result<BodyPart, DialFailure>,
-    CancelStream => (),
-    // https://fetch.spec.whatwg.org/#concept-request-transmit-body — false once the network reads no more of the body.
-    SendUpload => bool,
-});
 
 service_requests!(storage in StorageCall as Storage {
     Get => Option<String>,

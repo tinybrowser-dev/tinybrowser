@@ -2,7 +2,7 @@ id: rust-no-unit-tests
 language: Rust
 severity: error
 message: Unit tests are banned inside crates/*/src.
-note: Test the behavior through a real browser in tests/browser, or through a conformance suite (WPT, Blink CDP, Playwright, Chromium extensions, test262). A file may hold in-crate tests only for memory, process, sandbox or socket behavior those suites cannot reach, for example the engine tests LeakSanitizer runs. List it in ignores with a one-line reason in metadata.ignore-reasons.
+note: Test the behavior through a real browser in tests/browser, or through a conformance suite (WPT, Blink CDP, Playwright, Chromium extensions, test262). A file may hold in-crate tests only for memory, process or socket behavior those suites cannot reach, for example the engine tests LeakSanitizer runs. List it in ignores with a one-line reason in metadata.ignore-reasons.
 files:
   - crates/*/src/**/*.rs
 ignores:
@@ -11,14 +11,8 @@ ignores:
   - crates/browser/src/browser/task.rs
   - crates/browser/src/frames.rs
   - crates/browser/src/link.rs
-  - crates/browser/src/link/embedded.rs
+  - crates/browser/src/link/thread.rs
   - crates/browser/src/link/navigation.rs
-  - crates/browser/src/native/child/sandbox/linux.rs
-  - crates/browser/src/native/child/sandbox/macos.rs
-  - crates/browser/src/native/child/sandbox/mod.rs
-  - crates/browser/src/native/child/sandbox/windows.rs
-  - crates/browser/src/native/process.rs
-  - crates/browser/src/native/process/channel.rs
   - crates/browser/src/native/profile_store/mod.rs
   - crates/browser/src/native/profile_store/sqlite.rs
   - crates/browser/src/native/profile_store/unix_tests.rs
@@ -47,18 +41,12 @@ metadata:
     crates/browser/src/browser/task.rs: "LeakSanitizer and memory: tab, renderer and process lifetime under crashes and limits"
     crates/browser/src/frames.rs: "process isolation: frame ownership checks on renderer messages"
     crates/browser/src/link.rs: "process isolation: rejects forged renderer messages"
-    crates/browser/src/link/embedded.rs: "LeakSanitizer: whole-engine page loads outside the sandbox that blocks it in tests/browser"
+    crates/browser/src/link/thread.rs: "LeakSanitizer: whole-engine page loads on their renderer threads"
     crates/browser/src/link/navigation.rs: "process isolation: navigation and dial claims a renderer may not make"
-    crates/browser/src/native/child/sandbox/linux.rs: "OS sandbox: seccomp and Landlock probes inside a sandboxed child"
-    crates/browser/src/native/child/sandbox/macos.rs: "OS sandbox: Seatbelt probes inside a sandboxed child"
-    crates/browser/src/native/child/sandbox/mod.rs: "OS sandbox: shared probe child for the platform tests"
-    crates/browser/src/native/child/sandbox/windows.rs: "OS sandbox: job object probes inside a sandboxed child"
-    crates/browser/src/native/process.rs: "process: child spawn and reap"
-    crates/browser/src/native/process/channel.rs: "process and sockets: IPC frame limits and descriptor passing over real channels"
     crates/browser/src/native/profile_store/mod.rs: "process: profile lock and file ownership between processes"
     crates/browser/src/native/profile_store/sqlite.rs: "process: hooks the profile lock tests use"
     crates/browser/src/native/profile_store/unix_tests.rs: "process: file modes and record locks a forked child inherits"
-    crates/browser/src/site.rs: "process isolation: which URLs share a renderer process"
+    crates/browser/src/site.rs: "process isolation: which URLs share a renderer"
     crates/extensions/src/crx.rs: "memory: untrusted CRX headers and signatures"
     crates/extensions/src/lib.rs: "memory: archive builder the CRX and zip tests share"
     crates/extensions/src/zip.rs: "memory: untrusted zip sizes and paths"

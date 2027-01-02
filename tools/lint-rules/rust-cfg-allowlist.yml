@@ -15,12 +15,7 @@ ignores:
   - crates/browser/src/download/file.rs
   - crates/browser/src/download/file/native.rs
   - crates/browser/src/lib.rs
-  - crates/browser/src/native/child/mod.rs
-  - crates/browser/src/native/child/sandbox/linux.rs
-  - crates/browser/src/native/child/sandbox/mod.rs
   - crates/browser/src/native/private_fs.rs
-  - crates/browser/src/native/process.rs
-  - crates/browser/src/native/process/channel.rs
   - crates/browser/src/native/profile_store/unix_tests.rs
   - crates/cdp/src/lib.rs
   - crates/dom/src/node/types.rs
@@ -44,19 +39,16 @@ ignores:
   - crates/webdriver/src/lib.rs
   - src/cli.rs
   - src/daemon.rs
+  - src/sandbox.rs
+  - src/sandbox/linux.rs
   - tests/browser/daemon.rs
   - tests/browser/modes.rs
 metadata:
   ignore-reasons:
     crates/browser/src/download/file.rs: "platform boundary: a download is saved to the file system, which WASI embedders do not have"
     crates/browser/src/download/file/native.rs: "platform boundary: Unix 0o700 default download folder permissions"
-    crates/browser/src/lib.rs: "platform boundary: gates the native module, which holds every process, sandbox, disk and socket host"
-    crates/browser/src/native/child/mod.rs: "platform boundary: OS child-process parent-death signal and IPC lifecycle"
-    crates/browser/src/native/child/sandbox/linux.rs: "platform boundary: Linux/Android seccomp-bpf and arch syscall numbers"
-    crates/browser/src/native/child/sandbox/mod.rs: "platform boundary: OS sandbox module dispatch (Linux, macOS, Windows)"
+    crates/browser/src/lib.rs: "platform boundary: gates the native module, which holds every disk and socket host"
     crates/browser/src/native/private_fs.rs: "platform boundary: Unix 0o700/0o600 private file permissions and OS file locks"
-    crates/browser/src/native/process.rs: "platform boundary: OS child-process spawning and Windows job objects"
-    crates/browser/src/native/process/channel.rs: "platform boundary: native process IPC channel and Unix fd passing"
     crates/browser/src/native/profile_store/unix_tests.rs: "platform boundary: Unix-only tests for file modes and inherited record locks"
     crates/cdp/src/lib.rs: "feature boundary: gates native HTTP/WebSocket CDP transport module and re-exports"
     crates/dom/src/node/types.rs: "platform boundary: 32-bit vs 64-bit pointer-width OpaqueNodeId token field"
@@ -80,6 +72,8 @@ metadata:
     crates/webdriver/src/lib.rs: "feature boundary: gates native HTTP/WebSocket WebDriver transport module and re-exports"
     src/cli.rs: "platform boundary: CLI binary OS data-directory and system-memory queries"
     src/daemon.rs: "platform boundary: CLI daemon OS process, signal, and socket management"
+    src/sandbox.rs: "platform boundary: the browser sandbox exists on Linux and Android only"
+    src/sandbox/linux.rs: "platform boundary: Linux/Android seccomp-bpf and arch syscall numbers"
     tests/browser/daemon.rs: "platform boundary: Linux-only daemon integration tests"
     tests/browser/modes.rs: "platform boundary: Linux-only sandbox and process-mode integration tests"
 rule:

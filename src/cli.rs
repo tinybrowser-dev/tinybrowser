@@ -7,28 +7,23 @@ use std::path::PathBuf;
 use browser::{
     AgentOptions, BrowserConfig, FontConfig, IdentitySpec, InvalidCa, InvalidIdentity,
     InvalidJsHeapLimit, InvalidProxy, InvalidResolveRule, JsHeapLimit, NativeOptions, Profile,
-    ProfileError, Proxy, ProxyConfig, RendererCallPolicy, RendererSandbox,
-    ServiceWorkerIdleTimeout, TrustedCa, UserAgent, ValidIdentity,
+    ProfileError, Proxy, ProxyConfig, RendererCallPolicy, ServiceWorkerIdleTimeout, TrustedCa,
+    UserAgent, ValidIdentity,
 };
 use logging::Level;
+
+use crate::sandbox::Sandbox;
 
 pub(crate) struct ServeConfig {
     pub(crate) config: BrowserConfig,
     pub(crate) data_home: PathBuf,
     pub(crate) port: Option<u16>,
-    pub(crate) sandbox: RendererSandbox,
+    pub(crate) sandbox: Sandbox,
     pub(crate) fonts: FontConfig,
-    pub(crate) renderer_env: Vec<(String, String)>,
     pub(crate) log: LogConfig,
     pub(crate) extensions: Vec<PathBuf>,
     pub(crate) extension_grant: Option<ExtensionGrantArg>,
     pub(crate) extension_test: bool,
-}
-
-pub(crate) struct RendererConfig {
-    pub(crate) sandbox: RendererSandbox,
-    pub(crate) fonts: FontConfig,
-    pub(crate) log: LogConfig,
 }
 
 pub(crate) struct StartConfig {
@@ -60,7 +55,6 @@ pub(crate) enum Mode {
     Start(StartConfig),
     Stop { profile: Profile },
     Status { profile: Profile },
-    Renderer(RendererConfig),
     Extension(ExtensionMode),
 }
 
@@ -287,18 +281,9 @@ const PROFILE_OPTION: OptionSpec = OptionSpec {
     description: &["Profile name (`[A-Za-z0-9._-]+`, max 64 bytes) [default: default]"],
 };
 
-const RENDERER_OPTION: OptionSpec = OptionSpec {
-    short: None,
-    long: "--renderer",
-    description: &[
-        "Internal: run a child renderer worker over inherited file descriptor 0.",
-        "Spawned automatically by the daemon; cannot be combined with commands or daemon options.",
-    ],
-};
-
 const ROOT_OPTIONS: &[OptionGroup] = &[OptionGroup {
     heading: "Options",
-    options: &[RENDERER_OPTION, VERSION_OPTION, ROOT_HELP_OPTION],
+    options: &[VERSION_OPTION, ROOT_HELP_OPTION],
 }];
 
 const STANDARD_OPTIONS: &[OptionGroup] = &[OptionGroup {
@@ -394,9 +379,9 @@ const DAEMON_RUN_OPTIONS: &[OptionGroup] = &[OptionGroup {
             short: None,
             long: "--no-sandbox",
             description: &[
-                "Disable the renderer OS process sandbox (Landlock/seccomp, Seatbelt, Job Object).",
-                "Dangerous: use only inside an already-isolated container or sandbox where the host",
-                "kernel does not permit the renderer sandbox.",
+                "Disable the browser sandbox: a Linux seccomp filter that keeps the browser from starting",
+                "programs, tracing other processes, opening Unix sockets, or changing namespaces.",
+                "Dangerous: use only inside an already-isolated container whose kernel refuses the filter.",
             ],
         },
         OptionSpec {
@@ -429,7 +414,7 @@ const ROOT_SECTIONS: &[HelpSection] = &[
         lines: &[
             "1. Start the browser once per profile (stays open across tabs and commands):",
             "     tinybrowser daemon start",
-            "   Waits until the server is bound and a renderer is verified ready, then prints:",
+            "   Waits until the server is bound and its first page exists, then prints:",
             r#"     {"profile":"default","pid":12345,"host":"127.0.0.1","port":41234,"url":"http://127.0.0.1:41234"}"#,
             "   Running `tinybrowser daemon start` again for the same profile reuses the running daemon.",
             "2. Connect any CDP or W3C WebDriver client to `http://127.0.0.1:<port>`:",
@@ -445,7 +430,7 @@ const ROOT_SECTIONS: &[HelpSection] = &[
         heading: "Exit codes",
         lines: &[
             "0  Success (`--help`, `--version`, `daemon start`, `daemon stop`, healthy `daemon status`, or clean `daemon serve` exit)",
-            "1  Runtime, renderer startup, bind, or I/O failure, or `daemon status` when daemon is stopped/unhealthy",
+            "1  Runtime, sandbox startup, bind, or I/O failure, or `daemon status` when daemon is stopped/unhealthy",
             "2  Command-line usage or flag validation error (details written to stderr)",
         ],
     },
@@ -735,7 +720,7 @@ struct Scanner<I: Iterator<Item = OsString>> {
     action_index: Option<usize>,
     log_level: Option<LogFlag>,
     log_file: Option<PathBuf>,
-    sandbox: Option<RendererSandbox>,
+    sandbox: Option<Sandbox>,
     profile: Option<Profile>,
     port: Option<u16>,
     js_heap_limit: Option<JsHeapLimit>,
@@ -744,10 +729,6 @@ struct Scanner<I: Iterator<Item = OsString>> {
     network: AgentOptions,
     native: NativeOptions,
     tls_ca: Vec<PathBuf>,
-    font_config: Option<PathBuf>,
-    font_dirs: Vec<PathBuf>,
-    font_dirs_override: bool,
-    font_user_dirs: Vec<PathBuf>,
     first_flag: Option<&'static str>,
     first_daemon_run_flag: Option<&'static str>,
     extension: ExtensionScan,
@@ -807,7 +788,6 @@ enum CommandPath {
     Root,
     Daemon(Option<DaemonAction>),
     Extension(Option<ExtensionActionKind>),
-    Renderer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -829,7 +809,7 @@ enum ExtensionActionKind {
 impl CommandPath {
     fn spec(self) -> &'static CommandSpec {
         match self {
-            Self::Root | Self::Renderer => &ROOT_SPEC,
+            Self::Root => &ROOT_SPEC,
             Self::Daemon(None) => &DAEMON_SPEC,
             Self::Daemon(Some(DaemonAction::Start)) => &DAEMON_START_SPEC,
             Self::Daemon(Some(DaemonAction::Serve)) => &DAEMON_SERVE_SPEC,
@@ -866,10 +846,6 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             network: AgentOptions::default(),
             native: NativeOptions::default(),
             tls_ca: Vec::new(),
-            font_config: None,
-            font_dirs: Vec::new(),
-            font_dirs_override: false,
-            font_user_dirs: Vec::new(),
             first_flag: None,
             first_daemon_run_flag: None,
             extension: ExtensionScan::default(),
@@ -997,9 +973,9 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 self.extension.id = Some(text.to_owned());
                 Ok(None)
             }
-            CommandPath::Daemon(Some(_))
-            | CommandPath::Extension(Some(_))
-            | CommandPath::Renderer => Err(CliError::UnexpectedArgument(text.to_owned())),
+            CommandPath::Daemon(Some(_)) | CommandPath::Extension(Some(_)) => {
+                Err(CliError::UnexpectedArgument(text.to_owned()))
+            }
         }
     }
 
@@ -1020,23 +996,6 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                     return Err(CliError::UnexpectedValue { flag: "help" });
                 }
                 Ok(Some(Outcome::Help(self.path.spec())))
-            }
-            "renderer" => {
-                if inline.is_some() {
-                    return Err(CliError::UnexpectedValue { flag: "renderer" });
-                }
-                match self.path {
-                    CommandPath::Root => {
-                        self.path = CommandPath::Renderer;
-                        Ok(None)
-                    }
-                    CommandPath::Renderer => Err(CliError::Repeated {
-                        spelling: "--renderer",
-                    }),
-                    CommandPath::Daemon(_) | CommandPath::Extension(_) => {
-                        Err(unexpected("renderer"))
-                    }
-                }
             }
             "log-level" => {
                 let raw = self.value("log-level", "<LEVEL>", inline)?;
@@ -1070,7 +1029,7 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                         spelling: "--no-sandbox",
                     });
                 }
-                self.sandbox = Some(RendererSandbox::Disabled);
+                self.sandbox = Some(Sandbox::Disabled);
                 self.record_flag("no-sandbox");
                 Ok(None)
             }
@@ -1086,10 +1045,6 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 self.record_flag("profile");
                 Ok(None)
             }
-            "renderer-font-config"
-            | "renderer-font-dir"
-            | "renderer-font-user-dir"
-            | "renderer-font-dirs-override" => self.renderer_font_flag(name, inline),
             "json" | "path" | "archive" | "web-store" | "grant" | "grant-declared" | "tab" => {
                 self.extension_flag(name, inline)
             }
@@ -1167,50 +1122,6 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                     "archive" => ExtensionSourceArg::Archive(PathBuf::from(raw)),
                     _ => ExtensionSourceArg::WebStore(web_store_id(&raw)?),
                 });
-            }
-            _ => return Err(unexpected(name)),
-        }
-        Ok(None)
-    }
-
-    fn renderer_font_flag(
-        &mut self,
-        name: &str,
-        inline: Option<&str>,
-    ) -> Result<Option<Outcome>, CliError> {
-        if self.path != CommandPath::Renderer {
-            return Err(unexpected(name));
-        }
-        match name {
-            "renderer-font-config" => {
-                if self.font_config.is_some() {
-                    return Err(CliError::Repeated {
-                        spelling: "--renderer-font-config <PATH>",
-                    });
-                }
-                let raw = self.value("renderer-font-config", "<PATH>", inline)?;
-                self.font_config = Some(PathBuf::from(raw));
-            }
-            "renderer-font-dir" => {
-                let raw = self.value("renderer-font-dir", "<PATH>", inline)?;
-                self.font_dirs.push(PathBuf::from(raw));
-            }
-            "renderer-font-user-dir" => {
-                let raw = self.value("renderer-font-user-dir", "<PATH>", inline)?;
-                self.font_user_dirs.push(PathBuf::from(raw));
-            }
-            "renderer-font-dirs-override" => {
-                if inline.is_some() {
-                    return Err(CliError::UnexpectedValue {
-                        flag: "renderer-font-dirs-override",
-                    });
-                }
-                if self.font_dirs_override {
-                    return Err(CliError::Repeated {
-                        spelling: "--renderer-font-dirs-override",
-                    });
-                }
-                self.font_dirs_override = true;
             }
             _ => return Err(unexpected(name)),
         }
@@ -1392,24 +1303,6 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
                 return Ok(Outcome::Help(&EXTENSION_SPEC));
             }
             CommandPath::Extension(Some(action)) => Mode::Extension(self.extension_mode(action)?),
-            CommandPath::Renderer => {
-                if let Some(flag) = self.first_daemon_run_flag {
-                    return Err(unexpected(flag));
-                }
-                if self.profile.is_some() {
-                    return Err(unexpected("profile"));
-                }
-                let log = self.log_config();
-                Mode::Renderer(RendererConfig {
-                    sandbox: self.sandbox.unwrap_or(RendererSandbox::Enabled),
-                    fonts: FontConfig {
-                        config_file: self.font_config,
-                        dirs: self.font_dirs_override.then_some(self.font_dirs),
-                        user_dirs: self.font_user_dirs,
-                    },
-                    log,
-                })
-            }
             CommandPath::Daemon(Some(DaemonAction::Stop)) => {
                 self.reject_control_flags()?;
                 Mode::Stop {
@@ -1566,9 +1459,8 @@ impl<I: Iterator<Item = OsString>> Scanner<I> {
             },
             data_home: default_data_home()?,
             port: self.port,
-            sandbox: self.sandbox.unwrap_or(RendererSandbox::Enabled),
+            sandbox: self.sandbox.unwrap_or(Sandbox::Enabled),
             fonts: font_config_from_env(),
-            renderer_env: renderer_env(),
             log,
             extensions: std::mem::take(&mut self.daemon_extensions.paths),
             extension_grant,
@@ -1726,24 +1618,6 @@ fn font_config_from_env() -> FontConfig {
         dirs,
         user_dirs,
     }
-}
-
-fn renderer_env() -> Vec<(String, String)> {
-    const FORWARDED: &[&str] = &[
-        "FONTCONFIG_PATH",
-        "XDG_DATA_DIRS",
-        "LANG",
-        "LC_ALL",
-        "TZ",
-        "SYSTEMROOT",
-    ];
-    FORWARDED
-        .iter()
-        .filter_map(|key| {
-            let value = std::env::var(key).ok()?;
-            Some(((*key).to_owned(), value))
-        })
-        .collect()
 }
 
 fn unexpected(name: &str) -> CliError {

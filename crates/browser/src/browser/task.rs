@@ -14,7 +14,7 @@ use crate::actor::{
 use crate::context::{BrowserContext, UserContextId};
 use crate::frames::FrameInfo;
 use crate::intercept::NetworkBroker;
-use crate::manager::{BrowsingContextGroupId, RendererProcessManager};
+use crate::manager::{BrowsingContextGroupId, RendererManager};
 use crate::prompt::PromptBroker;
 use crate::window::{
     PlacementError, RemovedTab, TabPlacement, TabPosition, TabSlot, WindowId, Windows,
@@ -1323,10 +1323,6 @@ impl TabRegistry {
         Ok(())
     }
 
-    pub(crate) fn is_registered(&self, id: TabId) -> bool {
-        self.lock().contains_key(&id)
-    }
-
     fn remove(&self, id: TabId) -> Option<(TabTask, Option<RemovedTab>)> {
         let record = self.lock().remove(&id)?;
         let removed = self.windows().remove_tab(id);
@@ -1463,7 +1459,7 @@ pub(crate) struct BrowserTask {
     commands: mpsc::Receiver<Command>,
     closed: watch::Sender<bool>,
     context: Arc<BrowserContext>,
-    renderers: Arc<RendererProcessManager>,
+    renderers: Arc<RendererManager>,
     tabs: TabRegistry,
     lifecycle: LifecycleNotifier,
     network_broker: Arc<NetworkBroker>,
@@ -1474,7 +1470,7 @@ pub(crate) struct BrowserTask {
 pub(super) struct Subsystems {
     pub(super) context: Arc<BrowserContext>,
     pub(super) tabs: TabRegistry,
-    pub(super) renderers: Arc<RendererProcessManager>,
+    pub(super) renderers: Arc<RendererManager>,
     pub(super) lifecycle: LifecycleNotifier,
     pub(super) network_broker: Arc<NetworkBroker>,
     pub(super) prompt_broker: Arc<PromptBroker>,
@@ -1826,11 +1822,7 @@ impl BrowserTask {
         opener: Option<Arc<crate::assignment::Assignment>>,
     ) -> Option<renderer::LocalWindowInit> {
         let opener = opener?;
-        if !opener
-            .process()
-            .alive
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if !opener.process().is_alive() {
             return None;
         }
         let local = match url {
@@ -1854,17 +1846,6 @@ impl BrowserTask {
             network,
             partition,
         );
-        // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-        if !opener
-            .process()
-            .notify(crate::wire::HostNotice::Adopt {
-                assignment: assignment.id(),
-                opener: opener.id(),
-            })
-            .await
-        {
-            return None;
-        }
         let navigates = url.is_some_and(|url| url.as_str() != "about:blank");
         let adoption = if navigates {
             RendererAdoption::Navigating

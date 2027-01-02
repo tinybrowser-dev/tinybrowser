@@ -268,7 +268,7 @@ impl NetworkHost for NullServices {
     fn dial_blocking(
         &self,
         request: DialRequest,
-        timeout: std::time::Duration,
+        limit: Option<std::time::Duration>,
     ) -> Result<crate::protocol::DialOutcome, DialFailure> {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         let cancel = self.start_dial(
@@ -277,7 +277,11 @@ impl NetworkHost for NullServices {
                 let _ = send.send(outcome);
             }),
         );
-        if let Ok(outcome) = receive.recv_timeout(timeout) {
+        let settled = match limit {
+            Some(limit) => receive.recv_timeout(limit).ok(),
+            None => receive.recv().ok(),
+        };
+        if let Some(outcome) = settled {
             outcome
         } else {
             cancel();
@@ -304,10 +308,6 @@ impl NetworkHost for NullServices {
         completion: crate::protocol::UploadCompletion,
     ) {
         crate::protocol::NoNetwork.send_upload(upload, part, completion);
-    }
-
-    fn dial_sync(&self, request: DialRequest) -> Result<crate::protocol::DialOutcome, DialFailure> {
-        crate::protocol::NoNetwork.dial_sync(request)
     }
 }
 

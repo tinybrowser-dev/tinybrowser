@@ -130,8 +130,3 @@ pub fn install_font_config(config: FontConfig) {
 pub fn font_config() -> &'static FontConfig {
     platform::font_config()
 }
-
-#[must_use]
-pub fn preload_system_fonts() -> Vec<PathBuf> {
-    platform::preload_system_fonts()
-}

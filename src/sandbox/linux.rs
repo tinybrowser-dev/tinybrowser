@@ -1,19 +1,13 @@
-// https://docs.kernel.org/userspace-api/landlock.html
+// https://docs.kernel.org/userspace-api/seccomp_filter.html
 // https://raw.githubusercontent.com/chromium/chromium/main/sandbox/linux/seccomp-bpf-helpers/baseline_policy.cc
 // https://raw.githubusercontent.com/chromium/chromium/main/sandbox/policy/linux/bpf_renderer_policy_linux.cc
 
-use std::collections::BTreeMap;
-use std::io;
-use std::path::PathBuf;
-
-use landlock::{
-    ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
-    RulesetAttr, RulesetCreatedAttr, RulesetStatus,
-};
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule, TargetArch,
 };
+use std::collections::BTreeMap;
+use std::io;
 
 #[cfg(target_arch = "x86_64")]
 const X32_SYSCALL_BIT: i64 = 0x4000_0000;
@@ -45,77 +39,12 @@ mod sysno {
     };
 }
 
-pub(super) fn engage(font_dirs: &[PathBuf]) -> io::Result<()> {
-    engage_landlock(font_dirs)?;
-    engage_seccomp()?;
-    Ok(())
-}
-
-fn engage_landlock(font_dirs: &[PathBuf]) -> io::Result<()> {
-    let abi = ABI::V5;
-    let mut ruleset = Ruleset::default()
-        .set_compatibility(CompatLevel::BestEffort)
-        .handle_access(AccessFs::from_all(abi))
-        .map_err(io::Error::other)?
-        .handle_access(AccessNet::from_all(abi))
-        .map_err(io::Error::other)?
-        .create()
-        .map_err(io::Error::other)?;
-
-    let read_access = AccessFs::from_read(abi);
-    for path in allowed_read_paths(font_dirs) {
-        let Ok(fd) = PathFd::new(&path) else {
-            continue;
-        };
-        ruleset = ruleset
-            .add_rule(PathBeneath::new(fd, read_access))
-            .map_err(io::Error::other)?;
-    }
-
-    let status = ruleset.restrict_self().map_err(io::Error::other)?;
-    if matches!(status.ruleset, RulesetStatus::NotEnforced) {
-        #[cfg(target_os = "android")]
-        {
-            logging::debug!(
-                target: "renderer::sandbox",
-                "landlock not enforced by host kernel"
-            );
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            return Err(io::Error::other(
-                "renderer Landlock sandbox not enforced by host kernel (pass --no-sandbox only inside an already-isolated container)",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn allowed_read_paths(font_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut paths = vec![
-        PathBuf::from("/etc/localtime"),
-        PathBuf::from("/usr/share/zoneinfo"),
-        PathBuf::from("/nix/store"),
-        PathBuf::from("/dev/null"),
-        PathBuf::from("/dev/urandom"),
-        PathBuf::from("/dev/zero"),
-        PathBuf::from("/proc/self/stat"),
-        PathBuf::from("/proc/self/maps"),
-    ];
-    for dir in font_dirs {
-        if !paths.contains(dir) {
-            paths.push(dir.clone());
-        }
-    }
-    paths
-}
-
-fn engage_seccomp() -> io::Result<()> {
+pub(super) fn engage() -> io::Result<()> {
     let Ok(arch) = TargetArch::try_from(std::env::consts::ARCH) else {
         #[cfg(target_os = "android")]
         {
             logging::debug!(
-                target: "renderer::sandbox",
+                target: "sandbox",
                 "seccomp unsupported on arch {}",
                 std::env::consts::ARCH
             );
@@ -129,9 +58,7 @@ fn engage_seccomp() -> io::Result<()> {
             )));
         }
     };
-    let clone3_program = build_clone3_fallback_program(arch)?;
-    let main_program = build_seccomp_program(arch)?;
-    for program in [&clone3_program, &main_program] {
+    for program in &programs(arch)? {
         match seccompiler::apply_filter_all_threads(program) {
             Ok(()) => {}
             #[cfg(target_os = "android")]
@@ -139,7 +66,7 @@ fn engage_seccomp() -> io::Result<()> {
                 if error.raw_os_error() == Some(libc::ENOSYS) =>
             {
                 logging::debug!(
-                    target: "renderer::sandbox",
+                    target: "sandbox",
                     "seccomp not supported by host kernel"
                 );
                 return Ok(());
@@ -148,6 +75,13 @@ fn engage_seccomp() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn programs(arch: TargetArch) -> io::Result<[BpfProgram; 2]> {
+    Ok([
+        build_clone3_fallback_program(arch)?,
+        build_seccomp_program(arch)?,
+    ])
 }
 
 // https://raw.githubusercontent.com/chromium/chromium/main/sandbox/linux/seccomp-bpf-helpers/baseline_policy.cc
@@ -189,6 +123,7 @@ fn seccomp_allow_map() -> io::Result<BTreeMap<i64, Vec<SeccompRule>>> {
     rules.insert(libc::SYS_clone3, Vec::new());
     rules.insert(libc::SYS_clone, clone_allow_rules()?);
     rules.insert(libc::SYS_prctl, prctl_allow_rules()?);
+    rules.insert(libc::SYS_socket, socket_allow_rules()?);
     Ok(rules)
 }
 
@@ -210,6 +145,30 @@ fn clone_allow_rules() -> io::Result<Vec<SeccompRule>> {
     Ok(vec![
         SeccompRule::new(vec![is_thread, no_namespaces]).map_err(io::Error::other)?,
     ])
+}
+
+// https://man7.org/linux/man-pages/man7/netlink.7.html — glibc's getaddrinfo lists the host's addresses over NETLINK_ROUTE; Unix sockets stay closed because the user's session bus and container daemons answer on them.
+fn socket_allow_rules() -> io::Result<Vec<SeccompRule>> {
+    let argument = |index, value: i32| {
+        SeccompCondition::new(
+            index,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            u64::from(value.unsigned_abs()),
+        )
+        .map_err(io::Error::other)
+    };
+    [
+        vec![argument(0, libc::AF_INET)?],
+        vec![argument(0, libc::AF_INET6)?],
+        vec![
+            argument(0, libc::AF_NETLINK)?,
+            argument(2, libc::NETLINK_ROUTE)?,
+        ],
+    ]
+    .into_iter()
+    .map(|conditions| SeccompRule::new(conditions).map_err(io::Error::other))
+    .collect()
 }
 
 fn prctl_allow_rules() -> io::Result<Vec<SeccompRule>> {
@@ -311,6 +270,27 @@ const ALLOWED_SYSCALLS: &[i64] = &[
     libc::SYS_setsockopt,
     libc::SYS_getsockname,
     libc::SYS_getpeername,
+    libc::SYS_socketpair,
+    libc::SYS_connect,
+    libc::SYS_bind,
+    libc::SYS_listen,
+    libc::SYS_accept4,
+    libc::SYS_recvmmsg,
+    libc::SYS_sendmmsg,
+    libc::SYS_mkdirat,
+    libc::SYS_unlinkat,
+    libc::SYS_renameat2,
+    libc::SYS_linkat,
+    libc::SYS_symlinkat,
+    libc::SYS_ftruncate,
+    libc::SYS_fallocate,
+    libc::SYS_flock,
+    libc::SYS_fchmod,
+    libc::SYS_fchmodat,
+    libc::SYS_utimensat,
+    libc::SYS_msync,
+    libc::SYS_copy_file_range,
+    libc::SYS_sendfile,
     libc::SYS_fsync,
     libc::SYS_fdatasync,
     libc::SYS_getcwd,
@@ -321,6 +301,14 @@ const ALLOWED_SYSCALLS: &[i64] = &[
 #[cfg(target_arch = "x86_64")]
 const ARCH_ALLOWED_SYSCALLS: &[i64] = &[
     libc::SYS_open,
+    libc::SYS_mkdir,
+    libc::SYS_rmdir,
+    libc::SYS_unlink,
+    libc::SYS_rename,
+    libc::SYS_renameat,
+    libc::SYS_link,
+    libc::SYS_symlink,
+    libc::SYS_chmod,
     libc::SYS_stat,
     libc::SYS_lstat,
     libc::SYS_access,
@@ -352,94 +340,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seccomp_filter_compiles_for_host_arch() {
-        let arch = TargetArch::try_from(std::env::consts::ARCH).expect("host arch");
-        let clone3 = build_clone3_fallback_program(arch).expect("clone3 bpf");
-        let program = build_seccomp_program(arch).expect("bpf program");
-        assert_ne!(clone3.len(), 0);
-        assert_ne!(program.len(), 0);
-
-        let rules = seccomp_allow_map().expect("allow map");
-        assert!(rules.contains_key(&libc::SYS_read));
-        assert!(rules.contains_key(&libc::SYS_futex));
-        assert_eq!(rules.get(&libc::SYS_clone).map(Vec::len), Some(1));
-        assert_eq!(rules.get(&libc::SYS_prctl).map(Vec::len), Some(2));
-        for forbidden in [
-            libc::SYS_socket,
-            libc::SYS_socketpair,
-            libc::SYS_connect,
-            libc::SYS_execve,
-            libc::SYS_execveat,
-            libc::SYS_ptrace,
-            libc::SYS_pidfd_open,
-            libc::SYS_pidfd_getfd,
-            libc::SYS_kcmp,
-            libc::SYS_io_uring_setup,
-            libc::SYS_unshare,
-            libc::SYS_mount,
-            libc::SYS_bpf,
-        ] {
-            assert!(
-                !rules.contains_key(&forbidden),
-                "syscall {forbidden} must not be in the seccomp allowlist"
-            );
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            assert!(!rules.contains_key(&(libc::SYS_read | X32_SYSCALL_BIT)));
-            assert!(!rules.contains_key(&(libc::SYS_clone | X32_SYSCALL_BIT)));
-            assert!(!rules.contains_key(&(0x0208 | X32_SYSCALL_BIT)));
-        }
-    }
-
-    #[test]
-    fn sandbox_blocks_filesystem_network_and_exec_in_child() {
-        if super::super::in_test_child() {
-            let font_dirs = renderer::preload_system_fonts();
-            let had_fonts = renderer::Fonts::system().has_families();
-            engage(&font_dirs).expect("sandbox engage");
-            if had_fonts {
-                assert!(
-                    renderer::Fonts::system().has_families(),
-                    "preloaded system fonts must resolve inside the sandbox"
-                );
+    fn the_filter_keeps_threads_files_and_tcp_and_refuses_programs_and_unix_sockets() {
+        std::thread::spawn(|| {
+            let arch = TargetArch::try_from(std::env::consts::ARCH).expect("supported arch");
+            for program in programs(arch).expect("filters build") {
+                seccompiler::apply_filter(&program).expect("filter applies to this thread");
             }
-            let thread_result = std::thread::Builder::new()
-                .name("sandbox-worker".to_owned())
-                .spawn(|| 42usize)
-                .expect("spawn named worker")
-                .join()
-                .expect("worker thread must still spawn under clone3->clone fallback");
-            assert_eq!(thread_result, 42);
-            let fs_err = std::fs::read("/etc/passwd").expect_err("filesystem read must fail");
-            assert_eq!(fs_err.kind(), io::ErrorKind::PermissionDenied);
-            let write_err = std::fs::write("/tmp/tinybrowser-sandbox-escape-test", b"x")
-                .expect_err("filesystem write must fail");
-            assert_eq!(write_err.kind(), io::ErrorKind::PermissionDenied);
-            let proc_err =
-                std::fs::read("/proc/self/status").expect_err("unlisted proc read must fail");
-            assert_eq!(proc_err.kind(), io::ErrorKind::PermissionDenied);
-            let tcp_err =
-                std::net::TcpStream::connect("127.0.0.1:1").expect_err("tcp socket must fail");
-            assert_eq!(tcp_err.kind(), io::ErrorKind::PermissionDenied);
-            let udp_err =
-                std::net::UdpSocket::bind("127.0.0.1:0").expect_err("udp socket must fail");
-            assert_eq!(udp_err.kind(), io::ErrorKind::PermissionDenied);
-            let unix_err =
-                std::os::unix::net::UnixStream::pair().expect_err("unix socketpair must fail");
-            assert_eq!(unix_err.kind(), io::ErrorKind::PermissionDenied);
-            let exec_err = std::process::Command::new("/bin/sh")
+            assert_eq!(std::thread::spawn(|| 42).join().expect("thread runs"), 42);
+            std::fs::read("/proc/self/stat").expect("files stay open to the browser");
+            std::net::TcpListener::bind("127.0.0.1:0").expect("tcp stays open to the browser");
+            let exec = std::process::Command::new("/bin/sh")
                 .arg("-c")
                 .arg("true")
                 .status()
-                .expect_err("execve must fail");
-            assert_eq!(exec_err.kind(), io::ErrorKind::PermissionDenied);
-            return;
-        }
-        super::super::run_in_test_child(
-            module_path!(),
-            "sandbox_blocks_filesystem_network_and_exec_in_child",
-            |_| (),
-        );
+                .expect_err("starting a program must fail");
+            assert_eq!(exec.kind(), io::ErrorKind::PermissionDenied);
+            let unix = std::os::unix::net::UnixStream::connect("/nonexistent")
+                .expect_err("unix sockets must fail");
+            assert_eq!(unix.kind(), io::ErrorKind::PermissionDenied);
+        })
+        .join()
+        .expect("sandboxed thread");
     }
 }

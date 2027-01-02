@@ -29,13 +29,6 @@ pub(crate) fn record(
     line
 }
 
-pub(crate) fn forwarded(line: &str) -> String {
-    let mut out = String::with_capacity(line.len() + 1);
-    let _ = write!(Escaped(&mut out), "{}", line.trim_end_matches(['\r', '\n']));
-    out.push('\n');
-    out
-}
-
 pub(crate) fn timestamp(time: SystemTime) -> String {
     let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let seconds = since_epoch.as_secs();

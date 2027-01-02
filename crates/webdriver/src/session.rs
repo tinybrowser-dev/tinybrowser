@@ -854,38 +854,33 @@ pub(crate) async fn blank_window(
     Ok(tab)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Readiness {
     Ready,
-    NoRenderer,
-    RendererFailed(browser::SpawnError),
+    Closing,
 }
 
 impl Readiness {
-    pub(crate) fn ready(&self) -> bool {
+    pub(crate) fn ready(self) -> bool {
         matches!(self, Self::Ready)
     }
 }
 
 impl std::fmt::Display for Readiness {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Ready => formatter.write_str("ready"),
-            Self::NoRenderer => formatter.write_str("no live renderer"),
-            Self::RendererFailed(error) => error.fmt(formatter),
-        }
+        formatter.write_str(match self {
+            Self::Ready => "ready",
+            Self::Closing => "the browser is closing",
+        })
     }
 }
 
+// https://w3c.github.io/webdriver/#status
 pub(crate) async fn status(sessions: &tokio::sync::Mutex<Sessions>) -> Readiness {
-    let browser = {
-        let guard = sessions.lock().await;
-        guard.browser.clone()
-    };
-    match browser.renderer_health().await {
-        browser::RendererState::Live | browser::RendererState::Starting => Readiness::Ready,
-        browser::RendererState::NoneLive => Readiness::NoRenderer,
-        browser::RendererState::Failed(error) => Readiness::RendererFailed(error),
+    if sessions.lock().await.browser.is_closed() {
+        Readiness::Closing
+    } else {
+        Readiness::Ready
     }
 }
 
@@ -915,10 +910,7 @@ pub(crate) async fn create_session(
         (guard.browser.clone(), Arc::clone(&guard.endpoint))
     };
     let owns_user_context = !caps.web_socket_url;
-    let result = match browser.ensure_renderer_ready().await {
-        Ok(()) => build_session_tabs(&browser, owns_user_context).await,
-        Err(error) => Err(error.to_string()),
-    };
+    let result = build_session_tabs(&browser, owns_user_context).await;
     let mut guard = sessions.lock().await;
     guard.creating = false;
     let (user_context, tabs) = result?;

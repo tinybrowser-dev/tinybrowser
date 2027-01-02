@@ -3,9 +3,9 @@ use std::time::SystemTime;
 
 use browser::PromptHandler;
 use browser::{
-    Browser, BrowserOptions, EmbeddedCarrier, ExtensionId, ExtensionInstallSource,
-    ExtensionSourceKind, GrantedPermissions, InstallLifetime, MatchPattern, Permission, Profile,
-    ProfilePersistence, RendererCallPolicy, ServiceWorkerIdleTimeout, TabId, TransportConfig,
+    Browser, BrowserOptions, ExtensionId, ExtensionInstallSource, ExtensionSourceKind,
+    GrantedPermissions, InstallLifetime, MatchPattern, Permission, Profile, ProfilePersistence,
+    RendererCallPolicy, RendererOptions, ServiceWorkerIdleTimeout, TabId, TransportConfig,
     TransportOnlyOption,
 };
 use logging::Level;
@@ -255,7 +255,10 @@ impl GuestBrowser for BrowserResource {
             config,
             persistence: ProfilePersistence::memory(),
             transport: transport_config,
-            carrier: Arc::new(EmbeddedCarrier::new().with_prompt_handler(prompt)),
+            renderer: RendererOptions {
+                prompt_handler: Some(prompt),
+                ..RendererOptions::default()
+            },
             permission_request: None,
             extension_test: false,
         })
@@ -263,9 +266,6 @@ impl GuestBrowser for BrowserResource {
         browser
             .handle()
             .install_debugger_transport(cdp::debugger_transport(browser.handle().clone()));
-        runtime::drive_sync(browser.handle().ensure_renderer_ready())
-            .map_err(|_| "the renderer did not settle without host input".to_owned())?
-            .map_err(|error| error.to_string())?;
         Ok(Self::from_live(LiveBrowser::new(browser, transport)))
     }
 
@@ -399,9 +399,7 @@ impl GuestBrowser for BrowserResource {
         if count == 0 {
             return 0;
         }
-        let registered = runtime::drive_sync(self.live.handle.register_font(data))
-            .and_then(|result| result.map_err(|error| error.to_string()));
-        if let Err(error) = registered {
+        if let Err(error) = self.live.handle.register_font(data) {
             logging::debug!(target: "wasm::fonts", "font registration skipped: {error}");
         }
         let added = u32::try_from(count).unwrap_or(u32::MAX);

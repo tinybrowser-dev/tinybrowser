@@ -110,7 +110,7 @@ impl NavigationTask {
         tokio::select! {
             biased;
             result = Box::pin(network.dial_page_navigation(request, source)) => result,
-            _ = kill.changed() => Err(DialFailure::Cancelled),
+            () = kill.triggered() => Err(DialFailure::Cancelled),
             _ = cancel.changed() => Err(DialFailure::Cancelled),
         }
     }
@@ -119,7 +119,7 @@ impl NavigationTask {
         tokio::select! {
             biased;
             result = Box::pin(response.read()) => result,
-            _ = self.dial.kill.changed() => Err(DialFailure::Cancelled),
+            () = self.dial.kill.triggered() => Err(DialFailure::Cancelled),
             _ = self.dial.cancel.changed() => Err(DialFailure::Cancelled),
         }
     }

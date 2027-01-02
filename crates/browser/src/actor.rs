@@ -28,7 +28,7 @@ use crate::history::{
     Commit, EntryId, HistorySnapshot, HistoryStep, ImportedHistoryEntry, SessionHistory,
     TraversalMove, TraversalMoves, TraversalTarget,
 };
-use crate::manager::{BrowsingContextGroupId, RendererGroup, RendererProcessManager};
+use crate::manager::{BrowsingContextGroupId, RendererGroup, RendererManager};
 use crate::navigable::NavigableUrl;
 use crate::network::{
     DnrDocument, DownloadResponse, NavBody, NavOutcome, NavigationResponse, TabNetworkHandle,
@@ -1635,7 +1635,7 @@ pub(crate) struct RemoteWindowMessage {
 }
 
 pub(crate) struct TabRuntime {
-    pub(crate) renderers: Arc<RendererProcessManager>,
+    pub(crate) renderers: Arc<RendererManager>,
     pub(crate) tabs: TabRegistry,
     pub(crate) lifecycle: LifecycleNotifier,
 }
@@ -2127,7 +2127,7 @@ struct Tab {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — the mount generation whose commit was already reported when its document opened in the renderer, so the post-mount reports do not repeat it.
     committed_at_open: Option<u64>,
     partition: PartitionServices,
-    renderers: Arc<RendererProcessManager>,
+    renderers: Arc<RendererManager>,
     network: TabNetworkHandle,
     binding: Binding,
     // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
@@ -2715,15 +2715,17 @@ impl Tab {
         }
         let handle = self
             .renderers
-            .acquire(
-                crate::assignment::AssignmentClient::Tab(self.id),
-                self.user_context.clone(),
-                site.clone(),
-                // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
-                RendererGroup::BrowsingContext(self.browsing_context_group),
-                self.network.clone(),
-                self.partition.clone(),
-            )
+            .acquire(crate::manager::AssignmentRequest {
+                client: crate::assignment::AssignmentClient::Tab(self.id),
+                lock: crate::link::RendererLock {
+                    user_context: self.user_context.clone(),
+                    site: site.clone(),
+                    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-group
+                    group: RendererGroup::BrowsingContext(self.browsing_context_group),
+                },
+                network: self.network.clone(),
+                partition: self.partition.clone(),
+            })
             .await
             .map_err(|error| renderer_unavailable(&error.to_string()))?;
         // https://w3c.github.io/webdriver-bidi/#command-emulation-setUserAgentOverride

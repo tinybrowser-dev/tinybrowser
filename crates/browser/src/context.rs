@@ -697,7 +697,7 @@ impl BrowserContext {
     pub(crate) fn install_service_worker_hosts(
         self: &Arc<Self>,
         context: &UserContextId,
-        renderers: std::sync::Weak<crate::manager::RendererProcessManager>,
+        renderers: std::sync::Weak<crate::manager::RendererManager>,
     ) {
         let Some(partition) = self.partition(context) else {
             return;

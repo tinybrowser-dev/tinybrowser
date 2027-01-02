@@ -4,13 +4,12 @@ use std::sync::OnceLock;
 
 use super::{FontConfig, Fonts, install_builtin_fallback};
 
-static LINUX_SYSTEM_FONTS: OnceLock<(Fonts, Vec<PathBuf>)> = OnceLock::new();
+static LINUX_SYSTEM_FONTS: OnceLock<Fonts> = OnceLock::new();
 static FONT_CONFIG: OnceLock<FontConfig> = OnceLock::new();
 
 pub(super) fn system() -> Fonts {
     LINUX_SYSTEM_FONTS
         .get_or_init(load_linux_system_fonts)
-        .0
         .clone()
 }
 
@@ -25,13 +24,6 @@ pub(super) fn font_config() -> &'static FontConfig {
         user_dirs: Vec::new(),
     };
     FONT_CONFIG.get().unwrap_or(&DEFAULT)
-}
-
-pub(super) fn preload_system_fonts() -> Vec<PathBuf> {
-    LINUX_SYSTEM_FONTS
-        .get_or_init(load_linux_system_fonts)
-        .1
-        .clone()
 }
 
 const LINUX_GENERIC_FAMILIES: [(&str, parley::fontique::GenericFamily, &[&str]); 9] = {
@@ -525,7 +517,7 @@ fn discover_linux_fonts() -> (Vec<PathBuf>, Vec<fontconfig_parser::Alias>) {
     (unique_dirs, fontconfig.aliases)
 }
 
-fn load_linux_system_fonts() -> (Fonts, Vec<PathBuf>) {
+fn load_linux_system_fonts() -> Fonts {
     let (unique_dirs, aliases) = discover_linux_fonts();
     let mut font_ctx = parley::FontContext::default();
     font_ctx.collection.make_shared();
@@ -538,11 +530,8 @@ fn load_linux_system_fonts() -> (Fonts, Vec<PathBuf>) {
         apply_linux_script_fallbacks(&mut font_ctx, &aliases);
         None
     };
-    (
-        Fonts {
-            ctx: font_ctx,
-            builtin_fallback,
-        },
-        unique_dirs,
-    )
+    Fonts {
+        ctx: font_ctx,
+        builtin_fallback,
+    }
 }

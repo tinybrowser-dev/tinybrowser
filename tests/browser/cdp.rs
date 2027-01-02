@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::fixture::{
     Fixture, Screenshot, TestServer, attach, attach_target, base64_decode, create_target, evaluate,
-    load_page, ok, open_page, png_dimensions, poll_until, renderer_children, request_header,
+    load_page, ok, open_page, png_dimensions, poll_until, request_header,
 };
 use serde_json::{Value, json};
 
@@ -1926,8 +1926,7 @@ fn renderer_crash_emits_target_crashed_and_recovers_on_navigate() {
         None,
     );
     let url = format!("http://{}/", server.address());
-    let (mut fixture, mut client) = start();
-    let daemon = fixture.children()[0].id();
+    let (fixture, mut client) = start();
 
     let target_id = create_target(&mut client, "about:blank");
     client
@@ -1961,7 +1960,12 @@ fn renderer_crash_emits_target_crashed_and_recovers_on_navigate() {
         json!({})
     );
 
-    kill_renderers(daemon);
+    assert_eq!(
+        client
+            .call("Page.crash", &json!({}), Some(&session))
+            .expect("crash"),
+        json!({})
+    );
     wait_for_crash_notices(&mut client, &session, &target_id);
 
     let mut late_observer = fixture.connect();
@@ -2012,18 +2016,6 @@ fn renderer_crash_emits_target_crashed_and_recovers_on_navigate() {
         &[late.as_str()],
         &["Inspector.targetReloadedAfterCrash"],
     );
-}
-
-fn kill_renderers(daemon: u32) {
-    let renderers = renderer_children(daemon);
-    assert!(!renderers.is_empty(), "expected live renderer process");
-    for pid in renderers {
-        let status = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status()
-            .expect("kill renderer");
-        assert!(status.success(), "SIGKILL renderer {pid}");
-    }
 }
 
 fn wait_for_crash_notices(client: &mut cdp::Client, session: &str, target_id: &str) {

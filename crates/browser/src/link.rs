@@ -1,10 +1,9 @@
 use rt::SyncMutex;
-use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use crate::SHUTDOWN_TIMEOUT;
@@ -12,28 +11,25 @@ use crate::actor::TabId;
 use crate::assignment::{Assignment, AssignmentRegistry};
 use crate::broadcast::{BroadcastMessage, ContextEvent, EventSubscription, StorageBroadcast};
 use crate::browser::TabRegistry;
-use crate::carrier::{FRAME_CAPACITY, RendererCarrier};
 use crate::context::{PartitionServices, UserContextId};
-use crate::exchange::{self, Frame, Queue, RequestId, ServerInput};
+use crate::exchange::{self, Frame, Queue};
 use crate::extension::{
     ExtensionApiReplyExt, ExtensionCaller, ExtensionContextKind, TabsService, WindowsService,
     extension_url, validate_world_id,
 };
 use crate::manager::RendererId;
-use crate::renderer_session::{BrowserToRenderer, RendererToBrowser, SyncServiceHost};
+use crate::renderer_session::{BrowserToRenderer, HostClient, RendererToBrowser, dial_unavailable};
 use crate::script_cache::ScriptCache;
 use crate::site::Site;
 use crate::storage::SessionStorage;
 use crate::window::WindowId;
 use crate::wire::{
-    BrowserCall, BrowsingContextCall, FromRenderer, HostNotice, MessagingCall, NetworkCall,
-    RendererAssignmentId, RendererCall, RendererNotice, RendererReply, RendererRequest,
-    ReplyMismatch, ReplyPayload, ResponseStart, ScriptCacheCall, ServiceCall, ServicePayload,
-    ServiceWorkerCall, ServiceWorkerNotice, ServiceWorkerTarget, StorageCall, WebSocketCall,
-    command,
+    BrowsingContextCall, FromRenderer, HostNotice, MessagingCall, RendererAssignmentId,
+    RendererCall, RendererGroup, RendererNotice, RendererReply, RendererRequest, ReplyMismatch,
+    ReplyPayload, ResponseStart, ScriptCacheCall, ServiceCall, ServicePayload, ServiceWorkerCall,
+    ServiceWorkerNotice, ServiceWorkerTarget, StorageCall, WebSocketCall, command,
     service::{
-        ContentScripts, Extension, browsing, messaging, network, script_cache, storage, websocket,
-        worker,
+        ContentScripts, Extension, browsing, messaging, script_cache, storage, websocket, worker,
     },
 };
 use ::extensions::{
@@ -51,8 +47,10 @@ use rt::timeout;
 use tokio::sync::{oneshot, watch};
 use url::Url;
 
-pub(crate) mod embedded;
+use thread::{RendererOptions, RendererThread};
+
 mod navigation;
+pub(crate) mod thread;
 
 pub const DEFAULT_RENDERER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -98,14 +96,9 @@ impl Default for RendererCallPolicy {
 
 const MAX_RENDERER_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — a window open from an embedded renderer runs on that renderer's own thread, so it has its own bound: a call that outlives it is a stalled browser or a shutdown, never progress.
-const SYNC_HOST_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const FRAME_CAPACITY: usize = 256;
 
 type RendererClient = exchange::Client<BrowserToRenderer, RendererToBrowser>;
-type BrowserServiceServer = exchange::Server<BrowserToRenderer, RendererToBrowser>;
-type BrowserServiceResponder = exchange::Responder<BrowserToRenderer>;
 type RendererRouter = exchange::Router<RendererToBrowser>;
 type ResponseUpload = exchange::Upload<BrowserToRenderer, RendererToBrowser>;
 
@@ -114,16 +107,17 @@ type ResponseUpload = exchange::Upload<BrowserToRenderer, RendererToBrowser>;
 pub(crate) struct RendererLock {
     pub(crate) user_context: UserContextId,
     pub(crate) site: Site,
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs — a group paused in a prompt or a busy script never blocks another group of the site.
+    pub(crate) group: RendererGroup,
 }
 
 pub(crate) struct RendererHandle {
     pub(crate) id: RendererId,
     client: RendererClient,
-    pub(crate) alive: Arc<AtomicBool>,
-    kill: watch::Sender<bool>,
+    kill: KillSwitch,
     tasks: SyncMutex<Vec<JoinHandle<()>>>,
     pub(crate) assignments: AtomicUsize,
-    events: SyncMutex<Option<EventSubscription>>,
+    _events: EventSubscription,
     policy: RendererCallPolicy,
 }
 
@@ -195,33 +189,11 @@ impl RendererHandle {
         }
     }
 
-    // https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md#process-locks — a spare has no lock until a page takes it; the manager's lock map is the only record of the lock it gets.
-    pub(crate) fn bind_spare(
-        &self,
-        partition: &PartitionServices,
-        registry: &Arc<AssignmentRegistry>,
-    ) {
-        let subscription =
-            subscribe_renderer_events(partition, &self.client, &self.kill, self.id, registry);
-        *self.events.lock() = Some(subscription);
-        let detach = attach_service_workers(
-            &partition.service_workers,
-            self.id,
-            &self.client,
-            &self.kill,
-        );
-        self.tasks.lock().push(detach);
-    }
-
-    pub(crate) async fn assign(
-        &self,
-        assignment: RendererAssignmentId,
-        group: crate::wire::RendererGroup,
-    ) -> Result<(), TabError> {
+    pub(crate) async fn assign(&self, assignment: RendererAssignmentId) -> Result<(), TabError> {
         let response = self
             .bounded(
                 self.client
-                    .call(RendererCall::Assign { assignment, group }, Queue::Data),
+                    .call(RendererCall::Assign { assignment }, Queue::Data),
             )
             .await?;
         settle_reply(
@@ -461,8 +433,12 @@ impl RendererHandle {
         })
     }
 
+    pub(crate) fn is_alive(&self) -> bool {
+        !self.kill.is_triggered()
+    }
+
     pub(crate) fn interrupt(&self) {
-        let _ = self.kill.send(true);
+        self.kill.trigger();
     }
 
     pub(crate) fn request_shutdown(&self) {
@@ -504,13 +480,13 @@ fn assigned_reply(
 
 // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/bad_message.cc — a renderer that breaks the reply protocol is terminated, as for any other violation.
 fn settle_reply<T>(
-    kill: &watch::Sender<bool>,
+    kill: &KillSwitch,
     decoded: Result<Result<T, TabError>, ReplyMismatch>,
 ) -> Result<T, TabError> {
     match decoded {
         Ok(result) => result,
         Err(mismatch) => {
-            let _sent = kill.send(true);
+            kill.trigger();
             Err(mismatch.into())
         }
     }
@@ -526,162 +502,208 @@ impl Drop for RendererHandle {
 
 struct RendererViolation;
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#killing-scripts — one signal ends a renderer: it interrupts the running script and every wait of the thread.
 #[derive(Clone)]
-struct LinkFailure {
-    router: RendererRouter,
-    alive: Arc<AtomicBool>,
-    kill: watch::Sender<bool>,
-    renderer: RendererId,
-    registry: Arc<AssignmentRegistry>,
+pub(crate) struct KillSwitch {
+    signal: watch::Sender<bool>,
+    stop: Arc<renderer::Stop>,
 }
 
-impl LinkFailure {
-    fn trigger(&self) {
-        self.alive.store(false, Ordering::Relaxed);
-        self.router.close();
-        self.registry.close_renderer(self.renderer);
-        let _ = self.kill.send(true);
+impl KillSwitch {
+    pub(crate) fn new() -> Self {
+        let (signal, _) = watch::channel(false);
+        Self {
+            signal,
+            stop: Arc::new(renderer::Stop::new()),
+        }
+    }
+
+    pub(crate) fn trigger(&self) {
+        self.stop.request();
+        self.signal.send_replace(true);
+    }
+
+    pub(crate) fn is_triggered(&self) -> bool {
+        *self.signal.borrow()
+    }
+
+    pub(crate) fn stop(&self) -> &Arc<renderer::Stop> {
+        &self.stop
+    }
+
+    pub(crate) async fn triggered(&self) {
+        let mut signal = self.signal.subscribe();
+        let _still_open = signal.wait_for(|killed| *killed).await;
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a renderer thread that blocks on the browser stops waiting when it is killed.
+    pub(crate) fn wait<T>(
+        &self,
+        limit: Option<Duration>,
+        future: impl Future<Output = T>,
+    ) -> Option<T> {
+        let unless_killed = async {
+            tokio::select! {
+                biased;
+                () = self.triggered() => None,
+                value = future => Some(value),
+            }
+        };
+        rt::block_on_until(unless_killed, limit.map(|limit| Instant::now() + limit)).flatten()
     }
 }
 
-struct ActiveDial {
-    assignment: RendererAssignmentId,
-    cancel: watch::Sender<bool>,
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — what a renderer thread reports, delivered in the order the page produced it.
+pub(crate) struct Uplink {
+    pub(crate) renderer: RendererId,
+    pub(crate) registry: Arc<AssignmentRegistry>,
+    pub(crate) router: RendererRouter,
 }
 
-#[derive(Clone)]
-struct ServiceContext {
-    responder: BrowserServiceResponder,
-    renderer: RendererId,
-    registry: Arc<AssignmentRegistry>,
-    clock: rt::Clock,
-    tabs: TabRegistry,
-    sessions: Arc<SessionStorage>,
-    kill: watch::Sender<bool>,
-    browser: crate::browser::BrowserServices,
-    dials: Arc<SyncMutex<HashMap<RequestId, ActiveDial>>>,
-    prompt: Option<Arc<crate::prompt::PromptHandler>>,
-    extension_api: Arc<crate::extension::ExtensionApi>,
-}
-
-async fn reader_task(
-    mut from_renderer: exchange::Receiver<FromRenderer>,
-    mut broken: watch::Receiver<bool>,
-    failure: LinkFailure,
-    ready: Option<oneshot::Sender<Result<(), String>>>,
-) {
-    let mut ready = ready;
-    loop {
-        let message = tokio::select! {
-            biased;
-            message = from_renderer.recv() => match message {
-                Some(message) => message,
-                None => break,
-            },
-            _ = broken.changed() => break,
-        };
-        if let Some(ready_tx) = ready.take() {
-            match message {
-                Frame::Notify(RendererNotice::Ready) => {
-                    let _ = ready_tx.send(Ok(()));
-                    continue;
-                }
-                Frame::Notify(RendererNotice::StartupFailed { message }) => {
-                    let _ = ready_tx.send(Err(message));
-                    break;
-                }
-                Frame::Call { .. }
-                | Frame::Reply { .. }
-                | Frame::Notify(_)
-                | Frame::RequestChunk { .. }
-                | Frame::RequestEnd { .. }
-                | Frame::ResponseChunk { .. }
-                | Frame::Cancel { .. } => {
-                    let _ =
-                        ready_tx.send(Err("unexpected message during renderer handshake".into()));
-                    break;
-                }
-            }
-        }
-        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled — deliver renderer events synchronously in reader order before the following reply wakes callers.
-        match message {
+impl Uplink {
+    pub(crate) fn deliver(&self, frame: FromRenderer) -> bool {
+        // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled — renderer events reach their subscribers before the reply that follows them
+        let delivered = match frame {
             Frame::Notify(RendererNotice::Events {
                 assignment,
                 generation,
                 events,
-            }) => {
-                if route_events(
-                    &failure.registry,
-                    failure.renderer,
-                    assignment,
-                    generation,
-                    events,
-                )
-                .is_err()
-                {
-                    break;
-                }
-            }
+            }) => route_events(
+                &self.registry,
+                self.renderer,
+                assignment,
+                generation,
+                events,
+            ),
             Frame::Notify(RendererNotice::WaiterSettled {
                 assignment,
                 id,
                 value,
-            }) => {
-                if route_waiter_settled(&failure.registry, failure.renderer, assignment, id, value)
-                    .is_err()
-                {
-                    break;
-                }
-            }
+            }) => route_waiter_settled(&self.registry, self.renderer, assignment, id, value),
             Frame::Notify(RendererNotice::ScreencastFrame { assignment, frame }) => {
-                if route_screencast_frame(&failure.registry, failure.renderer, assignment, frame)
-                    .is_err()
-                {
-                    break;
-                }
+                route_screencast_frame(&self.registry, self.renderer, assignment, frame)
             }
-            other => {
-                if failure.router.route(other).is_err() {
-                    break;
-                }
-            }
-        }
+            other => self.router.route(other).map_err(|_| RendererViolation),
+        };
+        delivered.is_ok()
     }
-    if let Some(ready_tx) = ready {
-        let _ = ready_tx.send(Err("renderer exited before completing handshake".into()));
-    }
-    failure.trigger();
 }
 
-async fn service_task(mut server: BrowserServiceServer, context: ServiceContext) {
-    while let Some(input) = server.recv().await {
-        let result = match input {
-            ServerInput::Call {
-                id,
-                body: BrowserCall { assignment, call },
-            } => route_service_call(&context, id, assignment, call).await,
-            ServerInput::Notify(
-                RendererNotice::Events { .. }
-                | RendererNotice::WaiterSettled { .. }
-                | RendererNotice::ScreencastFrame { .. }
-                | RendererNotice::Ready
-                | RendererNotice::StartupFailed { .. },
-            )
-            | ServerInput::RequestChunk
-            | ServerInput::RequestEnd
-            | ServerInput::Cancel { .. } => Err(RendererViolation),
+#[derive(Clone)]
+struct ServiceContext {
+    renderer: RendererId,
+    registry: Arc<AssignmentRegistry>,
+    clock: rt::Clock,
+    expose_gc: bool,
+    tabs: TabRegistry,
+    sessions: Arc<SessionStorage>,
+    kill: KillSwitch,
+    browser: crate::browser::BrowserServices,
+    prompt: Option<Arc<crate::prompt::PromptHandler>>,
+    extension_api: Arc<crate::extension::ExtensionApi>,
+    spawner: rt::Spawner,
+}
+
+// https://docs.rs/tokio/latest/tokio/runtime/struct.Handle.html#method.enter — a call runs on the renderer's thread, and the work it starts runs on the browser's event loop, which a busy page cannot block.
+impl HostClient for ServiceContext {
+    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServicePayload> {
+        let _entered = self.spawner.enter();
+        let Some(authority) = self.authority(assignment) else {
+            return Some(ServicePayload::released());
         };
-        if result.is_err() {
-            if !*context.kill.borrow() {
-                logging::error!(
-                    target: "browser::link",
-                    "stopping renderer {:?}: it made a call it may not make",
-                    context.renderer
-                );
-            }
-            let _result = context.kill.send(true);
-            return;
+        self.route(&authority, call)
+    }
+
+    fn clock(&self) -> rt::Clock {
+        self.clock.clone()
+    }
+
+    fn expose_gc(&self) -> bool {
+        self.expose_gc
+    }
+
+    fn start_dial(
+        &self,
+        assignment: RendererAssignmentId,
+        request: renderer::DialRequest,
+        completion: renderer::DialCompletion,
+    ) -> renderer::DialCancellation {
+        let _entered = self.spawner.enter();
+        let Some(authority) = self.authority(assignment) else {
+            completion(Err(renderer::DialFailure::Cancelled));
+            return Box::new(|| {});
+        };
+        self.dial(&authority, Box::new(request), completion)
+    }
+
+    // https://fetch.spec.whatwg.org/#synchronous-flag
+    fn dial_blocking(
+        &self,
+        assignment: RendererAssignmentId,
+        request: renderer::DialRequest,
+        limit: Option<Duration>,
+    ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension package is already in memory, so a platform whose only thread would wait for itself still serves it.
+        if !renderer::WorkerHosting::PLATFORM.allows_blocking_network() {
+            return self.serve_extension(assignment, &request);
         }
+        let (settle, settled) = oneshot::channel();
+        let cancel = self.start_dial(
+            assignment,
+            request,
+            Box::new(move |outcome| {
+                let _received = settle.send(outcome);
+            }),
+        );
+        match self.kill.wait(limit, settled) {
+            Some(Ok(outcome)) => outcome,
+            Some(Err(_)) => Err(renderer::DialFailure::Cancelled),
+            None => {
+                cancel();
+                Err(renderer::DialFailure::Timeout)
+            }
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-http-network-fetch — the wait for a chunk runs in parallel, so it never delays the page.
+    fn read_body(
+        &self,
+        assignment: RendererAssignmentId,
+        stream: renderer::StreamId,
+        completion: renderer::BodyReadCompletion,
+    ) {
+        let Some(authority) = self.authority(assignment) else {
+            completion(dial_unavailable());
+            return;
+        };
+        let network = authority.network.clone();
+        self.spawner.spawn(async move {
+            completion(network.read_stream(assignment, stream).await);
+        });
+    }
+
+    fn cancel_stream(&self, assignment: RendererAssignmentId, stream: renderer::StreamId) {
+        if let Some(authority) = self.authority(assignment) {
+            authority.network.cancel_stream(assignment, stream);
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-request-transmit-body
+    fn send_upload(
+        &self,
+        assignment: RendererAssignmentId,
+        upload: renderer::UploadId,
+        part: renderer::UploadPart,
+        completion: renderer::UploadCompletion,
+    ) {
+        let Some(authority) = self.authority(assignment) else {
+            completion(false);
+            return;
+        };
+        let network = authority.network.clone();
+        self.spawner.spawn(async move {
+            completion(network.send_upload(assignment, upload, part).await);
+        });
     }
 }
 
@@ -758,7 +780,7 @@ struct DialTask {
     initiator: url::Origin,
     initiator_space: net::AddressSpace,
     assignment: RendererAssignmentId,
-    kill: watch::Receiver<bool>,
+    kill: KillSwitch,
     cancel: watch::Receiver<bool>,
     registry: Arc<AssignmentRegistry>,
     tabs: TabRegistry,
@@ -773,7 +795,7 @@ impl DialTask {
 
     fn is_stopped(&self) -> bool {
         *self.cancel.borrow()
-            || *self.kill.borrow()
+            || self.kill.is_triggered()
             || self.registry.resolve(self.assignment).is_none()
     }
 
@@ -789,7 +811,7 @@ impl DialTask {
                 self.assignment,
                 top_frame.as_ref(),
             )) => result,
-            _ = self.kill.changed() => Err(renderer::DialFailure::Cancelled),
+            () = self.kill.triggered() => Err(renderer::DialFailure::Cancelled),
             _ = self.cancel.changed() => Err(renderer::DialFailure::Cancelled),
         }
     }
@@ -815,110 +837,6 @@ impl DialTask {
             self.network.cancel_stream(self.assignment, *stream);
         }
     }
-}
-
-async fn route_service_call(
-    context: &ServiceContext,
-    id: RequestId,
-    assignment_id: RendererAssignmentId,
-    call: ServiceCall,
-) -> Result<(), RendererViolation> {
-    let Some(assignment) = live_assignment(&context.registry, context.renderer, assignment_id)?
-    else {
-        return send_released_reply(&context.responder, id).await;
-    };
-    let routed = route_assignment_call(context, id, &assignment, call).await;
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-top-level-traversable — closing a tab forgets its frames while their last calls are still on the way, so a refused call of a closed tab is no violation
-    let closed = assignment
-        .tab()
-        .is_some_and(|tab| !context.tabs.is_registered(tab));
-    if routed.is_err() && closed {
-        return send_released_reply(&context.responder, id).await;
-    }
-    routed
-}
-
-async fn route_assignment_call(
-    context: &ServiceContext,
-    id: RequestId,
-    assignment: &Arc<Assignment>,
-    call: ServiceCall,
-) -> Result<(), RendererViolation> {
-    let assignment_id = assignment.id();
-    match call {
-        ServiceCall::Network(NetworkCall::Dial(network::Dial(request))) => {
-            return route_dial_call(context, id, assignment_id, assignment, request);
-        }
-        ServiceCall::Network(NetworkCall::ReadBody(network::ReadBody { id: stream })) => {
-            route_body_read(context, id, assignment_id, assignment, stream);
-        }
-        ServiceCall::Network(NetworkCall::SendUpload(network::SendUpload { id: upload, part })) => {
-            route_upload(context, id, assignment_id, assignment, upload, part);
-        }
-        ServiceCall::Network(NetworkCall::CancelStream(network::CancelStream { id: stream })) => {
-            assignment.network.cancel_stream(assignment_id, stream);
-            send_typed_reply::<network::CancelStream>(&context.responder, id, &()).await?;
-        }
-        ServiceCall::Network(NetworkCall::CancelDial(network::CancelDial { id: target })) => {
-            if let Some(dial) = context.dials.lock().get(&target) {
-                if dial.assignment != assignment_id {
-                    return Err(RendererViolation);
-                }
-                let _sent = dial.cancel.send(true);
-            }
-            send_typed_reply::<network::CancelDial>(&context.responder, id, &()).await?;
-        }
-        ServiceCall::ServiceWorker(call) => {
-            logging::trace!(target: "browser::service_worker", "async call {:?}", call);
-            let reply = route_service_worker_call(context, assignment, call)?;
-            send_reply(&context.responder, id, reply).await?;
-        }
-        ServiceCall::Messaging(MessagingCall::BroadcastPost(messaging::BroadcastPost {
-            origin,
-            name,
-            payload,
-            channel,
-        })) => {
-            let origin = assignment
-                .storage_key(&context.tabs, &origin)
-                .ok_or(RendererViolation)?;
-            assignment
-                .partition
-                .events
-                .broadcast(&ContextEvent::Broadcast(BroadcastMessage {
-                    origin,
-                    name,
-                    payload,
-                    source: (assignment_id, channel),
-                }));
-            send_typed_reply::<messaging::BroadcastPost>(&context.responder, id, &()).await?;
-        }
-        ServiceCall::Storage(call) => {
-            return route_storage_call(context, assignment_id, assignment, id, call).await;
-        }
-        ServiceCall::BrowsingContext(call) => {
-            return route_window_call(context, assignment, id, call).await;
-        }
-        ServiceCall::ScriptCache(call) => {
-            route_script_cache_call(context, id, assignment, call);
-        }
-        ServiceCall::WebSocket(call) => {
-            return route_websocket_call(context, id, assignment_id, assignment, call).await;
-        }
-        ServiceCall::Extension(Extension {
-            context: extension_context,
-            caller,
-            call,
-        }) => {
-            let reply = context.extension_call(assignment, extension_context, caller, call);
-            send_typed_reply::<Extension>(&context.responder, id, &reply).await?;
-        }
-        ServiceCall::ContentScripts(ContentScripts { frame, url }) => {
-            let injections = context.document_content_scripts(assignment, frame, &url);
-            send_typed_reply::<ContentScripts>(&context.responder, id, &injections).await?;
-        }
-    }
-    Ok(())
 }
 
 // https://fetch.spec.whatwg.org/#concept-request-destination
@@ -1105,17 +1023,6 @@ fn content_script_url(recorded: &Url, reported: &Url, initiator: Option<&Url>) -
     None
 }
 
-async fn route_websocket_call(
-    context: &ServiceContext,
-    id: RequestId,
-    _assignment_id: RendererAssignmentId,
-    assignment: &Assignment,
-    call: WebSocketCall,
-) -> Result<(), RendererViolation> {
-    let reply = websocket_control(context, assignment, call)?;
-    send_reply(&context.responder, id, reply).await
-}
-
 // https://websockets.spec.whatwg.org/#the-websocket-interface
 fn websocket_control(
     context: &ServiceContext,
@@ -1268,46 +1175,6 @@ fn initiator_url(origin: &url::Origin) -> Url {
     }
 }
 
-// https://fetch.spec.whatwg.org/#concept-http-network-fetch — the wait for a chunk runs in parallel, so it never delays the renderer's other calls, such as the one that cancels this body.
-fn route_body_read(
-    context: &ServiceContext,
-    id: RequestId,
-    assignment_id: RendererAssignmentId,
-    assignment: &Assignment,
-    stream: renderer::StreamId,
-) {
-    let network = assignment.network.clone();
-    reply_in_parallel::<network::ReadBody>(context, id, async move {
-        network.read_stream(assignment_id, stream).await
-    });
-}
-
-// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/code_cache_host_impl.cc — the browser names the partition, the renderer only the script
-fn route_script_cache_call(
-    context: &ServiceContext,
-    id: RequestId,
-    assignment: &Assignment,
-    call: ScriptCacheCall,
-) {
-    let partition = assignment.partition_key(&context.tabs);
-    let cache = Arc::clone(&assignment.partition.script_cache);
-    match call {
-        ScriptCacheCall::Load(script_cache::Load { key }) => {
-            reply_in_parallel::<script_cache::Load>(context, id, async move {
-                rt::run_blocking(move || load_script(&*cache, partition.as_deref(), &key))
-                    .await
-                    .unwrap_or(renderer::ScriptLookup::Unavailable)
-            });
-        }
-        ScriptCacheCall::Store(script_cache::Store { key, bytecode }) => {
-            reply_in_parallel::<script_cache::Store>(context, id, std::future::ready(()));
-            rt::spawn(rt::run_blocking(move || {
-                store_script(&*cache, partition.as_deref(), &key, bytecode);
-            }));
-        }
-    }
-}
-
 fn load_script(
     cache: &dyn ScriptCache,
     partition: Option<&str>,
@@ -1330,115 +1197,6 @@ fn store_script(
     if let Some(partition) = partition {
         cache.store(partition, key, bytecode);
     }
-}
-
-// https://fetch.spec.whatwg.org/#concept-request-transmit-body
-fn route_upload(
-    context: &ServiceContext,
-    id: RequestId,
-    assignment_id: RendererAssignmentId,
-    assignment: &Assignment,
-    upload: renderer::UploadId,
-    part: renderer::UploadPart,
-) {
-    let network = assignment.network.clone();
-    reply_in_parallel::<network::SendUpload>(context, id, async move {
-        network.send_upload(assignment_id, upload, part).await
-    });
-}
-
-fn reply_in_parallel<C: crate::wire::ServiceRequest>(
-    context: &ServiceContext,
-    id: RequestId,
-    reply: impl Future<Output = C::Reply> + Send + 'static,
-) {
-    let responder = context.responder.clone();
-    let kill = context.kill.clone();
-    rt::spawn(async move {
-        let reply = ServicePayload::reply::<C>(&reply.await);
-        if send_reply(&responder, id, reply).await.is_err() {
-            let _result = kill.send(true);
-        }
-    });
-}
-
-fn route_dial_call(
-    context: &ServiceContext,
-    id: RequestId,
-    assignment_id: RendererAssignmentId,
-    assignment: &Assignment,
-    mut request: Box<renderer::DialRequest>,
-) -> Result<(), RendererViolation> {
-    // https://fetch.spec.whatwg.org/#concept-request-origin
-    let initiator = match assignment.authorize_origin(&context.tabs, &request.initiator) {
-        Some(initiator) => initiator,
-        None if request.initiator.is_opaque() => url::Origin::new_opaque(),
-        None => return Err(RendererViolation),
-    };
-    if !destination_matches_policy(&request) {
-        return Err(RendererViolation);
-    }
-    // https://wicg.github.io/private-network-access/#integration-with-fetch
-    let initiator_space = assignment.address_space(&context.tabs, &initiator);
-    request.partition_key = partition_key_for(&request, assignment.partition_key(&context.tabs));
-    let worker_network = assignment.network.clone();
-    let responder = context.responder.clone();
-    let worker_kill = context.kill.clone();
-    let kill = context.kill.subscribe();
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    context.dials.lock().insert(
-        id,
-        ActiveDial {
-            assignment: assignment_id,
-            cancel: cancel_tx,
-        },
-    );
-    let dials = context.dials.clone();
-    let task = DialTask {
-        network: worker_network,
-        request,
-        initiator,
-        initiator_space,
-        assignment: assignment_id,
-        kill,
-        cancel: cancel_rx,
-        registry: context.registry.clone(),
-        tabs: context.tabs.clone(),
-        tab_id: assignment.tab(),
-    };
-    let browser = context.browser.clone();
-    let site = assignment.site.clone();
-    let uploads = assignment.network.clone();
-    let upload = task.request.upload;
-    if let Some(upload) = upload {
-        uploads.open_upload(assignment_id, upload);
-    }
-    rt::spawn(async move {
-        let outcome = match (task.request.policy, task.request.frame, task.tab_id) {
-            (renderer::RequestPolicy::FrameLoad, Some(frame), Some(tab)) => {
-                navigation::NavigationTask::new(task, browser, site, tab, frame)
-                    .run()
-                    .await
-            }
-            _ => task.run().await,
-        };
-        dials.lock().remove(&id);
-        if let Some(upload) = upload {
-            uploads.settle_upload(assignment_id, upload, outcome.is_err());
-        }
-        if responder
-            .reply(
-                id,
-                ServicePayload::reply::<network::Dial>(&outcome),
-                Queue::Data,
-            )
-            .await
-            .is_err()
-        {
-            let _result = worker_kill.send(true);
-        }
-    });
-    Ok(())
 }
 
 fn message_related(context: &ServiceContext, assignment: &Assignment, target: TabId) -> bool {
@@ -1531,13 +1289,6 @@ fn window_initiator(
     })
 }
 
-#[derive(Clone, Copy)]
-struct WindowRouter<'a> {
-    context: &'a ServiceContext,
-    assignment: &'a Arc<Assignment>,
-    request: RequestId,
-}
-
 enum WindowOpenPlan {
     Refused,
     Open(Box<crate::browser::OpenWindowOptions>),
@@ -1555,9 +1306,8 @@ struct WindowOpenRequest {
 
 fn plan_window_open(
     context: &ServiceContext,
-    assignment: &Assignment,
+    assignment: &Arc<Assignment>,
     request: WindowOpenRequest,
-    opener_assignment: Option<Arc<Assignment>>,
 ) -> Result<WindowOpenPlan, RendererViolation> {
     let WindowOpenRequest {
         url,
@@ -1613,7 +1363,7 @@ fn plan_window_open(
             opener,
             initiator,
             popup_sandbox,
-            opener_assignment,
+            opener_assignment: Some(Arc::clone(assignment)),
         },
     )))
 }
@@ -1638,380 +1388,6 @@ async fn open_browser_window(
             .emit(tab, crate::actor::TabEvent::WindowOpened(opened.id.get()));
     }
     window
-}
-
-fn sync_window_open(
-    context: &ServiceContext,
-    assignment: &Arc<Assignment>,
-    url: Option<Url>,
-    payload: renderer::NavigationPayload,
-    target: renderer::TargetName,
-    opener: renderer::OpenerPolicy,
-    source: renderer::NavigationSource,
-) -> Option<ServicePayload> {
-    let plan = plan_window_open(
-        context,
-        assignment,
-        WindowOpenRequest {
-            url,
-            payload,
-            target,
-            opener,
-            source,
-        },
-        Some(Arc::clone(assignment)),
-    )
-    .ok()?;
-    match plan {
-        WindowOpenPlan::Refused => Some(ServicePayload::reply::<browsing::WindowOpen>(&None)),
-        WindowOpenPlan::Open(options) => {
-            // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — an embedded renderer waits for the browser to create the popup's tab instead of dropping the window.
-            let window = wait_for_host(
-                &context.kill,
-                Some(SYNC_HOST_CALL_TIMEOUT),
-                open_browser_window(context, assignment, options),
-            )
-            .flatten();
-            Some(ServicePayload::reply::<browsing::WindowOpen>(&window))
-        }
-    }
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a browser that is shutting down must end the wait instead of leaking the renderer thread.
-fn wait_for_host<T>(
-    kill: &watch::Sender<bool>,
-    limit: Option<Duration>,
-    future: impl Future<Output = T>,
-) -> Option<T> {
-    rt::block_on_until(future, limit.map(|limit| Instant::now() + limit), || {
-        *kill.borrow()
-    })
-}
-
-impl WindowRouter<'_> {
-    async fn open(
-        self,
-        url: Option<Url>,
-        payload: renderer::NavigationPayload,
-        target: renderer::TargetName,
-        opener: renderer::OpenerPolicy,
-        source: renderer::NavigationSource,
-    ) -> Result<(), RendererViolation> {
-        let Self {
-            context,
-            assignment,
-            request: id,
-        } = self;
-        let plan = plan_window_open(
-            context,
-            assignment,
-            WindowOpenRequest {
-                url,
-                payload,
-                target,
-                opener,
-                source,
-            },
-            Some(Arc::clone(assignment)),
-        )?;
-        match plan {
-            WindowOpenPlan::Refused => {
-                send_reply(
-                    &context.responder,
-                    id,
-                    ServicePayload::reply::<browsing::WindowOpen>(&None),
-                )
-                .await
-            }
-            WindowOpenPlan::Open(options) => {
-                let window = open_browser_window(context, assignment, options).await;
-                send_reply(
-                    &context.responder,
-                    id,
-                    ServicePayload::reply::<browsing::WindowOpen>(&window),
-                )
-                .await
-            }
-        }
-    }
-
-    async fn navigate(
-        self,
-        name: renderer::ContextName,
-        url: Option<Url>,
-        payload: renderer::NavigationPayload,
-        opener: renderer::OpenerPolicy,
-        source: renderer::NavigationSource,
-    ) -> Result<(), RendererViolation> {
-        let Self {
-            context,
-            assignment,
-            request: id,
-        } = self;
-        let Some(caller) = assignment.tab() else {
-            return Err(RendererViolation);
-        };
-        let Some(target) = context.tabs.find_by_name(caller, &name) else {
-            return send_reply(
-                &context.responder,
-                id,
-                ServicePayload::reply::<browsing::NavigateNamed>(&None),
-            )
-            .await;
-        };
-        if let Some(url) = url.and_then(navigable_popup_url) {
-            // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-navigation-browsing-context-flag
-            let Some(active) = context
-                .tabs
-                .caller_sandbox(caller, assignment.id(), source.frame)
-            else {
-                return send_reply(
-                    &context.responder,
-                    id,
-                    ServicePayload::reply::<browsing::NavigateNamed>(&None),
-                )
-                .await;
-            };
-            let created_by_caller = context.tabs.opener(target) == Some(caller)
-                && context.tabs.opener_frame(target) == Some(source.frame);
-            if target != caller && active.blocks_navigation() && !created_by_caller {
-                logging::debug!(
-                    target: "browser::tabs",
-                    "window.open navigation refused: a sandboxed document cannot navigate another browsing context"
-                );
-            } else {
-                let initiator = window_initiator(&context.tabs, assignment, source, opener)?;
-                if let Ok(handle) = context.browser.tab(target) {
-                    let url = assignment.page_url(url);
-                    rt::spawn(async move {
-                        let _result = handle.goto_from(url, initiator, payload).await;
-                    });
-                }
-            }
-        }
-        let tab = target.window();
-        send_reply(
-            &context.responder,
-            id,
-            ServicePayload::reply::<browsing::NavigateNamed>(&Some(tab)),
-        )
-        .await
-    }
-}
-
-async fn route_window_call(
-    context: &ServiceContext,
-    assignment: &Arc<Assignment>,
-    id: RequestId,
-    call: BrowsingContextCall,
-) -> Result<(), RendererViolation> {
-    // https://w3c.github.io/ServiceWorker/#service-worker-lifetime — a client-less worker owns no browsing context, so it cannot open, name, navigate or close one.
-    let Some(tab) = assignment.tab() else {
-        return Err(RendererViolation);
-    };
-    match call {
-        BrowsingContextCall::WindowOpen(browsing::WindowOpen {
-            url,
-            payload,
-            target,
-            opener,
-            source,
-        }) => {
-            WindowRouter {
-                context,
-                assignment,
-                request: id,
-            }
-            .open(url, payload, target, opener, source)
-            .await?;
-        }
-        BrowsingContextCall::WindowName(browsing::WindowName { change }) => {
-            // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
-            match context.tabs.rename(tab, change) {
-                Ok(())
-                | Err(
-                    crate::browser::RegistryError::UnknownTab(_)
-                    | crate::browser::RegistryError::TabClosed(_),
-                ) => {}
-            }
-            send_typed_reply::<browsing::WindowName>(&context.responder, id, &()).await?;
-        }
-        BrowsingContextCall::NavigateNamed(browsing::NavigateNamed {
-            name,
-            url,
-            payload,
-            opener,
-            source,
-        }) => {
-            WindowRouter {
-                context,
-                assignment,
-                request: id,
-            }
-            .navigate(name, url, payload, opener, source)
-            .await?;
-        }
-        BrowsingContextCall::FrameCreated(browsing::FrameCreated {
-            frame,
-            parent,
-            sandbox,
-        }) => {
-            route_frame_created(context, assignment, id, frame, parent, sandbox).await?;
-        }
-        BrowsingContextCall::FrameDestroyed(browsing::FrameDestroyed { frame }) => {
-            route_frame_destroyed(context, assignment, id, frame).await?;
-        }
-        BrowsingContextCall::WindowClose(browsing::WindowClose { window }) => {
-            // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
-            send_typed_reply::<browsing::WindowClose>(&context.responder, id, &()).await?;
-            if let Ok(target) = TabId::try_from(window) {
-                spawn_window_close(context.browser.clone(), context.tabs.clone(), tab, target);
-            }
-        }
-        BrowsingContextCall::WindowClosed(browsing::WindowClosed { window }) => {
-            let closed = TabId::try_from(window)
-                .map_or(true, |target| context.tabs.is_window_closed(tab, target));
-            send_typed_reply::<browsing::WindowClosed>(&context.responder, id, &closed).await?;
-        }
-        BrowsingContextCall::Opener(_) => {
-            let opener = context.tabs.window_opener(tab).map(TabId::window);
-            send_typed_reply::<browsing::Opener>(&context.responder, id, &opener).await?;
-        }
-        BrowsingContextCall::DisownOpener(_) => {
-            context.tabs.disown_opener(tab);
-            send_typed_reply::<browsing::DisownOpener>(&context.responder, id, &()).await?;
-        }
-        BrowsingContextCall::Creator(_) => {
-            let creator = context.tabs.opener(tab).map(TabId::window);
-            send_typed_reply::<browsing::Creator>(&context.responder, id, &creator).await?;
-        }
-        BrowsingContextCall::WindowMessage(browsing::WindowMessage { window, message }) => {
-            route_window_message(context, assignment, tab, id, window, message).await?;
-        }
-        BrowsingContextCall::UserPrompt(browsing::UserPrompt {
-            frame,
-            kind,
-            message,
-            default_value,
-        }) => {
-            spawn_user_prompt(context, tab, id, frame, kind, message, default_value);
-        }
-    }
-    Ok(())
-}
-
-async fn route_window_message(
-    context: &ServiceContext,
-    assignment: &Assignment,
-    sender: TabId,
-    id: RequestId,
-    window: renderer::WindowId,
-    message: renderer::PostedMessage,
-) -> Result<(), RendererViolation> {
-    if !assignment.allows_message_origin(&context.tabs, &message.origin) {
-        return Err(RendererViolation);
-    }
-    if let Ok(target) = TabId::try_from(window)
-        && message_related(context, assignment, target)
-    {
-        let _queued = context.tabs.deliver(
-            target,
-            crate::actor::RemoteWindowMessage { sender, message },
-        );
-    }
-    send_reply(
-        &context.responder,
-        id,
-        ServicePayload::reply::<browsing::WindowMessage>(&()),
-    )
-    .await
-}
-
-fn spawn_user_prompt(
-    context: &ServiceContext,
-    tab: TabId,
-    id: RequestId,
-    frame: FrameId,
-    kind: renderer::PromptKind,
-    message: String,
-    default_value: Option<String>,
-) {
-    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
-    let broker = Arc::clone(context.browser.prompt_broker());
-    let user_context = context.tabs.user_context(tab);
-    let responder = context.responder.clone();
-    let kill = context.kill.clone();
-    rt::spawn(async move {
-        let outcome = broker
-            .open_prompt(tab, &user_context, frame, kind, message, default_value)
-            .await;
-        if responder
-            .reply(
-                id,
-                ServicePayload::reply::<browsing::UserPrompt>(&outcome),
-                Queue::Data,
-            )
-            .await
-            .is_err()
-        {
-            let _ = kill.send(true);
-        }
-    });
-}
-
-async fn route_frame_created(
-    context: &ServiceContext,
-    assignment: &Assignment,
-    id: RequestId,
-    frame: FrameId,
-    parent: FrameId,
-    sandbox: renderer::SandboxFlags,
-) -> Result<(), RendererViolation> {
-    let Some(tab) = assignment.tab() else {
-        return Err(RendererViolation);
-    };
-    match context
-        .tabs
-        .register_frame(tab, frame, parent, sandbox, assignment.id())
-    {
-        Ok(false) => return Err(RendererViolation),
-        Ok(true)
-        | Err(
-            crate::browser::RegistryError::UnknownTab(_)
-            | crate::browser::RegistryError::TabClosed(_),
-        ) => {}
-    }
-    send_reply(
-        &context.responder,
-        id,
-        ServicePayload::reply::<browsing::FrameCreated>(&()),
-    )
-    .await
-}
-
-async fn route_frame_destroyed(
-    context: &ServiceContext,
-    assignment: &Assignment,
-    id: RequestId,
-    frame: FrameId,
-) -> Result<(), RendererViolation> {
-    let Some(tab) = assignment.tab() else {
-        return Err(RendererViolation);
-    };
-    match context.tabs.remove_frame(tab, frame) {
-        Ok(true) => assignment.refresh_grants(&context.tabs),
-        Ok(false) => return Err(RendererViolation),
-        Err(
-            crate::browser::RegistryError::UnknownTab(_)
-            | crate::browser::RegistryError::TabClosed(_),
-        ) => {}
-    }
-    send_reply(
-        &context.responder,
-        id,
-        ServicePayload::reply::<browsing::FrameDestroyed>(&()),
-    )
-    .await
 }
 
 struct StorageRouter<'a> {
@@ -2409,54 +1785,41 @@ impl StorageRouter<'_> {
     }
 }
 
-async fn route_storage_call(
-    context: &ServiceContext,
-    assignment: RendererAssignmentId,
-    authority: &Assignment,
-    id: RequestId,
-    call: StorageCall,
-) -> Result<(), RendererViolation> {
-    let reply = StorageRouter {
-        context,
-        assignment,
-        authority,
-    }
-    .route(call)?;
-    send_reply(&context.responder, id, reply).await
-}
-
-struct SyncRouter {
-    context: ServiceContext,
-}
-
-impl SyncServiceHost for SyncRouter {
-    fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServicePayload> {
-        self.context.sync_call(assignment, call)
-    }
-
-    fn clock(&self) -> rt::Clock {
-        self.context.clock.clone()
-    }
-}
-
 impl ServiceContext {
-    fn sync_call(
+    fn serve_extension(
         &self,
         assignment: RendererAssignmentId,
-        call: ServiceCall,
-    ) -> Option<ServicePayload> {
-        let authority = self
-            .registry
-            .resolve(assignment)
-            .filter(|authority| authority.hosted_by(self.renderer));
-        let Some(authority) = authority else {
-            return Some(ServicePayload::released());
+        request: &renderer::DialRequest,
+    ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        let Some(authority) = self.authority(assignment) else {
+            return Err(renderer::DialFailure::Connect);
         };
+        if request.url.scheme() != crate::extension::EXTENSION_SCHEME
+            || !destination_matches_policy(request)
+            || request.policy == renderer::RequestPolicy::FrameLoad
+        {
+            return Err(renderer::DialFailure::Connect);
+        }
+        let initiator = match authority.authorize_origin(&self.tabs, &request.initiator) {
+            Some(initiator) => initiator,
+            None if request.initiator.is_opaque() => url::Origin::new_opaque(),
+            None => return Err(renderer::DialFailure::Connect),
+        };
+        authority.network.extension_dial_sync(request, &initiator)
+    }
+
+    fn authority(&self, assignment: RendererAssignmentId) -> Option<Arc<Assignment>> {
+        self.registry
+            .resolve(assignment)
+            .filter(|authority| authority.hosted_by(self.renderer))
+    }
+
+    fn route(&self, authority: &Arc<Assignment>, call: ServiceCall) -> Option<ServicePayload> {
         match call {
             ServiceCall::Storage(call) => StorageRouter {
                 context: self,
-                assignment,
-                authority: &authority,
+                assignment: authority.id(),
+                authority,
             }
             .route(call)
             .ok(),
@@ -2474,14 +1837,15 @@ impl ServiceContext {
                         origin,
                         name,
                         payload,
-                        source: (assignment, channel),
+                        source: (authority.id(), channel),
                     }));
                 Some(ServicePayload::reply::<messaging::BroadcastPost>(&()))
             }
             ServiceCall::ServiceWorker(call) => {
-                route_service_worker_call(self, &authority, call).ok()
+                route_service_worker_call(self, authority, call).ok()
             }
-            ServiceCall::BrowsingContext(call) => self.sync_window_call(&authority, call),
+            ServiceCall::BrowsingContext(call) => self.window_call(authority, call),
+            // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/code_cache_host_impl.cc — the browser names the partition, the renderer only the script
             ServiceCall::ScriptCache(call) => {
                 let partition = authority.partition_key(&self.tabs);
                 let cache = &*authority.partition.script_cache;
@@ -2497,58 +1861,103 @@ impl ServiceContext {
                     }
                 })
             }
-            // https://websockets.spec.whatwg.org/#concept-websocket-establish — establishment spawns on the browser runtime, so a synchronous host call leaves it to the asynchronous service path.
-            ServiceCall::WebSocket(_)
-            | ServiceCall::Network(NetworkCall::ReadBody(_) | NetworkCall::SendUpload(_)) => None,
+            ServiceCall::WebSocket(call) => websocket_control(self, authority, call).ok(),
             ServiceCall::Extension(Extension {
                 context: extension_context,
                 caller,
                 call,
             }) => Some(ServicePayload::reply::<Extension>(&self.extension_call(
-                &authority,
+                authority,
                 extension_context,
                 caller,
                 call,
             ))),
             ServiceCall::ContentScripts(ContentScripts { frame, url }) => {
                 Some(ServicePayload::reply::<ContentScripts>(
-                    &self.document_content_scripts(&authority, frame, &url),
+                    &self.document_content_scripts(authority, frame, &url),
                 ))
-            }
-            ServiceCall::Network(NetworkCall::CancelStream(network::CancelStream { id })) => {
-                authority.network.cancel_stream(assignment, id);
-                Some(ServicePayload::reply::<network::CancelStream>(&()))
-            }
-            // https://fetch.spec.whatwg.org/#concept-http-network-fetch — a chunk may take arbitrarily long to move, so bodies only pass through the asynchronous service path.
-            ServiceCall::Network(NetworkCall::Dial(network::Dial(request))) => {
-                if request.url.scheme() != crate::extension::EXTENSION_SCHEME
-                    || !destination_matches_policy(&request)
-                    || request.policy == renderer::RequestPolicy::FrameLoad
-                {
-                    return Some(ServicePayload::reply::<network::Dial>(&Err(
-                        renderer::DialFailure::Connect,
-                    )));
-                }
-                let initiator = match authority.authorize_origin(&self.tabs, &request.initiator) {
-                    Some(initiator) => initiator,
-                    None if request.initiator.is_opaque() => url::Origin::new_opaque(),
-                    None => {
-                        return Some(ServicePayload::reply::<network::Dial>(&Err(
-                            renderer::DialFailure::Connect,
-                        )));
-                    }
-                };
-                Some(ServicePayload::reply::<network::Dial>(
-                    &authority.network.extension_dial_sync(&request, &initiator),
-                ))
-            }
-            ServiceCall::Network(NetworkCall::CancelDial(_)) => {
-                Some(ServicePayload::reply::<network::CancelDial>(&()))
             }
         }
     }
 
-    fn sync_frame_created(
+    fn dial(
+        &self,
+        authority: &Arc<Assignment>,
+        mut request: Box<renderer::DialRequest>,
+        completion: renderer::DialCompletion,
+    ) -> renderer::DialCancellation {
+        // https://fetch.spec.whatwg.org/#concept-request-origin
+        let initiator = match authority.authorize_origin(&self.tabs, &request.initiator) {
+            Some(initiator) => Some(initiator),
+            None if request.initiator.is_opaque() => Some(url::Origin::new_opaque()),
+            None => None,
+        };
+        let Some(initiator) = initiator.filter(|_| destination_matches_policy(&request)) else {
+            completion(Err(renderer::DialFailure::Connect));
+            return Box::new(|| {});
+        };
+        let assignment = authority.id();
+        // https://wicg.github.io/private-network-access/#integration-with-fetch
+        let initiator_space = authority.address_space(&self.tabs, &initiator);
+        request.partition_key = partition_key_for(&request, authority.partition_key(&self.tabs));
+        let (cancel, cancelled) = watch::channel(false);
+        let task = DialTask {
+            network: authority.network.clone(),
+            request,
+            initiator,
+            initiator_space,
+            assignment,
+            kill: self.kill.clone(),
+            cancel: cancelled,
+            registry: Arc::clone(&self.registry),
+            tabs: self.tabs.clone(),
+            tab_id: authority.tab(),
+        };
+        let browser = self.browser.clone();
+        let site = authority.site.clone();
+        let uploads = authority.network.clone();
+        let upload = task.request.upload;
+        if let Some(upload) = upload {
+            uploads.open_upload(assignment, upload);
+        }
+        let held = cancel.clone();
+        rt::spawn(async move {
+            let outcome = match (task.request.policy, task.request.frame, task.tab_id) {
+                (renderer::RequestPolicy::FrameLoad, Some(frame), Some(tab)) => {
+                    navigation::NavigationTask::new(task, browser, site, tab, frame)
+                        .run()
+                        .await
+                }
+                _ => task.run().await,
+            };
+            drop(held);
+            if let Some(upload) = upload {
+                uploads.settle_upload(assignment, upload, outcome.is_err());
+            }
+            completion(outcome);
+        });
+        Box::new(move || {
+            cancel.send_replace(true);
+        })
+    }
+
+    fn open_window(
+        &self,
+        assignment: &Arc<Assignment>,
+        request: WindowOpenRequest,
+    ) -> Option<ServicePayload> {
+        let window = match plan_window_open(self, assignment, request).ok()? {
+            WindowOpenPlan::Refused => None,
+            // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — the page waits for the browser to create the popup's tab.
+            WindowOpenPlan::Open(options) => self
+                .kill
+                .wait(None, open_browser_window(self, assignment, options))
+                .flatten(),
+        };
+        Some(ServicePayload::reply::<browsing::WindowOpen>(&window))
+    }
+
+    fn frame_created(
         &self,
         assignment: &Assignment,
         frame: FrameId,
@@ -2570,11 +1979,7 @@ impl ServiceContext {
         }
     }
 
-    fn sync_frame_destroyed(
-        &self,
-        assignment: &Assignment,
-        frame: FrameId,
-    ) -> Option<ServicePayload> {
+    fn frame_destroyed(&self, assignment: &Assignment, frame: FrameId) -> Option<ServicePayload> {
         let tab = assignment.tab()?;
         match self.tabs.remove_frame(tab, frame) {
             Ok(true) => {
@@ -3372,7 +2777,7 @@ impl ServiceContext {
         }
     }
 
-    fn sync_window_call(
+    fn window_call(
         &self,
         assignment: &Arc<Assignment>,
         call: BrowsingContextCall,
@@ -3397,7 +2802,9 @@ impl ServiceContext {
                 opener,
                 source,
             }) => {
-                let target = self.tabs.find_by_name(caller, &name)?;
+                let Some(target) = self.tabs.find_by_name(caller, &name) else {
+                    return Some(ServicePayload::reply::<browsing::NavigateNamed>(&None));
+                };
                 if let Some(url) = url.and_then(navigable_popup_url) {
                     let active = self
                         .tabs
@@ -3425,9 +2832,9 @@ impl ServiceContext {
                 frame,
                 parent,
                 sandbox,
-            }) => self.sync_frame_created(assignment, frame, parent, sandbox),
+            }) => self.frame_created(assignment, frame, parent, sandbox),
             BrowsingContextCall::FrameDestroyed(browsing::FrameDestroyed { frame }) => {
-                self.sync_frame_destroyed(assignment, frame)
+                self.frame_destroyed(assignment, frame)
             }
             BrowsingContextCall::WindowClose(browsing::WindowClose { window }) => {
                 if let Ok(target) = TabId::try_from(window) {
@@ -3451,7 +2858,7 @@ impl ServiceContext {
                 &self.tabs.opener(caller).map(TabId::window),
             )),
             BrowsingContextCall::WindowMessage(browsing::WindowMessage { window, message }) => {
-                self.sync_window_message(assignment, caller, window, message)
+                self.window_message(assignment, caller, window, message)
             }
             BrowsingContextCall::WindowOpen(browsing::WindowOpen {
                 url,
@@ -3459,17 +2866,26 @@ impl ServiceContext {
                 target,
                 opener,
                 source,
-            }) => sync_window_open(self, assignment, url, payload, target, opener, source),
+            }) => self.open_window(
+                assignment,
+                WindowOpenRequest {
+                    url,
+                    payload,
+                    target,
+                    opener,
+                    source,
+                },
+            ),
             BrowsingContextCall::UserPrompt(browsing::UserPrompt {
                 frame,
                 kind,
                 message,
                 default_value,
-            }) => Some(self.sync_user_prompt(frame, kind, message, default_value)),
+            }) => Some(self.user_prompt(caller, frame, kind, message, default_value)),
         }
     }
 
-    fn sync_window_message(
+    fn window_message(
         &self,
         assignment: &Assignment,
         sender: TabId,
@@ -3490,28 +2906,38 @@ impl ServiceContext {
         Some(ServicePayload::reply::<browsing::WindowMessage>(&()))
     }
 
-    fn sync_user_prompt(
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
+    fn user_prompt(
         &self,
+        tab: TabId,
         frame: FrameId,
         kind: renderer::PromptKind,
         message: String,
         default_value: Option<String>,
     ) -> ServicePayload {
-        ServicePayload::reply::<browsing::UserPrompt>(
-            &(match &self.prompt {
-                Some(handler) => handler(crate::prompt::PromptRequest {
-                    frame,
-                    kind,
-                    message,
-                    default_value,
-                }),
-                // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-                None if kind == renderer::PromptKind::BeforeUnload => {
-                    renderer::PromptOutcome::Accepted { text: None }
-                }
-                None => renderer::PromptOutcome::Dismissed,
+        let outcome = match &self.prompt {
+            Some(handler) => handler(crate::prompt::PromptRequest {
+                frame,
+                kind,
+                message,
+                default_value,
             }),
-        )
+            None => self
+                .kill
+                .wait(
+                    None,
+                    self.browser.prompt_broker().open_prompt(
+                        tab,
+                        &self.tabs.user_context(tab),
+                        frame,
+                        kind,
+                        message,
+                        default_value,
+                    ),
+                )
+                .unwrap_or(renderer::PromptOutcome::Dismissed),
+        };
+        ServicePayload::reply::<browsing::UserPrompt>(&outcome)
     }
 }
 
@@ -3549,36 +2975,10 @@ fn broadcast_local_storage_event(
         }));
 }
 
-async fn send_released_reply(
-    responder: &BrowserServiceResponder,
-    id: RequestId,
-) -> Result<(), RendererViolation> {
-    send_reply(responder, id, ServicePayload::released()).await
-}
-
-async fn send_typed_reply<C: crate::wire::ServiceRequest>(
-    responder: &BrowserServiceResponder,
-    id: RequestId,
-    value: &C::Reply,
-) -> Result<(), RendererViolation> {
-    send_reply(responder, id, ServicePayload::reply::<C>(value)).await
-}
-
-async fn send_reply(
-    responder: &BrowserServiceResponder,
-    id: RequestId,
-    reply: ServicePayload,
-) -> Result<(), RendererViolation> {
-    responder
-        .reply(id, reply, Queue::Data)
-        .await
-        .map_err(|_| RendererViolation)
-}
-
 fn subscribe_renderer_events(
     partition: &PartitionServices,
     client: &RendererClient,
-    kill: &watch::Sender<bool>,
+    kill: &KillSwitch,
     renderer: RendererId,
     registry: &Arc<AssignmentRegistry>,
 ) -> EventSubscription {
@@ -3611,156 +3011,105 @@ fn subscribe_renderer_events(
             if client.try_notify_lossy(notice, Queue::Data).is_ok() {
                 true
             } else {
-                let _result = kill.send(true);
+                kill.trigger();
                 false
             }
         }
     }))
 }
 
-#[derive(Clone)]
-pub(crate) struct RendererSetup {
+pub(crate) struct RendererServices {
     pub(crate) identity: net::ValidIdentity,
     pub(crate) js_heap_limit: renderer::JsHeapLimit,
-}
-
-pub(crate) struct RendererServices {
-    pub(crate) setup: RendererSetup,
     pub(crate) clock: rt::Clock,
     pub(crate) sessions: Arc<SessionStorage>,
     pub(crate) browser: crate::browser::BrowserServices,
     pub(crate) registry: Arc<AssignmentRegistry>,
     pub(crate) tabs: TabRegistry,
-    pub(crate) carrier: Arc<dyn RendererCarrier>,
+    pub(crate) options: RendererOptions,
     pub(crate) policy: RendererCallPolicy,
-    pub(crate) extension_api: Arc<crate::extension::ExtensionApi>,
 }
 
-pub(crate) async fn spawn_process(
+pub(crate) fn spawn_renderer(
     id: RendererId,
-    bound: Option<(RendererLock, PartitionServices)>,
-    services: RendererServices,
+    partition: &PartitionServices,
+    services: &RendererServices,
 ) -> io::Result<RendererHandle> {
-    let RendererServices {
-        setup,
-        clock,
-        sessions,
-        browser,
-        registry,
-        tabs,
-        carrier,
-        policy,
-        extension_api,
-    } = services;
-    let prompt = carrier.prompt_handler();
-    let (kill, kill_rx) = watch::channel(false);
-    let crate::carrier::RendererLink {
-        to_renderer,
-        from_renderer,
-        broken,
-        tasks: carrier_tasks,
-        services: services_install,
-    } = carrier.spawn(kill_rx).await?;
-    let (client, server, router) = exchange::endpoint(to_renderer, FRAME_CAPACITY);
-    let (lock, events, service_workers) = match bound {
-        Some((lock, partition)) => {
-            let subscription = subscribe_renderer_events(&partition, &client, &kill, id, &registry);
-            (
-                Some(lock),
-                Some(subscription),
-                Some(Arc::clone(&partition.service_workers)),
-            )
-        }
-        None => (None, None, None),
-    };
-    let detach = service_workers.map(|broker| attach_service_workers(&broker, id, &client, &kill));
-    let alive = Arc::new(AtomicBool::new(true));
-    let (ready_tx, ready_rx) = oneshot::channel();
-    let failure = LinkFailure {
-        router,
-        alive: Arc::clone(&alive),
-        kill: kill.clone(),
+    let spawner = rt::Spawner::capture()
+        .ok_or_else(|| io::Error::other("a renderer starts on the browser's event loop"))?;
+    let kill = KillSwitch::new();
+    let (to_renderer, inbox) = exchange::pair(FRAME_CAPACITY, FRAME_CAPACITY);
+    let (client, _, router) = exchange::endpoint(to_renderer, FRAME_CAPACITY);
+    let context = ServiceContext {
         renderer: id,
-        registry: Arc::clone(&registry),
-    };
-    let service_context = ServiceContext {
-        responder: server.responder(),
-        renderer: id,
-        registry,
-        clock,
-        tabs,
-        sessions,
+        registry: Arc::clone(&services.registry),
+        clock: services.clock.clone(),
+        expose_gc: services.options.expose_gc,
+        tabs: services.tabs.clone(),
+        sessions: Arc::clone(&services.sessions),
         kill: kill.clone(),
-        browser,
-        dials: Arc::new(SyncMutex::new(HashMap::new())),
-        prompt,
-        extension_api,
+        browser: services.browser.clone(),
+        prompt: services.options.prompt_handler.clone(),
+        extension_api: services.browser.extension_api().clone(),
+        spawner,
     };
-    if let Some(install) = services_install {
-        let _ = install.send(Arc::new(SyncRouter {
-            context: service_context.clone(),
-        }));
+    let thread = RendererThread {
+        inbox,
+        uplink: Uplink {
+            renderer: id,
+            registry: Arc::clone(&services.registry),
+            router: router.clone(),
+        },
+        host: Arc::new(context),
+        kill: kill.clone(),
+        identity: services.identity.clone(),
+        js_heap_limit: services.js_heap_limit,
+        turn_budget: services.options.turn_budget,
     }
-    let reader_task = rt::spawn(reader_task(from_renderer, broken, failure, Some(ready_tx)));
-    let service_task = rt::spawn(service_task(server, service_context));
-    let mut tasks = vec![reader_task, service_task];
-    if let Some(detach) = detach {
-        tasks.push(detach);
-    }
-    tasks.extend(carrier_tasks);
-    if let Err(error) = complete_handshake(&client, setup, ready_rx).await {
-        let _ = kill.send(true);
-        for task in tasks {
-            let _result = task.await;
-        }
-        return Err(error);
-    }
-    logging::debug!(
-        target: "browser::link",
-        "renderer {id:?} ready for site lock {lock:?}"
-    );
-    Ok(RendererHandle {
+    .spawn()?;
+    let events = subscribe_renderer_events(partition, &client, &kill, id, &services.registry);
+    partition.service_workers.attach(
         id,
-        client,
-        alive,
-        kill,
-        tasks: SyncMutex::new(tasks),
-        assignments: AtomicUsize::new(0),
-        events: SyncMutex::new(events),
-        policy,
-    })
-}
-
-// https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime — the sink lives as long as the renderer link, so a dead renderer stops receiving its workers' events.
-fn attach_service_workers(
-    broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
-    renderer: RendererId,
-    client: &RendererClient,
-    kill: &watch::Sender<bool>,
-) -> JoinHandle<()> {
-    let mut released = kill.subscribe();
-    let detach_broker = Arc::clone(broker);
-    let detach = rt::spawn(async move {
-        loop {
-            if released.changed().await.is_err() || *released.borrow() {
-                detach_broker.detach(renderer);
-                return;
-            }
-        }
-    });
-    broker.attach(
-        renderer,
         Arc::new(LinkServiceWorkerPort {
             client: client.clone(),
             kill: kill.clone(),
         }),
     );
-    detach
+    let ended = rt::spawn(release_when_killed(
+        kill.clone(),
+        router,
+        id,
+        Arc::clone(&services.registry),
+        Arc::clone(&partition.service_workers),
+    ));
+    Ok(RendererHandle {
+        id,
+        client,
+        kill,
+        tasks: SyncMutex::new(vec![thread, ended]),
+        assignments: AtomicUsize::new(0),
+        _events: events,
+        policy: services.policy,
+    })
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#killing-scripts — native code that never returns keeps its thread, so the browser lets go of a killed renderer without waiting for the thread.
+async fn release_when_killed(
+    kill: KillSwitch,
+    router: RendererRouter,
+    renderer: RendererId,
+    registry: Arc<AssignmentRegistry>,
+    service_workers: Arc<crate::service_worker::ServiceWorkerBroker>,
+) {
+    kill.triggered().await;
+    router.close();
+    registry.close_renderer(renderer);
+    service_workers.detach(renderer);
 }
 
 struct LinkServiceWorkerPort {
     client: RendererClient,
-    kill: watch::Sender<bool>,
+    kill: KillSwitch,
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api — an event a context waits on must not be dropped when the bounded queue is full, so delivery waits for room instead.
@@ -3891,7 +3240,7 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
 
 async fn worker_request<R: RendererRequest>(
     client: &RendererClient,
-    kill: &watch::Sender<bool>,
+    kill: &KillSwitch,
     assignment: RendererAssignmentId,
     request: R,
 ) -> Result<R::Reply, TabError> {
@@ -3909,34 +3258,6 @@ async fn worker_request<R: RendererRequest>(
         kill,
         assigned_reply(assignment, &response).and_then(ReplyPayload::decode::<R>),
     )
-}
-
-async fn complete_handshake(
-    client: &RendererClient,
-    setup: RendererSetup,
-    ready_rx: oneshot::Receiver<Result<(), String>>,
-) -> io::Result<()> {
-    client
-        .notify(
-            HostNotice::Hello {
-                identity: Box::new(setup.identity),
-                js_heap_limit: setup.js_heap_limit,
-            },
-            Queue::Data,
-        )
-        .await
-        .map_err(|_| io::Error::other("renderer handshake failed: channel closed"))?;
-    match timeout(HANDSHAKE_TIMEOUT, ready_rx).await {
-        Ok(Ok(Ok(()))) => Ok(()),
-        Ok(Ok(Err(message))) => Err(io::Error::other(format!(
-            "renderer handshake failed: {message}"
-        ))),
-        Ok(Err(_)) => Err(io::Error::other("renderer handshake failed")),
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "renderer handshake timed out",
-        )),
-    }
 }
 
 // https://w3c.github.io/ServiceWorker/#serviceworkercontainer-interface
@@ -4366,14 +3687,15 @@ mod tests {
 
     use std::future::pending;
     use std::time::{Duration, Instant};
-    use tokio::sync::watch;
 
-    fn assert_kill_ends_wait(message: &str, wait: impl FnOnce(&watch::Sender<bool>) -> Option<u8>) {
-        let (killed, _receiver) = watch::channel(false);
+    use super::KillSwitch;
+
+    fn assert_kill_ends_wait(message: &str, wait: impl FnOnce(&KillSwitch) -> Option<u8>) {
+        let killed = KillSwitch::new();
         let sender = killed.clone();
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            let _ = sender.send(true);
+            sender.trigger();
         });
         let started = Instant::now();
         assert_eq!(wait(&killed), None, "{message}");
@@ -4386,15 +3708,15 @@ mod tests {
 
     #[test]
     fn a_host_call_ends_at_its_bound_and_at_the_kill_signal() {
-        let (kill, _receiver) = watch::channel(false);
+        let kill = KillSwitch::new();
         assert_eq!(
-            super::wait_for_host(&kill, Some(Duration::from_secs(1)), async { 7 }),
+            kill.wait(Some(Duration::from_secs(1)), async { 7 }),
             Some(7),
             "a ready call returns its value"
         );
         let started = Instant::now();
         assert_eq!(
-            super::wait_for_host(&kill, Some(Duration::from_millis(20)), pending::<u8>()),
+            kill.wait(Some(Duration::from_millis(20)), pending::<u8>()),
             None,
             "a call that never settles ends at its bound"
         );
@@ -4406,13 +3728,13 @@ mod tests {
 
         assert_kill_ends_wait(
             "a killed renderer stops waiting long before its bound",
-            |killed| super::wait_for_host(killed, Some(Duration::from_secs(30)), pending::<u8>()),
+            |killed| killed.wait(Some(Duration::from_secs(30)), pending::<u8>()),
         );
     }
 
     #[test]
     fn a_body_read_waits_for_the_producer_and_ends_at_the_kill_signal() {
-        let (kill, _receiver) = watch::channel(false);
+        let kill = KillSwitch::new();
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         let producer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
@@ -4420,7 +3742,7 @@ mod tests {
         });
         let started = Instant::now();
         assert_eq!(
-            super::wait_for_host(&kill, None, async move { receiver.recv().await }),
+            kill.wait(None, async move { receiver.recv().await }),
             Some(Some(7)),
             "a chunk that arrives after a host call would have ended still reaches the renderer"
         );
@@ -4429,7 +3751,7 @@ mod tests {
 
         assert_kill_ends_wait(
             "a killed browser ends the read instead of leaking the renderer thread",
-            |killed| super::wait_for_host(killed, None, pending::<u8>()),
+            |killed| killed.wait(None, pending::<u8>()),
         );
     }
 

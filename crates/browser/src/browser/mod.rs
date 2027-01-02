@@ -13,13 +13,13 @@ use url::Url;
 use self::task::{BrowserTask, Subsystems};
 use crate::actor::{NavigationInitiator, TabHandle, TabId};
 use crate::automation::{AutomationSession, AutomationSessionId};
-use crate::carrier::RendererCarrier;
 use crate::config::BrowserConfig;
 use crate::context::{
     BrowserContext, ExtensionOptions, ResolvedUserContextOptions, UserContextId, UserContextOptions,
 };
 use crate::intercept::NetworkBroker;
-use crate::manager::{RendererProcessManager, RendererState, SpawnError};
+use crate::link::thread::RendererOptions;
+use crate::manager::{ManagerSetup, RendererManager};
 use crate::network::{TransportConfig, TransportOverrides, UnsupportedTransportOption};
 use crate::profile::ProfilePersistence;
 use crate::prompt::PromptBroker;
@@ -88,7 +88,7 @@ pub struct BrowserOptions {
     pub config: BrowserConfig,
     pub persistence: ProfilePersistence,
     pub transport: TransportConfig,
-    pub carrier: Arc<dyn RendererCarrier>,
+    pub renderer: RendererOptions,
     // https://developer.chrome.com/docs/extensions/reference/api/permissions#method-request — the embedder decides whether an optional permission is granted; without a handler the browser denies.
     pub permission_request: Option<Arc<crate::extension::PermissionRequestHandler>>,
     // https://developer.chrome.com/docs/extensions/reference/api/test — chrome.test exists only when the embedder runs a test corpus.
@@ -121,7 +121,7 @@ pub(crate) struct BrowserServices {
 #[derive(Clone)]
 pub struct BrowserHandle {
     services: BrowserServices,
-    renderers: Arc<RendererProcessManager>,
+    renderers: Arc<RendererManager>,
     // https://wicg.github.io/ua-client-hints/#http-ua-hints
     identity: Arc<net::ValidIdentity>,
     lifecycle: LifecycleNotifier,
@@ -232,7 +232,6 @@ impl Browser {
             .open(&options.config.profile)
             .map_err(BrowserOpenError::Profile)?;
         let transport = options.transport.clone();
-        let carrier = Arc::clone(&options.carrier);
         let renderer_call_policy = options.config.renderer_call_policy;
         let network_broker = Arc::new(NetworkBroker::new());
         let prompt_broker = Arc::new(PromptBroker::new());
@@ -265,18 +264,16 @@ impl Browser {
             tabs: tabs.clone(),
             prompt_broker: Arc::clone(&prompt_broker),
         };
-        let renderers = Arc::new(RendererProcessManager::new(
-            context.session_storage(),
-            services.clone(),
-            tabs.clone(),
-            crate::link::RendererSetup {
-                identity: (*identity).clone(),
-                js_heap_limit: options.config.js_heap_limit,
-            },
-            context.clock(),
-            carrier,
-            renderer_call_policy,
-        ));
+        let renderers = Arc::new(RendererManager::new(ManagerSetup {
+            identity: (*identity).clone(),
+            js_heap_limit: options.config.js_heap_limit,
+            clock: context.clock(),
+            sessions: context.session_storage(),
+            browser: services.clone(),
+            tabs: tabs.clone(),
+            options: options.renderer,
+            policy: renderer_call_policy,
+        }));
         let handle = BrowserHandle {
             services,
             renderers: Arc::clone(&renderers),
@@ -589,9 +586,15 @@ impl BrowserHandle {
         &self.services.prompt_broker
     }
 
-    pub async fn register_font(&self, bytes: Vec<u8>) -> Result<(), BrowserError> {
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-crash — reaches the renderer without waiting for the tab, so a page stuck in a script still crashes; false when the tab has no live renderer.
+    pub fn crash_tab(&self, tab: TabId) -> Result<bool, BrowserError> {
         self.ensure_open()?;
-        self.renderers.register_font(bytes).await;
+        Ok(self.renderers.registry().crash_tab(tab))
+    }
+
+    pub fn register_font(&self, bytes: Vec<u8>) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        self.renderers.register_font(bytes);
         Ok(())
     }
 
@@ -1339,17 +1342,6 @@ impl BrowserHandle {
         self.services.is_closed()
     }
 
-    pub async fn ensure_renderer_ready(&self) -> io::Result<()> {
-        if self.is_closed() {
-            return Err(stopped());
-        }
-        self.renderers.ensure_ready().await.map_err(io::Error::from)
-    }
-
-    pub fn warm_spare_renderer(&self) {
-        self.renderers.warm_spare();
-    }
-
     // https://developer.chrome.com/docs/extensions/reference/api/debugger — the embedder supplies the CDP transport, because this crate cannot name the protocol engine that depends on it.
     pub fn install_debugger_transport(
         &self,
@@ -1359,13 +1351,6 @@ impl BrowserHandle {
             .context
             .extension_api()
             .attach_debugger_transport(transport);
-    }
-
-    pub async fn renderer_health(&self) -> RendererState {
-        if self.is_closed() {
-            return RendererState::Failed(SpawnError::Stopped);
-        }
-        self.renderers.health().await
     }
 
     pub fn cookie_records(
