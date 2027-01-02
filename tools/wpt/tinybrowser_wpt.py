@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import http.client
 import os
 import shutil
 import sys
 import tempfile
+from http import HTTPStatus
 
 from wptrunner.browsers.base import (
     WebDriverBrowser,
@@ -203,7 +205,28 @@ class TinyBrowser(WebDriverBrowser):
             shutil.rmtree(root, ignore_errors=True)
 
 
-class TinyBrowserProtocol(WebDriverProtocol):
+class SeparateLivenessProbe:
+    # https://github.com/web-platform-tests/wpt/blob/master/tools/wptrunner/wptrunner/executors/base.py — after a timeout the executor thread still waits on the shared connection, and a second request there closes it under that thread.
+    def is_alive(self) -> bool:
+        if not self.webdriver or not self.webdriver.session_id:
+            return False
+        transport = self.webdriver.transport
+        connection = http.client.HTTPConnection(
+            transport.host, transport.port, timeout=2
+        )
+        try:
+            connection.request(
+                "GET",
+                transport.url(f"session/{self.webdriver.session_id}/window/handles"),
+            )
+            return connection.getresponse().status == HTTPStatus.OK
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            connection.close()
+
+
+class TinyBrowserProtocol(SeparateLivenessProbe, WebDriverProtocol):
     enable_bidi = False
 
 
@@ -218,7 +241,7 @@ def _unique_parts(parts):
 
 
 # https://github.com/web-platform-tests/wpt/blob/master/tools/wptrunner/wptrunner/executors/executorchrome.py
-class TinyBrowserBidiProtocol(WebDriverBidiProtocol):
+class TinyBrowserBidiProtocol(SeparateLivenessProbe, WebDriverBidiProtocol):
     implements = _unique_parts(WebDriverBidiProtocol.implements)
 
 
