@@ -666,6 +666,62 @@ fn same_site_tabs_share_one_renderer_with_isolated_groups_and_timezones() {
     wait_for_renderer_count(daemon, 1, Duration::from_secs(5));
 }
 
+// https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-top-level-traversable
+#[test]
+fn closing_a_tab_while_its_cross_site_frame_loads_keeps_its_neighbor_alive() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/neighbor",
+                ok("text/html", b"<!doctype html><script>self.marker = 41</script>"),
+            ),
+            (
+                "/embedder",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script>addEventListener('message', () => { self.busy = true });\
+                      const frame = document.createElement('iframe');\
+                      frame.src = `http://frame.test:${location.port}/busy`;\
+                      document.documentElement.append(frame);</script>",
+                ),
+            ),
+            (
+                "/busy",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script>let count = 0; setInterval(() => {\
+                      const script = document.createElement('script');\
+                      script.src = '/script?' + count++; document.head.append(script); }, 0);\
+                      parent.postMessage('busy', '*');</script>",
+                ),
+            ),
+            ("/script", ok("text/javascript", b"")),
+        ],
+        None,
+    );
+    let port = server.address().port();
+    let (_fixture, mut client) = start_daemon(
+        "tinybrowser-renderer-closed-neighbor",
+        &["--resolve", "*.test=127.0.0.1"],
+    );
+    let neighbor = create_target(&mut client, &format!("http://page.test:{port}/neighbor"));
+    test_support::wait_until("the neighbor to load", Duration::from_secs(5), || {
+        (eval(&mut client, &neighbor, "self.marker").ok()? == "41").then_some(())
+    });
+    for round in 0..10 {
+        let embedder = create_target(&mut client, &format!("http://page.test:{port}/embedder"));
+        test_support::wait_until("the frame to load scripts", Duration::from_secs(5), || {
+            (eval(&mut client, &embedder, "self.busy").ok()? == "true").then_some(())
+        });
+        close(&mut client, &embedder);
+        assert_eq!(
+            eval(&mut client, &neighbor, "self.marker"),
+            Ok("41".to_owned()),
+            "round {round}"
+        );
+    }
+}
+
 // https://tc39.es/ecma262/#sec-agents
 #[test]
 fn the_js_heap_limit_stops_a_page_and_the_default_leaves_room() {

@@ -669,6 +669,13 @@ async fn service_task(mut server: BrowserServiceServer, context: ServiceContext)
             | ServerInput::Cancel { .. } => Err(RendererViolation),
         };
         if result.is_err() {
+            if !*context.kill.borrow() {
+                logging::error!(
+                    target: "browser::link",
+                    "stopping renderer {:?}: it made a call it may not make",
+                    context.renderer
+                );
+            }
             let _result = context.kill.send(true);
             return;
         }
@@ -813,25 +820,37 @@ async fn route_service_call(
     assignment_id: RendererAssignmentId,
     call: ServiceCall,
 ) -> Result<(), RendererViolation> {
-    let Some(assignment) = context
-        .registry
-        .resolve(assignment_id)
-        .filter(|assignment| assignment.hosted_by(context.renderer))
+    let Some(assignment) = live_assignment(&context.registry, context.renderer, assignment_id)?
     else {
-        if context.registry.was_released(assignment_id) {
-            return send_released_reply(&context.responder, id, &call).await;
-        }
-        return Err(RendererViolation);
+        return send_released_reply(&context.responder, id).await;
     };
+    let routed = route_assignment_call(context, id, &assignment, call).await;
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-top-level-traversable — closing a tab forgets its frames while their last calls are still on the way, so a refused call of a closed tab is no violation
+    let closed = assignment
+        .tab()
+        .is_some_and(|tab| !context.tabs.is_registered(tab));
+    if routed.is_err() && closed {
+        return send_released_reply(&context.responder, id).await;
+    }
+    routed
+}
+
+async fn route_assignment_call(
+    context: &ServiceContext,
+    id: RequestId,
+    assignment: &Arc<Assignment>,
+    call: ServiceCall,
+) -> Result<(), RendererViolation> {
+    let assignment_id = assignment.id();
     match call {
         ServiceCall::Network(NetworkCall::Dial(network::Dial(request))) => {
-            return route_dial_call(context, id, assignment_id, &assignment, request);
+            return route_dial_call(context, id, assignment_id, assignment, request);
         }
         ServiceCall::Network(NetworkCall::ReadBody(network::ReadBody { id: stream })) => {
-            route_body_read(context, id, assignment_id, &assignment, stream);
+            route_body_read(context, id, assignment_id, assignment, stream);
         }
         ServiceCall::Network(NetworkCall::SendUpload(network::SendUpload { id: upload, part })) => {
-            route_upload(context, id, assignment_id, &assignment, upload, part);
+            route_upload(context, id, assignment_id, assignment, upload, part);
         }
         ServiceCall::Network(NetworkCall::CancelStream(network::CancelStream { id: stream })) => {
             assignment.network.cancel_stream(assignment_id, stream);
@@ -848,7 +867,7 @@ async fn route_service_call(
         }
         ServiceCall::ServiceWorker(call) => {
             logging::trace!(target: "browser::service_worker", "async call {:?}", call);
-            let reply = route_service_worker_call(context, &assignment, call)?;
+            let reply = route_service_worker_call(context, assignment, call)?;
             send_reply(&context.responder, id, reply).await?;
         }
         ServiceCall::Messaging(MessagingCall::BroadcastPost(messaging::BroadcastPost {
@@ -872,24 +891,24 @@ async fn route_service_call(
             send_typed_reply::<messaging::BroadcastPost>(&context.responder, id, &()).await?;
         }
         ServiceCall::Storage(call) => {
-            return route_storage_call(context, assignment_id, &assignment, id, call).await;
+            return route_storage_call(context, assignment_id, assignment, id, call).await;
         }
         ServiceCall::BrowsingContext(call) => {
-            return route_window_call(context, &assignment, id, call).await;
+            return route_window_call(context, assignment, id, call).await;
         }
         ServiceCall::WebSocket(call) => {
-            return route_websocket_call(context, id, assignment_id, &assignment, call).await;
+            return route_websocket_call(context, id, assignment_id, assignment, call).await;
         }
         ServiceCall::Extension(Extension {
             context: extension_context,
             caller,
             call,
         }) => {
-            let reply = context.extension_call(&assignment, extension_context, caller, call);
+            let reply = context.extension_call(assignment, extension_context, caller, call);
             send_typed_reply::<Extension>(&context.responder, id, &reply).await?;
         }
         ServiceCall::ContentScripts(ContentScripts { frame, url }) => {
-            let injections = context.document_content_scripts(&assignment, frame, &url);
+            let injections = context.document_content_scripts(assignment, frame, &url);
             send_typed_reply::<ContentScripts>(&context.responder, id, &injections).await?;
         }
     }
@@ -3462,7 +3481,6 @@ fn broadcast_local_storage_event(
 async fn send_released_reply(
     responder: &BrowserServiceResponder,
     id: RequestId,
-    _call: &ServiceCall,
 ) -> Result<(), RendererViolation> {
     send_reply(responder, id, ServicePayload::released()).await
 }

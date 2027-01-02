@@ -1323,6 +1323,10 @@ impl TabRegistry {
         Ok(())
     }
 
+    pub(crate) fn is_registered(&self, id: TabId) -> bool {
+        self.lock().contains_key(&id)
+    }
+
     fn remove(&self, id: TabId) -> Option<(TabTask, Option<RemovedTab>)> {
         let record = self.lock().remove(&id)?;
         let removed = self.windows().remove_tab(id);
