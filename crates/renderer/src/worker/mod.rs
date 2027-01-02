@@ -502,6 +502,31 @@ struct QueuedCommand {
     guard: BusyGuard,
 }
 
+#[derive(Clone)]
+struct CommandSender {
+    queue: Sender<QueuedCommand>,
+    active: Arc<AtomicUsize>,
+    wake: Arc<tokio::sync::Notify>,
+    hosting: WorkerHosting,
+}
+
+impl CommandSender {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-task
+    fn send(&self, command: WorkerCommand) -> bool {
+        let queued = QueuedCommand {
+            command,
+            guard: BusyGuard::acquire(&self.active, &self.wake),
+        };
+        if self.queue.send(queued).is_err() {
+            return false;
+        }
+        if self.hosting.shares_the_page_event_loop() {
+            self.wake.notify_one();
+        }
+        true
+    }
+}
+
 struct WorkerThreadState {
     // https://html.spec.whatwg.org/multipage/workers.html#terminate-a-worker
     terminate: Arc<AtomicBool>,
@@ -610,8 +635,7 @@ impl WorkerDirectory {
         // https://html.spec.whatwg.org/multipage/workers.html#dom-worker — UA cap matching Firefox dom.workers.maxPerDomain
         const MAX_WORKERS: usize = 512;
         let id = created.id;
-        let (commands, received) = std::sync::mpsc::channel();
-        let commands_tx = commands.clone();
+        let (queue, received) = std::sync::mpsc::channel();
         let blob_scope = self.runtime.next_blob_scope.fetch_add(1, Ordering::Relaxed);
         let state = WorkerThreadState {
             terminate: Arc::new(AtomicBool::new(false)),
@@ -622,15 +646,20 @@ impl WorkerDirectory {
             wake: Arc::clone(&self.runtime.wake),
             blob_scope,
         };
+        let commands = CommandSender {
+            queue,
+            active: Arc::clone(&state.active),
+            wake: Arc::clone(&state.wake),
+            hosting: self.hosting,
+        };
         let handle = WorkerHandle {
             origin: created.worker_origin.clone(),
-            commands,
+            commands: commands.clone(),
             terminate: Arc::clone(&state.terminate),
             active: Arc::clone(&state.active),
             closed: Arc::clone(&state.closed),
             pending_fetches: Arc::clone(&state.pending_fetches),
             next_deadline_nanos: Arc::clone(&state.next_deadline_nanos),
-            wake: Arc::clone(&self.runtime.wake),
             services: Arc::clone(&self.runtime.services),
             blob_scope,
             closed_local: false,
@@ -647,7 +676,7 @@ impl WorkerDirectory {
         }
 
         let startup_guard = BusyGuard::acquire(&state.active, &state.wake);
-        threaded::spawn_hosted(self, created, commands_tx, received, state, startup_guard);
+        threaded::spawn_hosted(self, created, commands, received, state, startup_guard);
         id
     }
 
@@ -706,13 +735,12 @@ impl WorkerDirectory {
 
 pub(crate) struct WorkerHandle {
     origin: url::Origin,
-    commands: Sender<QueuedCommand>,
+    commands: CommandSender,
     terminate: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     pending_fetches: Arc<AtomicUsize>,
     next_deadline_nanos: Arc<AtomicU64>,
-    wake: Arc<tokio::sync::Notify>,
     services: Arc<dyn crate::BrowserServices>,
     blob_scope: u64,
     closed_local: bool,
@@ -724,14 +752,7 @@ impl WorkerHandle {
     }
 
     fn send(&mut self, command: WorkerCommand) -> bool {
-        if self.is_closed() {
-            return false;
-        }
-        let queued = QueuedCommand {
-            command,
-            guard: BusyGuard::acquire(&self.active, &self.wake),
-        };
-        self.commands.send(queued).is_ok()
+        !self.is_closed() && self.commands.send(command)
     }
 
     // https://tc39.es/ecma262/#sec-math.random
@@ -809,11 +830,7 @@ impl WorkerHandle {
         self.terminate.store(true, Ordering::Release);
         self.next_deadline_nanos
             .store(NO_DEADLINE, Ordering::Release);
-        let queued = QueuedCommand {
-            command: WorkerCommand::Terminate,
-            guard: BusyGuard::acquire(&self.active, &self.wake),
-        };
-        let _ = self.commands.send(queued);
+        let _ = self.commands.send(WorkerCommand::Terminate);
         (!self.closed.load(Ordering::Acquire)).then_some(self.blob_scope)
     }
 }
@@ -847,7 +864,7 @@ fn finish_worker_thread(
 pub(crate) struct InlineStart {
     created: CreatedWorker,
     commands: Receiver<QueuedCommand>,
-    commands_tx: Sender<QueuedCommand>,
+    commands_tx: CommandSender,
     state: WorkerThreadState,
     startup_guard: BusyGuard,
 }
@@ -864,7 +881,7 @@ pub(crate) struct InlineWorker {
     created: CreatedWorker,
     service_worker: Option<u64>,
     commands: Receiver<QueuedCommand>,
-    commands_tx: Sender<QueuedCommand>,
+    commands_tx: CommandSender,
     state: WorkerThreadState,
     runtime: FrameRuntime,
     js_runtime: SharedJsRuntime,
@@ -1022,18 +1039,12 @@ impl InlineWorker {
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
     fn start_script_dial(&mut self, dial: DialRequest) {
         let commands = self.commands_tx.clone();
-        let active = Arc::clone(&self.state.active);
-        let wake = Arc::clone(&self.state.wake);
         let cancel = self.runtime.services.start_dial(
             dial,
             Box::new(move |outcome| {
-                let queued = QueuedCommand {
-                    command: WorkerCommand::ScriptLoaded {
-                        outcome: outcome.ok().map(Box::new),
-                    },
-                    guard: BusyGuard::acquire(&active, &wake),
-                };
-                let _ = commands.send(queued);
+                let _ = commands.send(WorkerCommand::ScriptLoaded {
+                    outcome: outcome.ok().map(Box::new),
+                });
             }),
         );
         self.dial = Some(cancel);
@@ -1268,9 +1279,7 @@ struct Worker {
     tasks: crate::task_queue::TaskQueue<WorkerTask>,
     timers: TimerQueue<PageTimerId>,
     js_timers: HashMap<PageTimerId, TimerId>,
-    commands: Sender<QueuedCommand>,
-    active: Arc<AtomicUsize>,
-    wake: Arc<tokio::sync::Notify>,
+    commands: CommandSender,
     pending_fetches: Arc<AtomicUsize>,
     fetches: HashMap<JsFetchId, (DialCancellation, PendingFetchGuard)>,
     // https://fetch.spec.whatwg.org/#concept-body-stream
@@ -1342,7 +1351,7 @@ impl Worker {
         loaded: LoadedScript,
         runtime: &FrameRuntime,
         js_runtime: &SharedJsRuntime,
-        commands: Sender<QueuedCommand>,
+        commands: CommandSender,
         state: &WorkerThreadState,
     ) -> Result<Self, ()> {
         let id = created.id;
@@ -1409,8 +1418,6 @@ impl Worker {
             timers: TimerQueue::default(),
             js_timers: HashMap::new(),
             commands,
-            active: Arc::clone(&state.active),
-            wake: Arc::clone(&state.wake),
             pending_fetches: Arc::clone(&state.pending_fetches),
             fetches: HashMap::new(),
             bodies: BodyStreams::default(),
@@ -2120,52 +2127,38 @@ impl Worker {
         dial.delivery = fetch.options.delivery;
         dial.csp = Some(Box::new(gate));
         let commands = self.commands.clone();
-        let active = Arc::clone(&self.active);
-        let wake = Arc::clone(&self.wake);
         let pending = PendingFetchGuard::acquire(&self.pending_fetches);
         let upload = dial.upload;
         let cancel = self.world.borrow().runtime.services.start_dial(
             dial,
             Box::new(move |outcome| {
                 // https://fetch.spec.whatwg.org/#concept-network-error
-                let queued = QueuedCommand {
-                    command: WorkerCommand::FetchDone {
-                        js_id,
-                        outcome: outcome.ok().map(Box::new),
-                    },
-                    guard: BusyGuard::acquire(&active, &wake),
-                };
-                let _ = commands.send(queued);
+                let _ = commands.send(WorkerCommand::FetchDone {
+                    js_id,
+                    outcome: outcome.ok().map(Box::new),
+                });
             }),
         );
         self.fetches.insert(js_id, (cancel, pending));
         // https://fetch.spec.whatwg.org/#concept-request-transmit-body
         if let Some(upload) = upload {
-            let _ = self.commands.send(QueuedCommand {
-                command: WorkerCommand::Body(BodyEvent::Upload {
-                    upload,
-                    wants_more: true,
-                }),
-                guard: BusyGuard::acquire(&self.active, &self.wake),
-            });
+            let _ = self.commands.send(WorkerCommand::Body(BodyEvent::Upload {
+                upload,
+                wants_more: true,
+            }));
         }
     }
 
     // https://fetch.spec.whatwg.org/#concept-http-network-fetch
     fn start_body_read(&mut self, stream: crate::protocol::StreamId) {
         let commands = self.commands.clone();
-        let active = Arc::clone(&self.active);
-        let wake = Arc::clone(&self.wake);
         let pending = PendingFetchGuard::acquire(&self.pending_fetches);
         let services = Arc::clone(&self.world.borrow().runtime.services);
         self.bodies.read(
             &*services,
             stream,
             Box::new(move |read| {
-                let _ = commands.send(QueuedCommand {
-                    command: WorkerCommand::Body(BodyEvent::Read { stream, read }),
-                    guard: BusyGuard::acquire(&active, &wake),
-                });
+                let _ = commands.send(WorkerCommand::Body(BodyEvent::Read { stream, read }));
                 drop(pending);
             }),
         );
@@ -2174,17 +2167,15 @@ impl Worker {
     // https://fetch.spec.whatwg.org/#concept-request-transmit-body
     fn send_upload(&self, upload: crate::protocol::UploadId, part: crate::protocol::UploadPart) {
         let commands = self.commands.clone();
-        let active = Arc::clone(&self.active);
-        let wake = Arc::clone(&self.wake);
         let services = Arc::clone(&self.world.borrow().runtime.services);
         services.send_upload(
             upload,
             part,
             Box::new(move |wants_more| {
-                let _ = commands.send(QueuedCommand {
-                    command: WorkerCommand::Body(BodyEvent::Upload { upload, wants_more }),
-                    guard: BusyGuard::acquire(&active, &wake),
-                });
+                let _ = commands.send(WorkerCommand::Body(BodyEvent::Upload {
+                    upload,
+                    wants_more,
+                }));
             }),
         );
     }

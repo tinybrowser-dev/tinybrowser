@@ -2,10 +2,11 @@
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 
 use super::{
-    BusyGuard, CreatedWorker, InlineStart, QueuedCommand, WorkerDirectory, WorkerThreadState,
+    BusyGuard, CommandSender, CreatedWorker, InlineStart, QueuedCommand, WorkerDirectory,
+    WorkerThreadState,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +21,11 @@ impl WorkerHosting {
     pub const PLATFORM: Self = Self::Threads;
     #[cfg(target_family = "wasm")]
     pub const PLATFORM: Self = Self::Cooperative;
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — the page's event loop runs a cooperative worker, so a command for the worker has to wake that loop.
+    pub(super) const fn shares_the_page_event_loop(self) -> bool {
+        matches!(self, Self::Cooperative)
+    }
 
     // https://fetch.spec.whatwg.org/#synchronous-flag — cooperative hosting runs every worker on the one thread that also answers the host, so a synchronous network call would wait for the thread that must settle it.
     #[must_use]
@@ -39,7 +45,7 @@ impl WorkerHosting {
 pub(super) fn spawn_hosted(
     directory: &Arc<WorkerDirectory>,
     created: CreatedWorker,
-    commands_tx: Sender<QueuedCommand>,
+    commands_tx: CommandSender,
     received: Receiver<QueuedCommand>,
     state: WorkerThreadState,
     startup_guard: BusyGuard,
@@ -74,16 +80,16 @@ pub(super) fn spawn_hosted(
 mod native {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
 
     use crate::js::{FrameRuntime, SharedJsRuntime};
     use crate::protocol::DialRequest;
 
     use super::super::{
-        BusyGuard, CreatedWorker, InitialScript, LoadedScript, PendingFetchGuard, QueuedCommand,
-        Worker, WorkerCommand, WorkerDirectory, WorkerId, WorkerThreadState, encode_deadline,
-        finish_dialed_script, finish_worker_thread, prepare_worker_script,
+        BusyGuard, CommandSender, CreatedWorker, InitialScript, LoadedScript, PendingFetchGuard,
+        QueuedCommand, Worker, WorkerCommand, WorkerDirectory, WorkerId, WorkerThreadState,
+        encode_deadline, finish_dialed_script, finish_worker_thread, prepare_worker_script,
         report_service_worker_script_loaded, report_worker_load_failure, signal_worker_started,
         signal_worker_stopped,
     };
@@ -123,7 +129,7 @@ mod native {
     pub(super) fn spawn_thread(
         directory: &Arc<WorkerDirectory>,
         created: CreatedWorker,
-        commands_tx: Sender<QueuedCommand>,
+        commands_tx: CommandSender,
         received: Receiver<QueuedCommand>,
         state: WorkerThreadState,
         startup_guard: BusyGuard,
@@ -157,7 +163,7 @@ mod native {
         created: &CreatedWorker,
         runtime: &FrameRuntime,
         dial: DialRequest,
-        commands_tx: &Sender<QueuedCommand>,
+        commands_tx: &CommandSender,
         commands: &Receiver<QueuedCommand>,
         state: &WorkerThreadState,
         startup_guard: BusyGuard,
@@ -167,18 +173,12 @@ mod native {
         }
         let _pending = PendingFetchGuard::acquire(&state.pending_fetches);
         let tx = commands_tx.clone();
-        let active = Arc::clone(&state.active);
-        let wake = Arc::clone(&state.wake);
         let cancel = runtime.services.start_dial(
             dial,
             Box::new(move |outcome| {
-                let queued = QueuedCommand {
-                    command: WorkerCommand::ScriptLoaded {
-                        outcome: outcome.ok().map(Box::new),
-                    },
-                    guard: BusyGuard::acquire(&active, &wake),
-                };
-                let _ = tx.send(queued);
+                let _ = tx.send(WorkerCommand::ScriptLoaded {
+                    outcome: outcome.ok().map(Box::new),
+                });
             }),
         );
         drop(startup_guard);
@@ -237,7 +237,7 @@ mod native {
     fn run_worker(
         created: &CreatedWorker,
         directory: &Arc<WorkerDirectory>,
-        commands_tx: Sender<QueuedCommand>,
+        commands_tx: CommandSender,
         commands: &Receiver<QueuedCommand>,
         state: &WorkerThreadState,
         startup_guard: BusyGuard,
