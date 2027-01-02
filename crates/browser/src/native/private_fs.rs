@@ -25,6 +25,18 @@ pub fn file_options() -> OpenOptions {
     options
 }
 
+// https://pubs.opengroup.org/onlinepubs/9799919799/functions/fsync.html — a rename is durable once its directory is synced.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+// https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers — Windows has no flush for a directory, and NTFS journals the rename itself.
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 pub fn write_atomically(dir: &Path, name: &str, seq: u64, body: &str) -> io::Result<()> {
     create_dir(dir)?;
     let path = dir.join(name);
@@ -34,7 +46,7 @@ pub fn write_atomically(dir: &Path, name: &str, seq: u64, body: &str) -> io::Res
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
         fs::rename(&tmp, &path)?;
-        File::open(dir)?.sync_all()
+        sync_dir(dir)
     })();
     if let Err(error) = write_result {
         let _remove_result = fs::remove_file(&tmp);
