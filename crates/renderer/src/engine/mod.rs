@@ -1802,6 +1802,10 @@ impl Engine {
             }
         }
         self.reconcile_frames();
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close — the unloaded window loses its browsing context now, before the browser has removed the tab, so its opener sees `opener` as null.
+        if frame == FrameId::MAIN {
+            self.forget_own_window();
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled — Chromium fires beforeunload on every frame in the tree and shows the user one prompt for all of them.
@@ -4443,16 +4447,22 @@ impl Engine {
         fired
     }
 
-    fn forget_window_registration(&self) {
+    fn forget_own_window(&self) {
         let own_window = self
             .frames
             .get(&FrameId::MAIN)
             .and_then(|document| document.world().borrow().win().own_window);
-        let mut registry = self.runtime.registry.borrow_mut();
         if let Some(window_id) = own_window {
-            registry.forget_window(window_id);
+            self.runtime.registry.borrow_mut().forget_window(window_id);
         }
-        registry.forget_engine_frames(self.runtime.engine_id);
+    }
+
+    fn forget_window_registration(&self) {
+        self.forget_own_window();
+        self.runtime
+            .registry
+            .borrow_mut()
+            .forget_engine_frames(self.runtime.engine_id);
     }
 
     pub fn shutdown(&mut self) {

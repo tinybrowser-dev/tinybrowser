@@ -4193,6 +4193,10 @@ impl World {
         if self.is_unloading() {
             return;
         }
+        // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/navigation_controller_impl.cc — `Reload` does nothing on an initial empty document that nothing has committed over.
+        if self.doc().lifecycle == DocumentLifecycle::InitialAboutBlank {
+            return;
+        }
         if let Some(frame) = self.frame() {
             self.cancel_queued_navigations(frame);
             let embedder = self.runtime.shared.lock().tree.parent(frame);
