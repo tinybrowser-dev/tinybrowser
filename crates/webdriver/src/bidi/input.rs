@@ -123,6 +123,8 @@ fn pointer_tick(
                     .tangential_pressure
                     .map(PointerDownActionTangentialPressure::get),
                 twist: down.twist.map(|twist| actions::number(twist.get())),
+                tilt_x: None,
+                tilt_y: None,
                 altitude_angle: down.altitude_angle.map(PointerDownActionAltitudeAngle::get),
                 azimuth_angle: down.azimuth_angle.map(PointerDownActionAzimuthAngle::get),
                 modifiers: Modifiers::empty(),
@@ -150,6 +152,8 @@ fn pointer_tick(
                     .tangential_pressure
                     .map(PointerMoveActionTangentialPressure::get),
                 twist: moved.twist.map(|twist| actions::number(twist.get())),
+                tilt_x: None,
+                tilt_y: None,
                 altitude_angle: moved
                     .altitude_angle
                     .map(PointerMoveActionAltitudeAngle::get),

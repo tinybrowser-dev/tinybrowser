@@ -837,34 +837,15 @@ impl DocMut<'_> {
         self.note_scroll_ended(scroll_event_target(target));
     }
 
-    pub fn scroll_node_by(&mut self, node_id: NodeId, x: f64, y: f64) {
-        self.scroll_node_by_has_changed(node_id, x, y);
-    }
-
-    pub fn scroll_node_by_has_changed(&mut self, node_id: NodeId, x: f64, y: f64) -> bool {
+    // https://drafts.csswg.org/css-overscroll-1/#scroll-chaining
+    pub fn scroll_by_user(&mut self, node_id: NodeId, x: f64, y: f64) -> bool {
         self.scroll(ScrollRequest {
             target: ScrollTarget::Node(node_id),
-            amount: ScrollAmount::By(Point { x: -x, y: -y }),
+            amount: ScrollAmount::By(Point { x, y }),
             overflow: ScrollOverflow::Chain,
             source: ScrollSource::User,
             behavior: ScrollBehavior::Instant,
-            interrupt_animation: false,
-            timestamp: self.frame_time(),
-        })
-    }
-
-    pub fn scroll_viewport_by(&mut self, x: f64, y: f64) {
-        self.scroll_viewport_by_has_changed(x, y);
-    }
-
-    pub fn scroll_viewport_by_has_changed(&mut self, x: f64, y: f64) -> bool {
-        self.scroll(ScrollRequest {
-            target: ScrollTarget::Viewport,
-            amount: ScrollAmount::By(Point { x: -x, y: -y }),
-            overflow: ScrollOverflow::Clamp,
-            source: ScrollSource::User,
-            behavior: ScrollBehavior::Instant,
-            interrupt_animation: false,
+            interrupt_animation: true,
             timestamp: self.frame_time(),
         })
     }

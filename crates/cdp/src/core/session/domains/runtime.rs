@@ -51,6 +51,7 @@ impl PageSession {
                     context: params.context_id,
                     timeout: params.timeout.map(|timeout| timeout.0),
                     allow_unsafe_eval: params.allow_unsafe_eval_blocked_by_csp.unwrap_or(true),
+                    activation: UserActivation::requested(params.user_gesture),
                 };
                 let source = RuntimeSource::Evaluate {
                     expression: params.expression,
@@ -65,6 +66,7 @@ impl PageSession {
                     context: params.execution_context_id,
                     timeout: None,
                     allow_unsafe_eval: true,
+                    activation: UserActivation::requested(params.user_gesture),
                 };
                 let source = RuntimeSource::CallFunctionOn {
                     declaration: params.function_declaration,
@@ -88,6 +90,7 @@ impl PageSession {
                     context: params.execution_context_id,
                     timeout: None,
                     allow_unsafe_eval: true,
+                    activation: UserActivation::Unchanged,
                 };
                 let source = RuntimeSource::Evaluate { expression };
                 self.evaluate::<cdp::RunScriptParams>(source, options).await
@@ -201,7 +204,7 @@ impl PageSession {
             None => AWAIT_PROMISE_TIMEOUT,
         };
         let isolated_world = context_world.or_else(|| source.isolated_world());
-        let script = source.script();
+        let script = source.script(options.activation);
         let target = RuntimeTarget {
             tab,
             frame,
@@ -293,6 +296,31 @@ struct RuntimeOptions {
     context: Option<cdp::ExecutionContextId>,
     timeout: Option<f64>,
     allow_unsafe_eval: bool,
+    activation: UserActivation,
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#activation-notification
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UserActivation {
+    Unchanged,
+    Notify,
+}
+
+impl UserActivation {
+    fn requested(user_gesture: Option<bool>) -> Self {
+        if user_gesture == Some(true) {
+            Self::Notify
+        } else {
+            Self::Unchanged
+        }
+    }
+
+    fn statement(self) -> &'static str {
+        match self {
+            Self::Unchanged => "",
+            Self::Notify => "host.__tbActivateUser();",
+        }
+    }
 }
 
 enum RuntimeSource {
@@ -317,11 +345,12 @@ impl RuntimeSource {
         }
     }
 
-    fn script(self) -> RuntimeScript {
+    fn script(self, activation: UserActivation) -> RuntimeScript {
         match self {
             Self::Evaluate { expression } => RuntimeScript {
                 source: format!("host.evaluatePage({})", json_string(&expression)),
                 missing: "false".to_owned(),
+                activation,
             },
             Self::CallFunctionOn {
                 declaration,
@@ -340,6 +369,7 @@ impl RuntimeSource {
                         arguments_expression(&arguments)
                     ),
                     missing,
+                    activation,
                 }
             }
         }
@@ -349,6 +379,7 @@ impl RuntimeSource {
 struct RuntimeScript {
     source: String,
     missing: String,
+    activation: UserActivation,
 }
 
 enum RuntimeSchedule {
@@ -507,6 +538,7 @@ async fn runtime_handle(
 ) -> Result<Evaluation, DispatchError> {
     let handle_script = RUNTIME_HANDLE
         .replace("__MISSING__", &script.missing)
+        .replace("__ACTIVATION__", script.activation.statement())
         .replace("__GROUP__", &json_string(object_group))
         .replace("__SOURCE__", &script.source);
     let value = match target.execute(&handle_script).await {
@@ -536,6 +568,7 @@ async fn schedule_runtime_slot(
 ) -> Result<RuntimeSchedule, Thrown> {
     let schedule = RUNTIME_SCHEDULE
         .replace("__MISSING__", &script.missing)
+        .replace("__ACTIVATION__", script.activation.statement())
         .replace("__ID__", id)
         .replace("__MAKE__", make)
         .replace("__SOURCE__", &script.source);
@@ -597,7 +630,7 @@ async fn wait_and_read_runtime_slot(
             biased;
             result = &mut run => break result,
             event = next_tab_event(&mut events) => match event {
-                Some(TabEvent::Navigated) if frame == FrameId::MAIN => {
+                Some(TabEvent::Navigated { .. }) if frame == FrameId::MAIN => {
                     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn — a result that settled before the navigation is still the reply the client is owed; only an unfinished evaluation is destroyed.
                     return match try_read_runtime_slot(tab, frame, id).await {
                         Ok(Some(parsed)) => Ok(parsed),
@@ -769,6 +802,7 @@ fn unserializable_literal(value: &str) -> String {
 
 const RUNTIME_SCHEDULE: &str = r#"(() => {
   if (__MISSING__) return "missing-handle";
+  __ACTIVATION__
   const settle = (id, make) => {
     let text;
     try { text = host.stringify(make()); }
@@ -787,6 +821,7 @@ const RUNTIME_SCHEDULE: &str = r#"(() => {
 
 const RUNTIME_HANDLE: &str = r#"(() => {
   if (__MISSING__) return "missing-handle";
+  __ACTIVATION__
   const v = (__SOURCE__);
   return host.stringify(host.remoteObject(v, { __proto__: null, objectGroup: __GROUP__ }));
 })()"#;

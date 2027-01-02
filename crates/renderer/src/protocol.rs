@@ -3045,6 +3045,8 @@ pub enum InputEvent {
         button: u32,
         // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchMouseEvent — x/y place the press and clickCount sets detail; WebDriver uses the pointer's position and click chain.
         at: Option<[f64; 2]>,
+    pub tilt_x: Option<f64>,
+    pub tilt_y: Option<f64>,
         click_count: Option<u32>,
         props: PointerActionProps,
     },

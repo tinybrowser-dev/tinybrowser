@@ -271,7 +271,7 @@ pub(crate) async fn evaluate(
          if (!host.__tbBidiSlots) host.__tbBidiSlots = {{ __proto__: null }};\n\
          const slots = host.__tbBidiSlots;\n\
          // https://w3c.github.io/webdriver-bidi/#command-script-evaluate\n\
-         if ({user_activation} && host.__tbWebDriverActivateUser) host.__tbWebDriverActivateUser();\n\
+         if ({user_activation}) host.__tbActivateUser();\n\
          const contextId = {};\n\
          const realmId = {};\n\
          const ownership = {};\n\
@@ -352,7 +352,7 @@ pub(crate) async fn call_function(
          if (!host.__tbBidiSlots) host.__tbBidiSlots = {{ __proto__: null }};\n\
          const slots = host.__tbBidiSlots;\n\
          // https://w3c.github.io/webdriver-bidi/#command-script-callFunction\n\
-         if ({user_activation} && host.__tbWebDriverActivateUser) host.__tbWebDriverActivateUser();\n\
+         if ({user_activation}) host.__tbActivateUser();\n\
          const contextId = {};\n\
          const realmId = {};\n\
          const ownership = {};\n\

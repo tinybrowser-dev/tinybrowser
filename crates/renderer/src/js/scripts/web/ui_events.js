@@ -1,9 +1,11 @@
 import { __tbBrand, __tbIDLRestrictedDouble, __tbIDLSequence, __tbIsWindow } from '../bindings.js';
 import {
   Boolean, Number, Object, Symbol, TypeError, __tbArray, __tbConstruct, __tbDefineProperty,
-  __tbEventEntry, __tbNumberCtor, __tbStringCtor,
+  __tbEventEntry, __tbMath, __tbNumberCtor, __tbStringCtor,
 } from '../primordials.js';
 import { __tbEventConstructor } from './constructors.js';
+
+const { PI, abs, atan, atan2, cos, round, sin, sqrt, tan } = __tbMath;
 
 const __tbUIEventData = host.slots.event('tinybrowser.uievent.data');
 const __tbFreshUIEvent = () => ({ view: null, detail: 0, which: 0 });
@@ -182,6 +184,62 @@ export const __tbMouseEventConstructor = globalThis.MouseEvent = class MouseEven
 };
 Object.defineProperty(globalThis.MouseEvent.prototype, Symbol.toStringTag, { value: 'MouseEvent', writable: false, enumerable: false, configurable: true });
 
+// https://w3c.github.io/pointerevents/#converting-between-tiltx-tilty-and-altitudeangle-azimuthangle
+const __tbTiltFromAngles = (altitude, azimuth) => {
+  const quarter = PI / 2;
+  let tiltX = 0, tiltY = 0;
+  if (altitude === 0) {
+    if (azimuth === 0 || azimuth === 2 * PI) tiltX = quarter;
+    else if (azimuth === quarter) tiltY = quarter;
+    else if (azimuth === PI) tiltX = -quarter;
+    else if (azimuth === 3 * quarter) tiltY = -quarter;
+    else if (azimuth < quarter) { tiltX = quarter; tiltY = quarter; }
+    else if (azimuth < PI) { tiltX = -quarter; tiltY = quarter; }
+    else if (azimuth < 3 * quarter) { tiltX = -quarter; tiltY = -quarter; }
+    else { tiltX = quarter; tiltY = -quarter; }
+  } else if (altitude !== quarter) {
+    tiltX = atan(cos(azimuth) / tan(altitude));
+    tiltY = atan(sin(azimuth) / tan(altitude));
+  }
+  return { tiltX: round(tiltX * 180 / PI), tiltY: round(tiltY * 180 / PI) };
+};
+// https://w3c.github.io/pointerevents/#converting-between-tiltx-tilty-and-altitudeangle-azimuthangle
+const __tbAnglesFromTilt = (tiltX, tiltY) => {
+  const x = tiltX * PI / 180;
+  const y = tiltY * PI / 180;
+  let azimuthAngle = 0;
+  if (tiltX === 0) {
+    if (tiltY > 0) azimuthAngle = PI / 2;
+    else if (tiltY < 0) azimuthAngle = 3 * PI / 2;
+  } else if (tiltY === 0) {
+    if (tiltX < 0) azimuthAngle = PI;
+  } else {
+    azimuthAngle = atan2(tan(y), tan(x));
+    if (azimuthAngle < 0) azimuthAngle += 2 * PI;
+  }
+  let altitudeAngle = 0;
+  if (abs(tiltX) !== 90 && abs(tiltY) !== 90) {
+    if (tiltX === 0) altitudeAngle = PI / 2 - abs(y);
+    else if (tiltY === 0) altitudeAngle = PI / 2 - abs(x);
+    else altitudeAngle = atan(1 / sqrt(tan(x) * tan(x) + tan(y) * tan(y)));
+  }
+  return { altitudeAngle, azimuthAngle };
+};
+// https://w3c.github.io/pointerevents/#dom-pointerevent-pointerevent — a tilt or a pair of angles given alone sets the other
+const __tbPenDirection = ({ tiltX, tiltY, altitudeAngle, azimuthAngle }) => {
+  const hasTilt = tiltX !== undefined || tiltY !== undefined;
+  const hasAngles = altitudeAngle !== undefined || azimuthAngle !== undefined;
+  const tilt = { tiltX: __tbToLong(tiltX), tiltY: __tbToLong(tiltY) };
+  const angles = {
+    altitudeAngle: altitudeAngle === undefined ? PI / 2 : __tbNumberCtor(altitudeAngle),
+    azimuthAngle: azimuthAngle === undefined ? 0 : __tbNumberCtor(azimuthAngle),
+  };
+  return {
+    ...(hasAngles && !hasTilt ? __tbTiltFromAngles(angles.altitudeAngle, angles.azimuthAngle) : tilt),
+    ...(hasTilt && !hasAngles ? __tbAnglesFromTilt(tilt.tiltX, tilt.tiltY) : angles),
+  };
+};
+
 const __tbPointerEventData = host.slots.event('tinybrowser.pointerevent.data');
 export const __tbPointerEventConstructor = globalThis.PointerEvent = class PointerEvent extends MouseEvent {
   constructor(type, init) {
@@ -197,10 +255,8 @@ export const __tbPointerEventConstructor = globalThis.PointerEvent = class Point
         height: init.height === undefined ? 1 : __tbNumberCtor(init.height),
         pressure: init.pressure === undefined ? 0 : init.pressure,
         tangentialPressure: init.tangentialPressure || 0,
-        tiltX: init.tiltX || 0, tiltY: init.tiltY || 0, twist: init.twist || 0,
-        // https://w3c.github.io/pointerevents/#dom-pointerevent-altitudeangle
-        altitudeAngle: init.altitudeAngle === undefined ? Math.PI / 2 : __tbNumberCtor(init.altitudeAngle),
-        azimuthAngle: init.azimuthAngle === undefined ? 0 : __tbNumberCtor(init.azimuthAngle),
+        twist: init.twist || 0,
+        ...__tbPenDirection(init),
         pointerType: init.pointerType === undefined ? '' : init.pointerType,
         isPrimary: init.isPrimary === undefined ? false : !!init.isPrimary,
     });
@@ -226,7 +282,7 @@ Object.defineProperty(globalThis.PointerEvent.prototype, Symbol.toStringTag, { v
 host.__tbInitClickPointer = event => {
   __tbPointerEventData.set(event, {
     pointerId: -1, width: 1, height: 1, pressure: 0, tangentialPressure: 0,
-    tiltX: 0, tiltY: 0, twist: 0, altitudeAngle: Math.PI / 2, azimuthAngle: 0,
+    tiltX: 0, tiltY: 0, twist: 0, altitudeAngle: PI / 2, azimuthAngle: 0,
     pointerType: '', isPrimary: false,
   });
 };

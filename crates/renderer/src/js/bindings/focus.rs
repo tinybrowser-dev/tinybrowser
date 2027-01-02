@@ -1508,7 +1508,7 @@ pub(crate) fn install_webdriver_bridge(ctx: &Ctx<'_>) -> Result<()> {
             ("__tbUserActivationActive", 0, wrap_user_activation_active),
             ("__tbUserActivationSticky", 0, wrap_user_activation_sticky),
             ("__tbConsumeUserActivation", 0, wrap_consume_user_activation),
-            ("__tbWebDriverActivateUser", 0, wrap_webdriver_activate_user),
+            ("__tbActivateUser", 0, wrap_activate_user),
             ("__tbShowFilePicker", 1, wrap_show_file_picker),
             ("__tbFilePickerElement", 1, wrap_file_picker_element),
             ("__tbSetActive", 1, wrap_set_active),
@@ -1866,8 +1866,9 @@ fn user_activation_sticky(ctx: Ctx<'_>) -> Result<bool> {
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate
 // https://html.spec.whatwg.org/multipage/interaction.html#activation-notification
-fn webdriver_activate_user(ctx: Ctx<'_>) -> Result<()> {
+fn activate_user(ctx: Ctx<'_>) -> Result<()> {
     super::world(&ctx)?.borrow_mut().activate_user();
     Ok(())
 }
@@ -1929,7 +1930,7 @@ crate::js::host_fn::host_fn!(wrap_set_native_value = set_native_value(ctx, eleme
 crate::js::host_fn::host_fn!(wrap_user_activation_active = user_activation_active(ctx, ) -> try bool);
 crate::js::host_fn::host_fn!(wrap_user_activation_sticky = user_activation_sticky(ctx, ) -> try bool);
 crate::js::host_fn::host_fn!(wrap_consume_user_activation = consume_user_activation(ctx, ) -> try bool);
-crate::js::host_fn::host_fn!(wrap_webdriver_activate_user = webdriver_activate_user(ctx, ) -> try ());
+crate::js::host_fn::host_fn!(wrap_activate_user = activate_user(ctx, ) -> try ());
 crate::js::host_fn::host_fn!(wrap_show_file_picker = show_file_picker_for(ctx, element: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_file_picker_element = file_picker_element(ctx, picker: u64) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_set_active = set_active(ctx, element: Value<'js>) -> try ());
