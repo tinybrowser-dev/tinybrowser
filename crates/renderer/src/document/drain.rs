@@ -752,7 +752,9 @@ impl Document {
                 handling,
             } => self.apply_fragment_navigation(&old_url, &url, handling),
             RealmRequest::Record(event) => self.record_event(RendererEvent::Browser(*event)),
-            RealmRequest::HistoryTraverse { delta, step } => self.queue_traversal(delta, step),
+            RealmRequest::HistoryTraverse { traversal, step } => {
+                self.queue_traversal(traversal, step);
+            }
             RealmRequest::StopLoading => self.stop_loading(),
             RealmRequest::CspViolation(Some(target), violations) => {
                 self.fire_csp_violations(target, &violations);

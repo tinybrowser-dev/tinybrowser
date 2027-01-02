@@ -209,6 +209,53 @@ fn a_traversal_wins_over_a_navigation_of_the_same_task() {
     assert_eq!(evaluate(&mut client, &session, "backThenNavigate()"), "a");
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — the queue belongs to the traversable, so removing the frame that asked does not cancel the traversal or hold back later loads.
+#[test]
+fn a_traversal_outlives_the_frame_that_asked_for_it() {
+    let page = b"<!doctype html><body><iframe id=f src=/a></iframe><script>
+        window.run = async () => {
+            history.pushState(1, '', '#one');
+            const popped = new Promise(resolve =>
+                addEventListener('popstate', () => resolve(location.hash), { once: true }));
+            const frame = document.getElementById('f');
+            frame.contentWindow.history.back();
+            frame.remove();
+            const hash = await popped;
+            const next = document.createElement('iframe');
+            next.src = '/b';
+            const loaded = new Promise(resolve => next.addEventListener('load', resolve));
+            document.body.append(next);
+            await loaded;
+            return [hash, next.contentWindow.__marker].join();
+        };
+    </script>";
+    let child = |name: &'static str| {
+        ok(
+            "text/html",
+            format!("<!doctype html><script>window.__marker = {name:?};</script>").as_bytes(),
+        )
+    };
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", page)),
+            ("/a", child("a")),
+            ("/b", child("b")),
+        ],
+        None,
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-traversal-outlives",
+        &format!("http://{}/", server.address()),
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        "document.getElementById('f').contentWindow.__marker",
+        &serde_json::json!("a"),
+    );
+    assert_eq!(evaluate(&mut client, &session, "run()"), ",b");
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
 #[test]
 fn a_traversal_asked_for_in_beforeunload_does_not_replace_the_navigation() {

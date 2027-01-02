@@ -47,7 +47,12 @@ import { __tbDecode, __tbEncode } from './messaging.js';
     },
     pushState(data, unused, url) { update(data, url, false); },
     replaceState(data, unused, url) { update(data, url, true); },
-    go(delta = 0) { host.__tbHistoryTraverse(__tbIDLLong(delta)); },
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#delta-traverse
+    go(delta = 0) {
+      const steps = __tbIDLLong(delta);
+      requireFullyActive();
+      host.__tbHistoryTraverse(steps);
+    },
     back() { this.go(-1); },
     forward() { this.go(1); },
   };

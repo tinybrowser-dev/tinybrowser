@@ -2823,12 +2823,11 @@ impl Engine {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
-    pub fn finish_history_traversal(&mut self, traversal: u64) {
-        self.runtime
-            .shared
-            .lock()
-            .history
-            .finish_traversal(traversal);
+    pub fn finish_history_traversals(&mut self, traversals: &[u64]) {
+        let history = &mut self.runtime.shared.lock().history;
+        for traversal in traversals {
+            history.finish_traversal(*traversal);
+        }
     }
 
     // https://w3c.github.io/ServiceWorker/#extendableevent-interface
@@ -3225,20 +3224,9 @@ impl Engine {
                 self.remove_subtree(container, NestedHistory::Destroyed);
             }
             self.apply_navigations(navigations);
-            self.deferred_events
-                .extend(traversals.into_iter().map(|(frame, queued)| {
-                    let (step, traversal) = {
-                        let history = &mut self.runtime.shared.lock().history;
-                        (history.current_step(), history.ask_traversal())
-                    };
-                    let event = BrowserEvent::HistoryTraversal {
-                        traversal,
-                        deltas: queued.deltas,
-                        steps_since: step.saturating_sub(queued.step),
-                        navigation_generation: self.frame_nav_gen.get(&frame).copied().unwrap_or(0),
-                    };
-                    (frame, event)
-                }));
+            for (frame, queued) in traversals {
+                self.publish_traversals(frame, queued);
+            }
             self.publish_streams(streams);
             self.apply_deliveries(deliveries);
             self.flush_embedder_csp();
@@ -3274,16 +3262,31 @@ impl Engine {
         work
     }
 
+    fn publish_traversals(&mut self, frame: FrameId, queued: crate::document::QueuedTraversals) {
+        let step = self.runtime.shared.lock().history.current_step();
+        self.deferred_events.push((
+            frame,
+            BrowserEvent::HistoryTraversal {
+                traversals: queued.traversals,
+                steps_since: step.saturating_sub(queued.step),
+                navigation_generation: self.frame_nav_gen.get(&frame).copied().unwrap_or(0),
+            },
+        ));
+    }
+
     // https://fetch.spec.whatwg.org/#keepalive-flag
     fn drop_frame_document(&mut self, frame: FrameId) {
         self.release_frame_workers(frame);
-        self.frame_nav_gen.remove(&frame);
         if let Some(mut document) = self.frames.remove(&frame) {
+            if let Some(queued) = document.take_traversals_on_removal() {
+                self.publish_traversals(frame, queued);
+            }
             // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-a-document
             // https://w3c.github.io/FileAPI/#lifeTime
             document.world().borrow_mut().unload_object_urls_for_frame();
             document.flush_keepalive_fetches();
         }
+        self.frame_nav_gen.remove(&frame);
     }
 
     fn remove_subtree(&mut self, container: crate::dom::tree::NodeId, history: NestedHistory) {
@@ -6342,10 +6345,10 @@ mod messaging_tests {
             matches!(
                 history.get(1),
                 Some(crate::protocol::BrowserEvent::HistoryTraversal {
-                    deltas,
+                    traversals,
                     steps_since: 0,
                     ..
-                }) if deltas[..] == [-1]
+                }) if matches!(traversals[..], [crate::protocol::QueuedTraversal { delta: -1, .. }])
             ),
             "the back follows it: {history:?}"
         );

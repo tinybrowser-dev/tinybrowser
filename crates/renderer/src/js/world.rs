@@ -24,9 +24,9 @@ use crate::js::node_wrappers::NodeWrappers;
 use crate::js::retired_documents::WindowFate;
 use crate::messaging::{MAX_FRAMES, SharedHandle};
 use crate::protocol::{
-    ExecutionTarget, FrameId, SandboxFlag, SandboxFlags, StorageChange, StorageError, StorageKey,
-    StorageKind, StreamId, TargetName, UploadId, UploadPart, WebSocketId, WebSocketOpenRequest,
-    WebSocketPayload, WebSocketTarget,
+    ExecutionTarget, FrameId, QueuedTraversal, SandboxFlag, SandboxFlags, StorageChange,
+    StorageError, StorageKey, StorageKind, StreamId, TargetName, UploadId, UploadPart, WebSocketId,
+    WebSocketOpenRequest, WebSocketPayload, WebSocketTarget,
 };
 use crate::scheduler::{EffectivePriority, SchedulerTaskId, Urgency};
 
@@ -1750,7 +1750,7 @@ pub(crate) enum RealmRequest {
         handling: crate::protocol::HistoryHandling,
     },
     HistoryTraverse {
-        delta: i32,
+        traversal: QueuedTraversal,
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-current-session-history-step — when the traversal was queued.
         step: u64,
     },
@@ -3790,14 +3790,32 @@ impl World {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload — a delta of zero.
     pub(crate) fn queue_traversal(&self, delta: i32) {
         // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/frame/history.cc — `History::go` does nothing while beforeunload or unload runs.
-        if self.is_unloading() {
+        if self.is_unloading() || !self.has_browsing_context() {
             return;
         }
         self.queue_scroll_report();
-        let step = self.doc.borrow().history.current_step();
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — ongoing from this call on, because a load that finishes before the browser hears of the traversal must wait for it too.
+        let (id, step) = {
+            let history = &mut self.runtime.shared.lock().history;
+            (history.ask_traversal(), history.current_step())
+        };
         self.outbox
             .borrow_mut()
-            .push_back(RealmRequest::HistoryTraverse { delta, step });
+            .push_back(RealmRequest::HistoryTraverse {
+                traversal: QueuedTraversal { id, delta },
+                step,
+            });
+    }
+
+    pub(crate) fn queued_traversals(&self) -> Vec<(QueuedTraversal, u64)> {
+        self.outbox
+            .borrow()
+            .iter()
+            .filter_map(|request| match request {
+                RealmRequest::HistoryTraverse { traversal, step } => Some((*traversal, *step)),
+                _ => None,
+            })
+            .collect()
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-the-fragment-identifier
@@ -4216,9 +4234,14 @@ impl World {
     }
 
     fn cancel_queued_reload(&self) {
-        self.outbox
-            .borrow_mut()
-            .retain(|request| !matches!(request, RealmRequest::HistoryTraverse { delta: 0, .. }));
+        let history = &mut self.runtime.shared.lock().history;
+        self.outbox.borrow_mut().retain(|request| match request {
+            RealmRequest::HistoryTraverse { traversal, .. } if traversal.delta == 0 => {
+                history.finish_traversal(traversal.id);
+                false
+            }
+            _ => true,
+        });
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable

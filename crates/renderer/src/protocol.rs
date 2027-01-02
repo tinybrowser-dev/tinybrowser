@@ -479,6 +479,14 @@ impl HyperlinkDownload {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedTraversal {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — the browser names it again when it applied the traversal.
+    pub id: u64,
+    pub delta: i32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BrowserEvent {
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
@@ -544,9 +552,7 @@ pub enum BrowserEvent {
     },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — the traversals one task asked for travel together, so the browser can tell which loads the later ones replace.
     HistoryTraversal {
-        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — the browser names it again when it applied these traversals.
-        traversal: u64,
-        deltas: Vec<i32>,
+        traversals: Vec<QueuedTraversal>,
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#sync-navigation-steps-queue-jumping-examples — the synchronous navigations this renderer finished after the first of these was queued.
         steps_since: u64,
         // https://github.com/whatwg/html/issues/11562 — the frame's navigation generation when these traversals were queued.

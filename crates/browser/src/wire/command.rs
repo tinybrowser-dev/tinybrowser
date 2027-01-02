@@ -137,8 +137,8 @@ pub struct HistoryTraverseFrame {
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FinishHistoryTraversal {
-    pub traversal: u64,
+pub struct FinishHistoryTraversals {
+    pub traversals: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -296,7 +296,7 @@ pub enum Command {
     HistoryTraverse(HistoryTraverse),
     NavigateFragment(NavigateFragment),
     HistoryTraverseFrame(HistoryTraverseFrame),
-    FinishHistoryTraversal(FinishHistoryTraversal),
+    FinishHistoryTraversals(FinishHistoryTraversals),
     HistoryEvicted(HistoryEvicted),
     SetHistory(SetHistory),
     StopLoading(StopLoading),
@@ -355,7 +355,7 @@ renderer_requests! {
     HistoryTraverse => ();
     NavigateFragment => ();
     HistoryTraverseFrame => bool;
-    FinishHistoryTraversal => ();
+    FinishHistoryTraversals => ();
     HistoryEvicted => ();
     SetHistory => ();
     StopLoading => ();

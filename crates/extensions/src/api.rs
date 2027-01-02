@@ -1479,11 +1479,6 @@ pub enum RuntimeApiEvent {
         message: StructuredValue,
         sender: MessageSender,
     },
-    MessageResponse {
-        request_id: u64,
-        response: Option<StructuredValue>,
-        error: Option<String>,
-    },
     // https://developer.chrome.com/docs/extensions/reference/api — an API call the browser settles after an asynchronous browser operation resolves the caller with its typed result.
     ApiResponse {
         request_id: u64,
@@ -1868,16 +1863,6 @@ fn runtime_event_json(event: &RuntimeApiEvent) -> serde_json::Value {
             "requestId": request_id,
             "message": message.to_json(),
             "sender": sender.to_structured().to_json(),
-        }),
-        RuntimeApiEvent::MessageResponse {
-            request_id,
-            response,
-            error,
-        } => json!({
-            "event": "runtime.messageResponse",
-            "requestId": request_id,
-            "response": response.as_ref().map_or(Value::Null, StructuredValue::to_json),
-            "error": error,
         }),
         RuntimeApiEvent::ApiResponse {
             request_id,

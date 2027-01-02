@@ -4101,14 +4101,12 @@ impl Tab {
                     .await;
             }
             BrowserEvent::HistoryTraversal {
-                traversal,
-                deltas,
+                traversals,
                 steps_since,
                 navigation_generation,
             } => {
-                self.handle_history_traversal(frame, deltas, *steps_since, *navigation_generation)
+                self.handle_traversals(frame, traversals, *steps_since, *navigation_generation)
                     .await;
-                self.finish_history_traversal(*traversal).await;
             }
             BrowserEvent::DocumentOpened => self.handle_document_opened(frame).await,
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
@@ -4151,29 +4149,34 @@ impl Tab {
         }
     }
 
-    async fn handle_history_traversal(
+    async fn handle_traversals(
         &mut self,
         frame: FrameId,
-        deltas: &[i32],
+        traversals: &[renderer::QueuedTraversal],
         steps_since: u64,
         navigation_generation: u64,
     ) {
+        let (ids, deltas): (Vec<u64>, Vec<i32>) = traversals
+            .iter()
+            .map(|traversal| (traversal.id, traversal.delta))
+            .unzip();
         self.sync_stale_histories().await;
-        for delta in deltas {
+        for delta in &deltas {
             self.record_event(TabEvent::HistoryTraversal { delta: *delta })
                 .await;
         }
-        self.traverse_queued(deltas, steps_since, frame, navigation_generation)
+        self.traverse_queued(&deltas, steps_since, frame, navigation_generation)
             .await;
+        self.finish_history_traversals(ids).await;
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — the renderer holds the navigations that finished since it asked for the traversal, also when the traversal was canceled or had nowhere to go.
-    async fn finish_history_traversal(&mut self, traversal: u64) {
+    async fn finish_history_traversals(&mut self, traversals: Vec<u64>) {
         if !self.binding.is_attached() {
             return;
         }
         let _result = self
-            .renderer_request(command::FinishHistoryTraversal { traversal })
+            .renderer_request(command::FinishHistoryTraversals { traversals })
             .await;
     }
 

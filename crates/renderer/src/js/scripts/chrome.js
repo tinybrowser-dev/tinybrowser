@@ -1868,9 +1868,6 @@ import {
       case 'runtime.message':
         dispatchMessage(event);
         return;
-      case 'runtime.messageResponse':
-        resolvePending(event.requestId, event.error, event.response);
-        return;
       case 'runtime.portConnect': {
         const port = new Port(event.endpoint, event.name, event.sender);
         dispatch(runtime.onConnect, [port]);

@@ -119,10 +119,7 @@ pub(crate) fn event_listener_name(event: &ExtensionApiEvent) -> Option<WakeableE
             ::extensions::RuntimeApiEvent::Installed { .. } => {
                 Some(WakeableEvent::RuntimeInstalled)
             }
-            ::extensions::RuntimeApiEvent::Message { .. }
-            | ::extensions::RuntimeApiEvent::MessageResponse { .. } => {
-                Some(WakeableEvent::RuntimeMessage)
-            }
+            ::extensions::RuntimeApiEvent::Message { .. } => Some(WakeableEvent::RuntimeMessage),
             ::extensions::RuntimeApiEvent::PortConnect { .. }
             | ::extensions::RuntimeApiEvent::PortMessage { .. }
             | ::extensions::RuntimeApiEvent::PortDisconnect { .. } => {

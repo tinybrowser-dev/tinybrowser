@@ -20,8 +20,9 @@ use crate::js::{
 use crate::messaging::{DocumentId, SharedHandle};
 use crate::protocol::TargetOrigin;
 use crate::protocol::{
-    BrowserEvent, BrowserServices, DialOutcome, DialRequest, FrameId, Mount, RendererEvent,
-    ResponseBody, ResponseHead, ScriptFailure, StreamId, TabError, TimerId, Viewport,
+    BrowserEvent, BrowserServices, DialOutcome, DialRequest, FrameId, Mount, QueuedTraversal,
+    RendererEvent, ResponseBody, ResponseHead, ScriptFailure, StreamId, TabError, TimerId,
+    Viewport,
 };
 
 use self::dials::DialLedger;
@@ -499,7 +500,7 @@ struct FrameCommit {
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue
 pub(crate) struct QueuedTraversals {
-    pub(crate) deltas: Vec<i32>,
+    pub(crate) traversals: Vec<QueuedTraversal>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-current-session-history-step — when the first of them was queued.
     pub(crate) step: u64,
 }
@@ -1622,18 +1623,27 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
-    pub(in crate::document) fn queue_traversal(&mut self, delta: i32, step: u64) {
+    pub(in crate::document) fn queue_traversal(&mut self, traversal: QueuedTraversal, step: u64) {
         self.frame_traversals
             .get_or_insert_with(|| QueuedTraversals {
-                deltas: Vec::new(),
+                traversals: Vec::new(),
                 step,
             })
-            .deltas
-            .push(delta);
+            .traversals
+            .push(traversal);
     }
 
     pub(crate) fn take_frame_traversals(&mut self) -> Option<QueuedTraversals> {
         self.frame_traversals.take()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — the queue belongs to the traversable, so a traversal outlives the frame that asked for it.
+    pub(crate) fn take_traversals_on_removal(&mut self) -> Option<QueuedTraversals> {
+        let unread = self.world.borrow().queued_traversals();
+        for (traversal, step) in unread {
+            self.queue_traversal(traversal, step);
+        }
+        self.take_frame_traversals()
     }
 
     pub(crate) fn take_stream_publish(&mut self) -> Option<bool> {
