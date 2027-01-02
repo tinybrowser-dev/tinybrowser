@@ -1,4 +1,5 @@
 /target/
+/third_party/rquickjs/target
 /mutants.out*/
 /node_modules/
 # Stryker's in-place backups, reports, and per-worker setup files.

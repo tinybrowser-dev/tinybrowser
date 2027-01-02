@@ -27,8 +27,7 @@ COMMON_DIR="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
 if [[ "$GIT_DIR" == "$COMMON_DIR" ]]; then
   echo "worktree-init: run this from a linked worktree, not the canonical checkout" >&2
   echo "worktree-init: a fresh clone initializes with:" >&2
-  echo "  git submodule update --init third_party/html5ever third_party/rquickjs third_party/stylo third_party/vello" >&2
-  echo "  git -C third_party/rquickjs submodule update --init sys/quickjs" >&2
+  echo "  git submodule update --init third_party/html5ever third_party/stylo third_party/vello" >&2
   exit 2
 fi
 
@@ -87,19 +86,8 @@ init_submodule() {
   fi
 }
 
-for path in third_party/html5ever third_party/rquickjs third_party/stylo third_party/vello; do
+for path in third_party/html5ever third_party/stylo third_party/vello; do
   init_submodule "$path"
 done
-
-# rquickjs carries its own submodule; its canonical gitdir is nested under the
-# rquickjs clone, not under the top-level modules/ directory.
-NESTED="$COMMON_DIR/modules/third_party/rquickjs/modules/rquickjs-sys/quickjs"
-if [[ -d "$NESTED/objects" ]]; then
-  echo "worktree-init: third_party/rquickjs/sys/quickjs (objects from $NESTED)"
-  git -C third_party/rquickjs submodule update --init --reference "$NESTED" sys/quickjs
-else
-  echo "worktree-init: third_party/rquickjs/sys/quickjs (canonical clone missing; cloning normally)" >&2
-  git -C third_party/rquickjs submodule update --init sys/quickjs
-fi
 
 echo "worktree-init: done; WPT runs from $WPT"

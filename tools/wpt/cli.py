@@ -2935,7 +2935,6 @@ def baseline_main(options: Options, argv: list[str]) -> int:
             return die("baseline", f"cannot create a worktree at {worktree}", 2)
         eprint(f"baseline: {rev} -> {worktree}")
         for sub in (
-            "third_party/rquickjs",
             "third_party/html5ever",
             "third_party/stylo",
             "third_party/vello",
