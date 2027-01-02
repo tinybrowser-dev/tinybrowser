@@ -671,63 +671,14 @@ impl Document {
                 self.settle_deferred_module(element, job.key, error.as_ref());
             }
             ModuleContinuation::DynamicScript { element } => {
-                if !self.element_in_document(element) {
-                    return;
-                }
-                match error {
-                    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+                let result = match error {
+                    None => super::ModuleScriptResult::Ready(job.key),
                     Some(ModuleError::Script(_)) => {
-                        self.record_event(crate::protocol::RendererEvent::ScriptFailed);
-                        self.report_module_error(&job.key);
-                        // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                        if self.module_script_from_external_file(element) {
-                            self.tasks
-                                .push(TaskSource::DomManipulation, Task::NodeLoad(element));
-                        }
-                        self.adopt_js_work();
-                        return;
+                        super::ModuleScriptResult::ErrorToRethrow(job.key)
                     }
-                    Some(ModuleError::Fetch) => {
-                        self.record_event(crate::protocol::RendererEvent::ScriptFailed);
-                        self.tasks
-                            .push(TaskSource::DomManipulation, Task::NodeError(element));
-                        return;
-                    }
-                    None => {}
-                }
-                let external = self.module_script_from_external_file(element);
-                match self.with_neutralized_document(element, |this| {
-                    this.eval_module_script(element, &job.key)
-                }) {
-                    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
-                    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                    Err(crate::js::ModuleEvalError::Link | crate::js::ModuleEvalError::Runtime) => {
-                        self.record_event(crate::protocol::RendererEvent::ScriptFailed);
-                        if external {
-                            self.tasks
-                                .push(TaskSource::DomManipulation, Task::NodeLoad(element));
-                        }
-                    }
-                    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                    Ok(()) => {
-                        if external {
-                            self.tasks
-                                .push(TaskSource::DomManipulation, Task::NodeLoad(element));
-                        }
-                    }
-                    Err(crate::js::ModuleEvalError::Pending) => {
-                        // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                        if external {
-                            self.tasks
-                                .push(TaskSource::DomManipulation, Task::NodeLoad(element));
-                        }
-                        self.pending_module_evals.push(super::PendingModuleEval {
-                            element,
-                            key: job.key.clone(),
-                        });
-                    }
-                }
-                self.adopt_js_work();
+                    Some(ModuleError::Fetch) => super::ModuleScriptResult::Null,
+                };
+                self.execute_module_script(element, &result);
             }
             // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
             ModuleContinuation::Preload { element } => {

@@ -882,12 +882,17 @@ enum DeferredModule {
     Failed(crate::dom::tree::NodeId),
 }
 
-enum DeferredScriptStep {
-    Waiting,
+// https://html.spec.whatwg.org/multipage/scripting.html#concept-script-result
+enum ModuleScriptResult {
     Ready(crate::js::modules::ModuleKey),
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
     ErrorToRethrow(crate::js::modules::ModuleKey),
-    Failed,
+    Null,
+}
+
+enum DeferredScriptStep {
+    Waiting,
+    Settled(ModuleScriptResult),
     // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element — a parser-inserted script that is not a module (an external import map).
     Dynamic,
     Skip,
@@ -5983,45 +5988,11 @@ impl Document {
                         self.queue_dynamic_script(element, run, None);
                         continue;
                     }
-                    DeferredScriptStep::Ready(key) => {
+                    DeferredScriptStep::Settled(result) => {
                         self.deferred_modules
                             .retain(|module| module.element() != element);
                         self.pop_deferred_parser_script();
-                        if self.element_in_document(element) {
-                            self.eval_deferred_module(element, &key);
-                        }
-                        continue;
-                    }
-                    DeferredScriptStep::ErrorToRethrow(key) => {
-                        self.deferred_modules
-                            .retain(|module| module.element() != element);
-                        self.pop_deferred_parser_script();
-                        if self.element_in_document(element) {
-                            self.record_event(RendererEvent::ScriptFailed);
-                            self.report_module_error(&key);
-                            // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                            if self.module_script_from_external_file(element) {
-                                self.tasks.push(
-                                    crate::task_queue::TaskSource::DomManipulation,
-                                    crate::document::Task::NodeLoad(element),
-                                );
-                            }
-                        }
-                        self.adopt_js_work();
-                        continue;
-                    }
-                    DeferredScriptStep::Failed => {
-                        self.deferred_modules
-                            .retain(|module| module.element() != element);
-                        self.record_event(RendererEvent::ScriptFailed);
-                        if self.element_in_document(element) {
-                            self.tasks.push(
-                                crate::task_queue::TaskSource::DomManipulation,
-                                crate::document::Task::NodeError(element),
-                            );
-                        }
-                        self.adopt_js_work();
-                        self.pop_deferred_parser_script();
+                        self.execute_module_script(element, &result);
                         continue;
                     }
                 }
@@ -6085,12 +6056,14 @@ impl Document {
         {
             None => DeferredScriptStep::Skip,
             Some(DeferredModule::Waiting { .. }) => DeferredScriptStep::Waiting,
-            Some(DeferredModule::Ready { key, .. }) => DeferredScriptStep::Ready(key.clone()),
+            Some(DeferredModule::Ready { key, .. }) => {
+                DeferredScriptStep::Settled(ModuleScriptResult::Ready(key.clone()))
+            }
             Some(DeferredModule::ErrorToRethrow { key, .. }) => {
-                DeferredScriptStep::ErrorToRethrow(key.clone())
+                DeferredScriptStep::Settled(ModuleScriptResult::ErrorToRethrow(key.clone()))
             }
             Some(DeferredModule::Blocked(_) | DeferredModule::Failed(_)) => {
-                DeferredScriptStep::Failed
+                DeferredScriptStep::Settled(ModuleScriptResult::Null)
             }
         }
     }
@@ -6314,48 +6287,55 @@ impl Document {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
+    fn execute_module_script(
+        &mut self,
+        element: crate::dom::tree::NodeId,
+        result: &ModuleScriptResult,
+    ) {
+        if !self.element_in_document(element) {
+            return;
+        }
+        let external = self.module_script_from_external_file(element);
+        match result {
+            ModuleScriptResult::Null => {
+                self.record_event(RendererEvent::ScriptFailed);
+                self.fire_js(|js| js.fire_node_error(element));
+                self.adopt_js_work();
+                return;
+            }
+            // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+            ModuleScriptResult::ErrorToRethrow(key) => {
+                self.record_event(RendererEvent::ScriptFailed);
+                self.report_module_error(key);
+            }
+            ModuleScriptResult::Ready(key) => self.run_module_script(element, key),
+        }
+        if external {
+            self.fire_js(|js| js.fire_node_load(element));
+        }
+        self.adopt_js_work();
+    }
+
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
-    fn eval_deferred_module(
+    fn run_module_script(
         &mut self,
         element: crate::dom::tree::NodeId,
         key: &crate::js::modules::ModuleKey,
     ) {
-        let external = self.module_script_from_external_file(element);
         match self.with_neutralized_document(element, |this| this.eval_module_script(element, key))
         {
-            // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
-            Err(crate::js::ModuleEvalError::Link) => {
+            Ok(()) => {}
+            Err(crate::js::ModuleEvalError::Link | crate::js::ModuleEvalError::Runtime) => {
                 self.record_event(RendererEvent::ScriptFailed);
-                // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                if external {
-                    self.fire_js(|js| js.fire_node_load(element));
-                }
-            }
-            Err(crate::js::ModuleEvalError::Runtime) => {
-                self.record_event(RendererEvent::ScriptFailed);
-                // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                if external {
-                    self.fire_js(|js| js.fire_node_load(element));
-                }
-            }
-            // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-            Ok(()) => {
-                if external {
-                    self.fire_js(|js| js.fire_node_load(element));
-                }
             }
             Err(crate::js::ModuleEvalError::Pending) => {
-                // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                if external {
-                    self.fire_js(|js| js.fire_node_load(element));
-                }
                 self.pending_module_evals.push(PendingModuleEval {
                     element,
                     key: key.clone(),
                 });
             }
         }
-        self.adopt_js_work();
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
