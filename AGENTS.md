@@ -15,6 +15,7 @@ We are building the smallest, lightest, and fastest browser for infrastructure: 
 - Size matters, but never drop a feature to save bytes, and never pack the binary (nothing UPX-like).
 - Don't work around bugs in upstream engines. Fix them in our fork or open a GitHub issue.
 - No unit tests for helpers, parsers, or bookkeeping. Verify with E2E browser tests (`tests/browser`) and the conformance suites (WPT, Blink CDP, Playwright, Chromium extensions, test262). An in-crate test is allowed only for memory, process, or security behavior those suites cannot reach: the whole-engine tests LeakSanitizer runs, the OS sandbox, renderer isolation, profile files and locks, untrusted archives, and real sockets. `tools/check lint` (`rust-no-unit-tests`) enforces this; a new exemption needs a reason in that rule's `ignore-reasons`.
+- A stack overflow or running out of memory ends the whole browser, and no lint can find them. Code that recurses over page input needs a depth limit. Add its deeply nested input to `tests/browser/nested_input.js`.
 - Keep tests fast. `cargo test --workspace` tests our own code only. Never test spec conformance there. Run the smallest set of tests that answers your question. Ask before running a long test run or a full suite.
 - A WPT test that runs past its time limit (`tools/wpt/timeouts.py`) has failed. Profile and fix the slow path. Never raise the limit, pass `--skip-timeout`, or skip a folder to hide it.
 - `tools/check clippy` must pass before you commit.

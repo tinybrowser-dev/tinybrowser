@@ -32,6 +32,7 @@ mod hover_state;
 mod images;
 mod inline_rects;
 mod modes;
+mod nested_input;
 mod network;
 mod paint_groups;
 mod private_network;
