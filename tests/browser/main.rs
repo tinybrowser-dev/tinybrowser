@@ -19,6 +19,7 @@ mod extension_api;
 mod extensions;
 mod extensions_dark_reader;
 mod fixture;
+mod floats;
 mod fonts;
 mod forms;
 mod fragment_navigation;

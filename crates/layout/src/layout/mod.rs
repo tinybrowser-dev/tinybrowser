@@ -20,11 +20,12 @@ use std::ops::{Deref, DerefMut};
 use style::StyledNodeExt;
 use style::containment::BoxKind;
 use taffy::{
-    AvailableSpace, AxisStaticEdge, AxisStaticPosition, BlockContext, BoxSizing, CalcHandle,
-    CoreStyle as _, DetailedLayoutInfo, Display, Layout, LayoutContainingBlock, LayoutPartialTree,
-    MaybeMath as _, NodeId, OofCandidate, ResolveOrZero, RoundTree, RunMode, TraversePartialTree,
-    TraverseTree, compute_block_layout, compute_cached_layout, compute_flexbox_layout,
-    compute_grid_lanes_layout, compute_grid_layout, compute_leaf_layout, compute_oof_layout,
+    AvailableSpace, AxisStaticEdge, AxisStaticPosition, BlockContext, BoxSizing, CacheTree as _,
+    CalcHandle, CoreStyle as _, DetailedLayoutInfo, Display, Layout, LayoutContainingBlock,
+    LayoutPartialTree, MaybeMath as _, NodeId, OofCandidate, ResolveOrZero, RoundTree, RunMode,
+    TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
+    compute_flexbox_layout, compute_grid_lanes_layout, compute_grid_layout, compute_leaf_layout,
+    compute_oof_layout,
 };
 
 pub(crate) mod box_tree;
@@ -1007,9 +1008,22 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         if self.line_clamp.is_some() {
             return self.compute_in_line_clamp(node_id, inputs, block_ctx);
         }
-        compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
-            tree.compute_child_layout_internal(node_id, inputs, block_ctx)
-        })
+        // https://drafts.csswg.org/css2/#floats — a float shortens the lines of the blocks after it, so a result is reusable only where no float came in or went out.
+        let Some(context) = block_ctx else {
+            return self.compute_child_layout(node_id, inputs);
+        };
+        let beside_float = context.has_active_floats(0.0);
+        if !beside_float && let Some(output) = self.cache_get(node_id, &inputs) {
+            return output;
+        }
+        let placed_before = context.float_mark();
+        let output = self.compute_child_layout_internal(node_id, inputs, Some(&mut *context));
+        if beside_float || context.float_mark() != placed_before {
+            self.layout.clear_layout_cache(dom_node_id(node_id));
+        } else {
+            self.cache_store(node_id, &inputs, output.clone());
+        }
+        output
     }
 }
 
