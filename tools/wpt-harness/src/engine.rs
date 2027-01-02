@@ -42,6 +42,15 @@ const POLL: &str =
 
 const REPORT_BINDING: &str = "__tinybrowser_report";
 
+const CRASHTEST_LOAD_BINDING: &str = "__tinybrowser_crashtest_load";
+
+const CRASHTEST_LOAD_SCRIPT: &str = "addEventListener('load', () => {
+  if (!document.documentElement?.classList.contains('test-wait')) __tinybrowser_crashtest_load('');
+}, { once: true });";
+
+// https://web-platform-tests.org/writing-tests/crashtest.html — a page that loads itself again after every load may never be seen between two loads, so its second finished load ends the test.
+const CRASHTEST_LOADS: u8 = 2;
+
 // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
 const SCREENSHOT_FRAMES: u32 = 3;
 
@@ -597,10 +606,26 @@ async fn run_testharness(tab: &TabHandle, run: &Run) -> Result<Completed, Failur
 
 // https://web-platform-tests.org/writing-tests/crashtest.html — a crashtest completes once the load event has fired and the root element no longer carries `test-wait`; the harness then plays two rendering updates, also when the page never becomes idle. third_party/wpt/tools/wptrunner/wptrunner/executors/test-wait.js is the reference.
 async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure> {
+    let mut events = tab.subscribe().map_err(Failure::Tab)?;
+    run.within(tab.add_binding(
+        CRASHTEST_LOAD_BINDING,
+        browser::ScriptInstallTiming::OnlyNextDocument,
+    ))
+    .await?;
+    run.within(tab.add_init_script(
+        CRASHTEST_LOAD_SCRIPT.to_owned(),
+        browser::ScriptInstallTiming::OnlyNextDocument,
+    ))
+    .await?;
     open(tab, run).await?;
+    let mut finished_loads = 0_u8;
     let mut rendered = false;
     let mut updates_left = 2_u8;
     loop {
+        finished_loads = finished_loads.saturating_add(drain_finished_loads(&mut events));
+        if finished_loads >= CRASHTEST_LOADS {
+            return Ok(crashtest_passed());
+        }
         let schedule = context_schedule(tab, run).await?;
         let loaded = run
             .within(tab.evaluate_text(FrameId::MAIN, "String(document.readyState === 'complete')"))
@@ -636,6 +661,17 @@ async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure>
             advance_crashtest_deadline(run, schedule).await?;
         }
     }
+}
+
+fn drain_finished_loads(events: &mut tokio::sync::mpsc::Receiver<TabEvent>) -> u8 {
+    let mut loads = 0_u8;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, TabEvent::Binding { frame: FrameId::MAIN, name, .. } if name == CRASHTEST_LOAD_BINDING)
+        {
+            loads = loads.saturating_add(1);
+        }
+    }
+    loads
 }
 
 // https://web-platform-tests.org/writing-tests/crashtest.html — while the test is not complete, a frame or timer deadline is progress; no deadline means the page is stuck.
