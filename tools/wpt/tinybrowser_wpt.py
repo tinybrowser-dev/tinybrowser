@@ -205,7 +205,7 @@ class TinyBrowser(WebDriverBrowser):
             shutil.rmtree(root, ignore_errors=True)
 
 
-class SeparateLivenessProbe:
+class SeparateLivenessProbe(WebDriverProtocol):
     # https://github.com/web-platform-tests/wpt/blob/master/tools/wptrunner/wptrunner/executors/base.py — after a timeout the executor thread still waits on the shared connection, and a second request there closes it under that thread.
     def is_alive(self) -> bool:
         if not self.webdriver or not self.webdriver.session_id:
@@ -226,7 +226,7 @@ class SeparateLivenessProbe:
             connection.close()
 
 
-class TinyBrowserProtocol(SeparateLivenessProbe, WebDriverProtocol):
+class TinyBrowserProtocol(SeparateLivenessProbe):
     enable_bidi = False
 
 
