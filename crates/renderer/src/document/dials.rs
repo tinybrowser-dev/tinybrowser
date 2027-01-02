@@ -1,7 +1,7 @@
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#abort-a-document
 // https://fetch.spec.whatwg.org/#concept-fetch-group
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -12,7 +12,9 @@ use super::{
     CompletedDial, DialContext, DialId, FailedDial, LoadDelay, LoadDelayGuard, QueuedDial,
 };
 use crate::js::{JsFetchId, Stop};
-use crate::protocol::{DialCancellation, DialCompletion, DialRequest};
+use crate::protocol::{DialCancellation, DialCompletion, DialRequest, RequestPolicy};
+
+type DialResult = Result<CompletedDial, Box<FailedDial>>;
 
 pub(crate) struct QueuedEntry {
     pub(crate) dial: QueuedDial,
@@ -21,25 +23,65 @@ pub(crate) struct QueuedEntry {
 
 #[derive(Default)]
 pub(crate) struct AdoptedDials {
-    pub(crate) settled: Vec<(DialId, Result<CompletedDial, Box<FailedDial>>)>,
-    pub(crate) abandoned: Vec<Result<CompletedDial, Box<FailedDial>>>,
+    pub(crate) settled: Vec<(DialId, DialResult)>,
+    pub(crate) abandoned: Vec<DialResult>,
+}
+
+// https://html.spec.whatwg.org/multipage/links.html#preload-key — the policy holds the destination, mode and credentials mode
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SpeculativeKey {
+    url: url::Url,
+    policy: RequestPolicy,
+    headers: Vec<(String, String)>,
+    // https://html.spec.whatwg.org/multipage/links.html#consume-a-preloaded-resource
+    integrity: Option<String>,
+}
+
+impl SpeculativeKey {
+    fn of(request: &DialRequest) -> Self {
+        Self {
+            url: request.url.clone(),
+            policy: request.policy,
+            headers: request.headers.clone(),
+            integrity: request.integrity.clone(),
+        }
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
+#[derive(Default)]
+struct Speculation {
+    // https://html.spec.whatwg.org/multipage/parsing.html#list-of-speculative-fetch-urls
+    requested: HashSet<SpeculativeKey>,
+    // https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
+    finished: HashMap<SpeculativeKey, DialResult>,
+}
+
+pub(crate) enum Settlement {
+    // https://fetch.spec.whatwg.org/#concept-response-body
+    Abandoned(DialResult),
+    Delivered(DialResult),
+    // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing — no element asked for it yet
+    Speculative,
 }
 
 pub(crate) struct InFlightDial {
     context: DialContext,
-    _delay: Option<LoadDelayGuard>,
+    speculative: Option<SpeculativeKey>,
+    delay: Option<LoadDelayGuard>,
     // https://fetch.spec.whatwg.org/#keepalive-flag
     keepalive: bool,
     cancel: DialCancellation,
 }
 
 pub(crate) struct DialLedger {
-    tx: Sender<(DialId, Result<CompletedDial, Box<FailedDial>>)>,
-    rx: Receiver<(DialId, Result<CompletedDial, Box<FailedDial>>)>,
+    tx: Sender<(DialId, DialResult)>,
+    rx: Receiver<(DialId, DialResult)>,
     queued: VecDeque<QueuedEntry>,
     in_flight: HashMap<DialId, InFlightDial>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — finished navigations that wait for an ongoing traversal.
-    held: Vec<(DialId, Result<CompletedDial, Box<FailedDial>>)>,
+    held: Vec<(DialId, DialResult)>,
+    speculation: Speculation,
     next_id: DialId,
     pending: Arc<AtomicUsize>,
     stop: Arc<Stop>,
@@ -55,6 +97,7 @@ impl DialLedger {
             queued: VecDeque::new(),
             in_flight: HashMap::new(),
             held: Vec::new(),
+            speculation: Speculation::default(),
             next_id: DialId::default(),
             pending: Arc::new(AtomicUsize::new(0)),
             stop,
@@ -62,9 +105,64 @@ impl DialLedger {
         }
     }
 
-    pub(crate) fn queue(&mut self, dial: QueuedDial, delay: &LoadDelay) {
-        let guard = delays_load(&dial.context).then(|| delay.guard());
-        self.queued.push_back(QueuedEntry { dial, delay: guard });
+    // https://html.spec.whatwg.org/multipage/links.html#consume-a-preloaded-resource — returns the response when the speculative fetch already has it
+    #[must_use]
+    pub(crate) fn queue(
+        &mut self,
+        dial: QueuedDial,
+        delay: &LoadDelay,
+    ) -> Option<(DialId, DialResult)> {
+        let key = SpeculativeKey::of(&dial.req);
+        if matches!(dial.context, DialContext::Speculative) {
+            if self.speculation.requested.insert(key) {
+                self.queued.push_back(QueuedEntry { dial, delay: None });
+            }
+            return None;
+        }
+        let delay = delays_load(&dial.context).then(|| delay.guard());
+        if !self.speculation.requested.contains(&key) {
+            self.queued.push_back(QueuedEntry { dial, delay });
+            return None;
+        }
+        if let Some(entry) = self.queued.iter_mut().find(|entry| {
+            matches!(entry.dial.context, DialContext::Speculative)
+                && SpeculativeKey::of(&entry.dial.req) == key
+        }) {
+            *entry = QueuedEntry { dial, delay };
+            return None;
+        }
+        if let Some(flight) = self
+            .in_flight
+            .values_mut()
+            .find(|flight| flight.speculative.as_ref() == Some(&key))
+        {
+            flight.context = dial.context;
+            flight.speculative = None;
+            flight.delay = delay;
+            return None;
+        }
+        let Some(result) = self.speculation.finished.remove(&key) else {
+            self.queued.push_back(QueuedEntry { dial, delay });
+            return None;
+        };
+        let id = self.next_id.take_next();
+        self.in_flight.insert(
+            id,
+            InFlightDial {
+                context: dial.context,
+                speculative: None,
+                delay,
+                keepalive: false,
+                cancel: Box::new(|| {}),
+            },
+        );
+        Some((id, result))
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#stop-the-speculative-html-parser
+    pub(crate) fn end_speculation(&mut self) {
+        self.cancel_where(|context| matches!(context, DialContext::Speculative));
+        self.speculation = Speculation::default();
     }
 
     pub(crate) fn pop_queued(&mut self) -> Option<QueuedEntry> {
@@ -108,6 +206,8 @@ impl DialLedger {
         let stop = Arc::clone(&self.stop);
         let pending = Arc::clone(&self.pending);
         let context = dial.context.clone();
+        let speculative =
+            matches!(context, DialContext::Speculative).then(|| SpeculativeKey::of(&dial.req));
         let dial_keepalive = dial.req.keepalive;
         let request = dial.req.clone();
         let cancel = start(
@@ -129,7 +229,8 @@ impl DialLedger {
             id,
             InFlightDial {
                 context,
-                _delay: delay,
+                speculative,
+                delay,
                 keepalive: dial_keepalive,
                 cancel,
             },
@@ -150,7 +251,7 @@ impl DialLedger {
         adopted
     }
 
-    pub(crate) fn hold(&mut self, id: DialId, completed: Result<CompletedDial, Box<FailedDial>>) {
+    pub(crate) fn hold(&mut self, id: DialId, completed: DialResult) {
         self.held.push((id, completed));
     }
 
@@ -158,12 +259,29 @@ impl DialLedger {
         !self.held.is_empty()
     }
 
-    pub(crate) fn take_held(&mut self) -> Vec<(DialId, Result<CompletedDial, Box<FailedDial>>)> {
+    pub(crate) fn take_held(&mut self) -> Vec<(DialId, DialResult)> {
         std::mem::take(&mut self.held)
     }
 
-    pub(crate) fn settle(&mut self, id: DialId) -> bool {
-        self.in_flight.remove(&id).is_some()
+    pub(crate) fn settle(&mut self, id: DialId, result: DialResult) -> Settlement {
+        let Some(InFlightDial {
+            context,
+            speculative,
+            delay,
+            ..
+        }) = self.in_flight.remove(&id)
+        else {
+            return Settlement::Abandoned(result);
+        };
+        drop(delay);
+        if let Some(key) = speculative {
+            self.speculation.finished.insert(key, result);
+            return Settlement::Speculative;
+        }
+        Settlement::Delivered(match result {
+            Ok(done) => Ok(CompletedDial { context, ..done }),
+            Err(failed) => Err(Box::new(FailedDial { context, ..*failed })),
+        })
     }
 
     fn contexts(&self) -> impl Iterator<Item = &DialContext> {
@@ -218,6 +336,7 @@ impl DialLedger {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#abort-a-document — keepalive fetches outlive the document.
     pub(crate) fn abort_document(&mut self) {
         self.queued.clear();
+        self.speculation = Speculation::default();
         for (_, dial) in self.in_flight.extract_if(|_, dial| !dial.keepalive) {
             (dial.cancel)();
         }
@@ -239,7 +358,7 @@ fn delays_load(context: &DialContext) -> bool {
     match context {
         DialContext::JsFetch { .. }
         | DialContext::CspReport
-        | DialContext::PreloadStylesheet { .. }
+        | DialContext::Speculative
         | DialContext::DocumentResource {
             destination: Some(net::csp::Destination::Img | net::csp::Destination::Object),
             ..

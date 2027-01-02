@@ -86,7 +86,10 @@ pub enum FocusSource {
 )]
 pub struct BaseDocument {
     id: usize,
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
     pub(crate) url: DocumentUrl,
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fallback-base-url — has the origin of the document, which a base element does not change
+    pub(crate) fallback_base_url: Url,
     // https://dom.spec.whatwg.org/#concept-document-encoding
     pub(crate) character_set: &'static encoding_rs::Encoding,
     pub(crate) url_extra_data: UrlExtraData,
@@ -1126,6 +1129,7 @@ impl BaseDocument {
             time_origin: config.time_origin,
             frame_time: config.time_origin,
             url_extra_data: base_url.url_extra_data(),
+            fallback_base_url: (*base_url).clone(),
             url: base_url,
             nodes_to_stylesheet: BTreeMap::new(),
             shadow_nodes_to_stylesheet: BTreeMap::new(),
@@ -1273,6 +1277,46 @@ impl BaseDocument {
     }
 }
 
+impl DocRef<'_> {
+    // https://html.spec.whatwg.org/multipage/images.html#select-an-image-source
+    pub fn select_image_source(
+        self,
+        src: Option<&str>,
+        srcset: Option<&str>,
+        resolve: impl Fn(&str) -> Option<Url>,
+    ) -> Option<Url> {
+        // https://html.spec.whatwg.org/multipage/images.html#creating-a-source-set-from-attributes
+        let mut candidates = srcset.map_or_default(dom::srcset::parse_srcset);
+        if let Some(src) = src.filter(|src| !src.is_empty())
+            && !candidates
+                .iter()
+                .any(|candidate| candidate.density.total_cmp(&1.0).is_eq())
+        {
+            candidates.push(dom::srcset::ImageCandidate {
+                url: src.to_owned(),
+                density: 1.0,
+            });
+        }
+        let (mut urls, densities): (Vec<Url>, Vec<f64>) = candidates
+            .iter()
+            .filter_map(|candidate| Some((resolve(&candidate.url)?, candidate.density)))
+            .unzip();
+        let chosen = dom::srcset::choose_density(&densities, self.doc.viewport.scale_f64())?;
+        Some(urls.swap_remove(chosen))
+    }
+
+    // https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
+    #[must_use]
+    pub fn holds_image(self, key: &ImageKey) -> bool {
+        self.doc.pending_images.contains_key(key)
+            || self
+                .doc
+                .image_cache
+                .get(&key.url)
+                .is_some_and(|by_mode| by_mode.contains_key(&key.fetch_mode()))
+    }
+}
+
 impl<'a> DocRef<'a> {
     #[must_use]
     pub fn fragment_tree(self) -> &'a crate::FragmentTree {
@@ -1351,10 +1395,14 @@ impl BaseDocument {
         self.html_parser_provider = html_parser_provider;
     }
 
-    pub fn set_base_url(&mut self, url: &str) {
-        let parsed = DocumentUrl::from(Url::parse(url).unwrap());
-        self.url_extra_data = parsed.url_extra_data();
-        self.url = parsed;
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
+    pub fn set_base_url(&mut self, url: Url) {
+        if *self.url == url {
+            return;
+        }
+        let url = DocumentUrl::from(url);
+        self.url_extra_data = url.url_extra_data();
+        self.url = url;
     }
 
     pub const fn character_set(&self) -> &'static encoding_rs::Encoding {
@@ -3337,10 +3385,9 @@ impl DocMut<'_> {
                 }
                 self.record_sheet_images(&css.0, res.resolved_url.as_deref());
                 self.add_stylesheet_for_node(css, node_id);
-                let clean = res
-                    .resolved_url
-                    .as_deref()
-                    .is_some_and(|resolved| stylesheet_response_origin_clean(&self.url, resolved));
+                let clean = res.resolved_url.as_deref().is_some_and(|resolved| {
+                    stylesheet_response_origin_clean(&self.fallback_base_url, resolved)
+                });
                 self.set_cssom_origin_clean(node_id, clean);
             }
             Resource::ImportedCss(import_rule, sheet) => {
@@ -3352,10 +3399,9 @@ impl DocMut<'_> {
                 self.stylist
                     .force_stylesheet_origins_dirty(servo_style::stylesheets::OriginSet::all());
                 // https://drafts.csswg.org/css-fonts-4/#font-face-rule-processing
-                let clean = res
-                    .resolved_url
-                    .as_deref()
-                    .is_some_and(|resolved| stylesheet_response_origin_clean(&self.url, resolved));
+                let clean = res.resolved_url.as_deref().is_some_and(|resolved| {
+                    stylesheet_response_origin_clean(&self.fallback_base_url, resolved)
+                });
                 let imported = DocumentStyleSheet(sheet);
                 let cssom_sheet = self.register_imported_cssom_sheet(&imported, clean);
                 self.load_sheet_font_faces(&imported, None, cssom_sheet);

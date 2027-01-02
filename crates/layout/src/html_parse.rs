@@ -6,14 +6,14 @@ use crate::node::Attribute;
 use crate::{CustomElementRegistry, DocumentMutator, NodeId};
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::StrTendril;
-use html5ever::tokenizer::states::RawKind;
-use html5ever::tokenizer::{TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
+use html5ever::tokenizer::{Tokenizer, TokenizerOpts};
 use html5ever::tree_builder::{QuirksMode, TreeBuilder, TreeBuilderOpts};
 use html5ever::{ParseOpts, QualName};
 use markup5ever::TokenizerResult;
 use markup5ever::interface::Tracer;
 
 use crate::documents::DocumentStore;
+use crate::preload_scanner::{ParserPosition, PreloadScan, PreloadScanner};
 
 pub trait ParserClient {
     // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
@@ -27,6 +27,9 @@ pub trait ParserClient {
 
     // https://dom.spec.whatwg.org/#concept-node-adopt
     fn finish_adoption(&self, old_document: u32, adopted: &[NodeId]);
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
+    fn process_inserted(&self, document: u32, inserted: Vec<NodeId>);
 }
 
 #[derive(Clone)]
@@ -195,6 +198,14 @@ impl DocMutator for DocumentHandle {
             crate::web_dom::forms::select_descendants_inserted(parsed, &[node]);
             crate::web_dom::forms::select_descendant_connected(parsed, node);
         });
+        // https://html.spec.whatwg.org/multipage/semantics.html#frozen-base-url — the next element already resolves against it, and the policies of the meta elements before it apply first
+        let is_base = self.with_document_of(node, |doc| {
+            crate::web_dom::tree::is_html_element(doc, node, "base")
+        });
+        if is_base {
+            let inserted = std::mem::take(&mut *self.inserted.borrow_mut());
+            self.client.process_inserted(self.id, inserted);
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#stack-of-open-elements
@@ -268,178 +279,14 @@ pub struct HtmlParser {
     preload_scanner: RefCell<Option<PreloadScanner>>,
 }
 
-// https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
-#[derive(Clone, Debug)]
-pub struct PreloadStylesheet {
-    pub href: String,
-    pub media: Option<String>,
-    pub crossorigin: Option<String>,
-    pub referrer_policy: Option<String>,
-    pub base_href: Option<String>,
-}
-
-struct PreloadSink {
-    scripting_enabled: bool,
-    template_depth: Cell<usize>,
-    foreign_depth: Cell<usize>,
-    stopped: Cell<bool>,
-    base_href: RefCell<Option<String>>,
-    links: RefCell<Vec<PreloadStylesheet>>,
-}
-
-impl PreloadSink {
-    fn new(scripting_enabled: bool, foreign_depth: usize) -> Self {
-        Self {
-            scripting_enabled,
-            template_depth: Cell::new(0),
-            foreign_depth: Cell::new(foreign_depth),
-            stopped: Cell::new(false),
-            base_href: RefCell::new(None),
-            links: RefCell::new(Vec::new()),
-        }
+fn copy_unread(queue: &BufferQueue, scanner: &PreloadScanner) {
+    let mut chunks = Vec::new();
+    while let Some(chunk) = queue.pop_front() {
+        scanner.push(chunk.clone());
+        chunks.push(chunk);
     }
-
-    fn attr_value(tag: &html5ever::tokenizer::Tag, name: &str) -> Option<String> {
-        tag.attrs
-            .iter()
-            .find(|attr| str::eq_ignore_ascii_case(&attr.name.local, name))
-            .map(|attr| attr.value.to_string())
-    }
-
-    fn has_attr(tag: &html5ever::tokenizer::Tag, name: &str) -> bool {
-        tag.attrs
-            .iter()
-            .any(|attr| str::eq_ignore_ascii_case(&attr.name.local, name))
-    }
-
-    // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
-    fn collect_link(&self, tag: &html5ever::tokenizer::Tag) {
-        if Self::has_attr(tag, "disabled") || Self::has_attr(tag, "integrity") {
-            return;
-        }
-        let Some(rel) = Self::attr_value(tag, "rel") else {
-            return;
-        };
-        let mut is_stylesheet = false;
-        let mut is_alternate = false;
-        for token in rel.split_ascii_whitespace() {
-            if token.eq_ignore_ascii_case("stylesheet") {
-                is_stylesheet = true;
-            } else if token.eq_ignore_ascii_case("alternate") {
-                is_alternate = true;
-            }
-        }
-        if !is_stylesheet || is_alternate {
-            return;
-        }
-        let Some(href) = Self::attr_value(tag, "href").filter(|href| !href.is_empty()) else {
-            return;
-        };
-        self.links.borrow_mut().push(PreloadStylesheet {
-            href,
-            media: Self::attr_value(tag, "media"),
-            crossorigin: Self::attr_value(tag, "crossorigin"),
-            referrer_policy: Self::attr_value(tag, "referrerpolicy"),
-            base_href: self.base_href.borrow().clone(),
-        });
-    }
-}
-
-impl TokenSink for PreloadSink {
-    type Handle = ();
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
-    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<Self::Handle> {
-        let Token::TagToken(tag) = token else {
-            return TokenSinkResult::Continue;
-        };
-        let name = tag.name.as_ref();
-        match tag.kind {
-            TagKind::StartTag => {
-                if name == "template" {
-                    self.template_depth.set(self.template_depth.get() + 1);
-                    return TokenSinkResult::Continue;
-                }
-                if self.template_depth.get() > 0 {
-                    return TokenSinkResult::Continue;
-                }
-                if matches!(name, "svg" | "math") {
-                    if !tag.self_closing {
-                        self.foreign_depth.set(self.foreign_depth.get() + 1);
-                    }
-                    return TokenSinkResult::Continue;
-                }
-                if self.foreign_depth.get() > 0 {
-                    return TokenSinkResult::Continue;
-                }
-                match name {
-                    "script" => return TokenSinkResult::RawData(RawKind::ScriptData),
-                    "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
-                        return TokenSinkResult::RawData(RawKind::Rawtext);
-                    }
-                    "noscript" if self.scripting_enabled => {
-                        return TokenSinkResult::RawData(RawKind::Rawtext);
-                    }
-                    "textarea" | "title" => return TokenSinkResult::RawData(RawKind::Rcdata),
-                    "plaintext" => return TokenSinkResult::Plaintext,
-                    "base" if !self.stopped.get() => {
-                        let mut base = self.base_href.borrow_mut();
-                        if base.is_none()
-                            && let Some(href) = Self::attr_value(&tag, "href")
-                        {
-                            *base = Some(href);
-                        }
-                    }
-                    "meta" if !self.stopped.get() => {
-                        if Self::attr_value(&tag, "http-equiv").is_some_and(|value| {
-                            value.trim().eq_ignore_ascii_case("content-security-policy")
-                        }) {
-                            self.stopped.set(true);
-                        }
-                    }
-                    "link" if !self.stopped.get() => self.collect_link(&tag),
-                    _ => {}
-                }
-            }
-            TagKind::EndTag => {
-                if name == "template" {
-                    self.template_depth
-                        .set(self.template_depth.get().saturating_sub(1));
-                } else if self.template_depth.get() == 0 && matches!(name, "svg" | "math") {
-                    self.foreign_depth
-                        .set(self.foreign_depth.get().saturating_sub(1));
-                }
-            }
-        }
-        TokenSinkResult::Continue
-    }
-}
-
-struct PreloadScanner {
-    tokenizer: Tokenizer<PreloadSink>,
-    input: BufferQueue,
-}
-
-impl PreloadScanner {
-    fn new(scripting_enabled: bool, foreign_depth: usize) -> Self {
-        Self {
-            tokenizer: Tokenizer::new(
-                PreloadSink::new(scripting_enabled, foreign_depth),
-                TokenizerOpts::default(),
-            ),
-            input: BufferQueue::default(),
-        }
-    }
-
-    fn push(&self, chunk: StrTendril) {
-        self.input.push_back(chunk);
-    }
-
-    fn drain(&self) -> Vec<PreloadStylesheet> {
-        while !self.input.is_empty() {
-            let _ = self.tokenizer.feed(&self.input);
-        }
-        std::mem::take(&mut self.tokenizer.sink.links.borrow_mut())
+    for chunk in chunks {
+        queue.push_back(chunk);
     }
 }
 
@@ -500,22 +347,28 @@ impl HtmlParser {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
-    pub fn scan_preloads(&self, foreign_depth: usize) -> Vec<PreloadStylesheet> {
+    // https://html.spec.whatwg.org/multipage/parsing.html#start-the-speculative-html-parser
+    pub fn scan_preloads(&self, position: ParserPosition) -> PreloadScan {
         let mut slot = self.preload_scanner.borrow_mut();
+        let restarted = slot.is_none();
         let scanner = slot.get_or_insert_with(|| {
-            let scanner = PreloadScanner::new(self.scripting_enabled, foreign_depth);
-            let mut saved = Vec::new();
-            while let Some(chunk) = self.network_input.pop_front() {
-                scanner.push(chunk.clone());
-                saved.push(chunk);
+            let scanner = PreloadScanner::new(self.scripting_enabled, position);
+            for written in self.nested_script_input.borrow().iter().rev() {
+                copy_unread(written, &scanner);
             }
-            for chunk in saved.into_iter().rev() {
-                self.network_input.push_front(chunk);
-            }
+            copy_unread(&self.script_input, &scanner);
+            copy_unread(&self.network_input, &scanner);
             scanner
         });
-        scanner.drain()
+        PreloadScan {
+            restarted,
+            tokens: scanner.drain(),
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#stop-the-speculative-html-parser
+    fn stop_preload_scanner(&self) {
+        *self.preload_scanner.borrow_mut() = None;
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
@@ -525,6 +378,7 @@ impl HtmlParser {
             return false;
         }
         self.script_bytes.set(pending);
+        self.stop_preload_scanner();
         self.with_script_input(|input| input.push_back(StrTendril::from(text)));
         true
     }
@@ -564,11 +418,11 @@ impl HtmlParser {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     pub fn feed_network(&self) -> ParseChunk {
-        *self.preload_scanner.borrow_mut() = None;
         self.feed_queue(&self.network_input)
     }
 
     fn feed_queue(&self, queue: &BufferQueue) -> ParseChunk {
+        self.stop_preload_scanner();
         loop {
             if queue.is_empty() {
                 if self.script_input.is_empty()

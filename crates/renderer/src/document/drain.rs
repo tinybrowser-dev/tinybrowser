@@ -9,7 +9,7 @@ use super::{
     QueuedDial, Task,
 };
 use crate::body_streams::BodyEvent;
-use crate::document::dials::AdoptedDials;
+use crate::document::dials::{AdoptedDials, Settlement};
 use crate::dom::tree::NodeId;
 use crate::js::world::DocumentLifecycle;
 use crate::js::{JsFetchId, RealmRequest};
@@ -182,7 +182,7 @@ impl Document {
         }
     }
 
-    fn queue_finished_dial(
+    pub(super) fn queue_finished_dial(
         &mut self,
         id: DialId,
         completed: Result<CompletedDial, Box<FailedDial>>,
@@ -217,13 +217,16 @@ impl Document {
             self.dials.hold(id, completed);
             return;
         }
-        if !self.dials.settle(id) {
-            self.abandon_dial(completed);
-            return;
-        }
-        match completed {
-            Ok(done) => self.finish_dial(done),
-            Err(fail) => self.fail_dial(&fail),
+        let cookies_stored = matches!(&completed, Ok(done) if done.outcome.cookies_stored);
+        match self.dials.settle(id, completed) {
+            Settlement::Abandoned(completed) => self.abandon_dial(completed),
+            Settlement::Delivered(Ok(done)) => self.finish_dial(done),
+            Settlement::Delivered(Err(fail)) => self.fail_dial(&fail),
+            Settlement::Speculative => {
+                if cookies_stored {
+                    self.announce_cookie_changes();
+                }
+            }
         }
     }
 
@@ -978,7 +981,11 @@ impl Document {
         }
         if let crate::js::Script::Module(source) = script {
             // https://html.spec.whatwg.org/multipage/scripting.html#attr-script-type-module
-            self.start_dynamic_module(element, source);
+            if run == crate::js::world::ScriptRunMode::WhenDocumentFinishedParsing {
+                self.prepare_deferred_module(element, &source);
+            } else {
+                self.start_dynamic_module(element, source);
+            }
             return;
         }
         let crate::js::Script::Classic(crate::js::ScriptElementSource::Src(src, blob)) = script
@@ -1005,25 +1012,11 @@ impl Document {
             self.reject_script(element, run);
             return;
         }
-        let options = self.world.borrow().subresource_options(element);
-        let mut dial = QueuedDial::new(
+        let dial = self.element_script_dial(
             DialContext::ClassicScript { element, run, blob },
-            crate::protocol::RequestPolicy::ClassicScript {
-                crossorigin: crate::protocol::cross_origin(options.crossorigin),
-            },
             &url,
-            &self.dial_initiator(),
+            element,
         );
-        dial.req.referrer = crate::protocol::ReferrerRequest::Client {
-            url: self.referrer_url(),
-        };
-        dial.req.referrer_policy = options
-            .referrer_policy
-            .map(crate::protocol::referrer_policy)
-            .or(self.world.borrow().doc().policy.referrer_policy)
-            .unwrap_or_default();
-        dial.req.csp = Some(Box::new(self.redirect_gate(net::csp::Destination::Script)));
-        dial.req.integrity = self.script_integrity(element);
         // https://html.spec.whatwg.org/multipage/parsing.html#the-end
         self.queue_dial(dial);
     }
@@ -1090,13 +1083,7 @@ impl Document {
                         .push(TaskSource::DomManipulation, Task::NodeError(element));
                     return;
                 };
-                let base_url = self
-                    .world
-                    .borrow()
-                    .doc()
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| self.url.clone());
+                let base_url = self.base_url();
                 let inputs = self.with_module_root(Some(element), |this| {
                     crate::js::modules::module_fetch_inputs(&this.world.borrow(), name.as_str())
                 });

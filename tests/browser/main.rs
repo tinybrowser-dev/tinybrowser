@@ -44,6 +44,7 @@ mod script_worlds;
 mod scripts;
 mod scroll_promises;
 mod secure_context;
+mod speculation;
 mod sticky;
 mod stylesheets;
 mod transforms;

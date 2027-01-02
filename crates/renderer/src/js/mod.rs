@@ -3686,6 +3686,7 @@ fn install_history_host_functions(
                 doc.history.apply(Some(state.clone()), handling);
                 handling
             };
+            world.sync_base_url();
             world
                 .outbox
                 .borrow_mut()
@@ -4403,20 +4404,48 @@ pub(crate) fn script_at(world: &World, id: crate::dom::tree::NodeId) -> Option<S
             line: parsed.script_lines.get(&id).copied().unwrap_or(0),
         },
     };
-    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
     let typ = crate::dom::tree::attr(base, id, "type");
     let language = crate::dom::tree::attr(base, id, "language");
+    Some(match script_type(typ, language)? {
+        ScriptType::Module => Script::Module(source),
+        ScriptType::ImportMap => Script::ImportMap(source),
+        ScriptType::Classic => Script::Classic(source),
+    })
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#attr-script-nomodule
+pub(crate) fn is_module_fallback(
+    world: &World,
+    id: crate::dom::tree::NodeId,
+    script: Option<&Script>,
+) -> bool {
+    matches!(script, Some(Script::Classic(_)))
+        && world
+            .document(id)
+            .is_some_and(|parsed| crate::dom::tree::attr(parsed.base(), id, "nomodule").is_some())
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#concept-script-type
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScriptType {
+    Classic,
+    Module,
+    ImportMap,
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+pub(crate) fn script_type(typ: Option<&str>, language: Option<&str>) -> Option<ScriptType> {
     let type_string = match (typ, language) {
         (Some(""), _) | (None, Some("") | None) => "text/javascript".to_owned(),
         (Some(typ), _) => typ.to_owned(),
         (None, Some(language)) => format!("text/{language}"),
     };
     if type_string.eq_ignore_ascii_case("module") {
-        Some(Script::Module(source))
+        Some(ScriptType::Module)
     } else if type_string.eq_ignore_ascii_case("importmap") {
-        Some(Script::ImportMap(source))
+        Some(ScriptType::ImportMap)
     } else if javascript_mime_essence(type_string.trim_ascii()) {
-        Some(Script::Classic(source))
+        Some(ScriptType::Classic)
     } else {
         None
     }

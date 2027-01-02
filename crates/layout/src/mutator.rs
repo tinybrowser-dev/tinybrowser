@@ -2191,8 +2191,11 @@ impl DocumentMutator<'_> {
             return;
         }
 
+        // https://html.spec.whatwg.org/multipage/semantics.html#create-a-link-request
+        if href.is_empty() {
+            return;
+        }
         let Some(url) = self.doc.resolve_url(href) else {
-            // <https://html.spec.whatwg.org/multipage/semantics.html#the-link-element>
             return;
         };
         let critical = is_in_head
@@ -2322,11 +2325,7 @@ impl DocumentMutator<'_> {
         self.doc.stylesheet_generation += 1;
     }
 
-    #[expect(
-        clippy::float_cmp,
-        clippy::too_many_lines,
-        reason = "CSS layout/paint geometry and multi-branch spec rules"
-    )]
+    #[expect(clippy::too_many_lines, reason = "multi-branch spec rules")]
     pub(crate) fn load_image(&mut self, target_id: NodeId, mutation: ImageMutation) {
         let node = &self.doc.nodes[target_id];
         let svg_href = node.element_data().and_then(|element| {
@@ -2380,27 +2379,12 @@ impl DocumentMutator<'_> {
             }
             return;
         }
-        // https://html.spec.whatwg.org/multipage/images.html#creating-a-source-set-from-attributes
-        let mut candidates = raw_srcset.map_or_default(dom::srcset::parse_srcset);
-        if let Some(raw) = raw_src.filter(|src| !src.is_empty())
-            && !candidates.iter().any(|candidate| candidate.density == 1.0)
-        {
-            candidates.push(dom::srcset::ImageCandidate {
-                url: raw.to_owned(),
-                density: 1.0,
+        let src = self
+            .doc
+            .as_ref()
+            .select_image_source(raw_src, raw_srcset, |candidate| {
+                self.doc.resolve_url(candidate)
             });
-        }
-        let resolved: Vec<(url::Url, f64)> = candidates
-            .iter()
-            .filter_map(|candidate| {
-                self.doc
-                    .resolve_url(&candidate.url)
-                    .map(|url| (url, candidate.density))
-            })
-            .collect();
-        let densities: Vec<f64> = resolved.iter().map(|(_, density)| *density).collect();
-        let src = dom::srcset::choose_density(&densities, self.doc.viewport.scale_f64())
-            .map(|index| resolved[index].0.clone());
         let crossorigin = node.cors_setting();
         let referrer_policy = node.referrer_policy();
         let lazy = node
@@ -2408,12 +2392,20 @@ impl DocumentMutator<'_> {
             .is_some_and(|value| value.eq_ignore_ascii_case("lazy"));
         // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
         let delays_load_event = !lazy && mutation != ImageMutation::LazyTrigger;
-        let key = src.as_ref().map(|url| ImageKey {
-            url: url.clone(),
-            crossorigin,
-            integrity: None,
-            referrer_policy,
-        });
+        let key = if mutation == ImageMutation::LazyTrigger {
+            // https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data — the deferred request keeps the URL it was created with
+            self.doc
+                .image_requests
+                .get(&target_id)
+                .and_then(|request| request.key.clone())
+        } else {
+            src.map(|url| ImageKey {
+                url,
+                crossorigin,
+                integrity: None,
+                referrer_policy,
+            })
+        };
         // https://html.spec.whatwg.org/multipage/images.html#reacting-to-dom-mutations
         self.doc.image_request_generation = self.doc.image_request_generation.wrapping_add(1);
         let state = ImageRequestState {

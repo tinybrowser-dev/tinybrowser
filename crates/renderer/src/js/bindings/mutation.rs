@@ -354,6 +354,7 @@ pub(crate) fn schedule_mutation_delivery(ctx: &Ctx<'_>) -> Result<()> {
     let (registry, documents, pristine) = {
         let world = world(ctx)?;
         let world = world.borrow();
+        world.notice_removed_base();
         (
             Rc::clone(&world.runtime.registry),
             Rc::clone(&world.runtime.documents),

@@ -28,6 +28,11 @@ pub(super) struct ModuleFetches {
 }
 
 impl ModuleFetches {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
+    pub(super) fn is_fetching(&self, key: &ModuleKey) -> bool {
+        self.flights.contains_key(key)
+    }
+
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
     pub(super) fn pending_script_elements(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.jobs.values().filter_map(|job| match job.continuation {

@@ -1849,6 +1849,8 @@ pub(crate) struct DocumentState {
     pub(crate) applied_csp_metas: HashSet<NodeId>,
     // https://w3c.github.io/webappsec-csp/#is-base-allowed-for-document
     pub(crate) blocked_bases: HashSet<NodeId>,
+    // https://html.spec.whatwg.org/multipage/semantics.html#frozen-base-url — the element whose href the document uses now
+    frozen_base: Option<NodeId>,
     // https://html.spec.whatwg.org/multipage/semantics.html#the-base-element
     pub(crate) base_href_seen: HashMap<NodeId, Option<String>>,
     base_results: HashMap<NodeId, Option<Url>>,
@@ -2004,6 +2006,7 @@ impl DocumentState {
         self.service_worker_client = ServiceWorkerClient::Unregistered;
         self.applied_csp_metas.clear();
         self.blocked_bases.clear();
+        self.frozen_base = None;
         self.base_href_seen.clear();
         self.base_results.clear();
         self.frame_navigations.clear();
@@ -2251,6 +2254,28 @@ macro_rules! build_world {
             next_file_picker: 0,
         }
     };
+}
+
+// https://html.spec.whatwg.org/multipage/semantics.html#the-base-element
+pub(crate) fn first_base_element(
+    parsed: crate::documents::ParsedRef<'_>,
+) -> Option<(NodeId, String)> {
+    let base = parsed.base();
+    let mut stack = vec![base.root_node().id];
+    while let Some(current) = stack.pop() {
+        let Some(node) = base.get_node(current) else {
+            continue;
+        };
+        if node.data.downcast_element().is_some_and(|element| {
+            element.name.ns == crate::dom::tree::html_namespace()
+                && element.name.local.as_str() == "base"
+        }) && let Some(value) = crate::dom::tree::attr(base, current, "href")
+        {
+            return Some((current, value.to_owned()));
+        }
+        stack.extend(node.children_iter(base.tree()).rev());
+    }
+    None
 }
 
 impl World {
@@ -3761,6 +3786,7 @@ impl World {
             doc.domain = domain;
             doc.history.apply(None, handling);
         }
+        self.sync_base_url();
         (old_url, handling)
     }
 
@@ -4033,6 +4059,51 @@ impl World {
     // https://html.spec.whatwg.org/multipage/semantics.html#the-base-element
     // https://w3c.github.io/webappsec-csp/#is-base-allowed-for-document
     pub(crate) fn apply_base_element(&mut self, id: NodeId) -> Option<Url> {
+        let resolved = self.resolve_base_element(id);
+        if self.is_main_document(id) {
+            self.refreeze_base_url();
+        }
+        resolved
+    }
+
+    // https://html.spec.whatwg.org/multipage/semantics.html#frozen-base-url
+    fn refreeze_base_url(&self) {
+        let frozen = self
+            .main_document()
+            .and_then(|parsed| first_base_element(parsed.view()))
+            .map(|(element, _)| element);
+        self.doc.borrow_mut().state.frozen_base = frozen;
+        self.sync_base_url();
+    }
+
+    // https://html.spec.whatwg.org/multipage/semantics.html#the-base-element — another base element takes over when the one in use leaves the document
+    pub(crate) fn notice_removed_base(&self) {
+        let Some(frozen) = self.doc.borrow().state.frozen_base else {
+            return;
+        };
+        let connected = self
+            .main_document()
+            .is_some_and(|parsed| crate::dom::tree::is_connected(parsed.base(), frozen));
+        if !connected {
+            self.refreeze_base_url();
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url — images, style sheets and CSS resolve against the copy in the layout document
+    pub(crate) fn sync_base_url(&self) {
+        let frozen = self.doc.borrow().state.frozen_base.is_some();
+        let url = if frozen {
+            self.main_base_url()
+        } else {
+            self.fallback_base_url()
+        };
+        if let Some(mut parsed) = self.main_document_mut() {
+            parsed.document.base.set_base_url(url);
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/semantics.html#set-the-frozen-base-url
+    fn resolve_base_element(&mut self, id: NodeId) -> Option<Url> {
         let href = self.document(id).and_then(|parsed| {
             crate::dom::tree::attr(parsed.base(), id, "href").map(str::to_owned)
         });
@@ -4120,13 +4191,16 @@ impl World {
             .unwrap_or_else(|| doc.creation_url.clone())
     }
 
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fallback-base-url
+    fn fallback_base_url(&self) -> Url {
+        let doc = self.doc.borrow();
+        doc.base_url
+            .clone()
+            .unwrap_or_else(|| doc.document_url.clone())
+    }
+
     pub(crate) fn main_base_url(&self) -> Url {
-        let fallback = {
-            let doc = self.doc.borrow();
-            doc.base_url
-                .clone()
-                .unwrap_or_else(|| doc.document_url.clone())
-        };
+        let fallback = self.fallback_base_url();
         let Some(parsed) = self.main_document() else {
             return fallback;
         };
@@ -4146,27 +4220,9 @@ impl World {
         &self,
         parsed: crate::documents::ParsedRef<'_>,
     ) -> Option<String> {
-        let base = parsed.base();
-        let doc = self.doc.borrow();
-        let mut stack = vec![base.root_node().id];
-        while let Some(current) = stack.pop() {
-            let Some(node) = base.get_node(current) else {
-                continue;
-            };
-            if node.data.downcast_element().is_some_and(|element| {
-                element.name.ns == crate::dom::tree::html_namespace()
-                    && element.name.local.as_str() == "base"
-            }) && let Some(value) = crate::dom::tree::attr(base, current, "href")
-            {
-                let id = current;
-                if doc.state.blocked_bases.contains(&id) {
-                    return None;
-                }
-                return Some(value.to_owned());
-            }
-            stack.extend(node.children_iter(base.tree()).rev());
-        }
-        None
+        let (element, href) = first_base_element(parsed)?;
+        let blocked = self.doc.borrow().state.blocked_bases.contains(&element);
+        (!blocked).then_some(href)
     }
 
     pub(crate) fn queue_frame_navigation(&mut self, mut navigation: FrameNavigation) {
@@ -4637,12 +4693,7 @@ impl World {
         if self.doc.borrow().state.applied_csp_metas.contains(&id) {
             return;
         }
-        // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
-        if self.doc.borrow().state.bypass_csp
-            || self
-                .frame()
-                .is_some_and(|frame| self.shared().lock().tree.bypass_csp(frame))
-        {
+        if self.csp_bypassed() {
             return;
         }
         let content = self
@@ -4654,6 +4705,14 @@ impl World {
                 doc.policy.csp.push_meta(&content);
             }
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-csp-is-bypassed
+    pub(crate) fn csp_bypassed(&self) -> bool {
+        self.doc.borrow().state.bypass_csp
+            || self
+                .frame()
+                .is_some_and(|frame| self.shared().lock().tree.bypass_csp(frame))
     }
 
     // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer

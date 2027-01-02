@@ -1,6 +1,9 @@
 use serde_json::json;
 
-use crate::fixture::{Page, TestServer, evaluate, ok, open_page, poll_until, server};
+use crate::fixture::{
+    PIXEL, Page, Response, TestServer, attach, create_target, evaluate, ok, open_page, poll_until,
+    request_target, server, start_daemon,
+};
 
 // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
 // https://url.spec.whatwg.org/#concept-url-blob-entry
@@ -279,4 +282,133 @@ fn a_nested_document_write_goes_before_the_rest_of_the_outer_one() {
         })",
     );
     assert_eq!(order, "123456789");
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+#[test]
+fn module_fallbacks_and_template_scripts_never_run() {
+    let run = |name: &str| format!("globalThis.ran = (globalThis.ran ?? []).concat('{name}')");
+    let server = TestServer::start_with(move |head| {
+        match request_target(head) {
+        Some("/") => ok(
+            "text/html",
+            b"<!doctype html><script nomodule src=/fallback.js></script>\
+              <script nomodule>globalThis.ran = ['inline fallback']</script>\
+              <template><script src=/template.js></script></template>\
+              <script nomodule type=module src=/module.js></script>\
+              <body><script>const added = document.createElement('script'); added.src = '/added.js'; \
+              added.setAttribute('nomodule', ''); document.body.append(added)</script>",
+        ),
+        Some(path) => ok("text/javascript", run(path).as_bytes()),
+        None => Response::not_found(),
+    }
+    });
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-module-fallback",
+        &format!("http://{}/", server.address()),
+    );
+    assert_eq!(
+        evaluate(&mut client, &session, "globalThis.ran"),
+        json!(["/module.js"])
+    );
+    for path in ["/fallback.js", "/template.js", "/added.js"] {
+        assert!(!server.requested(path), "{path}");
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
+#[test]
+fn a_base_element_moves_every_relative_url() {
+    let server = TestServer::start_with(|head| match request_target(head) {
+        Some("/") => ok(
+            "text/html",
+            b"<!doctype html><head><base href=/one/><link rel=stylesheet href=sheet.css>\
+              <style>p { background-image: url(styled.png) }</style></head>\
+              <body><p>x</p><img src=parsed.png>",
+        ),
+        Some("/one/sheet.css") => ok("text/css", b"body { color: rgb(1, 2, 3) }"),
+        Some(_) => ok("image/png", PIXEL),
+        _ => Response::not_found(),
+    });
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-base-url",
+        &format!("http://{}/", server.address()),
+    );
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "(async () => {
+                const load = name => new Promise((resolve, reject) => {
+                    const image = new Image();
+                    image.onload = resolve;
+                    image.onerror = reject;
+                    image.src = name;
+                });
+                const base = document.querySelector('base');
+                await load('scripted.png');
+                base.href = '/two/';
+                await load('changed.png');
+                base.remove();
+                await load('removed.png');
+                history.pushState(null, '', '/three/page');
+                await load('pushed.png');
+                const traversed = new Promise(resolve => addEventListener('popstate', resolve));
+                history.back();
+                await traversed;
+                await load('back.png');
+                document.head.prepend(base);
+                await load('again.png');
+                return [getComputedStyle(document.body).color, document.images[0].naturalWidth];
+            })()",
+        ),
+        json!(["rgb(1, 2, 3)", 1])
+    );
+    for path in [
+        "/one/sheet.css",
+        "/one/styled.png",
+        "/one/parsed.png",
+        "/one/scripted.png",
+        "/two/changed.png",
+        "/removed.png",
+        "/three/pushed.png",
+        "/back.png",
+        "/two/again.png",
+    ] {
+        server.wait(path);
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+#[test]
+fn a_module_script_is_fetched_before_the_style_sheet_arrives() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/",
+                ok(
+                    "text/html",
+                    b"<!doctype html><link rel=stylesheet href=/slow.css>\
+                      <script defer src=/deferred.js></script>\
+                      <script type=module src=/module.js></script><p>x",
+                ),
+            ),
+            ("/slow.css", ok("text/css", b"")),
+            (
+                "/deferred.js",
+                ok("text/javascript", b"globalThis.ran = ['deferred']"),
+            ),
+            ("/module.js", ok("text/javascript", b"ran.push('module')")),
+        ],
+        Some("/slow.css"),
+    );
+    let (_fixture, mut client) = start_daemon("tinybrowser-module-fetch", &[]);
+    let target = create_target(&mut client, &format!("http://{}/", server.address()));
+    let session = attach(&mut client, &target);
+    server.wait("/module.js");
+    server.release();
+    poll_until("both scripts to run", || {
+        (evaluate(&mut client, &session, "globalThis.ran") == json!(["deferred", "module"]))
+            .then_some(())
+    });
 }

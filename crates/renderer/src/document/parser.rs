@@ -95,6 +95,13 @@ impl ParserClient for WorldParserClient {
             crate::js::finish_adoption(&source, adopted);
         }
     }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
+    fn process_inserted(&self, document: u32, inserted: Vec<NodeId>) {
+        if let Some(world) = self.0.upgrade() {
+            process_inserted_by_owner(&world, document, inserted);
+        }
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
@@ -164,14 +171,12 @@ pub(crate) fn push_network(world: &Rc<RefCell<World>>, document: u32, text: &str
 pub(crate) fn scan_preloads(
     world: &Rc<RefCell<World>>,
     document: u32,
-    foreign_depth: usize,
-) -> Vec<crate::html_parse::PreloadStylesheet> {
-    let world_ref = world.borrow();
-    let doc = world_ref.doc();
-    doc.state
-        .html_parsers
-        .get(&document)
-        .map_or_else(Vec::new, |parser| parser.scan_preloads(foreign_depth))
+    position: layout::preload_scanner::ParserPosition,
+) -> Option<layout::preload_scanner::PreloadScan> {
+    let world = world.borrow();
+    let doc = world.doc();
+    let parser = doc.state.html_parsers.get(&document)?;
+    Some(parser.scan_preloads(position))
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
@@ -316,6 +321,7 @@ fn update_url_for_open(world: &Rc<RefCell<World>>, entry: &Rc<RefCell<World>>) {
         doc.history.apply(state.clone(), handling);
         state
     };
+    world_ref.sync_base_url();
     world_ref
         .outbox
         .borrow_mut()
@@ -654,12 +660,21 @@ fn prepare(
     if world.borrow().main_document_id() != Some(document) {
         return true;
     }
-    let kind = {
+    let (kind, module_fallback) = {
         let world_ref = world.borrow();
         if world_ref.scripting_disabled() {
             return true;
         }
-        crate::js::script_at(&world_ref, node)
+        // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — "If el is not connected, then return."
+        let connected = world_ref
+            .document(node)
+            .is_some_and(|parsed| crate::dom::tree::is_connected(parsed.base(), node));
+        if !connected {
+            return true;
+        }
+        let script = crate::js::script_at(&world_ref, node);
+        let module_fallback = crate::js::is_module_fallback(&world_ref, node, script.as_ref());
+        (script, module_fallback)
     };
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — "If parser document is non-null, and parser document is not equal to el's preparation-time document, then return."
     {
@@ -679,54 +694,34 @@ fn prepare(
     let Some(script) = kind else {
         return true;
     };
+    if module_fallback {
+        if let Some(mut parsed) = world.borrow().document_mut(node) {
+            parsed.document.mark_script_started(node);
+        }
+        return true;
+    }
     match script {
         Script::Classic(ScriptElementSource::Inline { .. }) => {
             prepare_inline_classic_script(world, document, node, already_started_by_parser)
         }
         script @ Script::Classic(ScriptElementSource::Src(..)) => {
-            let mode = crate::js::parser_script_mode(&world.borrow(), node);
-            match mode {
-                // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
-                crate::js::ParserScriptMode::Blocking => {
-                    world.borrow().doc_mut().state.pending_blocking_script = Some(node);
-                    world.borrow_mut().queue_prepared_script(
-                        node,
-                        crate::js::world::ScriptRunMode::WhenReady,
-                        script,
-                    );
-                    false
-                }
-                // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
-                crate::js::ParserScriptMode::Deferred => {
-                    {
-                        let world_ref = world.borrow();
-                        let mut doc = world_ref.doc_mut();
-                        doc.state.deferred_parser_scripts.push_back(node);
-                        doc.state
-                            .classic_script_results
-                            .insert(node, crate::js::world::ClassicScriptResult::Pending);
-                    }
-                    world.borrow_mut().queue_prepared_script(
-                        node,
-                        crate::js::world::ScriptRunMode::WhenDocumentFinishedParsing,
-                        script,
-                    );
-                    true
-                }
-                // https://html.spec.whatwg.org/multipage/scripting.html#set-of-scripts-that-will-execute-as-soon-as-possible
-                crate::js::ParserScriptMode::AsSoonAsPossible => {
-                    world.borrow_mut().queue_prepared_script(
-                        node,
-                        crate::js::world::ScriptRunMode::WhenReady,
-                        script,
-                    );
-                    true
-                }
-            }
+            prepare_external_classic_script(world, node, script)
         }
         // https://html.spec.whatwg.org/multipage/webappapis.html#parse-an-import-map-string
         Script::ImportMap(ScriptElementSource::Inline { source, .. }) => {
             prepare_import_map(world, node, &source);
+            true
+        }
+        // https://html.spec.whatwg.org/multipage/scripting.html#set-of-scripts-that-will-execute-as-soon-as-possible
+        script @ Script::Module(_)
+            if crate::js::parser_script_mode(&world.borrow(), node)
+                == crate::js::ParserScriptMode::AsSoonAsPossible =>
+        {
+            world.borrow_mut().queue_prepared_script(
+                node,
+                crate::js::world::ScriptRunMode::WhenReady,
+                script,
+            );
             true
         }
         // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
@@ -734,13 +729,75 @@ fn prepare(
             prepare_inline_module(world, node, &source, line);
             true
         }
-        Script::Module(_) | Script::ImportMap(_) => {
+        // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — the fetch starts now, and only the execution waits for the parser
+        script @ Script::Module(ScriptElementSource::Src(..)) => {
             world
                 .borrow()
                 .doc_mut()
                 .state
                 .deferred_parser_scripts
                 .push_back(node);
+            world.borrow_mut().queue_prepared_script(
+                node,
+                crate::js::world::ScriptRunMode::WhenDocumentFinishedParsing,
+                script,
+            );
+            true
+        }
+        Script::ImportMap(_) => {
+            world
+                .borrow()
+                .doc_mut()
+                .state
+                .deferred_parser_scripts
+                .push_back(node);
+            true
+        }
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+fn prepare_external_classic_script(
+    world: &Rc<RefCell<World>>,
+    node: NodeId,
+    script: Script,
+) -> bool {
+    let mode = crate::js::parser_script_mode(&world.borrow(), node);
+    match mode {
+        // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
+        crate::js::ParserScriptMode::Blocking => {
+            world.borrow().doc_mut().state.pending_blocking_script = Some(node);
+            world.borrow_mut().queue_prepared_script(
+                node,
+                crate::js::world::ScriptRunMode::WhenReady,
+                script,
+            );
+            false
+        }
+        // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+        crate::js::ParserScriptMode::Deferred => {
+            {
+                let world_ref = world.borrow();
+                let mut doc = world_ref.doc_mut();
+                doc.state.deferred_parser_scripts.push_back(node);
+                doc.state
+                    .classic_script_results
+                    .insert(node, crate::js::world::ClassicScriptResult::Pending);
+            }
+            world.borrow_mut().queue_prepared_script(
+                node,
+                crate::js::world::ScriptRunMode::WhenDocumentFinishedParsing,
+                script,
+            );
+            true
+        }
+        // https://html.spec.whatwg.org/multipage/scripting.html#set-of-scripts-that-will-execute-as-soon-as-possible
+        crate::js::ParserScriptMode::AsSoonAsPossible => {
+            world.borrow_mut().queue_prepared_script(
+                node,
+                crate::js::world::ScriptRunMode::WhenReady,
+                script,
+            );
             true
         }
     }
@@ -792,14 +849,12 @@ fn prepare_inline_module(world: &Rc<RefCell<World>>, node: NodeId, source: &str,
     if !inline_module_blocked(world, node, source)
         && let Some((name, base_url)) = {
             let world_ref = world.borrow();
-            let doc = world_ref.doc();
-            let name =
-                url::Url::parse(&format!("{}#inline-module-{node:?}", doc.document_url)).ok();
-            let base_url = doc
-                .base_url
-                .clone()
-                .unwrap_or_else(|| doc.document_url.clone());
-            name.map(|name| (name, base_url))
+            let name = url::Url::parse(&format!(
+                "{}#inline-module-{node:?}",
+                world_ref.doc().document_url
+            ))
+            .ok();
+            name.map(|name| (name, world_ref.main_base_url()))
         }
     {
         crate::js::modules::prefetch_inline_module(world, node, &name, source, &base_url, line);

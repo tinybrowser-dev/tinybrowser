@@ -44,6 +44,7 @@ mod modules;
 pub(crate) mod parser;
 mod persisted;
 mod rendering;
+mod speculation;
 mod state;
 
 pub(crate) use crate::js::ScriptValue;
@@ -337,10 +338,8 @@ pub(crate) enum DialContext {
         id: u64,
         destination: Option<net::csp::Destination>,
     },
-    // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
-    PreloadStylesheet {
-        key: SubresourceKey,
-    },
+    // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing — no element asked for the response yet
+    Speculative,
     // https://w3c.github.io/webappsec-csp/#report-violation
     CspReport,
 }
@@ -788,9 +787,7 @@ pub(crate) struct Document {
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
     fetched_link_sheets: Vec<crate::dom::tree::NodeId>,
     // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
-    preloaded_stylesheets: HashSet<SubresourceKey>,
-    failed_preloads: HashSet<SubresourceKey>,
-    in_flight_preloads: HashMap<SubresourceKey, Vec<(DocumentResourceRequest, LoadDelayGuard)>>,
+    speculation: Option<speculation::SpeculativeSettings>,
     // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
     modulepreload_links: HashMap<crate::dom::tree::NodeId, String>,
     modulepreload_candidates: HashSet<crate::dom::tree::NodeId>,
@@ -1224,9 +1221,7 @@ impl Document {
             connected_images: HashSet::new(),
             link_sheet_requests: HashMap::new(),
             fetched_link_sheets: Vec::new(),
-            preloaded_stylesheets: HashSet::new(),
-            failed_preloads: HashSet::new(),
-            in_flight_preloads: HashMap::new(),
+            speculation: None,
             modulepreload_links: HashMap::new(),
             modulepreload_candidates: HashSet::new(),
             modulepreload_pending_roots: Vec::new(),
@@ -1722,7 +1717,15 @@ impl Document {
                 .headers
                 .push(("Upgrade-Insecure-Requests".to_owned(), "1".to_owned()));
         }
-        self.dials.queue(dial, &self.load_delay);
+        if let Some((id, completed)) = self.dials.queue(dial, &self.load_delay) {
+            self.queue_finished_dial(id, completed);
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#stop-the-speculative-html-parser
+    fn end_speculation(&mut self) {
+        self.speculation = None;
+        self.dials.end_speculation();
     }
 
     // https://url.spec.whatwg.org/#concept-url-host
@@ -2073,6 +2076,7 @@ impl Document {
                 (doc.origin.clone(), Rc::clone(&doc.domain))
             };
             self.set_document_url(url, Some(origin));
+            self.world.borrow().sync_base_url();
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
             self.world.borrow().doc_mut().domain = domain;
         }
@@ -3242,7 +3246,7 @@ impl Document {
                 .is_some()
                 && self::parser::network_open(&self.world, document)
             {
-                self.preload_pending_stylesheets(document);
+                self.scan_ahead(document);
             }
             return;
         }
@@ -3625,9 +3629,7 @@ impl Document {
         self.frame_loads = FrameLoads::default();
         self.resource_requests.clear();
         self.subresource_bytes.clear();
-        self.preloaded_stylesheets.clear();
-        self.failed_preloads.clear();
-        self.in_flight_preloads.clear();
+        self.end_speculation();
         self.style_policies.clear();
         self.deferred_image_events.clear();
         self.csp.clear_pending_events();
@@ -4401,6 +4403,20 @@ impl Document {
         blocked
     }
 
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+    fn register_import_map(&mut self, id: crate::dom::tree::NodeId, source: &str, base: &Url) {
+        let violations = self.inline_script_violations(source, id);
+        if !violations.is_empty() {
+            self.fire_csp_violations(id, &violations);
+        }
+        if net::csp::blocks(&violations) {
+            return;
+        }
+        if let Ok(map) = crate::js::modules::ImportMap::parse(source, base) {
+            self.world.borrow().doc_mut().import_map.merge(map);
+        }
+    }
+
     fn run_scripts_inner(&mut self) -> bool {
         let mut parse_base = self.fallback_base_url();
         let mut base_seen = false;
@@ -4443,6 +4459,9 @@ impl Document {
             self.adopt_pending_frames_before_node(Some(id));
             self.deliver_mutations();
             let script = crate::js::script_at(&self.world.borrow(), id);
+            if crate::js::is_module_fallback(&self.world.borrow(), id, script.as_ref()) {
+                continue;
+            }
             match script {
                 Some(crate::js::Script::Classic(crate::js::ScriptElementSource::Inline {
                     source,
@@ -4485,17 +4504,7 @@ impl Document {
                     source,
                     ..
                 })) => {
-                    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
-                    let violations = self.inline_script_violations(&source, id);
-                    if !violations.is_empty() {
-                        self.fire_csp_violations(id, &violations);
-                    }
-                    if net::csp::blocks(&violations) {
-                        continue;
-                    }
-                    if let Ok(map) = crate::js::modules::ImportMap::parse(&source, &parse_base) {
-                        self.world.borrow().doc_mut().import_map.merge(map);
-                    }
+                    self.register_import_map(id, &source, &parse_base);
                 }
                 Some(crate::js::Script::ImportMap(crate::js::ScriptElementSource::Src(..))) => {
                     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
@@ -4552,29 +4561,15 @@ impl Document {
             self.world.borrow().doc_mut().state.pending_blocking_script = Some(id);
         }
         self.world.borrow().block_rendering_on_script(id);
-        let options = self.world.borrow().subresource_options(id);
-        let mut dial = QueuedDial::new(
+        let dial = self.element_script_dial(
             DialContext::ClassicScript {
                 element: id,
                 run,
                 blob,
             },
-            crate::protocol::RequestPolicy::ClassicScript {
-                crossorigin: crate::protocol::cross_origin(options.crossorigin),
-            },
             &url,
-            &self.dial_initiator(),
+            id,
         );
-        dial.req.referrer = crate::protocol::ReferrerRequest::Client {
-            url: self.referrer_url(),
-        };
-        dial.req.referrer_policy = options
-            .referrer_policy
-            .map(crate::protocol::referrer_policy)
-            .or(self.world.borrow().doc().policy.referrer_policy)
-            .unwrap_or_default();
-        dial.req.csp = Some(Box::new(self.redirect_gate(net::csp::Destination::Script)));
-        dial.req.integrity = self.script_integrity(id);
         self.queue_dial(dial);
         blocking
     }
@@ -4814,7 +4809,6 @@ impl Document {
             end: self.performance_now_at(ended),
         };
         let redirected = outcome.final_url != req.url;
-        // https://cookiestore.spec.whatwg.org/#process-cookie-changes
         let cookies_stored = outcome.cookies_stored;
         let request_origin = match &req.initiator {
             net::SerializedOrigin::Tuple(origin) => origin.clone(),
@@ -4858,17 +4852,18 @@ impl Document {
                     );
                 }
             }
-            DialContext::PreloadStylesheet { key } => {
-                let cors_clean = req.policy.cors().mode == net::cors::RequestMode::Cors;
-                self.finish_preload_stylesheet(key, &outcome, redirected, cors_clean, timing);
-            }
-            DialContext::CspReport => {}
+            DialContext::CspReport | DialContext::Speculative => {}
         }
         if cookies_stored {
-            self.world.borrow().notify_cookie_changes();
-            self.fire_js(crate::js::JsRealm::process_cookie_changes);
+            self.announce_cookie_changes();
         }
         self.adopt_js_work();
+    }
+
+    // https://cookiestore.spec.whatwg.org/#process-cookie-changes
+    fn announce_cookie_changes(&mut self) {
+        self.world.borrow().notify_cookie_changes();
+        self.fire_js(crate::js::JsRealm::process_cookie_changes);
     }
 
     #[expect(
@@ -5497,8 +5492,7 @@ impl Document {
                     self.load_error_document(&fail.url);
                 }
             }
-            DialContext::CspReport => {}
-            DialContext::PreloadStylesheet { key } => self.fail_preload_stylesheet(key),
+            DialContext::CspReport | DialContext::Speculative => {}
             DialContext::DocumentResource { id, .. } => {
                 if let Some(request) = self.resource_requests.remove(id) {
                     self.fail_document_resource(request);
@@ -6223,7 +6217,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-an-inline-module-script-graph
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-script-tree
-    fn prepare_deferred_module(
+    pub(super) fn prepare_deferred_module(
         &mut self,
         element: crate::dom::tree::NodeId,
         source: &crate::js::ScriptElementSource,
@@ -6252,13 +6246,7 @@ impl Document {
                     self.deferred_modules.push(DeferredModule::Failed(element));
                     return;
                 };
-                let base_url = self
-                    .world
-                    .borrow()
-                    .doc()
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| self.url.clone());
+                let base_url = self.base_url();
                 self.deferred_modules
                     .push(DeferredModule::Waiting { element });
                 let inputs = self.with_module_root(Some(element), |this| {
@@ -6522,6 +6510,7 @@ impl Document {
         self.complete_ready_state();
         self.attempt_scroll_restore(crate::scroll_position::RestoreAttempt::Final);
         self.load_fired = true;
+        self.end_speculation();
         self.arm_refresh();
         self.record_event(RendererEvent::Browser(BrowserEvent::Load {
             url: self.url.to_string(),
@@ -6619,215 +6608,6 @@ impl Document {
         );
         if request.destination == Some(net::csp::Destination::StyleSheet) {
             self.stylesheet_delivered(request.key.url.as_str(), request.node);
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
-    fn blocking_script_foreign_depth(&self) -> Option<usize> {
-        let world = self.world.borrow();
-        let blocking = world.doc().state.pending_blocking_script?;
-        world
-            .with_main_document(|parsed| {
-                let base = parsed.base();
-                if !crate::dom::tree::is_connected(base, blocking) {
-                    return None;
-                }
-                let mut depth = 0_usize;
-                let mut current = base.get_node(blocking).and_then(|node| node.parent);
-                while let Some(ancestor) = current {
-                    let Some(node) = base.get_node(ancestor) else {
-                        break;
-                    };
-                    if let Some(el) = node.element_data()
-                        && matches!(el.name.local.as_ref(), "svg" | "math")
-                    {
-                        depth += 1;
-                    }
-                    current = node.parent;
-                }
-                Some(depth)
-            })
-            .flatten()
-    }
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
-    fn preload_pending_stylesheets(&mut self, document: u32) {
-        let Some(foreign_depth) = self.blocking_script_foreign_depth() else {
-            return;
-        };
-        let candidates = self::parser::scan_preloads(&self.world, document, foreign_depth);
-        if candidates.is_empty() {
-            return;
-        }
-        let (env_type, encoding, has_base_url) = {
-            let world = self.world.borrow();
-            let env_type = world
-                .with_main_document(|parsed| stylesheet_env_type(parsed.base()))
-                .unwrap_or_else(|| "screen".to_owned());
-            (
-                env_type,
-                world.main_character_set(),
-                world.doc().base_url.is_some(),
-            )
-        };
-        for candidate in candidates {
-            if !media_list_type_matches(candidate.media.as_deref(), &env_type) {
-                continue;
-            }
-            let base = if has_base_url {
-                self.base_url()
-            } else if let Some(base_href) = candidate.base_href.as_deref() {
-                ::dom::encoding_parse_url(base_href, &self.url, encoding)
-                    .unwrap_or_else(|| self.base_url())
-            } else {
-                self.base_url()
-            };
-            let Some(url) = ::dom::encoding_parse_url(&candidate.href, &base, encoding) else {
-                continue;
-            };
-            if !matches!(url.scheme(), "http" | "https") {
-                continue;
-            }
-            let crossorigin = candidate
-                .crossorigin
-                .as_deref()
-                .map(::dom::request::CorsSetting::parse);
-            let key = (url.clone(), crossorigin);
-            if self.subresource_bytes.get(&key).is_some()
-                || !self.preloaded_stylesheets.insert(key.clone())
-            {
-                continue;
-            }
-            // https://w3c.github.io/webappsec-csp/#should-block-request — skip preloading when any CSP rule triggers so the real element handles reporting and blocking.
-            if !self
-                .subresource_violations(&url, net::csp::Destination::StyleSheet)
-                .is_empty()
-            {
-                continue;
-            }
-            let (policy, _) = subresource_request(
-                ::dom::request::RequestKind::Stylesheet,
-                crate::protocol::cross_origin(crossorigin),
-            );
-            let req_policy = candidate
-                .referrer_policy
-                .as_deref()
-                .and_then(::dom::request::ReferrerPolicy::parse);
-            let (referrer, referrer_policy) = self.document_resource_referrer(None, req_policy);
-            let mut dial = QueuedDial::new(
-                DialContext::PreloadStylesheet { key: key.clone() },
-                policy,
-                &url,
-                &self.dial_initiator(),
-            );
-            dial.req.referrer = referrer;
-            dial.req.referrer_policy = referrer_policy;
-            dial.req.csp = Some(Box::new(
-                self.redirect_gate(net::csp::Destination::StyleSheet),
-            ));
-            self.in_flight_preloads.insert(key, Vec::new());
-            self.queue_dial(dial);
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parsing
-    fn finish_preload_stylesheet(
-        &mut self,
-        key: SubresourceKey,
-        outcome: &DialOutcome,
-        redirected: bool,
-        cors_clean: bool,
-        timing: DialTiming,
-    ) {
-        let waiters = self.in_flight_preloads.remove(&key).unwrap_or_default();
-        let blocked = redirected
-            && self.response_url_blocked(
-                &outcome.final_url,
-                &key.0,
-                net::csp::Destination::StyleSheet,
-                None,
-            );
-        let body = match &outcome.body {
-            crate::protocol::ResponseBody::Bytes(body) => Some(body.as_slice()),
-            crate::protocol::ResponseBody::Undecodable
-            | crate::protocol::ResponseBody::Streamed(_) => None,
-        };
-        if !blocked {
-            self.queue_resource_timing(
-                &key.0,
-                outcome,
-                "link",
-                timing,
-                body.map_or(0, |body| body.len() as u64),
-            );
-        }
-        let succeeded = !blocked && (200..300).contains(&outcome.status) && body.is_some();
-        if !succeeded {
-            if waiters.is_empty() {
-                self.failed_preloads.insert(key);
-            } else {
-                for (request, _delay) in waiters {
-                    self.fail_document_resource(request);
-                }
-            }
-            return;
-        }
-        let origin_clean = cors_clean || !outcome.crossed_origin;
-        // https://w3c.github.io/webappsec-referrer-policy/#integration-with-css
-        let inherited = self
-            .world
-            .borrow()
-            .doc()
-            .policy
-            .referrer_policy
-            .unwrap_or_default();
-        let policy = net::ReferrerPolicy::from_header(
-            outcome
-                .headers
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case("referrer-policy"))
-                .map(|(_, value)| value.as_str()),
-        )
-        .unwrap_or(inherited);
-        self.style_policies
-            .insert(outcome.final_url.to_string(), policy);
-        if key.0 != outcome.final_url {
-            self.style_policies.insert(key.0.to_string(), policy);
-        }
-        let shared = ::dom::request::Bytes::from(body.unwrap_or_default().to_vec());
-        let charset = outcome
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .and_then(|(_, value)| crate::sniff::charset_from_content_type(value));
-        let delivered = DeliveredSubresource {
-            bytes: shared,
-            charset,
-            final_url: outcome.final_url.clone(),
-            origin_clean,
-        };
-        self.subresource_bytes.insert(key, delivered.clone());
-        for (request, _delay) in waiters {
-            if self.link_sheet_request_superseded(&request) {
-                self.fail_document_resource(request);
-            } else {
-                self.deliver_held_subresource(
-                    HeldSubresource::Delivered(delivered.clone()),
-                    request,
-                );
-            }
-        }
-    }
-
-    fn fail_preload_stylesheet(&mut self, key: &SubresourceKey) {
-        if let Some(waiters) = self.in_flight_preloads.remove(key) {
-            if waiters.is_empty() {
-                self.failed_preloads.insert(key.clone());
-            } else {
-                for (request, _delay) in waiters {
-                    self.fail_document_resource(request);
-                }
-            }
         }
     }
 
@@ -6929,17 +6709,6 @@ impl Document {
         if let Some(held) = held {
             self.deliver_held_subresource(held, request);
             return;
-        }
-        if destination == Some(net::csp::Destination::StyleSheet) && incoming.integrity.is_none() {
-            let preload_key = (incoming.url.clone(), incoming.crossorigin);
-            if self.failed_preloads.remove(&preload_key) {
-                self.fail_document_resource(request);
-                return;
-            }
-            if let Some(waiters) = self.in_flight_preloads.get_mut(&preload_key) {
-                waiters.push((request, self.load_delay.guard()));
-                return;
-            }
         }
         let (referrer, referrer_policy) = self
             .document_resource_referrer(incoming.style_sheet.clone(), request.key.referrer_policy);
