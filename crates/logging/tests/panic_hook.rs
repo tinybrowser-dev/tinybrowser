@@ -42,6 +42,7 @@ fn the_installed_hook_records_a_panic_in_the_log_file() {
         std::time::SystemTime::UNIX_EPOCH
     })
     .expect("install");
+    rt::contain_panics_on_this_thread();
     let caught = std::panic::catch_unwind(|| panic!("hook probe {}", 7));
     assert!(caught.is_err());
     let contents = std::fs::read_to_string(&path).expect("read");

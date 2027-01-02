@@ -58,6 +58,9 @@ pub(crate) struct Pump {
 }
 
 pub(crate) trait HostClient: Send + Sync + 'static {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-formalism — a worker thread that panics takes its page's renderer with it.
+    fn end_renderer(&self);
+
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServicePayload>;
 
     // https://w3c.github.io/hr-time/#dfn-monotonic-clock
@@ -171,6 +174,10 @@ impl NetworkHost for HostServices {
 
     fn start_dial(&self, request: DialRequest, completion: DialCompletion) -> DialCancellation {
         self.client.start_dial(self.assignment, request, completion)
+    }
+
+    fn end_renderer(&self) {
+        self.client.end_renderer();
     }
 
     fn dial_blocking(

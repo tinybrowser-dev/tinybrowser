@@ -110,6 +110,16 @@ mod native {
         }
     }
 
+    struct EndRendererOnPanic(Arc<dyn crate::protocol::BrowserServices>);
+
+    impl Drop for EndRendererOnPanic {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.end_renderer();
+            }
+        }
+    }
+
     pub(super) fn spawn_thread(
         directory: &Arc<WorkerDirectory>,
         created: CreatedWorker,
@@ -124,6 +134,8 @@ mod native {
         let spawned = std::thread::Builder::new()
             .name(format!("tinybrowser-worker-{}", created.id.get()))
             .spawn(move || {
+                rt::contain_panics_on_this_thread();
+                let _renderer = EndRendererOnPanic(Arc::clone(&dir.runtime.services));
                 run_worker(
                     &created,
                     &dir,

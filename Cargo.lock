@@ -2742,6 +2742,7 @@ dependencies = [
  "layout",
  "parley",
  "peniko",
+ "rt",
  "skrifa",
  "smallvec",
  "stylo",

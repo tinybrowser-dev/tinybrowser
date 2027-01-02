@@ -1,7 +1,9 @@
 mod clock;
+mod panic;
 mod sync;
 
 pub use clock::{Clock, ClockSource};
+pub use panic::{contain_panics_on_this_thread, panics_are_contained};
 pub use sync::{SyncCondvar, SyncMutex, SyncRwLock};
 
 #[cfg(not(target_family = "wasm"))]

@@ -2100,6 +2100,8 @@ pub trait NetworkHost: Send + Sync + 'static {
         false
     }
 
+    fn end_renderer(&self);
+
     // https://xhr.spec.whatwg.org/#the-send( — a synchronous request holds the page until it settles; without a limit only the request's own timeout ends it.
     fn dial_blocking(
         &self,
@@ -2149,6 +2151,8 @@ impl NetworkHost for NoNetwork {
     fn clock(&self) -> rt::Clock {
         rt::Clock::default()
     }
+
+    fn end_renderer(&self) {}
 
     fn dial_blocking(
         &self,

@@ -1,9 +1,3 @@
-cargo-features = [
-    # `[profile.release] rustflags` keeps release-only codegen shapes out of
-    # dev/test links.
-    "profile-rustflags",
-]
-
 [workspace]
 exclude = ["third_party/rquickjs", "third_party/weedle4", "third_party/fontconfig-parser", "third_party/html5ever", "third_party/stylo", "third_party/vello"]
 members = [
@@ -257,11 +251,6 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true
-panic = "abort"
-# No unwinder runs (abort panics, QuickJS uses setjmp), so no function needs
-# unwind tables. Emitting none at codegen beats deleting them post-link: the
-# bytes are never produced. The panic hook still runs (see logging).
-rustflags = ["-C", "force-unwind-tables=no"]
 
 # Per-crate levels come from `.github/workflows/opt-sweep.yml` (run
 # 48084509420, 1200x630 cards rendered by the wasm build). Every other crate
@@ -353,7 +342,7 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.alloc]
 opt-level = 2
-[profile.dev.package.panic_abort]
+[profile.dev.package.panic_unwind]
 opt-level = 2
 
 # QuickJS's C comes from rquickjs-sys through `cc`, which reads this package's
@@ -411,7 +400,7 @@ opt-level = 2
 opt-level = 2
 [profile.asan.package.alloc]
 opt-level = 2
-[profile.asan.package.panic_abort]
+[profile.asan.package.panic_unwind]
 opt-level = 2
 
 # The sanitizer lane repeats the QuickJS C level for the same reason as dev,

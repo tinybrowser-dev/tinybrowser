@@ -75,7 +75,7 @@ nix develop          # or rustup; rust-toolchain.toml selects the pinned nightly
 cargo build --release
 ```
 
-The release profile requires the pinned nightly (`build-std`, `force-unwind-tables=no`). To rebuild the WebAssembly component and package:
+The release profile requires the pinned nightly (`build-std`). To rebuild the WebAssembly component and package:
 
 ```sh
 cargo build -p tinybrowser-wasm --target wasm32-wasip2 --release

@@ -13,7 +13,7 @@
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "this is the one hook AGENTS.md allows: it writes the panic line synchronously before the abort"
+    reason = "this is the one hook AGENTS.md allows: it writes the panic line synchronously"
 )]
 pub(crate) fn install(logger: &'static crate::Logger) {
     std::panic::set_hook(Box::new(move |info| record(logger, info)));
@@ -44,4 +44,7 @@ fn record(logger: &crate::Logger, info: &std::panic::PanicHookInfo<'_>) {
         format_args!("{location} {message}"),
     );
     logger.sink.emit_crash(crate::Level::Error, &line);
+    if !rt::panics_are_contained() {
+        std::process::abort();
+    }
 }

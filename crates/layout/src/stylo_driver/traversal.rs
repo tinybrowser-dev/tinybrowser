@@ -39,6 +39,9 @@ use style::{PresentationalHints, StyleNode, StyleView};
 
 static PARALLEL_TRAVERSAL_LOCK: SyncMutex<()> = SyncMutex::new(());
 
+// https://docs.rs/rayon/latest/rayon/struct.ThreadPool.html#method.install — rayon resumes a style thread's panic on the renderer thread that started the traversal.
+static STYLE_THREADS: std::sync::Once = std::sync::Once::new();
+
 impl crate::document::DocMut<'_> {
     pub fn resolve_stylist(&mut self, now: f64) {
         servo_style::thread_state::enter(ThreadState::LAYOUT);
@@ -178,6 +181,11 @@ impl crate::document::DocMut<'_> {
             let mut traverser = RecalcStyle::new(context, style_images);
             let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
             let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
+            if let Some(pool) = rayon_pool {
+                STYLE_THREADS.call_once(|| {
+                    pool.broadcast(|_| rt::contain_panics_on_this_thread());
+                });
+            }
             servo_style::driver::traverse_dom(&traverser, token, rayon_pool);
             RestyledNodes {
                 nodes_needing_style_image_flush: std::mem::take(

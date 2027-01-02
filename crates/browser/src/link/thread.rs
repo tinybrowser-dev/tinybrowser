@@ -69,6 +69,7 @@ impl RendererThread {
             js_heap_limit,
             turn_budget,
         } = self;
+        rt::contain_panics_on_this_thread();
         let _exit = KillOnExit(kill.clone());
         let wake = Arc::new(Notify::new());
         // https://w3c.github.io/hr-time/#dfn-monotonic-clock
@@ -1183,6 +1184,57 @@ mod tests {
                 browser.close().await.expect("browser closes");
             },
             "tabs of one site did not load and close",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_panic_ends_one_renderer_and_its_tab_recovers() {
+        run_embedded(
+            Duration::from_secs(60),
+            async {
+                let browser = open(RendererOptions {
+                    prompt_handler: Some(Arc::new(|_| panic!("renderer panic probe"))),
+                    ..RendererOptions::default()
+                });
+                let broken = open_page(&browser, "https://example.test/a").await;
+                let neighbor = open_page(&browser, "https://example.test/b").await;
+                neighbor
+                    .execute_script(page("window.marker = 'kept'"))
+                    .await
+                    .expect("the neighbor marks its page");
+
+                broken
+                    .execute_script(page("alert('x')"))
+                    .await
+                    .expect_err("the panicking renderer answers nothing");
+                assert!(broken.is_crashed().await.expect("the tab answers"));
+                assert_eq!(
+                    string(
+                        neighbor
+                            .execute_script(page("window.marker"))
+                            .await
+                            .expect("the neighbor still runs")
+                    ),
+                    "kept"
+                );
+
+                broken
+                    .goto("https://example.test/b")
+                    .await
+                    .expect("the tab loads in a new renderer");
+                assert_eq!(
+                    string(
+                        broken
+                            .execute_script(page("document.title"))
+                            .await
+                            .expect("the new page runs")
+                    ),
+                    "b"
+                );
+                browser.close().await.expect("browser closes");
+            },
+            "a renderer panic reached the rest of the browser",
         )
         .await;
     }

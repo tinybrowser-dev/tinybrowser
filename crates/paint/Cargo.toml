@@ -9,6 +9,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+rt = { workspace = true }
 bytemuck = "1"
 color = "0.3"
 filtra = "0.1.1"

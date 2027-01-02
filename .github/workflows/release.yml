@@ -193,11 +193,6 @@ jobs:
               export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang"
               export ANDROID_NDK_ROOT="$ndk_root"
               ;;
-            x86_64-pc-windows-msvc)
-              # `force-unwind-tables=no` is an ELF/COFF codegen flag the MSVC
-              # toolchain rejects; the release profile keeps the rest.
-              cargo_build+=(--config 'profile.release.rustflags=[]')
-              ;;
           esac
           if [[ -n "${{ matrix.features }}" ]]; then
             cargo_build+=(--features "${{ matrix.features }}")
@@ -211,9 +206,13 @@ jobs:
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-musl)
               grep -qE "static(-pie)? linked" <<<"$(file "$binary")"
+              # https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html
+              # Without this segment a renderer panic cannot unwind and aborts the browser.
+              grep -q GNU_EH_FRAME <<<"$(readelf -lW "$binary")"
               ;;
             aarch64-linux-android)
               file "$binary"
+              grep -q GNU_EH_FRAME <<<"$(readelf -lW "$binary")"
               ;;
             wasm32-wasip2)
               size=$(stat -c %s "$binary")

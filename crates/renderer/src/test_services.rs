@@ -265,6 +265,8 @@ impl NetworkHost for NullServices {
         Box::new(|| {})
     }
 
+    fn end_renderer(&self) {}
+
     fn dial_blocking(
         &self,
         request: DialRequest,

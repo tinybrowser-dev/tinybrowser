@@ -606,6 +606,10 @@ struct ServiceContext {
 
 // https://docs.rs/tokio/latest/tokio/runtime/struct.Handle.html#method.enter — a call runs on the renderer's thread, and the work it starts runs on the browser's event loop, which a busy page cannot block.
 impl HostClient for ServiceContext {
+    fn end_renderer(&self) {
+        self.kill.trigger();
+    }
+
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServicePayload> {
         let _entered = self.spawner.enter();
         let Some(authority) = self.authority(assignment) else {

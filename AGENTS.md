@@ -21,8 +21,8 @@ We are building the smallest, lightest, and fastest browser for infrastructure: 
 - After a refactor, WPT results must match the results from before, exactly.
 - Write your decisions in the commit message.
 - One browser is one OS process. Each browsing context group and site of a user context runs on its own renderer thread. Never mix two customers in one process: the process and the sandbox around it (`src/sandbox.rs`) are the security boundary, and sites inside one browser are not walled off from each other.
-- Release builds abort on panic (`panic = "abort"`), with no unwinding. So no cleanup may rely on `Drop` after a panic, and never use `catch_unwind` outside tests.
-- A panic must be logged. The panic hook writes to the log file synchronously, before the abort (`crates/logging/src/crash.rs`), because the async log queue is lost. Crash-path code must never panic.
+- A panic ends one renderer or the whole browser. A renderer thread, its worker threads and the thread pools that renderers share call `rt::contain_panics_on_this_thread`: a panic there unwinds and ends that renderer, and its tab shows as crashed. On any other thread the panic hook aborts the process, because shared browser state may be half updated. Cleanup a renderer needs after a panic goes in `Drop`. Only a pool that several renderers share may use `catch_unwind`, to hand the panic to the renderer that owns the work.
+- A panic must be logged. The panic hook writes to the log file synchronously (`crates/logging/src/crash.rs`), because the async log queue is lost. Crash-path code must never panic.
 - Build each feature as a transport-free core: typed messages in, typed messages out, no sockets, processes, or files (`crates/cdp` is the example). The CLI and `@tinybrowser/wasm` both use that core through the same options type and the same checks. If a surface can't support an option, it rejects it with an error that names the option and the surface.
 - Design both public and internal APIs explicit, verbose, zero magic, no hidden behavior.
 

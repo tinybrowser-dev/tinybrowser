@@ -1,7 +1,8 @@
 [env]
 # QuickJS-ng is the only C compiled in the graph (rquickjs-sys via cc). C
-# unwind tables serve backtraces only: nothing unwinds (release panics abort;
-# QuickJS-ng uses setjmp instead of exceptions), so drop them (about 53 KB).
+# unwind tables serve backtraces only: rquickjs catches a panic before it
+# reaches a C frame and resumes it after, and QuickJS-ng uses setjmp instead of
+# exceptions, so drop them (about 53 KB).
 # Scope the flags per target: `cc` reads `CFLAGS_<triple>` before `CFLAGS`, so
 # an MSVC target (or a wasm build that installs its own `CFLAGS`) never sees
 # them. Add a key when a new cc-built non-MSVC target starts shipping.
@@ -37,8 +38,7 @@ LIBSQLITE3_FLAGS = """
 rustflags = ["-C", "target-feature=+simd128"]
 
 # Build-std for every target build (dev, test, release). The pinned toolchain
-# is nightly specifically for `[profile.release] rustflags` (see Cargo.toml)
-# and for rebuilding core/std in-tree. Shipping path stays exactly
+# is nightly specifically for rebuilding core/std in-tree. Shipping path stays exactly
 # `cargo build --release`.
 [unstable]
 build-std = ["std", "core", "alloc", "panic_abort"]

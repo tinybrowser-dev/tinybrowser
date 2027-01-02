@@ -27,7 +27,7 @@ pub(crate) struct SharedFrame {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
     use super::{BandResult, BandTask, SharedFrame};
@@ -40,6 +40,7 @@ mod native {
         tasks: Vec<BandTask>,
         next_task: AtomicUsize,
         results: Mutex<Vec<Option<BandResult>>>,
+        failed: AtomicBool,
     }
 
     enum PoolState {
@@ -98,6 +99,7 @@ mod native {
     }
 
     fn worker_loop(shared: &Shared, worker_id: usize) {
+        rt::contain_panics_on_this_thread();
         let mut worker = VelloWorker::new();
         let mut last_round = 0u64;
         loop {
@@ -119,12 +121,23 @@ mod native {
                     state = shared.wake.wait(state).expect("raster pool wake condvar");
                 }
             };
-            run_round(&round, &mut worker);
+            if !finishes(|| run_round(&round, &mut worker)) {
+                round.failed.store(true, Ordering::Release);
+                worker = VelloWorker::new();
+            }
             if shared.running.fetch_sub(1, Ordering::AcqRel) == 1 {
                 let _guard = shared.state.lock().expect("raster pool done lock");
                 shared.done.notify_all();
             }
         }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "every renderer shares this pool: the round must end for all of its threads before the panic goes on in the renderer that owns it"
+    )]
+    fn finishes(share: impl FnOnce()) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(share)).is_ok()
     }
 
     fn run_round(round: &Round, worker: &mut VelloWorker) {
@@ -165,7 +178,7 @@ mod native {
         if task_count <= 1 || p.workers == 0 {
             return run_sequential(caller, &frame, tasks);
         }
-        let Ok(_dispatch_guard) = p.dispatch_lock.try_lock() else {
+        let Ok(dispatch_guard) = p.dispatch_lock.try_lock() else {
             return run_sequential(caller, &frame, tasks);
         };
         let wanted = (task_count - 1).min(p.workers);
@@ -174,6 +187,7 @@ mod native {
             tasks,
             next_task: AtomicUsize::new(0),
             results: Mutex::new((0..task_count).map(|_| None).collect()),
+            failed: AtomicBool::new(false),
         });
         {
             let mut state = p.shared.state.lock().expect("raster dispatch state lock");
@@ -190,7 +204,7 @@ mod native {
             };
         }
         p.shared.wake.notify_all();
-        run_round(&round, caller);
+        let finished = finishes(|| run_round(&round, caller));
         {
             let mut state = p.shared.state.lock().expect("raster join lock");
             while p.shared.running.load(Ordering::Acquire) > 0 {
@@ -200,6 +214,11 @@ mod native {
                 *state = PoolState::Idle { round_id };
             }
         }
+        drop(dispatch_guard);
+        assert!(
+            finished && !round.failed.load(Ordering::Acquire),
+            "a raster thread panicked while it painted this page"
+        );
         let mut guard = round.results.lock().expect("raster take results");
         guard.drain(..).flatten().collect()
     }
