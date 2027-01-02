@@ -29,6 +29,41 @@ impl Drop for TempDir {
     }
 }
 
+const SHARED_WRITE_CHILD: &str = "TINYBROWSER_TEST_SHARED_WRITE_LOG";
+
+fn install(path: &Path) {
+    let sink = logging::NativeSink::new(Some(path.to_path_buf())).expect("sink");
+    logging::install(Level::Error, Box::new(sink), || {
+        std::time::SystemTime::UNIX_EPOCH
+    })
+    .expect("install");
+}
+
+#[test]
+fn a_panic_that_holds_shared_data_ends_the_process() {
+    if let Some(path) = std::env::var_os(SHARED_WRITE_CHILD) {
+        install(Path::new(&path));
+        rt::contain_panics_on_this_thread();
+        let shared = rt::SyncMutex::new(0_u32);
+        let mut value = shared.lock();
+        *value = 1;
+        panic!("half a write");
+    }
+    let dir = TempDir::new();
+    let path = dir.path().join("log");
+    let child = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args(["--exact", "a_panic_that_holds_shared_data_ends_the_process"])
+        .env(SHARED_WRITE_CHILD, &path)
+        .output()
+        .expect("the child runs");
+    let contents = std::fs::read_to_string(&path).expect("read");
+    assert!(contents.contains("half a write"), "{contents}");
+    // https://doc.rust-lang.org/rustc/tests/index.html — a test that merely fails ends the harness with a summary, and an abort prints none.
+    assert!(!child.status.success());
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(!stdout.contains("test result"), "{stdout}");
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "the only way to observe the hook is to let it log a panic the test catches, so the harness probe does not abort the test process"
@@ -37,11 +72,7 @@ impl Drop for TempDir {
 fn the_installed_hook_records_a_panic_in_the_log_file() {
     let dir = TempDir::new();
     let path = dir.path().join("log");
-    let sink = logging::NativeSink::new(Some(path.clone())).expect("sink");
-    logging::install(Level::Error, Box::new(sink), || {
-        std::time::SystemTime::UNIX_EPOCH
-    })
-    .expect("install");
+    install(&path);
     rt::contain_panics_on_this_thread();
     let caught = std::panic::catch_unwind(|| panic!("hook probe {}", 7));
     assert!(caught.is_err());

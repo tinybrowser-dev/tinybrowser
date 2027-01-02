@@ -4,7 +4,7 @@ mod sync;
 
 pub use clock::{Clock, ClockSource};
 pub use panic::{contain_panics_on_this_thread, panics_are_contained};
-pub use sync::{SyncCondvar, SyncMutex, SyncRwLock};
+pub use sync::{RendererMutex, SyncMutex, SyncMutexGuard, SyncRwLock, SyncRwLockWriteGuard};
 
 #[cfg(not(target_family = "wasm"))]
 mod native;

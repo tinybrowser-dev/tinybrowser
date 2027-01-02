@@ -1,7 +1,7 @@
 use rt::SyncMutex;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 use std::time::Instant;
 
 use ::extensions::{TabChangeInfo, TabStatus};
@@ -330,7 +330,7 @@ impl TabRegistry {
     }
 
     // https://developer.chrome.com/docs/extensions/reference/api/windows#type-Window — every read and every change of the browser's windows holds this one lock.
-    pub(crate) fn windows(&self) -> MutexGuard<'_, Windows> {
+    pub(crate) fn windows(&self) -> rt::SyncMutexGuard<'_, Windows> {
         self.windows.lock()
     }
 
@@ -599,7 +599,7 @@ impl TabRegistry {
         self.offscreen.lock().remove(&extension)
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<TabId, TabRecord>> {
+    fn lock(&self) -> rt::SyncMutexGuard<'_, HashMap<TabId, TabRecord>> {
         self.records.lock()
     }
 

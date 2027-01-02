@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, MutexGuard};
+use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::extension::store::StoredExtension;
@@ -28,7 +28,7 @@ static EXTENSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static OPEN_PROFILES: LazyLock<SyncMutex<HashSet<PathBuf>>> =
     LazyLock::new(|| SyncMutex::new(HashSet::new()));
 
-fn open_profiles() -> MutexGuard<'static, HashSet<PathBuf>> {
+fn open_profiles() -> rt::SyncMutexGuard<'static, HashSet<PathBuf>> {
     OPEN_PROFILES.lock()
 }
 
@@ -220,7 +220,7 @@ impl ProfileStore {
         Ok(())
     }
 
-    fn lock_extensions(&self) -> MutexGuard<'_, ()> {
+    fn lock_extensions(&self) -> rt::SyncMutexGuard<'_, ()> {
         self.extensions_lock.lock()
     }
 

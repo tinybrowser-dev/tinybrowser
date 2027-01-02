@@ -6,7 +6,7 @@ mod threaded;
 
 pub use threaded::WorkerHosting;
 
-use rt::SyncMutex;
+use rt::RendererMutex;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
@@ -544,8 +544,8 @@ pub(crate) struct WorkerDirectory {
     // https://tc39.es/ecma262/#sec-local-time-zone-adjustment
     time_zone: TimeZoneCell,
     hosting: WorkerHosting,
-    workers: SyncMutex<BTreeMap<WorkerId, WorkerHandle>>,
-    pending_inline: SyncMutex<VecDeque<InlineStart>>,
+    workers: RendererMutex<BTreeMap<WorkerId, WorkerHandle>>,
+    pending_inline: RendererMutex<VecDeque<InlineStart>>,
 }
 
 impl WorkerDirectory {
@@ -558,8 +558,8 @@ impl WorkerDirectory {
             runtime,
             time_zone,
             hosting,
-            workers: SyncMutex::new(BTreeMap::new()),
-            pending_inline: SyncMutex::new(VecDeque::new()),
+            workers: RendererMutex::new(BTreeMap::new()),
+            pending_inline: RendererMutex::new(VecDeque::new()),
         }
     }
 

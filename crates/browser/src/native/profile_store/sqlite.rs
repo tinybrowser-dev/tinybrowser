@@ -2,7 +2,6 @@ use rt::SyncMutex;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::MutexGuard;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use net::{Cookie, CookieDomain, SameSite, Site};
@@ -114,7 +113,7 @@ impl SqliteProfileDb {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Connection> {
+    fn lock(&self) -> rt::SyncMutexGuard<'_, Connection> {
         self.conn.lock()
     }
 

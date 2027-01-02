@@ -3,7 +3,7 @@
 use rt::SyncMutex;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -123,7 +123,7 @@ fn object_url_id() -> Option<String> {
 }
 
 impl<Owner: Copy + Eq, TopLevelSite: Eq> ObjectUrlStore<Owner, TopLevelSite> {
-    fn lock(&self) -> MutexGuard<'_, BlobTable<Owner, TopLevelSite>> {
+    fn lock(&self) -> rt::SyncMutexGuard<'_, BlobTable<Owner, TopLevelSite>> {
         self.table.lock()
     }
 

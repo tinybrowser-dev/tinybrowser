@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 use ::extensions::{ExtensionApiEvent, ExtensionId};
@@ -963,7 +963,7 @@ impl ServiceWorkerBroker {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> rt::SyncMutexGuard<'_, State> {
         self.state.lock()
     }
 

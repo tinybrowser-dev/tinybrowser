@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use dom::NodeId;
-use rt::SyncMutex;
+use rt::RendererMutex;
 
 use crate::StyleThreading;
 use servo_style::animation::AnimationSetKey;
@@ -37,7 +37,7 @@ use style::driver::script_animations::CompositeOrder;
 use style::{AnimationDriver, node_for_opaque};
 use style::{PresentationalHints, StyleNode, StyleView};
 
-static PARALLEL_TRAVERSAL_LOCK: SyncMutex<()> = SyncMutex::new(());
+static PARALLEL_TRAVERSAL_LOCK: RendererMutex<()> = RendererMutex::new(());
 
 // https://docs.rs/rayon/latest/rayon/struct.ThreadPool.html#method.install — rayon resumes a style thread's panic on the renderer thread that started the traversal.
 static STYLE_THREADS: std::sync::Once = std::sync::Once::new();
@@ -482,8 +482,8 @@ impl RegisteredSpeculativePainters for RegisteredPaintersImpl {
 pub struct RecalcStyle<'a> {
     context: SharedStyleContext<'a>,
     style_images: &'a crate::layout::box_tree::StyleImageTable,
-    nodes_needing_style_image_flush: SyncMutex<Vec<NodeId>>,
-    newly_hidden_nodes: SyncMutex<Vec<NodeId>>,
+    nodes_needing_style_image_flush: RendererMutex<Vec<NodeId>>,
+    newly_hidden_nodes: RendererMutex<Vec<NodeId>>,
 }
 
 impl<'a> RecalcStyle<'a> {
@@ -495,8 +495,8 @@ impl<'a> RecalcStyle<'a> {
         RecalcStyle {
             context,
             style_images,
-            nodes_needing_style_image_flush: SyncMutex::new(Vec::new()),
-            newly_hidden_nodes: SyncMutex::new(Vec::new()),
+            nodes_needing_style_image_flush: RendererMutex::new(Vec::new()),
+            newly_hidden_nodes: RendererMutex::new(Vec::new()),
         }
     }
 }
@@ -580,8 +580,8 @@ fn sync_pseudo_element_styles(
     el: StyleNode<'_>,
     data: &servo_style::data::ElementData,
     style_images: &crate::layout::box_tree::StyleImageTable,
-    nodes_needing_style_image_flush: &SyncMutex<Vec<NodeId>>,
-    newly_hidden_nodes: &SyncMutex<Vec<NodeId>>,
+    nodes_needing_style_image_flush: &RendererMutex<Vec<NodeId>>,
+    newly_hidden_nodes: &RendererMutex<Vec<NodeId>>,
 ) {
     let Some(styles) = el.styles() else {
         return;

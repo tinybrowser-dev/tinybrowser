@@ -1,6 +1,6 @@
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
 
-use rt::SyncMutex;
+use rt::RendererMutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, MutexGuard};
 
@@ -8,11 +8,11 @@ use crate::dom::tree::NodeId;
 use crate::protocol::{ExecutionTarget, FrameId, NestedHistory, SandboxFlags, TargetName};
 
 #[derive(Clone)]
-pub(crate) struct SharedHandle(Arc<SyncMutex<Shared>>);
+pub(crate) struct SharedHandle(Arc<RendererMutex<Shared>>);
 
 impl SharedHandle {
     pub(crate) fn new(shared: Shared) -> Self {
-        Self(Arc::new(SyncMutex::new(shared)))
+        Self(Arc::new(RendererMutex::new(shared)))
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Shared> {

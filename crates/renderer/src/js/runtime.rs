@@ -1,4 +1,4 @@
-use rt::{SyncMutex, SyncRwLock};
+use rt::{RendererMutex, SyncRwLock};
 use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::rc::{Rc, Weak};
@@ -29,7 +29,7 @@ pub(crate) struct SharedRuntime {
     pub(crate) stop: Arc<Stop>,
     pub(crate) shared: SharedHandle,
     worker_requests_tx: Sender<WorkerRequest>,
-    worker_requests_rx: SyncMutex<Receiver<WorkerRequest>>,
+    worker_requests_rx: RendererMutex<Receiver<WorkerRequest>>,
     pending_worker_requests: AtomicUsize,
     pub(crate) next_worker: Arc<AtomicU64>,
     pub(crate) next_broadcast: Arc<AtomicU64>,
@@ -59,7 +59,7 @@ impl SharedRuntime {
             stop,
             shared: SharedHandle::new(crate::messaging::Shared::default()),
             worker_requests_tx,
-            worker_requests_rx: SyncMutex::new(worker_requests_rx),
+            worker_requests_rx: RendererMutex::new(worker_requests_rx),
             pending_worker_requests: AtomicUsize::new(0),
             next_worker: Arc::new(AtomicU64::new(1)),
             next_broadcast: Arc::new(AtomicU64::new(1)),

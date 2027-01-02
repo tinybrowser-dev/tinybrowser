@@ -1,8 +1,8 @@
 use rt::SyncMutex;
 use std::borrow::Cow;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -165,7 +165,7 @@ impl Agent {
         &self.clock
     }
 
-    fn jar(&self) -> MutexGuard<'_, CookieJar> {
+    fn jar(&self) -> rt::SyncMutexGuard<'_, CookieJar> {
         self.jar.lock()
     }
 

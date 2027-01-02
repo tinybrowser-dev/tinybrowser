@@ -163,7 +163,7 @@ impl ContextInitScripts {
             .map(|(_, source)| Arc::clone(source))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<renderer::InitScript>> {
+    fn lock(&self) -> rt::SyncMutexGuard<'_, Vec<renderer::InitScript>> {
         self.scripts.lock()
     }
 }
