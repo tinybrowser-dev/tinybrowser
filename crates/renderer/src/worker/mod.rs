@@ -7,6 +7,7 @@ mod threaded;
 pub use threaded::WorkerHosting;
 
 use rt::RendererMutex;
+use service_workers::JobError;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
@@ -351,7 +352,7 @@ fn signal_worker_stopped(directory: &WorkerDirectory, worker: WorkerId) {
 fn report_service_worker_script_loaded(
     created: &CreatedWorker,
     runtime: &FrameRuntime,
-    loaded: bool,
+    loaded: Result<(), JobError>,
 ) -> bool {
     let Some(service_worker) = &created.service_worker else {
         return false;
@@ -615,7 +616,7 @@ impl WorkerDirectory {
         if let Some(service_worker) = &created.service_worker {
             self.runtime
                 .services
-                .service_worker_script_loaded(service_worker.worker, false);
+                .service_worker_script_loaded(service_worker.worker, Err(JobError::Type));
             return;
         }
         let request = if created.shared {
@@ -1028,7 +1029,7 @@ impl InlineWorker {
             self.cancel_script_dial();
             self.deadline = None;
             self.pending_script = None;
-            self.report_script_failure();
+            self.report_script_failure(JobError::Type);
             self.finish();
             return true;
         }
@@ -1060,15 +1061,15 @@ impl InlineWorker {
         }
     }
 
-    fn report_script_failure(&self) {
-        if !report_service_worker_script_loaded(&self.created, &self.runtime, false) {
+    fn report_script_failure(&self, error: JobError) {
+        if !report_service_worker_script_loaded(&self.created, &self.runtime, Err(error)) {
             report_worker_load_failure(&self.created, &self.runtime);
         }
     }
 
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
-    fn begin_running(&mut self, loaded: Result<LoadedScript, ()>) {
-        let Ok(worker) = loaded.and_then(|loaded| {
+    fn begin_running(&mut self, loaded: Result<LoadedScript, JobError>) {
+        let started = loaded.and_then(|loaded| {
             Worker::from_loaded(
                 &self.created,
                 loaded,
@@ -1077,10 +1078,15 @@ impl InlineWorker {
                 self.commands_tx.clone(),
                 &self.state,
             )
-        }) else {
-            self.report_script_failure();
-            self.finish();
-            return;
+            .map_err(|()| JobError::Type)
+        });
+        let worker = match started {
+            Ok(worker) => worker,
+            Err(error) => {
+                self.report_script_failure(error);
+                self.finish();
+                return;
+            }
         };
         if self.created.service_worker.is_none() {
             signal_worker_started(&self.directory, &self.created);
@@ -1135,9 +1141,13 @@ impl InlineWorker {
             && matches!(&self.phase, InlinePhase::Running(worker) if worker.script.is_none())
         {
             // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8 — a script that fails to evaluate never reaches the install event.
-            let loaded = matches!(&self.phase, InlinePhase::Running(worker) if !worker.is_closed())
+            let running = matches!(&self.phase, InlinePhase::Running(worker) if !worker.is_closed())
                 && !self.state.terminate.load(Ordering::Acquire);
-            report_service_worker_script_loaded(&self.created, &self.runtime, loaded);
+            report_service_worker_script_loaded(
+                &self.created,
+                &self.runtime,
+                running.then_some(()).ok_or(JobError::Type),
+            );
             self.script_reported = true;
         }
         if finished {
@@ -1203,7 +1213,7 @@ struct LoadedScript {
 }
 
 enum InitialScript {
-    Ready(Result<LoadedScript, ()>),
+    Ready(Result<LoadedScript, JobError>),
     Dial(Box<DialRequest>),
 }
 
@@ -2234,7 +2244,7 @@ fn prepare_worker_script(created: &CreatedWorker) -> InitialScript {
             created.url.scheme(),
             "http" | "https" | web_origin::EXTENSION_SCHEME
         ) {
-            return InitialScript::Ready(Err(()));
+            return InitialScript::Ready(Err(JobError::Type));
         }
         return InitialScript::Dial(Box::new(script_dial_request(
             created,
@@ -2245,7 +2255,7 @@ fn prepare_worker_script(created: &CreatedWorker) -> InitialScript {
     }
     if created.url.scheme() == "data" {
         let Some((_, body)) = crate::engine::decode_data_url_bounded(created.url.as_str()) else {
-            return InitialScript::Ready(Err(()));
+            return InitialScript::Ready(Err(JobError::Type));
         };
         // https://infra.spec.whatwg.org/#utf-8-decode
         return InitialScript::Ready(Ok(LoadedScript {
@@ -2264,14 +2274,14 @@ fn prepare_worker_script(created: &CreatedWorker) -> InitialScript {
                 embedder_policy: None,
                 csp: created.policy.csp.clone(),
             })),
-            None => InitialScript::Ready(Err(())),
+            None => InitialScript::Ready(Err(JobError::Type)),
         };
     }
     if !matches!(
         created.url.scheme(),
         "http" | "https" | web_origin::EXTENSION_SCHEME
     ) {
-        return InitialScript::Ready(Err(()));
+        return InitialScript::Ready(Err(JobError::Type));
     }
     InitialScript::Dial(Box::new(script_dial_request(
         created,
@@ -2305,10 +2315,14 @@ fn script_dial_request(created: &CreatedWorker, policy: RequestPolicy) -> DialRe
 fn finish_dialed_script(
     created: &CreatedWorker,
     outcome: Option<DialOutcome>,
-) -> Result<LoadedScript, ()> {
-    let outcome = outcome.ok_or(())?;
+) -> Result<LoadedScript, JobError> {
+    let outcome = outcome.ok_or(JobError::Type)?;
+    // https://w3c.github.io/ServiceWorker/#update-algorithm — a service worker script may not be behind a redirect; Chromium reports that as a SecurityError, as WPT expects
+    if created.service_worker.is_some() && outcome.redirect_count > 0 {
+        return Err(JobError::Security);
+    }
     if !(200..300).contains(&outcome.status) {
-        return Err(());
+        return Err(JobError::Type);
     }
     if created.module {
         return Ok(LoadedScript {
@@ -2322,12 +2336,12 @@ fn finish_dialed_script(
     }
     // https://html.spec.whatwg.org/multipage/workers.html#fetch-a-classic-worker-script
     if web_origin::from_url(&outcome.final_url) != created.origin {
-        return Err(());
+        return Err(JobError::Type);
     }
     if let Some(content_type) = &outcome.content_type
         && !crate::sniff::extract_mime_type(content_type).is_some_and(|mime| mime.is_javascript())
     {
-        return Err(());
+        return Err(JobError::Type);
     }
     match outcome.body {
         crate::protocol::ResponseBody::Bytes(body) => Ok(LoadedScript {
@@ -2340,7 +2354,7 @@ fn finish_dialed_script(
             csp: response_csp(&outcome.headers),
         }),
         crate::protocol::ResponseBody::Streamed(_) | crate::protocol::ResponseBody::Undecodable => {
-            Err(())
+            Err(JobError::Type)
         }
     }
 }

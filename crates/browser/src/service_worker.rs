@@ -657,7 +657,8 @@ impl State {
             .iter()
             .find_map(|(job, local)| (*local == worker).then_some(*job))
         {
-            self.registry.script_loaded(JobId::new(job), false);
+            self.registry
+                .script_loaded(JobId::new(job), Err(JobError::Type));
         }
         self.held.remove(&worker);
         self.pending.remove(&worker);
@@ -2090,7 +2091,12 @@ impl ServiceWorkerBroker {
     }
 
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
-    pub(crate) fn script_loaded(self: &Arc<Self>, worker: u64, loaded: bool, caller: RendererId) {
+    pub(crate) fn script_loaded(
+        self: &Arc<Self>,
+        worker: u64,
+        loaded: Result<(), JobError>,
+        caller: RendererId,
+    ) {
         self.enter(|state| {
             state.starting_ids.remove(&worker);
             if state
@@ -2107,7 +2113,7 @@ impl ServiceWorkerBroker {
             {
                 state.registry.script_loaded(JobId::new(job), loaded);
             }
-            if loaded {
+            if loaded.is_ok() {
                 state.registry.worker_started(worker);
                 // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc — a job's queued tasks wait for install and onInstalled, so only an already registered worker flushes on start.
                 if !state.job_workers.values().any(|local| *local == worker) {

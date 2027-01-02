@@ -171,10 +171,20 @@ pub(crate) struct NullServices {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ServiceWorkerHostEvent {
-    ScriptLoaded { worker: u64, loaded: bool },
-    InstallFinished { worker: u64, success: bool },
-    ActivateFinished { worker: u64 },
-    Stopped { worker: u64 },
+    ScriptLoaded {
+        worker: u64,
+        loaded: Result<(), service_workers::JobError>,
+    },
+    InstallFinished {
+        worker: u64,
+        success: bool,
+    },
+    ActivateFinished {
+        worker: u64,
+    },
+    Stopped {
+        worker: u64,
+    },
 }
 
 impl NullServices {
@@ -670,7 +680,11 @@ impl ServiceWorkerHost for NullServices {
     ) {
     }
 
-    fn service_worker_script_loaded(&self, worker: u64, loaded: bool) {
+    fn service_worker_script_loaded(
+        &self,
+        worker: u64,
+        loaded: Result<(), service_workers::JobError>,
+    ) {
         self.service_worker_events
             .lock()
             .push(ServiceWorkerHostEvent::ScriptLoaded { worker, loaded });

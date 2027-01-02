@@ -2809,7 +2809,7 @@ pub trait ServiceWorkerHost: Send + Sync + 'static {
     fn post_client_message(&self, worker: u64, client: &ClientId, data: &str, ports: &[String]);
 
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
-    fn service_worker_script_loaded(&self, worker: u64, loaded: bool);
+    fn service_worker_script_loaded(&self, worker: u64, loaded: Result<(), JobError>);
 
     // https://w3c.github.io/ServiceWorker/#installation-algorithm — steps 10-21
     fn service_worker_install_finished(&self, worker: u64, success: bool);

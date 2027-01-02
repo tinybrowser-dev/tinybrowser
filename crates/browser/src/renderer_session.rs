@@ -866,7 +866,7 @@ impl ServiceWorkerHost for HostServices {
         });
     }
 
-    fn service_worker_script_loaded(&self, worker: u64, loaded: bool) {
+    fn service_worker_script_loaded(&self, worker: u64, loaded: Result<(), JobError>) {
         self.send(worker::ScriptLoaded { worker, loaded });
     }
 

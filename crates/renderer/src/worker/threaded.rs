@@ -83,6 +83,8 @@ mod native {
     use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
 
+    use service_workers::JobError;
+
     use crate::js::{FrameRuntime, SharedJsRuntime};
     use crate::protocol::DialRequest;
 
@@ -167,7 +169,11 @@ mod native {
         commands: &Receiver<QueuedCommand>,
         state: &WorkerThreadState,
         startup_guard: BusyGuard,
-    ) -> Option<(Result<LoadedScript, ()>, Vec<WorkerCommand>, BusyGuard)> {
+    ) -> Option<(
+        Result<LoadedScript, JobError>,
+        Vec<WorkerCommand>,
+        BusyGuard,
+    )> {
         if state.terminate.load(Ordering::Acquire) {
             return None;
         }
@@ -189,7 +195,7 @@ mod native {
             if remaining.is_zero() {
                 cancel();
                 return Some((
-                    Err(()),
+                    Err(JobError::Type),
                     deferred,
                     BusyGuard::acquire(&state.active, &state.wake),
                 ));
@@ -214,7 +220,7 @@ mod native {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     cancel();
                     return Some((
-                        Err(()),
+                        Err(JobError::Type),
                         deferred,
                         BusyGuard::acquire(&state.active, &state.wake),
                     ));
@@ -270,21 +276,19 @@ mod native {
             finish_worker_thread(directory, state, service_worker);
             return;
         }
-        let Ok(loaded) = loaded else {
-            if !report_service_worker_script_loaded(created, &runtime, false) {
-                report_worker_load_failure(created, &runtime);
-            }
-            finish_worker_thread(directory, state, service_worker);
-            return;
-        };
-        let Ok(mut worker) =
+        let started = loaded.and_then(|loaded| {
             Worker::from_loaded(created, loaded, &runtime, &js_runtime, commands_tx, state)
-        else {
-            if !report_service_worker_script_loaded(created, &runtime, false) {
-                report_worker_load_failure(created, &runtime);
+                .map_err(|()| JobError::Type)
+        });
+        let mut worker = match started {
+            Ok(worker) => worker,
+            Err(error) => {
+                if !report_service_worker_script_loaded(created, &runtime, Err(error)) {
+                    report_worker_load_failure(created, &runtime);
+                }
+                finish_worker_thread(directory, state, service_worker);
+                return;
             }
-            finish_worker_thread(directory, state, service_worker);
-            return;
         };
         let realm = created
             .service_worker
@@ -295,8 +299,12 @@ mod native {
         drain_until_idle(&mut worker, &state.terminate);
         if created.service_worker.is_some() {
             // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8 — a script that fails to evaluate never reaches the install event.
-            let loaded = !worker.is_closed() && !state.terminate.load(Ordering::Acquire);
-            report_service_worker_script_loaded(created, &runtime, loaded);
+            let running = !worker.is_closed() && !state.terminate.load(Ordering::Acquire);
+            report_service_worker_script_loaded(
+                created,
+                &runtime,
+                running.then_some(()).ok_or(JobError::Type),
+            );
         }
         worker.settle_waiters();
         for command in deferred {
