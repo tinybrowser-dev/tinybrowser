@@ -238,3 +238,45 @@ fn a_formatted_number_splits_into_its_parts() {
         ])
     );
 }
+
+const NESTED_WRITES: &str = r#"<!doctype html><body><script>
+document.write("<script>document.write('<i>1</i>')<\/script><i>2</i>");
+document.write("<i>3</i>");
+</script><i>4</i><script>
+document.write("<script src=/blocking.js><\/script>");
+const added = document.createElement('script');
+added.textContent = "document.write('<i>7</i>')";
+document.body.append(added);
+document.write("<i>8</i>");
+</script><i>9</i>"#;
+
+// https://html.spec.whatwg.org/multipage/parsing.html#insertion-point — a script the parser runs writes ahead of what an outer script left unread, and a script added through the DOM writes at the insertion point of the script that added it.
+#[test]
+fn a_nested_document_write_goes_before_the_rest_of_the_outer_one() {
+    let (listener, origin) = server();
+    let _server = TestServer::serve_on(
+        listener,
+        vec![
+            ("/", ok("text/html", NESTED_WRITES.as_bytes())),
+            (
+                "/blocking.js",
+                ok(
+                    "text/javascript",
+                    b"document.write('<i>5</i>'); document.write('<i>6</i>');",
+                ),
+            ),
+        ],
+    );
+    let (_fixture, mut client, session) =
+        open_page("tinybrowser-nested-write", &format!("http://{origin}/"));
+    let order = evaluate(
+        &mut client,
+        &session,
+        "new Promise(resolve => {
+            const read = () => resolve(Array.from(document.querySelectorAll('i'), i => i.textContent).join(''));
+            if (document.readyState === 'complete') read();
+            else addEventListener('load', read);
+        })",
+    );
+    assert_eq!(order, "123456789");
+}

@@ -254,6 +254,8 @@ pub struct HtmlParser {
     network_input: BufferQueue,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
     script_input: BufferQueue,
+    // https://html.spec.whatwg.org/multipage/parsing.html#insertion-point — one queue for each parser-run script that is running now, innermost last; it holds what that script wrote and the parser has not read.
+    nested_script_input: RefCell<Vec<BufferQueue>>,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     network_closed: bool,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
@@ -475,6 +477,7 @@ impl HtmlParser {
             document_element,
             network_input: BufferQueue::default(),
             script_input: BufferQueue::default(),
+            nested_script_input: RefCell::new(Vec::new()),
             network_closed: false,
             script_bytes: Cell::new(0),
             script_created,
@@ -522,13 +525,41 @@ impl HtmlParser {
             return false;
         }
         self.script_bytes.set(pending);
-        self.script_input.push_back(StrTendril::from(text));
+        self.with_script_input(|input| input.push_back(StrTendril::from(text)));
         true
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#scriptEndTag — "Let the old insertion point have the same value as the current insertion point."
+    pub fn begin_insertion_point(&self) {
+        self.nested_script_input
+            .borrow_mut()
+            .push(BufferQueue::default());
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#scriptEndTag — "Let the insertion point have the value of the old insertion point." What the script wrote stays ahead of it.
+    pub fn end_insertion_point(&self) {
+        let Some(written) = self.nested_script_input.borrow_mut().pop() else {
+            return;
+        };
+        let mut chunks = Vec::new();
+        while let Some(chunk) = written.pop_front() {
+            chunks.push(chunk);
+        }
+        self.with_script_input(|input| {
+            for chunk in chunks.into_iter().rev() {
+                input.push_front(chunk);
+            }
+        });
+    }
+
+    fn with_script_input<T>(&self, operation: impl FnOnce(&BufferQueue) -> T) -> T {
+        let nested = self.nested_script_input.borrow();
+        operation(nested.last().unwrap_or(&self.script_input))
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps — only the written text runs; the network queue is what lies past the insertion point.
     pub fn feed_script(&self) -> ParseChunk {
-        self.feed_queue(&self.script_input)
+        self.with_script_input(|input| self.feed_queue(input))
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
@@ -540,7 +571,13 @@ impl HtmlParser {
     fn feed_queue(&self, queue: &BufferQueue) -> ParseChunk {
         loop {
             if queue.is_empty() {
-                if self.script_input.is_empty() {
+                if self.script_input.is_empty()
+                    && self
+                        .nested_script_input
+                        .borrow()
+                        .iter()
+                        .all(BufferQueue::is_empty)
+                {
                     self.script_bytes.set(0);
                 }
                 return ParseChunk::Idle;
@@ -559,7 +596,7 @@ impl HtmlParser {
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-write-steps
     #[must_use]
     pub fn script_pending(&self) -> bool {
-        !self.script_input.is_empty()
+        self.with_script_input(|input| !input.is_empty())
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end

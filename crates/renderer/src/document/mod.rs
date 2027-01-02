@@ -4950,10 +4950,24 @@ impl Document {
             self.fire_js(|js| js.fire_node_error(element));
             return;
         };
-        self.with_neutralized_document(element, |this| {
-            this.eval_classic(&source, Some(element), 1, &filename);
+        self.at_insertion_point(|this| {
+            this.with_neutralized_document(element, |this| {
+                this.eval_classic(&source, Some(element), 1, &filename);
+            });
         });
         self.fire_js(|js| js.fire_node_load(element));
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#execute-the-pending-parsing-blocking-scripts — "Let the insertion point be just before the next input character."
+    fn at_insertion_point(&mut self, operation: impl FnOnce(&mut Self)) {
+        let document = self.world.borrow().main_document_id();
+        if let Some(document) = document {
+            self::parser::begin_insertion_point(&self.world, document);
+        }
+        operation(self);
+        if let Some(document) = document {
+            self::parser::end_insertion_point(&self.world, document);
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#fetch-a-classic-script
@@ -5905,7 +5919,9 @@ impl Document {
             let filename = self.url.as_str().to_owned();
             // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
             if self.world.borrow().is_main_document_node(element) {
-                self.eval_classic(&source, Some(element), line, &filename);
+                self.at_insertion_point(|this| {
+                    this.eval_classic(&source, Some(element), line, &filename);
+                });
             }
             self.resume_scripts();
             return;

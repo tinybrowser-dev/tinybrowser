@@ -430,6 +430,12 @@ enum Feed {
     ScriptOnly,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputSource {
+    Script,
+    Network { closed: bool },
+}
+
 fn drive_input(world: &Rc<RefCell<World>>, document: u32, feed: Feed, stops: ParserStops) -> Drive {
     loop {
         // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes — handlers, base, meta and option selectedness must exist before a parser-inserted script runs.
@@ -439,7 +445,7 @@ fn drive_input(world: &Rc<RefCell<World>>, document: u32, feed: Feed, stops: Par
         }
         if let Some((pending, started)) = take_pending_parser_script(world, document) {
             deliver_parser_mutations(world, document);
-            if !prepare(world, document, pending, started) {
+            if !prepare_at_insertion_point(world, document, pending, started) {
                 return Drive::Blocked;
             }
             continue;
@@ -447,7 +453,7 @@ fn drive_input(world: &Rc<RefCell<World>>, document: u32, feed: Feed, stops: Par
         if world.borrow().doc().state.pending_blocking_script.is_some() {
             return Drive::Blocked;
         }
-        let (chunk, closed) = {
+        let (chunk, source) = {
             let Some(parser) = world
                 .borrow()
                 .doc_mut()
@@ -469,11 +475,12 @@ fn drive_input(world: &Rc<RefCell<World>>, document: u32, feed: Feed, stops: Par
                 return Drive::Finished;
             }
             if parser.script_pending() {
-                (parser.feed_script(), false)
+                (parser.feed_script(), InputSource::Script)
             } else if feed == Feed::ScriptOnly {
                 return Drive::Idle;
             } else {
-                (parser.feed_network(), parser.network_closed())
+                let closed = parser.network_closed();
+                (parser.feed_network(), InputSource::Network { closed })
             }
         };
         // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
@@ -496,17 +503,19 @@ fn drive_input(world: &Rc<RefCell<World>>, document: u32, feed: Feed, stops: Par
                     continue;
                 }
                 deliver_parser_mutations(world, document);
-                if !prepare(world, document, node, false) {
+                if !prepare_at_insertion_point(world, document, node, false) {
                     return Drive::Blocked;
                 }
             }
-            ParseChunk::Idle => {
-                if closed {
+            // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — the network input follows what the scripts wrote.
+            ParseChunk::Idle => match source {
+                InputSource::Script => {}
+                InputSource::Network { closed: false } => return Drive::Idle,
+                InputSource::Network { closed: true } => {
                     finish(world, document);
                     return Drive::Finished;
                 }
-                return Drive::Idle;
-            }
+            },
         }
     }
 }
@@ -606,6 +615,32 @@ fn prepare_inline_classic_script(
         }
     });
     true
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#scriptEndTag — the script writes ahead of the input an outer script left unread.
+pub(super) fn begin_insertion_point(world: &Rc<RefCell<World>>, document: u32) {
+    if let Some(parser) = world.borrow().doc().state.html_parsers.get(&document) {
+        parser.begin_insertion_point();
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#scriptEndTag
+pub(super) fn end_insertion_point(world: &Rc<RefCell<World>>, document: u32) {
+    if let Some(parser) = world.borrow().doc().state.html_parsers.get(&document) {
+        parser.end_insertion_point();
+    }
+}
+
+fn prepare_at_insertion_point(
+    world: &Rc<RefCell<World>>,
+    document: u32,
+    node: NodeId,
+    already_started_by_parser: bool,
+) -> bool {
+    begin_insertion_point(world, document);
+    let parser_continues = prepare(world, document, node, already_started_by_parser);
+    end_insertion_point(world, document);
+    parser_continues
 }
 
 // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
