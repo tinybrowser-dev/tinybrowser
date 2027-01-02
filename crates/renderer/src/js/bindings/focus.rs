@@ -1,3 +1,4 @@
+use layout::stylo_taffy::CopyStyleGetters;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -165,8 +166,10 @@ fn is_rendered(base: layout::DocRef<'_>, node: NodeId) -> bool {
     }
     let mut cursor = Some(node);
     while let Some(current) = cursor {
-        let display = base.resolved_style_value(current, "display");
-        if display.eq_ignore_ascii_case("none") {
+        let hidden = base
+            .primary_styles(current)
+            .is_none_or(|style| style.clone_display().is_none());
+        if hidden {
             return false;
         }
         cursor = base
