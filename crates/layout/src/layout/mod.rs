@@ -701,7 +701,7 @@ impl LayoutPassState<'_> {
                         doc: self,
                         ctx: context,
                     };
-                    let grid = compute_grid_layout(&mut table_wrapper, node_id, inputs);
+                    let grid = table::layout_table_grid(&mut table_wrapper, node_id, inputs);
                     let context = table_wrapper.ctx;
                     let initial_grid_size = grid.size;
                     let mut output = if context.captions.is_empty() {
