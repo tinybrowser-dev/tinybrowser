@@ -159,3 +159,47 @@ fn a_loaded_face_keeps_its_font_after_the_page_transfers_the_source_buffer() {
         serde_json::json!([0, "loaded", [200, 200], 200, false])
     );
 }
+
+// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-filltext
+// https://drafts.csswg.org/css-fonts-4/#font-weight-prop
+#[test]
+fn a_canvas_draws_a_variable_font_at_its_weight() {
+    let font = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/third_party/wpt/css/css-fonts/variations/resources/Inter.var.subset.ttf"
+    ))
+    .expect("variable font");
+    let font: &'static [u8] = Box::leak(font.into_boxed_slice());
+    let server = TestServer::start(
+        vec![
+            (
+                "/start",
+                ok(
+                    "text/html",
+                    b"<!doctype html><style>@font-face { font-family: V; src: url(/v.ttf); font-weight: 100 900 }</style>",
+                ),
+            ),
+            ("/v.ttf", ok("font/ttf", font)),
+        ],
+        None,
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-canvas-variable-font",
+        &format!("http://{}/start", server.address()),
+    );
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "Promise.all([200, 800].map(weight => document.fonts.load(`${weight} 60px V`))).then(() => { \
+             const ink = weight => { \
+               const context = document.createElement('canvas').getContext('2d'); \
+               context.font = `${weight} 60px V`; \
+               context.fillText('a', 10, 70); \
+               return context.getImageData(0, 0, 100, 100).data.filter((_, index) => index % 4 === 3) \
+                 .reduce((sum, alpha) => sum + alpha, 0); }; \
+             return ink(200) > 0 && ink(800) > ink(200) * 2; })",
+        ),
+        serde_json::json!(true)
+    );
+}

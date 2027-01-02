@@ -4,7 +4,7 @@ use parley::{
     FontContext, FontFamily, FontWidth, Language, LayoutContext, PositionedLayoutItem,
     StyleProperty,
 };
-use skrifa::instance::{LocationRef, Size};
+use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::types::Tag;
 use skrifa::raw::{FontRead as _, TableProvider as _};
@@ -303,6 +303,13 @@ struct FontMetrics {
     ideographic: f32,
 }
 
+fn variation_coords(run: &parley::layout::Run<'_, [u8; 4]>) -> Vec<NormalizedCoord> {
+    run.normalized_coords()
+        .iter()
+        .map(|coord| NormalizedCoord::from_bits(coord.to_bits()))
+        .collect()
+}
+
 fn base_baselines(font: &FontRef<'_>, size: f32) -> Option<(f32, f32)> {
     let data = font.table_data(Tag::new(b"BASE"))?;
     let base = skrifa::raw::tables::base::Base::read(data).ok()?;
@@ -343,7 +350,9 @@ fn layout_font_metrics(layout: &parley::Layout<[u8; 4]>, size: f32) -> FontMetri
             let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
                 continue;
             };
-            let metrics = font_ref.metrics(Size::new(run.font_size()), LocationRef::default());
+            let coords = variation_coords(run);
+            let location = LocationRef::new(&coords);
+            let metrics = font_ref.metrics(Size::new(run.font_size()), location);
             // https://html.spec.whatwg.org/multipage/canvas.html#textmetrics
             let raw_ascent = metrics.ascent.max(0.0);
             let raw_descent = (-metrics.descent).max(0.0);
@@ -414,13 +423,14 @@ fn glyph_path(
                 continue;
             };
             let outlines = font_ref.outline_glyphs();
+            let coords = variation_coords(shape_run);
             for glyph in run.positioned_glyphs() {
                 let Some(outline) = outlines.get(GlyphId::new(glyph.id)) else {
                     continue;
                 };
                 let settings = DrawSettings::unhinted(
                     Size::new(shape_run.font_size()),
-                    LocationRef::default(),
+                    LocationRef::new(&coords),
                 );
                 let mut pen = GlyphPen::new();
                 if outline.draw(settings, &mut pen).is_err() {
