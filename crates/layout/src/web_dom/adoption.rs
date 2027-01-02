@@ -295,6 +295,21 @@ pub fn materialize_children(
     Ok(fragment)
 }
 
+// https://html.spec.whatwg.org/multipage/parsing.html#parsing-html-fragments
+pub fn materialize_fragment_for(
+    doc: &mut WebDocMut<'_>,
+    parent: NodeId,
+    snapshots: &[ImportSnapshot],
+) -> std::result::Result<NodeId, TreeError> {
+    let fragment = materialize_children(doc, snapshots, Registries::Copy)?;
+    if let Err(error) = crate::web_dom::insertion::ensure_can_contain(doc.base(), parent, fragment)
+    {
+        doc.base_mut().mutate().remove_and_drop_node(fragment);
+        return Err(error);
+    }
+    Ok(fragment)
+}
+
 // https://html.spec.whatwg.org/multipage/scripting.html#the-template-element
 #[must_use]
 pub fn lockstep_children(

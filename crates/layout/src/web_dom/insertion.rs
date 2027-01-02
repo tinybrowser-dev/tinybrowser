@@ -508,18 +508,20 @@ pub fn ensure_parented(
 }
 
 // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insert-validity
-pub fn ensure_no_cycle(
+pub fn ensure_can_contain(
     base: crate::DocRef<'_>,
     parent: NodeId,
     node: NodeId,
 ) -> Result<(), TreeError> {
     // https://dom.spec.whatwg.org/#concept-tree-host-including-inclusive-ancestor
+    let mut depth = 0;
     let mut cursor = Some(parent);
     while let Some(current) = cursor {
         if current == node {
             return Err(TreeError::Hierarchy);
         }
-        cursor = base.get_node(current).and_then(|candidate| {
+        depth += 1;
+        cursor = base.tree().get(current).and_then(|candidate| {
             candidate.parent.or(match &candidate.data {
                 NodeData::Fragment { host } => *host,
                 NodeData::ShadowRoot { host, .. } => Some(*host),
@@ -527,7 +529,39 @@ pub fn ensure_no_cycle(
             })
         });
     }
+    if depth + tree_height(base.tree(), node) > MAX_TREE_DEPTH {
+        return Err(TreeError::TooDeep);
+    }
     Ok(())
+}
+
+// https://infra.spec.whatwg.org/#algorithm-limits — a walk over a tree may recurse once per level; Blink stops an XML document at this depth (kMaxXMLTreeDepth in xml_document_parser.cc).
+pub const MAX_TREE_DEPTH: usize = 5000;
+
+// https://dom.spec.whatwg.org/#concept-tree-host-including-inclusive-ancestor
+#[must_use]
+pub fn tree_height(tree: &dom::tree::NodeTree, root: NodeId) -> usize {
+    let mut height = 0;
+    let mut pending: smallvec::SmallVec<[(NodeId, usize); 16]> = smallvec::smallvec![(root, 1)];
+    while let Some((id, depth)) = pending.pop() {
+        let Some(node) = tree.get(id) else {
+            continue;
+        };
+        height = height.max(depth);
+        if id != root
+            && let Some(next) = node.next_sibling
+        {
+            pending.push((next, depth));
+        }
+        let element = node.element_data();
+        let below = [
+            node.first_child_id(),
+            element.and_then(crate::ElementData::shadow_root),
+            element.and_then(crate::ElementData::template_contents),
+        ];
+        pending.extend(below.into_iter().flatten().map(|child| (child, depth + 1)));
+    }
+    height
 }
 
 // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insertion-validity
@@ -610,7 +644,7 @@ pub fn ensure_can_move(
         return Err(TreeError::Hierarchy);
     }
     // https://dom.spec.whatwg.org/#concept-tree-host-including-inclusive-ancestor
-    ensure_no_cycle(base, parent, node)?;
+    ensure_can_contain(base, parent, node)?;
     match target {
         MoveTarget::Before(child) => {
             ensure_parented(base, parent, *child)?;

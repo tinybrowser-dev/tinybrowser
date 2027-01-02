@@ -10,8 +10,8 @@ use crate::prompt::PromptHandler;
 use crate::renderer_session::{HostClient, Session, SessionSetup};
 use crate::wire::ToRenderer;
 
-// https://html.spec.whatwg.org/multipage/browsers.html#top-level-browsing-context — deep DOM and layout walks recurse past Rust's 2 MiB default thread stack, so a renderer thread reserves the platform main-thread stack size.
-const RENDERER_STACK_BYTES: usize = 8 * 1024 * 1024;
+// https://html.spec.whatwg.org/multipage/browsers.html#top-level-browsing-context — deep DOM and layout walks recurse past Rust's 2 MiB default thread stack, so a renderer thread reserves room for a tree at the depth limits (MAX_TREE_DEPTH, MAX_RENDERED_DEPTH). The system only backs the pages a walk touches.
+const RENDERER_STACK_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct RendererOptions {

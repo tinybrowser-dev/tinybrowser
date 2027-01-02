@@ -290,7 +290,9 @@ pub(crate) fn throw_dom(ctx: &Ctx<'_>, name: &str, message: &str) -> rquickjs::E
 // https://dom.spec.whatwg.org/#dom-domerror
 pub(crate) fn throw_dom_error(ctx: &Ctx<'_>, err: TreeError) -> rquickjs::Error {
     match err {
-        TreeError::Hierarchy => throw_dom(ctx, "HierarchyRequestError", &err.to_string()),
+        TreeError::Hierarchy | TreeError::TooDeep => {
+            throw_dom(ctx, "HierarchyRequestError", &err.to_string())
+        }
         TreeError::NotFound => throw_dom(ctx, "NotFoundError", &err.to_string()),
         TreeError::Stale => Exception::throw_type(ctx, &err.to_string()),
     }

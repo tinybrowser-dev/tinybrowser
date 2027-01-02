@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
 
 use crate::node::Attribute;
+use crate::web_dom::insertion::MAX_TREE_DEPTH;
 use crate::{
     CustomElementRegistry, DocumentMutator, HtmlParserProvider, NodeData, NodeId, ShadowRootInit,
     is_valid_custom_element_name, local_name, ns,
@@ -124,6 +125,7 @@ pub struct DocumentHtmlParser<H: DocMutator> {
 
     pub quirks_mode: Cell<QuirksMode>,
     pub is_xml: bool,
+    open_xml_elements: Cell<usize>,
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-html-fragments
     fragment_registry: Option<CustomElementRegistry>,
@@ -174,6 +176,7 @@ impl<H: DocMutator> DocumentHtmlParser<H> {
             errors: RefCell::new(Vec::new()),
             quirks_mode: Cell::new(QuirksMode::NoQuirks),
             is_xml: false,
+            open_xml_elements: Cell::new(0),
             fragment_registry: None,
         }
     }
@@ -215,6 +218,22 @@ impl<H: DocMutator> DocumentHtmlParser<H> {
                 doc.look_up_custom_element_registry(intended_parent)
                     .inherited()
             })
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/xml/parser/xml_document_parser.cc — PushCurrentNode: a document nested past kMaxXMLTreeDepth is a fatal error.
+    fn can_nest_xml(&self, child: NodeId) -> bool {
+        let is_element = self.document_mutator.with_document_of(child, |doc| {
+            doc.get_node(child)
+                .is_some_and(|node| node.element_data().is_some())
+        });
+        if !self.is_xml || !is_element {
+            return true;
+        }
+        self.open_xml_elements.update(|open| open + 1);
+        if self.open_xml_elements.get() == MAX_TREE_DEPTH {
+            self.parse_error(Cow::Borrowed("Excessive node nesting."));
+        }
+        self.open_xml_elements.get() < MAX_TREE_DEPTH
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#insert-an-element-at-the-adjusted-insertion-location
@@ -508,7 +527,7 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
         // https://html.spec.whatwg.org/multipage/semantics.html#the-style-element — the `_parsing` mutations defer `<style>` recording to `pop`, so streaming text chunks do not reparse partial CSS.
         let inserted = match child {
             NodeOrText::AppendNode(id) => {
-                if !self.can_insert(*parent_id, id) {
+                if !self.can_nest_xml(id) || !self.can_insert(*parent_id, id) {
                     return;
                 }
                 self.document_mutator.adopt_into_document_of(*parent_id, id);
@@ -616,6 +635,9 @@ impl<H: DocMutator> TreeSink for DocumentHtmlParser<H> {
 
     // https://html.spec.whatwg.org/multipage/semantics.html#the-style-element — "Update a style block" when the `<style>` element is popped off the stack of open elements (also at EOF, when html5ever drains that stack).
     fn pop(&self, elem: &Self::Handle) {
+        if self.is_xml {
+            self.open_xml_elements.update(|open| open.saturating_sub(1));
+        }
         let (is_style, is_option) = self.document_mutator.with_document_of(*elem, |doc| {
             doc.get_node(*elem)
                 .filter(|node| node.flags.is_in_document())

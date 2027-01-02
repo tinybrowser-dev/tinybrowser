@@ -284,7 +284,9 @@ impl Document {
         {
             let world = self.world.borrow();
             world
-                .with_document(root, |parsed| collect_nodes(parsed, root, &mut nodes))
+                .with_document(root, |parsed| {
+                    collect_nodes(parsed, root, MAX_NODE_TREE_DEPTH, &mut nodes);
+                })
                 .ok_or_else(|| TabError::Dom {
                     message: "no document".to_owned(),
                 })?;
@@ -298,7 +300,9 @@ impl Document {
         }
         let world = self.world.borrow();
         let root = world
-            .with_document(root, |parsed| dom_node(&world, parsed, root, &ids))
+            .with_document(root, |parsed| {
+                dom_node(&world, parsed, root, MAX_NODE_TREE_DEPTH, &ids)
+            })
             .flatten()
             .ok_or_else(|| TabError::Dom {
                 message: "no document".to_owned(),
@@ -986,13 +990,24 @@ fn is_editable_control(
     })
 }
 
-fn collect_nodes(parsed: crate::documents::ParsedRef<'_>, root: NodeId, out: &mut Vec<NodeId>) {
+// https://chromium.googlesource.com/deps/inspector_protocol/+/refs/heads/main/crdtp/cbor.cc — kStackLimit: a protocol message nests at most 300 levels, and a node takes two. A node at the limit reports its `childNodeCount` without its children.
+const MAX_NODE_TREE_DEPTH: usize = 140;
+
+fn collect_nodes(
+    parsed: crate::documents::ParsedRef<'_>,
+    root: NodeId,
+    depth: usize,
+    out: &mut Vec<NodeId>,
+) {
     let Some(node) = parsed.base().get_node(root) else {
         return;
     };
     out.push(root);
+    if depth == 0 {
+        return;
+    }
     for child in node.children_iter(parsed.base().tree()) {
-        collect_nodes(parsed, child, out);
+        collect_nodes(parsed, child, depth - 1, out);
     }
 }
 
@@ -1026,6 +1041,7 @@ fn dom_node(
     world: &World,
     parsed: crate::documents::ParsedRef<'_>,
     node: NodeId,
+    depth: usize,
     ids: &HashMap<NodeId, u64>,
 ) -> Option<DomNode> {
     let data = &parsed.base().get_node(node)?.data;
@@ -1061,12 +1077,20 @@ fn dom_node(
         }
         NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } | NodeData::AnonymousBlock(_) => {}
     }
-    let children: Vec<DomNode> = parsed
-        .base()
-        .get_node(node)?
-        .children_iter(parsed.base().tree())
-        .filter_map(|child| dom_node(world, parsed, child, ids))
-        .collect();
+    let child_ids = || {
+        parsed
+            .base()
+            .tree()
+            .children(node)
+            .filter(|&child| parsed.base().get_node(child).is_some())
+    };
+    let children: Vec<DomNode> = if depth == 0 {
+        Vec::new()
+    } else {
+        child_ids()
+            .filter_map(|child| dom_node(world, parsed, child, depth - 1, ids))
+            .collect()
+    };
     Some(DomNode {
         node_id: ids.get(&node).copied().unwrap_or_default(),
         backend_node_id: ids.get(&node).copied().unwrap_or_default(),
@@ -1075,7 +1099,7 @@ fn dom_node(
         local_name,
         node_value,
         attributes,
-        child_node_count: u32::try_from(children.len()).unwrap_or(u32::MAX),
+        child_node_count: u32::try_from(child_ids().count()).unwrap_or(u32::MAX),
         children,
         document_url,
         base_url,

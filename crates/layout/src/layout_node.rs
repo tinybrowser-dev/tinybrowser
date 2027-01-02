@@ -25,6 +25,7 @@ pub trait LayoutNodeExt {
         layout: &crate::LayoutTable,
         scale: f32,
     ) -> Option<Affine>;
+    fn is_unstyled_element(&self, styles: &StyleTable) -> bool;
     fn display_style(&self, styles: &StyleTable) -> Option<StyloDisplay>;
     fn is_or_contains_block(&self, tree: &NodeTree, styles: &StyleTable) -> bool;
     fn any_child_is_or_contains_block(&self, tree: &NodeTree, styles: &StyleTable) -> bool;
@@ -223,10 +224,18 @@ impl LayoutNodeExt for Node {
 
     // https://html.spec.whatwg.org/multipage/rendering.html#button-layout
     // https://drafts.csswg.org/css-display/#layout-specific-display
+    // https://drafts.csswg.org/css-display-4/#valdef-display-none — the style traversal skips an element that cannot be rendered.
+    fn is_unstyled_element(&self, styles: &StyleTable) -> bool {
+        self.element_data().is_some() && styles.primary_styles(self.id).is_none()
+    }
+
     fn display_style(&self, styles: &StyleTable) -> Option<StyloDisplay> {
-        let display = styles.primary_styles(self.id).as_ref()?.clone_display();
+        let style = styles.primary_styles(self.id);
         let Some(element) = self.element_data() else {
-            return Some(display);
+            return style.as_ref().map(|style| style.clone_display());
+        };
+        let Some(display) = style.as_ref().map(|style| style.clone_display()) else {
+            return Some(StyloDisplay::None);
         };
         Some(if element.is_button_input() {
             crate::stylo_taffy::convert::button_input_display(display)

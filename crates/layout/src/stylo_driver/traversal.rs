@@ -28,7 +28,7 @@ use servo_style::{
     shared_lock::StylesheetGuards,
     stylist::RuleInclusion,
     thread_state::ThreadState,
-    traversal::{DomTraversal, recalc_style_at, resolve_style},
+    traversal::{DomTraversal, clear_descendant_data, recalc_style_at, resolve_style},
     traversal_flags::TraversalFlags,
 };
 
@@ -479,6 +479,9 @@ impl RegisteredSpeculativePainters for RegisteredPaintersImpl {
     }
 }
 
+// https://github.com/WebKit/WebKit/blob/main/Source/WebCore/page/SettingsBase.h — defaultMaximumRenderTreeDepth: an element below this flat-tree depth gets no style and no box.
+const MAX_RENDERED_DEPTH: usize = 512;
+
 pub struct RecalcStyle<'a> {
     context: SharedStyleContext<'a>,
     style_images: &'a crate::layout::box_tree::StyleImageTable,
@@ -517,7 +520,19 @@ impl<'dom> DomTraversal<StyleNode<'dom>> for RecalcStyle<'_> {
             let mut data = unsafe { el.ensure_data() };
             let was_displayed =
                 data.styles.get_primary().is_some() && !data.styles.is_display_none();
-            recalc_style_at(self, context, el, &mut data, note_child);
+            if context.thread_local.current_dom_depth < MAX_RENDERED_DEPTH {
+                recalc_style_at(self, context, el, &mut data, note_child);
+            } else {
+                recalc_style_at(self, context, el, &mut data, |_| {});
+                #[expect(
+                    unsafe_code,
+                    reason = "Stylo clear_descendant_data requires unsafe inside style traversal"
+                )]
+                // SAFETY: no child was noted, so no other worker thread visits this subtree.
+                unsafe {
+                    clear_descendant_data(el);
+                }
+            }
             style::driver::script_animations::apply_to_pseudo_elements(el, &mut data, context);
 
             if was_displayed && data.styles.is_display_none() {
