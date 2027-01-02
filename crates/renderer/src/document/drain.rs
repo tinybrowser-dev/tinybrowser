@@ -5,7 +5,7 @@ use url::Url;
 use super::modules::{ModuleContinuation, ModuleRoot};
 use super::state::DocumentBody;
 use super::{
-    CompletedDial, DialContext, Document, FailedDial, FrameBody, MAX_PENDING_JS_FETCHES,
+    CompletedDial, DialContext, DialId, Document, FailedDial, FrameBody, MAX_PENDING_JS_FETCHES,
     QueuedDial, Task,
 };
 use crate::body_streams::BodyEvent;
@@ -27,6 +27,7 @@ impl Document {
         if self.install_pending_frame_response() {
             return !self.stop.is_set();
         }
+        self.resume_held_dials();
         self.adopt_dial_completions();
         while let Some(id) = self.due_timer() {
             self.tasks.push(TaskSource::Timer, Task::Timer(id));
@@ -110,6 +111,9 @@ impl Document {
         if !self.tasks.is_empty() || self.frame_loads.has_event() || self.dials.has_queued() {
             return true;
         }
+        if self.dials.has_held() && !self.has_ongoing_traversal() {
+            return true;
+        }
         if self.frame_traversals.is_some() || self.world.borrow().has_frame_navigations() {
             return true;
         }
@@ -171,18 +175,55 @@ impl Document {
     fn adopt_dial_completions(&mut self) {
         let AdoptedDials { settled, abandoned } = self.dials.adopt();
         for (id, completed) in settled {
-            match completed {
-                Ok(done) => self.tasks.push(
-                    TaskSource::Networking,
-                    Task::DialFinished(id, Box::new(done)),
-                ),
-                Err(fail) => self
-                    .tasks
-                    .push(TaskSource::Networking, Task::DialFailed(id, fail)),
-            }
+            self.queue_finished_dial(id, completed);
         }
         for completed in abandoned {
             self.abandon_dial(completed);
+        }
+    }
+
+    fn queue_finished_dial(
+        &mut self,
+        id: DialId,
+        completed: Result<CompletedDial, Box<FailedDial>>,
+    ) {
+        let task = match completed {
+            Ok(done) => Task::DialFinished(id, Box::new(done)),
+            Err(fail) => Task::DialFailed(id, fail),
+        };
+        self.tasks.push(TaskSource::Networking, task);
+    }
+
+    fn has_ongoing_traversal(&self) -> bool {
+        self.shared.lock().history.has_ongoing_traversal()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
+    fn resume_held_dials(&mut self) {
+        if self.dials.has_held() && !self.has_ongoing_traversal() {
+            for (id, completed) in self.dials.take_held() {
+                self.queue_finished_dial(id, completed);
+            }
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — a traversal sets the ongoing navigation, which cancels a navigation that did not commit yet, so a finished one waits until the browser applied the traversal.
+    fn run_dial(&mut self, id: DialId, completed: Result<CompletedDial, Box<FailedDial>>) {
+        let context = match &completed {
+            Ok(done) => &done.context,
+            Err(fail) => &fail.context,
+        };
+        if matches!(context, DialContext::FrameLoad { .. }) && self.has_ongoing_traversal() {
+            self.dials.hold(id, completed);
+            return;
+        }
+        if !self.dials.settle(id) {
+            self.abandon_dial(completed);
+            return;
+        }
+        match completed {
+            Ok(done) => self.finish_dial(done),
+            Err(fail) => self.fail_dial(&fail),
         }
     }
 
@@ -511,18 +552,8 @@ impl Document {
     fn run_task(&mut self, task: Task) {
         match task {
             Task::Timer(id) => self.run_timer_task(id),
-            Task::DialFinished(id, done) => {
-                if self.dials.settle(id) {
-                    self.finish_dial(*done);
-                } else {
-                    self.abandon_dial(Ok(*done));
-                }
-            }
-            Task::DialFailed(id, fail) => {
-                if self.dials.settle(id) {
-                    self.fail_dial(&fail);
-                }
-            }
+            Task::DialFinished(id, done) => self.run_dial(id, Ok(*done)),
+            Task::DialFailed(id, fail) => self.run_dial(id, Err(fail)),
             Task::FragmentHashChange { old_url, url } => {
                 self.fire_fragment_hash_change(&old_url, &url);
             }

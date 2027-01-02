@@ -4099,12 +4099,14 @@ impl Tab {
                     .await;
             }
             BrowserEvent::HistoryTraversal {
+                traversal,
                 deltas,
                 steps_since,
                 navigation_generation,
             } => {
                 self.handle_history_traversal(frame, deltas, *steps_since, *navigation_generation)
                     .await;
+                self.finish_history_traversal(*traversal).await;
             }
             BrowserEvent::DocumentOpened => self.handle_document_opened(frame).await,
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
@@ -4160,6 +4162,16 @@ impl Tab {
                 .await;
         }
         self.traverse_queued(deltas, steps_since, frame, navigation_generation)
+            .await;
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — the renderer holds the navigations that finished since it asked for the traversal, also when the traversal was canceled or had nowhere to go.
+    async fn finish_history_traversal(&mut self, traversal: u64) {
+        if !self.binding.is_attached() {
+            return;
+        }
+        let _result = self
+            .renderer_request(command::FinishHistoryTraversal { traversal })
             .await;
     }
 

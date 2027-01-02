@@ -1706,6 +1706,7 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
         Command::HistoryTraverse(request) => answer(engine, request),
         Command::NavigateFragment(request) => answer(engine, request),
         Command::HistoryTraverseFrame(request) => answer(engine, request),
+        Command::FinishHistoryTraversal(request) => answer(engine, request),
         Command::HistoryEvicted(request) => answer(engine, request),
         Command::SetHistory(request) => answer(engine, request),
         Command::StopLoading(request) => answer(engine, request),
@@ -1910,6 +1911,13 @@ impl Apply for command::NavigateFragment {
 impl Apply for command::HistoryTraverseFrame {
     fn apply(self, engine: &mut Engine) -> Result<bool, TabError> {
         engine.traverse_frame_history(self.frame, self.entry, &self.url, &self.history, &self.step)
+    }
+}
+
+impl Apply for command::FinishHistoryTraversal {
+    fn apply(self, engine: &mut Engine) -> Result<(), TabError> {
+        engine.finish_history_traversal(self.traversal);
+        Ok(())
     }
 }
 

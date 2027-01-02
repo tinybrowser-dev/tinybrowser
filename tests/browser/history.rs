@@ -107,7 +107,8 @@ fn a_fragment_step_keeps_the_main_history_mirror_in_sync() {
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
 #[test]
 fn traversals_from_one_task_load_only_the_last_target() {
-    let page = b"<!doctype html><body><iframe id=f src=/a></iframe>";
+    let page = b"<!doctype html><body><script>window.__seen = [];</script>\
+        <iframe id=f src=/a onload='__seen.push(this.contentWindow.__marker)'></iframe>";
     let child = |name: &'static str| {
         ok(
             "text/html",
@@ -128,33 +129,84 @@ fn traversals_from_one_task_load_only_the_last_target() {
         &format!("http://{}/", server.address()),
     );
     let frame = "document.getElementById('f')";
-    let marker = format!("{frame}.contentWindow.__marker");
-    wait_for_value(&mut client, &session, &marker, &serde_json::json!("a"));
-    for name in ["b", "c"] {
+    let seen = "window.__seen.join()";
+    wait_for_value(&mut client, &session, seen, &serde_json::json!("a"));
+    for (name, loaded) in [("b", "a,b"), ("c", "a,b,c")] {
         evaluate(
             &mut client,
             &session,
             &format!("{frame}.contentWindow.location.href = '/{name}'"),
         );
-        wait_for_value(&mut client, &session, &marker, &serde_json::json!(name));
+        wait_for_value(&mut client, &session, seen, &serde_json::json!(loaded));
     }
-    evaluate(
-        &mut client,
-        &session,
-        &format!("window.__seen = []; {frame}.onload = () => window.__seen.push({marker})"),
-    );
 
     evaluate(&mut client, &session, "history.back(); history.forward()");
     evaluate(&mut client, &session, "history.back(); history.back()");
-    let seen = "window.__seen.join()";
-    wait_for_value(&mut client, &session, seen, &serde_json::json!("a"));
+    wait_for_value(&mut client, &session, seen, &serde_json::json!("a,b,c,a"));
 
     evaluate(
         &mut client,
         &session,
         "history.forward(); history.forward()",
     );
-    wait_for_value(&mut client, &session, seen, &serde_json::json!("a,c"));
+    wait_for_value(&mut client, &session, seen, &serde_json::json!("a,b,c,a,c"));
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — a traversal sets the ongoing navigation, which cancels a navigation that did not commit yet and refuses one that starts later.
+#[test]
+fn a_traversal_wins_over_a_navigation_of_the_same_task() {
+    let page = b"<!doctype html><body><iframe id=f src=/a></iframe><script>
+        const frame = document.getElementById('f');
+        const loaded = () => new Promise(resolve =>
+            frame.addEventListener('load', () => setTimeout(resolve), { once: true }));
+        const race = async start => {
+            const shown = new Set();
+            for (let round = 0; round < 20; round++) {
+                frame.contentWindow.location.href = '/b';
+                await loaded();
+                for (let line = 0; line < 1000; line++) console.log(line);
+                start(frame.contentWindow);
+                await loaded();
+                shown.add(frame.contentWindow.__marker);
+            }
+            return [...shown].join();
+        };
+        window.navigateThenBack = () => race(child => {
+            child.location.href = '/c';
+            child.history.back();
+        });
+        window.backThenNavigate = () => race(child => {
+            child.history.back();
+            child.location.href = '/c';
+        });
+    </script>";
+    let child = |name: &'static str| {
+        ok(
+            "text/html",
+            format!("<!doctype html><script>window.__marker = {name:?};</script>").as_bytes(),
+        )
+    };
+    let server = TestServer::start(
+        vec![
+            ("/", ok("text/html", page)),
+            ("/a", child("a")),
+            ("/b", child("b")),
+            ("/c", child("c")),
+        ],
+        None,
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-traversal-wins",
+        &format!("http://{}/", server.address()),
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        "document.getElementById('f').contentWindow.__marker",
+        &serde_json::json!("a"),
+    );
+    assert_eq!(evaluate(&mut client, &session, "navigateThenBack()"), "a");
+    assert_eq!(evaluate(&mut client, &session, "backThenNavigate()"), "a");
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue

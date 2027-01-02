@@ -18,6 +18,9 @@ pub(crate) struct TabHistory {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate — the navigable a "replace" navigation is loading into now.
     replacing: Option<FrameId>,
     last_commit: Option<(FrameId, HistoryHandling)>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — the traversals this renderer asked the browser for, and the last one the browser applied.
+    asked_traversals: u64,
+    applied_traversals: u64,
 }
 
 impl TabHistory {
@@ -110,7 +113,26 @@ impl TabHistory {
         self.published_revision = snapshot.revision;
         self.pending_commits.clear();
         self.last_commit = None;
+        self.applied_traversals = self.asked_traversals;
         self.joint = snapshot.history.clone();
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
+    pub(crate) fn ask_traversal(&mut self) -> u64 {
+        self.asked_traversals = self.asked_traversals.saturating_add(1);
+        self.asked_traversals
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
+    pub(crate) fn finish_traversal(&mut self, traversal: u64) {
+        self.applied_traversals = self
+            .applied_traversals
+            .max(traversal.min(self.asked_traversals));
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — a traversal the browser has not applied yet may cancel any navigation that did not commit.
+    pub(crate) fn has_ongoing_traversal(&self) -> bool {
+        self.applied_traversals < self.asked_traversals
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — a snapshot built before the browser saw a published change is older than this mirror.

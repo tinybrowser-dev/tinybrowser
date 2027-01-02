@@ -544,6 +544,8 @@ pub enum BrowserEvent {
     },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue — the traversals one task asked for travel together, so the browser can tell which loads the later ones replace.
     HistoryTraversal {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — the browser names it again when it applied these traversals.
+        traversal: u64,
         deltas: Vec<i32>,
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#sync-navigation-steps-queue-jumping-examples — the synchronous navigations this renderer finished after the first of these was queued.
         steps_since: u64,

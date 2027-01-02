@@ -2818,6 +2818,15 @@ impl Engine {
         Ok(true)
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
+    pub fn finish_history_traversal(&mut self, traversal: u64) {
+        self.runtime
+            .shared
+            .lock()
+            .history
+            .finish_traversal(traversal);
+    }
+
     // https://w3c.github.io/ServiceWorker/#extendableevent-interface
     pub fn receive_service_worker(
         &mut self,
@@ -3212,10 +3221,14 @@ impl Engine {
                 self.remove_subtree(container, NestedHistory::Destroyed);
             }
             self.apply_navigations(navigations);
-            let step = self.runtime.shared.lock().history.current_step();
             self.deferred_events
                 .extend(traversals.into_iter().map(|(frame, queued)| {
+                    let (step, traversal) = {
+                        let history = &mut self.runtime.shared.lock().history;
+                        (history.current_step(), history.ask_traversal())
+                    };
                     let event = BrowserEvent::HistoryTraversal {
+                        traversal,
                         deltas: queued.deltas,
                         steps_since: step.saturating_sub(queued.step),
                         navigation_generation: self.frame_nav_gen.get(&frame).copied().unwrap_or(0),

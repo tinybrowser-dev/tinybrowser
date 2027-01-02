@@ -38,6 +38,8 @@ pub(crate) struct DialLedger {
     rx: Receiver<(DialId, Result<CompletedDial, Box<FailedDial>>)>,
     queued: VecDeque<QueuedEntry>,
     in_flight: HashMap<DialId, InFlightDial>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step — finished navigations that wait for an ongoing traversal.
+    held: Vec<(DialId, Result<CompletedDial, Box<FailedDial>>)>,
     next_id: DialId,
     pending: Arc<AtomicUsize>,
     stop: Arc<Stop>,
@@ -52,6 +54,7 @@ impl DialLedger {
             rx,
             queued: VecDeque::new(),
             in_flight: HashMap::new(),
+            held: Vec::new(),
             next_id: DialId::default(),
             pending: Arc::new(AtomicUsize::new(0)),
             stop,
@@ -145,6 +148,18 @@ impl DialLedger {
             adopted.settled.push((id, completed));
         }
         adopted
+    }
+
+    pub(crate) fn hold(&mut self, id: DialId, completed: Result<CompletedDial, Box<FailedDial>>) {
+        self.held.push((id, completed));
+    }
+
+    pub(crate) fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    pub(crate) fn take_held(&mut self) -> Vec<(DialId, Result<CompletedDial, Box<FailedDial>>)> {
+        std::mem::take(&mut self.held)
     }
 
     pub(crate) fn settle(&mut self, id: DialId) -> bool {
