@@ -23,6 +23,7 @@ pub mod parley_web;
 pub mod parsed;
 pub mod placeholder;
 pub mod query_selector;
+pub mod raster_image;
 mod relative_selectors;
 pub mod resolve;
 pub mod resolved_style;

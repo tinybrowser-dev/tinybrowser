@@ -17,7 +17,6 @@ use servo_style::{
 use std::{
     cell::RefCell,
     collections::HashSet,
-    io::Cursor,
     sync::{Arc, Mutex},
 };
 
@@ -30,9 +29,6 @@ use url::Url;
 use crate::text::FaceDescriptors;
 pub use crate::text::FontFaceOverrides;
 use crate::util::ImageType;
-
-// https://html.spec.whatwg.org/multipage/images.html#img-decoding-process
-const MAX_DECODED_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
 
 pub struct ResourceRequest {
     pub id: usize,
@@ -482,23 +478,14 @@ pub(crate) fn parse_image_bytes(
     font_ctx: &Arc<Mutex<FontContext>>,
     bytes: Bytes,
 ) -> Result<Resource, String> {
-    // https://html.spec.whatwg.org/multipage/images.html#img-decoding-process
-    let mut reader = image::ImageReader::new(Cursor::new(&bytes))
-        .with_guessed_format()
-        .expect("IO errors impossible with Cursor");
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_DECODED_IMAGE_BYTES);
-    reader.limits(limits);
-    let image_err = match reader.decode() {
+    let image_err = match crate::raster_image::decode_rgba(&bytes) {
         Ok(image) => {
-            let width = image.width();
-            let height = image.height();
-            let raw_rgba8_data = dynamic_image_to_rgba8_raw(image);
+            let (width, height) = image.dimensions();
             return Ok(Resource::Image(
                 kind,
                 width,
                 height,
-                Arc::new(raw_rgba8_data),
+                Arc::new(image.into_raw()),
             ));
         }
         Err(e) => e.to_string(),
@@ -516,48 +503,4 @@ pub(crate) fn parse_image_bytes(
         "Could not parse image ({} bytes): image-crate error: {image_err}; svg fallback error: {svg_err}",
         bytes.len()
     ))
-}
-
-fn dynamic_image_to_rgba8_raw(image: image::DynamicImage) -> Vec<u8> {
-    match image {
-        image::DynamicImage::ImageRgba8(img) => img.into_raw(),
-        image::DynamicImage::ImageRgb8(img) => {
-            let (width, height) = img.dimensions();
-            let src = img.into_raw();
-            let mut dst = vec![0u8; (width as usize) * (height as usize) * 4];
-            for (pixel, rgb) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<3>().0)
-            {
-                *pixel = [rgb[0], rgb[1], rgb[2], 255];
-            }
-            dst
-        }
-        image::DynamicImage::ImageLuma8(img) => {
-            let (width, height) = img.dimensions();
-            let src = img.into_raw();
-            let mut dst = vec![0u8; (width as usize) * (height as usize) * 4];
-            for (pixel, &y) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&src) {
-                *pixel = [y, y, y, 255];
-            }
-            dst
-        }
-        image::DynamicImage::ImageLumaA8(img) => {
-            let (width, height) = img.dimensions();
-            let src = img.into_raw();
-            let mut dst = vec![0u8; (width as usize) * (height as usize) * 4];
-            for (pixel, la) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<2>().0)
-            {
-                *pixel = [la[0], la[0], la[0], la[1]];
-            }
-            dst
-        }
-        other => other.into_rgba8().into_raw(),
-    }
 }

@@ -607,58 +607,12 @@ fn draw_error_placeholder<S: PaintScene>(scene: &mut S, node: &usvg::Node, trans
 }
 
 fn decode_raw_raster_image(img: &usvg::ImageKind) -> Result<image::RgbaImage, image::ImageError> {
-    let (data, format) = match img {
-        usvg::ImageKind::JPEG(data) => (data, image::ImageFormat::Jpeg),
-        usvg::ImageKind::PNG(data) => (data, image::ImageFormat::Png),
-        usvg::ImageKind::GIF(data) => (data, image::ImageFormat::Gif),
-        usvg::ImageKind::WEBP(data) => (data, image::ImageFormat::WebP),
+    match img {
+        usvg::ImageKind::JPEG(data)
+        | usvg::ImageKind::PNG(data)
+        | usvg::ImageKind::GIF(data)
+        | usvg::ImageKind::WEBP(data) => layout::raster_image::decode_rgba(data),
         usvg::ImageKind::SVG(_) => unreachable!(),
-    };
-    let dyn_image = image::load_from_memory_with_format(data, format)?;
-    Ok(dynamic_image_to_rgba8(dyn_image))
-}
-
-fn dynamic_image_to_rgba8(dyn_image: image::DynamicImage) -> image::RgbaImage {
-    match dyn_image {
-        image::DynamicImage::ImageRgba8(img) => img,
-        image::DynamicImage::ImageRgb8(img) => {
-            let (width, height) = img.dimensions();
-            let src = img.into_raw();
-            let mut dst = vec![0u8; (width as usize) * (height as usize) * 4];
-            for (pixel, rgb) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<3>().0)
-            {
-                *pixel = [rgb[0], rgb[1], rgb[2], 255];
-            }
-            image::RgbaImage::from_raw(width, height, dst).expect("rgb8 to rgba8 length")
-        }
-        image::DynamicImage::ImageLuma8(img) => {
-            let (width, height) = img.dimensions();
-            let src = img.into_raw();
-            let mut dst = vec![0u8; (width as usize) * (height as usize) * 4];
-            for (pixel, &y) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&src) {
-                *pixel = [y, y, y, 255];
-            }
-            image::RgbaImage::from_raw(width, height, dst).expect("luma8 to rgba8 length")
-        }
-        image::DynamicImage::ImageLumaA8(img) => {
-            let (width, height) = img.dimensions();
-            let src = img.into_raw();
-            let mut dst = vec![0u8; (width as usize) * (height as usize) * 4];
-            for (pixel, la) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<2>().0)
-            {
-                *pixel = [la[0], la[0], la[0], la[1]];
-            }
-            image::RgbaImage::from_raw(width, height, dst).expect("luma_a8 to rgba8 length")
-        }
-        other => other.into_rgba8(),
     }
 }
 
