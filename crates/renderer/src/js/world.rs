@@ -3789,6 +3789,10 @@ impl World {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload — a delta of zero.
     pub(crate) fn queue_traversal(&self, delta: i32) {
+        // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/frame/history.cc — `History::go` does nothing while beforeunload or unload runs.
+        if self.is_unloading() {
+            return;
+        }
         self.queue_scroll_report();
         let step = self.doc.borrow().history.current_step();
         self.outbox
@@ -4185,6 +4189,10 @@ impl World {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
     // https://github.com/whatwg/html/issues/11562 — the later of a reload and a navigation wins, as in Chromium and Firefox
     pub(crate) fn queue_reload(&self) {
+        // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/frame/history.cc — `History::go` does nothing while beforeunload or unload runs.
+        if self.is_unloading() {
+            return;
+        }
         if let Some(frame) = self.frame() {
             self.cancel_queued_navigations(frame);
             let embedder = self.runtime.shared.lock().tree.parent(frame);

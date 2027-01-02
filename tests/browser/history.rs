@@ -209,6 +209,59 @@ fn a_traversal_wins_over_a_navigation_of_the_same_task() {
     assert_eq!(evaluate(&mut client, &session, "backThenNavigate()"), "a");
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+#[test]
+fn a_traversal_asked_for_in_beforeunload_does_not_replace_the_navigation() {
+    let server = TestServer::start(
+        vec![
+            ("/start", ok("text/html", b"<!doctype html><body>start")),
+            (
+                "/middle",
+                ok(
+                    "text/html",
+                    b"<!doctype html><script>onbeforeunload = () => { history.back(); };</script>",
+                ),
+            ),
+            (
+                "/destination",
+                ok("text/html", b"<!doctype html><body>destination"),
+            ),
+        ],
+        Some("/destination"),
+    );
+    let origin = format!("http://{}", server.address());
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-traversal-in-beforeunload",
+        &format!("{origin}/start"),
+    );
+    navigate(
+        &mut client,
+        &session,
+        &format!("{origin}/middle"),
+        std::time::Duration::from_secs(10),
+    );
+    wait_for_value(
+        &mut client,
+        &session,
+        "location.pathname + document.readyState",
+        &serde_json::json!("/middlecomplete"),
+    );
+    evaluate(
+        &mut client,
+        &session,
+        "void setTimeout(() => { location.href = '/destination'; })",
+    );
+    server.wait("/destination");
+    evaluate(&mut client, &session, "1");
+    server.release();
+    wait_for_value(
+        &mut client,
+        &session,
+        "location.pathname",
+        &serde_json::json!("/destination"),
+    );
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-session-history-traversal-queue
 #[test]
 fn traversals_from_one_task_run_each_same_document_step() {
