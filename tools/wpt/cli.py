@@ -834,6 +834,10 @@ def build_binary(options: Options) -> Path:
 
 def runner_binary(options: Options, name: str, label: str) -> Path:
     """The in-process runner, prebuilt when the caller passed `--runner-binary`."""
+    if options.binary:
+        raise SystemExit(
+            die(label, f"--binary is the browser; pass --runner-binary for {name}", 2)
+        )
     override = options.runner_binary
     if override:
         binary = Path(override)
@@ -2469,6 +2473,10 @@ def read_journal(path: Path) -> tuple[int, list[str]]:
             started[record["id"]] = None
         elif record.get("event") == "done":
             done.add(record["outcome"]["id"])
+        else:
+            raise SystemExit(
+                f"{path}: the harness journal has an unknown event: {line}"
+            )
     return len(done), [test for test in started if test not in done]
 
 
