@@ -27,15 +27,17 @@ const CLONE_NAMESPACE_MASK: u64 = 0x0002_0000
 mod sysno {
     pub(super) const SYS_FSTAT: i64 = 80;
     pub(super) const SYS_FSTATFS: i64 = 44;
+    pub(super) const SYS_FTRUNCATE: i64 = 46;
     pub(super) const SYS_NEWFSTATAT: i64 = 79;
     pub(super) const SYS_RSEQ: i64 = 293;
+    pub(super) const SYS_SENDFILE: i64 = 71;
 }
 
 #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
 mod sysno {
     pub(super) use libc::{
-        SYS_fstat as SYS_FSTAT, SYS_fstatfs as SYS_FSTATFS, SYS_newfstatat as SYS_NEWFSTATAT,
-        SYS_rseq as SYS_RSEQ,
+        SYS_fstat as SYS_FSTAT, SYS_fstatfs as SYS_FSTATFS, SYS_ftruncate as SYS_FTRUNCATE,
+        SYS_newfstatat as SYS_NEWFSTATAT, SYS_rseq as SYS_RSEQ, SYS_sendfile as SYS_SENDFILE,
     };
 }
 
@@ -147,6 +149,12 @@ fn clone_allow_rules() -> io::Result<Vec<SeccompRule>> {
     ])
 }
 
+// https://android.googlesource.com/platform/system/netd/+/refs/heads/main/client/NetdClient.cpp — Android resolves names over the Unix socket /dev/socket/dnsproxyd.
+#[cfg(target_os = "android")]
+const RESOLVER_SOCKETS: &[i32] = &[libc::AF_UNIX];
+#[cfg(not(target_os = "android"))]
+const RESOLVER_SOCKETS: &[i32] = &[];
+
 // https://man7.org/linux/man-pages/man7/netlink.7.html — glibc's getaddrinfo lists the host's addresses over NETLINK_ROUTE; Unix sockets stay closed because the user's session bus and container daemons answer on them.
 fn socket_allow_rules() -> io::Result<Vec<SeccompRule>> {
     let argument = |index, value: i32| {
@@ -158,17 +166,20 @@ fn socket_allow_rules() -> io::Result<Vec<SeccompRule>> {
         )
         .map_err(io::Error::other)
     };
-    [
-        vec![argument(0, libc::AF_INET)?],
-        vec![argument(0, libc::AF_INET6)?],
-        vec![
-            argument(0, libc::AF_NETLINK)?,
-            argument(2, libc::NETLINK_ROUTE)?,
-        ],
-    ]
-    .into_iter()
-    .map(|conditions| SeccompRule::new(conditions).map_err(io::Error::other))
-    .collect()
+    let mut rules = vec![vec![
+        argument(0, libc::AF_NETLINK)?,
+        argument(2, libc::NETLINK_ROUTE)?,
+    ]];
+    for family in [libc::AF_INET, libc::AF_INET6]
+        .iter()
+        .chain(RESOLVER_SOCKETS)
+    {
+        rules.push(vec![argument(0, *family)?]);
+    }
+    rules
+        .into_iter()
+        .map(|conditions| SeccompRule::new(conditions).map_err(io::Error::other))
+        .collect()
 }
 
 fn prctl_allow_rules() -> io::Result<Vec<SeccompRule>> {
@@ -282,7 +293,7 @@ const ALLOWED_SYSCALLS: &[i64] = &[
     libc::SYS_renameat2,
     libc::SYS_linkat,
     libc::SYS_symlinkat,
-    libc::SYS_ftruncate,
+    sysno::SYS_FTRUNCATE,
     libc::SYS_fallocate,
     libc::SYS_flock,
     libc::SYS_fchmod,
@@ -290,7 +301,7 @@ const ALLOWED_SYSCALLS: &[i64] = &[
     libc::SYS_utimensat,
     libc::SYS_msync,
     libc::SYS_copy_file_range,
-    libc::SYS_sendfile,
+    sysno::SYS_SENDFILE,
     libc::SYS_fsync,
     libc::SYS_fdatasync,
     libc::SYS_getcwd,
