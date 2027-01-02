@@ -99,6 +99,32 @@ function verifyCoreWasmSurface(corePath: string): void {
   }
 }
 
+const UNUSED_PROMISING_WRAPPER =
+  /try \{\s*guardCannotLeave\(_jcoThreadLookupContext, 0, WebAssembly\.promising\(exports1(?:\.cabi_realloc|\["cabi_post_[^"]+"\])\), ![01]\);\s*\} catch \{\}/g;
+
+// https://github.com/bytecodealliance/jco — jco builds a suspending wrapper for every clean-up export and drops the result, which costs about 9 ms each at every instantiation.
+function withoutUnusedWrappers(source: string): string {
+  const stripped = source.replaceAll(UNUSED_PROMISING_WRAPPER, "");
+  if (stripped === source) {
+    throw new Error(
+      "build-wasm: jco's unused clean-up wrappers were not found; update or remove withoutUnusedWrappers",
+    );
+  }
+  if (/WebAssembly\.promising\(exports1(?:\.cabi_|\["cabi_)/.test(stripped)) {
+    throw new Error(
+      "build-wasm: jco still wraps a clean-up export with WebAssembly.promising",
+    );
+  }
+  return stripped;
+}
+
+function withWorkingFinalizationFallback(source: string): string {
+  return source.replace(
+    'if (typeof FinalizationRegistry > "u") return { unregister() {} };',
+    'if (typeof FinalizationRegistry > "u") return { register() {}, unregister() {} };',
+  );
+}
+
 const BUILD_ID_SECTION = "tinybrowser:build-id";
 
 function unsignedLeb128(value: number): number[] {
@@ -293,18 +319,12 @@ if (!existsSync(componentPath)) {
     cpSync(transpiledDir, WASM_DIR, { recursive: true });
 
     const entryPath = join(WASM_DIR, "tinybrowser.js");
-    const entrySource = readFileSync(entryPath, "utf8");
-    const brokenFallback =
-      'if (typeof FinalizationRegistry > "u") return { unregister() {} };';
-    if (entrySource.includes(brokenFallback)) {
-      writeFileSync(
-        entryPath,
-        entrySource.replace(
-          brokenFallback,
-          'if (typeof FinalizationRegistry > "u") return { register() {}, unregister() {} };',
-        ),
-      );
-    }
+    writeFileSync(
+      entryPath,
+      withWorkingFinalizationFallback(
+        withoutUnusedWrappers(readFileSync(entryPath, "utf8")),
+      ),
+    );
 
     for (const coreModule of coreModules) {
       writeFileSync(
