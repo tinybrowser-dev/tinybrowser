@@ -268,7 +268,9 @@ fn intrinsic_content_width(
                 (strip.size.width - content_box_inset_width).max(0.0)
             }
         };
-        column_width * count as f32 + gap * (count - 1) as f32
+        // https://drafts.csswg.org/css-values-4/#numeric-types
+        (column_width * count as f32 + gap * (count - 1) as f32)
+            .min(crate::stylo_taffy::convert::MAX_USED_LENGTH_PX)
     };
     match inputs.available_space.width {
         AvailableSpace::Definite(available_width) => {
