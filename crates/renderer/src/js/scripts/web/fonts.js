@@ -69,11 +69,12 @@ function __tbFontSourceBytes(source) {
     : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
 }
 
-function __tbFontFaceInit(family, bytes, sources) {
+function __tbFontFaceInit(family, source, sources) {
   const state = {
     familyName: family[0],
     family: family[1],
-    bytes,
+    source,
+    data: null,
     sources,
     status: 'unloaded',
     loadPromise: null,
@@ -98,9 +99,18 @@ function __tbFontFaceState(face) {
   return state;
 }
 
+// https://drafts.csswg.org/css-font-loading/#font-face-load
+function __tbFontDecode(state, source) {
+  const data = host.__tbDecodeFont(source);
+  if (data === undefined) return false;
+  state.data = data;
+  state.source = null;
+  return true;
+}
+
 function __tbFontRegister(state) {
   return host.__tbRegisterFont(
-    state.familyName, state.bytes, state.weight, state.style, state.stretch, state.unicodeRange,
+    state.familyName, state.data, state.weight, state.style, state.stretch, state.unicodeRange,
   );
 }
 
@@ -200,8 +210,8 @@ class FontFace {
     state.status = 'loading';
     // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-onloading
     __tbFontSetTrack(__tbFontFaceSet);
-    if (state.bytes !== null) {
-      if (!host.__tbValidateFont(state.bytes)) {
+    if (state.source !== null) {
+      if (!__tbFontDecode(state, state.source)) {
         this._fail(__tbFontError('invalid font data', 'SyntaxError'));
       } else {
         this._complete();
@@ -232,9 +242,7 @@ class FontFace {
           })
           .then(buffer => {
             if (buffer === false) return false;
-            const bytes = new Uint8Array(buffer);
-            if (!host.__tbValidateFont(bytes)) return false;
-            state.bytes = bytes;
+            if (!__tbFontDecode(state, new Uint8Array(buffer))) return false;
             this._complete();
             return state.status !== 'error';
           }, () => false);
@@ -255,7 +263,7 @@ class FontFace {
   _complete() {
     const state = __tbFontFaceState(this);
     if (state.status === 'error') return;
-    if (state.attached && state.bytes !== null && state.token === 0) {
+    if (state.attached && state.data !== null && state.token === 0) {
       const token = __tbFontRegister(state);
       if (token === 0) {
         this._fail(__tbFontError('font registration failed', 'NetworkError'));
@@ -278,7 +286,7 @@ class FontFace {
 
   _register() {
     const state = __tbFontFaceState(this);
-    if (!state.attached || state.token !== 0 || state.bytes === null) return;
+    if (!state.attached || state.token !== 0 || state.data === null) return;
     state.token = __tbFontRegister(state);
   }
 

@@ -108,3 +108,54 @@ fn a_canvas_measures_with_a_loaded_face_named_by_a_quoted_generic_keyword() {
         serde_json::json!([1, 100, false])
     );
 }
+
+// https://drafts.csswg.org/css-font-loading/#font-face-load
+#[test]
+fn a_loaded_face_keeps_its_font_after_the_page_transfers_the_source_buffer() {
+    let ahem = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/third_party/wpt/fonts/Ahem.ttf"
+    ))
+    .expect("ahem");
+    let ahem: &'static [u8] = Box::leak(ahem.into_boxed_slice());
+    let server = TestServer::start(
+        vec![
+            (
+                "/start",
+                ok(
+                    "text/html",
+                    b"<!doctype html><span id=probe style='font: 50px held'>XXXX</span>",
+                ),
+            ),
+            ("/ahem.ttf", ok("font/ttf", ahem)),
+        ],
+        None,
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-fonts-transferred-source",
+        &format!("http://{}/start", server.address()),
+    );
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "(async () => { \
+             const buffer = await (await fetch('/ahem.ttf')).arrayBuffer(); \
+             const face = new FontFace('held', buffer); \
+             await face.load(); \
+             structuredClone(buffer, { transfer: [buffer] }); \
+             document.fonts.add(face); \
+             await document.fonts.ready; \
+             const context = document.createElement('canvas').getContext('2d'); \
+             const width = () => document.getElementById('probe').getBoundingClientRect().width; \
+             const drawn = () => { context.font = '50px held'; return context.measureText('XXXX').width; }; \
+             const added = [width(), drawn()]; \
+             face.family = 'renamed'; \
+             document.getElementById('probe').style.fontFamily = 'renamed'; \
+             const renamed = width(); \
+             document.fonts.delete(face); \
+             return [buffer.byteLength, face.status, added, renamed, width() === 200]; })()",
+        ),
+        serde_json::json!([0, "loaded", [200, 200], 200, false])
+    );
+}

@@ -3261,7 +3261,8 @@ impl DocMut<'_> {
         self.invalidate_fonts();
     }
 
-    fn invalidate_fonts(&mut self) {
+    // https://drafts.csswg.org/css-fonts-4/#font-face-rule-processing
+    pub fn invalidate_fonts(&mut self) {
         if let Some(root_id) = self.try_root_element().map(|root| root.id) {
             self.set_restyle_hint(root_id, RestyleHint::recascade_subtree());
         }
