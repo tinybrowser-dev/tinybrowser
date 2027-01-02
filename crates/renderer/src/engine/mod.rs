@@ -14,9 +14,8 @@ struct ScreenshotCache {
     omit_background: bool,
     format: crate::protocol::ScreenshotFormat,
     generation: PaintGeneration,
-    paint_seq: u64,
     bytes: Vec<u8>,
-    jpeg_cache: Option<jpeg::RowCache>,
+    jpeg: crate::render::JpegFrames,
 }
 
 use std::cell::{Cell, RefCell};
@@ -2171,66 +2170,6 @@ impl Engine {
             .resolve_action_origin(origin, offset, pointer_id)
     }
 
-    fn encode_screenshot_bytes(
-        rgba: &[u8],
-        output: &::paint::RasterOutput,
-        format: crate::protocol::ScreenshotFormat,
-        current_seq: u64,
-        mut jpeg_cache: Option<(jpeg::RowCache, u64)>,
-    ) -> Result<(Vec<u8>, Option<jpeg::RowCache>), TabError> {
-        match format {
-            crate::protocol::ScreenshotFormat::Jpeg { quality } => {
-                let opts = crate::render::screenshot_jpeg_options(quality);
-                let reused = if let Some((mut rc, prev_seq)) = jpeg_cache
-                    .take()
-                    .filter(|(rc, _)| rc.matches(output.width, output.height, opts))
-                {
-                    let consecutive = prev_seq.wrapping_add(1) == current_seq;
-                    let enc = if consecutive
-                        && !output.full_frame
-                        && output.scroll_dx == 0
-                        && output.scroll_dy == 0
-                    {
-                        let dirty_y: Vec<(u32, u32)> = output
-                            .dirty_rects
-                            .iter()
-                            .map(|r| (r.y, r.bottom()))
-                            .collect();
-                        rc.encode_dirty_bands(rgba, &dirty_y).map(<[u8]>::to_vec)
-                    } else {
-                        rc.encode_reusing(rgba).map(<[u8]>::to_vec)
-                    };
-                    enc.map(|b| (b, Some(rc)))
-                } else if let Some(rc) =
-                    jpeg::RowCache::encode(rgba, output.width, output.height, opts)
-                {
-                    let b = rc.bytes().to_vec();
-                    Some((b, Some(rc)))
-                } else {
-                    None
-                };
-                if let Some(pair) = reused {
-                    Ok(pair)
-                } else {
-                    let b =
-                        jpeg::encode(rgba, output.width, output.height, opts).ok_or_else(|| {
-                            TabError::Render {
-                                message: crate::render::RenderError::Encode.to_string(),
-                            }
-                        })?;
-                    Ok((b, None))
-                }
-            }
-            other => {
-                let b = crate::render::encode_rgba(rgba, output.width, output.height, other)
-                    .map_err(|error| TabError::Render {
-                        message: error.to_string(),
-                    })?;
-                Ok((b, None))
-            }
-        }
-    }
-
     pub fn screenshot_frame(
         &mut self,
         frame: FrameId,
@@ -2271,15 +2210,31 @@ impl Engine {
             return Ok(cache.bytes.clone());
         }
         let (output, _) = self.paint_frame_incremental(frame, &request.render)?;
-        let current_seq = self.scene.paint_seq();
         let generation = self.paint_generation_for(frame);
         let rgba = self.scene.pixels();
-        let jpeg_cache = self.screenshot_cache.take().and_then(|c| {
-            let prev_seq = c.paint_seq;
-            c.jpeg_cache.map(|rc| (rc, prev_seq))
-        });
-        let (bytes, next_jpeg_cache) =
-            Self::encode_screenshot_bytes(rgba, &output, request.format, current_seq, jpeg_cache)?;
+        let mut jpeg = self
+            .screenshot_cache
+            .take()
+            .map_or_else(crate::render::JpegFrames::new, |cache| cache.jpeg);
+        let bytes = match request.format {
+            crate::protocol::ScreenshotFormat::Jpeg { quality } => jpeg.encode(
+                &crate::render::PaintedFrame {
+                    rgba,
+                    width: output.width,
+                    height: output.height,
+                    paint_seq: self.scene.paint_seq(),
+                    unscaled: Some(&output),
+                },
+                quality,
+            ),
+            format @ (crate::protocol::ScreenshotFormat::Png
+            | crate::protocol::ScreenshotFormat::Webp) => {
+                crate::render::encode_rgba(rgba, output.width, output.height, format)
+            }
+        }
+        .map_err(|error| TabError::Render {
+            message: error.to_string(),
+        })?;
         if let Some(current_gen) = generation {
             self.screenshot_cache = Some(ScreenshotCache {
                 frame,
@@ -2288,9 +2243,8 @@ impl Engine {
                 omit_background: request.render.omit_background,
                 format: request.format,
                 generation: current_gen,
-                paint_seq: current_seq,
                 bytes: bytes.clone(),
-                jpeg_cache: next_jpeg_cache,
+                jpeg,
             });
         }
         Ok(bytes)
@@ -2936,7 +2890,7 @@ impl Engine {
         let Ok(url) = Url::parse(script_url) else {
             self.runtime
                 .services
-                .service_worker_script_loaded(worker, false);
+                .service_worker_script_loaded(worker, Err(service_workers::JobError::Type));
             return;
         };
         let id = self.runtime.next_worker_id();
@@ -7860,7 +7814,7 @@ mod messaging_tests {
             services.service_worker_events().iter().any(|event| {
                 matches!(
                     event,
-                    ServiceWorkerHostEvent::ScriptLoaded { loaded: true, .. }
+                    ServiceWorkerHostEvent::ScriptLoaded { loaded: Ok(()), .. }
                 )
             })
         });

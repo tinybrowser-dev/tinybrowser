@@ -1,7 +1,9 @@
+mod jpeg_frames;
 mod png;
 mod scene;
 
-pub(crate) use png::{encode_rgba, encode_screenshot, screenshot_jpeg_options};
+pub(crate) use jpeg_frames::{JpegFrames, PaintedFrame};
+pub(crate) use png::{encode_rgba, encode_screenshot};
 pub(crate) use scene::{
     INVALID_BASE_URL, MAX_VIEWPORT_SIDE, PaintTarget, ScenePainter, layout_base_url,
     resolve_until_settled,
