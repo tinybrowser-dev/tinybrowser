@@ -382,6 +382,13 @@ fn no_document_reaches_a_cloud_metadata_address() {
     for url in targets {
         assert_new_tab_navigation_fails(&mut client, url);
     }
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-navigate — the error document of one failed navigation does not answer the next one
+    for url in targets {
+        let navigated = client
+            .call("Page.navigate", &json!({"url": url}), Some(&session))
+            .expect("Page.navigate");
+        assert!(navigated["errorText"].is_string(), "{url}: {navigated}");
+    }
 }
 
 // https://fetch.spec.whatwg.org/#http-redirect-fetch

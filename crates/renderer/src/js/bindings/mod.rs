@@ -91,7 +91,7 @@ use node::{compare_node_position, create_node};
 pub(super) use parsing::{JsDomParser, JsImplementation, JsXmlSerializer};
 pub(crate) use performance::{
     PendingTimings, ResourceTiming, install as install_timings, queue_navigation_timing_entry,
-    queue_resource_timing,
+    queue_resource_timing, replace_navigation_timing_entry,
 };
 pub(super) use range::{JsRange, JsStaticRange};
 pub(crate) use scheduler::install as install_scheduler;

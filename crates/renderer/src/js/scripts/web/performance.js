@@ -424,9 +424,13 @@ import { __tbSetTimeout } from './timers.js';
     constructor(token) {
       if (token !== __tbInternal) throw new TypeError('Illegal constructor');
     }
-    get type() { return 0; }
+    // https://w3c.github.io/navigation-timing/#dom-performancenavigation-type
+    get type() {
+      if (host.__tbNavigationType === 'reload') return 1;
+      return host.__tbNavigationType === 'back_forward' ? 2 : 0;
+    }
     get redirectCount() { return 0; }
-    toJSON() { return { type: 0, redirectCount: 0 }; }
+    toJSON() { return { type: this.type, redirectCount: this.redirectCount }; }
   }
   for (const [name, value] of [
     ['TYPE_NAVIGATE', 0],
@@ -828,7 +832,7 @@ import { __tbSetTimeout } from './timers.js';
       domComplete: 0,
       loadEventStart: 0,
       loadEventEnd: 0,
-      type: 'navigate',
+      type: host.__tbNavigationType,
       redirectCount: 0,
       criticalCHRestart: 0,
     });
@@ -838,6 +842,11 @@ import { __tbSetTimeout } from './timers.js';
     __tbNavigationId = navigationData.id;
     __tbArray.push(__tbBuffers.navigation.buffer, __tbNavigationEntry);
   }
+  host.__tbReplaceNavigationTiming = () => {
+    const navigationData = __tbEntryData.get(__tbNavigationEntry);
+    navigationData.name = host.__tbNavigationURL;
+    navigationData.type = host.__tbNavigationType;
+  };
   host.__tbQueueNavigationTiming = loadEventEnd => {
     if (__tbNavigationEntry === null) return;
     const navigationData = __tbEntryData.get(__tbNavigationEntry);

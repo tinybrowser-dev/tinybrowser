@@ -493,13 +493,13 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
         while let Ok(event) = events.try_recv() {
             match event {
                 TabEvent::Load => return Ok(()),
-                TabEvent::NavigationFailed(failure) => {
-                    return Err(Failure::Infra(format!("navigation failed: {failure:?}")));
+                TabEvent::NavigationFailed { reason, .. } => {
+                    return Err(Failure::Infra(format!("navigation failed: {reason:?}")));
                 }
                 TabEvent::Crashed => {
                     return Err(Failure::Error("the tab crashed during navigation".into()));
                 }
-                TabEvent::Navigated
+                TabEvent::Navigated { .. }
                 | TabEvent::SameDocumentNavigation { .. }
                 | TabEvent::NavigationStarted { .. }
                 | TabEvent::HistoryUpdated { .. }
@@ -544,7 +544,7 @@ fn drain_reported_result(
 ) {
     while let Ok(event) = events.try_recv() {
         match event {
-            TabEvent::Navigated | TabEvent::DocumentCommitted { .. } => {
+            TabEvent::Navigated { .. } | TabEvent::DocumentCommitted { .. } => {
                 *last_report = None;
             }
             TabEvent::Binding {

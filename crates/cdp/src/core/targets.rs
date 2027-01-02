@@ -36,7 +36,7 @@ pub(crate) async fn create_page_target(
             .await
             .map_err(|error| DispatchError::Failed(error.to_string()))
     } else {
-        open_url(&tab, url).await.map(|_outcome| ())
+        open_url(&tab, url).await
     };
     if let Err(error) = open_result {
         let _result = browser.close_tab(tab.id()).await;

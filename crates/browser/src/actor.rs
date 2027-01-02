@@ -90,7 +90,7 @@ impl fmt::Display for NavigationId {
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GotoOutcome {
-    CrossDocument,
+    CrossDocument(NavigationId),
     Fragment,
 }
 
@@ -119,7 +119,9 @@ pub enum TabEvent {
         navigation: NavigationId,
         url: String,
     },
-    Navigated,
+    Navigated {
+        navigation: NavigationId,
+    },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
     SameDocumentNavigation {
         navigation: NavigationId,
@@ -148,7 +150,10 @@ pub enum TabEvent {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
     LoadStopped,
     DomContentLoaded,
-    NavigationFailed(NavigationFailure),
+    NavigationFailed {
+        navigation: NavigationId,
+        reason: NavigationFailure,
+    },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
     NavigationBegan {
@@ -2159,6 +2164,8 @@ struct Tab {
     document: DocumentLoad,
     navigation: Navigation,
     committing_nav: Option<NavigationId>,
+    // https://w3c.github.io/webdriver-bidi/#type-browsingContext-Navigation — the navigation that created the current document
+    committed_nav: NavigationId,
     // https://w3c.github.io/webdriver-bidi/#command-browsingContext-navigate
     requested_navigations: HashMap<FrameId, NavigationId>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation
@@ -2249,6 +2256,7 @@ impl Tab {
             document: DocumentLoad::Loading,
             navigation: Navigation::Idle,
             committing_nav: None,
+            committed_nav: NavigationId::mint(),
             requested_navigations: HashMap::new(),
             began_navigations: HashMap::new(),
             frame_nav_gen: HashMap::new(),
@@ -2299,7 +2307,7 @@ impl Tab {
             head: ResponseHead {
                 history: self
                     .history
-                    .mount_snapshot(renderer::NestedLoad::Attributes),
+                    .mount_snapshot(renderer::NavigationType::Navigate),
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings_for_mount(),
@@ -2422,7 +2430,7 @@ impl Tab {
             self.traversal = Some(TraversalTarget {
                 entry: current,
                 step: self.history.current_step(),
-                nested: renderer::NestedLoad::Entry,
+                navigation_type: renderer::NavigationType::BackForward,
             });
         }
         Ok(())
@@ -2434,14 +2442,14 @@ impl Tab {
         url: &Url,
         html: &str,
         tab: renderer::TabState,
-        nested: renderer::NestedLoad,
+        navigation_type: renderer::NavigationType,
     ) -> (Site, Mount) {
         let site = Site::for_url(url)
             .or_else(|| self.binding.site().cloned())
             .unwrap_or_else(|| Site::opaque(self.id));
         let mount = Mount {
             head: ResponseHead {
-                history: history.mount_snapshot(nested),
+                history: history.mount_snapshot(navigation_type),
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings_for_mount(),
@@ -2471,12 +2479,12 @@ impl Tab {
         self.renderer_commit = RendererCommit::Auto;
         self.navigation.clear_failure();
         let (site, mount) = if let Some(history) = &history {
-            let nested = renderer::NestedLoad::Entry;
-            self.local_mount(history, url.as_url(), &html, tab, nested)
+            let navigation_type = renderer::NavigationType::BackForward;
+            self.local_mount(history, url.as_url(), &html, tab, navigation_type)
         } else {
             self.history.unload_main_document();
-            let nested = renderer::NestedLoad::Attributes;
-            self.local_mount(&self.history, url.as_url(), &html, tab, nested)
+            let navigation_type = renderer::NavigationType::Navigate;
+            self.local_mount(&self.history, url.as_url(), &html, tab, navigation_type)
         };
         let previous_main = self.tabs.main_document(self.id);
         if let Err(error) = self
@@ -2502,7 +2510,7 @@ impl Tab {
         let title = self.document_title(FrameId::MAIN).await;
         self.history.set_current_title(title.clone());
         self.tabs.set_title(self.id, title)?;
-        self.record_event(TabEvent::Navigated).await;
+        self.record_navigated().await;
         Ok(())
     }
 
@@ -2568,7 +2576,7 @@ impl Tab {
             Err(ResolveUrlError::Unsupported(url)) => {
                 self.record_navigation_began(request.id, FrameId::MAIN, url.to_string())
                     .await;
-                self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
+                self.record_navigation_failed(request.id, NavigationFailure::Failed)
                     .await;
                 return Err(TabError::InvalidUrl { spec: request.url });
             }
@@ -2620,7 +2628,7 @@ impl Tab {
         let permit = match check {
             Ok(permit) => permit,
             Err(error) => {
-                self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
+                self.record_navigation_failed(navigation.id, NavigationFailure::Failed)
                     .await;
                 return Err(error);
             }
@@ -2630,8 +2638,9 @@ impl Tab {
         } else {
             NavigationPhase::Accepted
         };
+        let id = navigation.id;
         self.begin_navigation(navigation, phase, permit);
-        Ok(GotoOutcome::CrossDocument)
+        Ok(GotoOutcome::CrossDocument(id))
     }
 
     fn has_live_document(&self) -> bool {
@@ -2818,18 +2827,31 @@ impl Tab {
     }
 
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted
-    async fn record_commit(&self, url: &Url) {
+    async fn record_commit(&mut self, url: &Url) {
         let navigation = self
             .navigation
             .active()
             .map(|nav| nav.request.id)
             .or(self.committing_nav)
             .unwrap_or_else(NavigationId::mint);
+        self.committed_nav = navigation;
         self.record_event(TabEvent::DocumentCommitted {
             navigation,
             url: url.to_string(),
         })
         .await;
+    }
+
+    async fn record_navigated(&self) {
+        self.record_event(TabEvent::Navigated {
+            navigation: self.committed_nav,
+        })
+        .await;
+    }
+
+    async fn record_navigation_failed(&self, navigation: NavigationId, reason: NavigationFailure) {
+        self.record_event(TabEvent::NavigationFailed { navigation, reason })
+            .await;
     }
 
     fn commit_dnr_document(&self, document: Option<Box<DnrDocument>>) {
@@ -2920,7 +2942,7 @@ impl Tab {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — the document is committed in the renderer before its body is parsed, so the commit is reported now, before any parser-inserted script can run.
         self.committed_at_open = Some(generation);
         self.prompts.gate_prompt_events(self.id);
-        self.record_event(TabEvent::Navigated).await;
+        self.record_navigated().await;
         let mut received = 0usize;
         let capture_body = self.network.broker().is_active() || self.subscribers.has_subscribers();
         let mut captured = Vec::new();
@@ -3145,12 +3167,12 @@ impl Tab {
         if mounted {
             self.navigation.clear_failure();
         }
-        self.record_event(if mounted {
-            TabEvent::Navigated
+        if mounted {
+            self.record_navigated().await;
         } else {
-            TabEvent::NavigationFailed(NavigationFailure::Failed)
-        })
-        .await;
+            self.record_navigation_failed(nav_id, NavigationFailure::Failed)
+                .await;
+        }
         self.committing_nav = None;
     }
 
@@ -3221,7 +3243,7 @@ impl Tab {
         }
         self.sync_outgoing_name();
         let state = self.commit_state(&history_url);
-        let nested = self.nested_load();
+        let navigation_type = self.navigation_type();
         let commit = self.history_commit(
             &history_url,
             &state,
@@ -3251,7 +3273,7 @@ impl Tab {
         let previous_main = self.tabs.main_document(self.id);
         let mount = Mount {
             head: ResponseHead {
-                history: history.mount_snapshot(nested),
+                history: history.mount_snapshot(navigation_type),
                 viewport: Some(self.viewport),
                 init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings_for_mount(),
@@ -3328,7 +3350,7 @@ impl Tab {
             )
             .await
         {
-            self.record_event(TabEvent::Navigated).await;
+            self.record_navigated().await;
         }
     }
 
@@ -3437,7 +3459,7 @@ impl Tab {
         self.navigation.clear_failure();
         let url = self.document_url.clone();
         self.record_commit(&url).await;
-        self.record_event(TabEvent::Navigated).await;
+        self.record_navigated().await;
     }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#navigable
@@ -3593,7 +3615,7 @@ impl Tab {
                         );
                     }
                     self.navigation = Navigation::Failed;
-                    self.record_event(TabEvent::NavigationFailed(NavigationFailure::Aborted))
+                    self.record_navigation_failed(request.id, NavigationFailure::Aborted)
                         .await;
                     self.committing_nav = None;
                     return;
@@ -3624,7 +3646,7 @@ impl Tab {
                 Box::pin(self.handle_navigation_ok(request.id, outcome, sent, replaces)).await;
             }
             Err(failure) => {
-                self.handle_navigation_err(request.url.as_url(), &failure)
+                self.handle_navigation_err(request.id, request.url.as_url(), &failure)
                     .await;
             }
         }
@@ -3669,7 +3691,7 @@ impl Tab {
             }
             self.traversal = None;
             self.navigation = Navigation::Failed;
-            self.record_event(TabEvent::NavigationFailed(NavigationFailure::Aborted))
+            self.record_navigation_failed(navigation, NavigationFailure::Aborted)
                 .await;
             return;
         }
@@ -3714,7 +3736,7 @@ impl Tab {
             .await;
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — a streamed document already reported its commit when it opened in the renderer.
             if self.committed_at_open.take() != Some(self.mount_generation) {
-                self.record_event(TabEvent::Navigated).await;
+                self.record_navigated().await;
             }
             self.prompts.release_prompt_events(self.id);
         } else {
@@ -3725,12 +3747,17 @@ impl Tab {
                     .broker()
                     .fetch_error(req_meta, &final_url, "net::ERR_FAILED");
             }
-            self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
+            self.record_navigation_failed(navigation, NavigationFailure::Failed)
                 .await;
         }
     }
 
-    async fn handle_navigation_err(&mut self, url: &Url, failure: &DialFailure) {
+    async fn handle_navigation_err(
+        &mut self,
+        navigation: NavigationId,
+        url: &Url,
+        failure: &DialFailure,
+    ) {
         logging::error!(
             target: "browser::tab",
             "navigation dial failed for {}: {failure:?}",
@@ -3749,7 +3776,7 @@ impl Tab {
             NavigationFailure::Failed
         };
         self.navigation = Navigation::Failed;
-        self.record_event(TabEvent::NavigationFailed(reason)).await;
+        self.record_navigation_failed(navigation, reason).await;
         if !matches!(failure, DialFailure::Cancelled) {
             self.commit_error_document(url, failure).await;
         }
@@ -3819,7 +3846,7 @@ impl Tab {
             state.name = None;
             state.auxiliary_with_opener = false;
         }
-        let nested = self.nested_load();
+        let navigation_type = self.navigation_type();
         let commit = self.history_commit(&navigable, &state, document_request, replaces);
         let mut history = self.history.clone();
         if !history.commit(commit) {
@@ -3839,7 +3866,7 @@ impl Tab {
             return None;
         }
         let head = ResponseHead {
-            history: history.mount_snapshot(nested),
+            history: history.mount_snapshot(navigation_type),
             viewport: Some(self.viewport),
             init_scripts: self.init_scripts_for_mount(),
             bindings: self.bindings_for_mount(),
@@ -4492,9 +4519,9 @@ impl Tab {
         }
         self.stop_generation += 1;
         self.cancel_dial();
-        if self.navigation.take_active().is_some() {
+        if let Some(active) = self.navigation.take_active() {
             self.navigation = Navigation::Failed;
-            self.record_event(TabEvent::NavigationFailed(NavigationFailure::Aborted))
+            self.record_navigation_failed(active.request.id, NavigationFailure::Aborted)
                 .await;
         }
     }
@@ -4723,9 +4750,11 @@ impl Tab {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
-    fn nested_load(&self) -> renderer::NestedLoad {
+    fn navigation_type(&self) -> renderer::NavigationType {
         self.traversal
-            .map_or(renderer::NestedLoad::Attributes, |target| target.nested)
+            .map_or(renderer::NavigationType::Navigate, |target| {
+                target.navigation_type
+            })
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-must-be-a-replace
@@ -4879,7 +4908,7 @@ impl Tab {
                     FrameId::MAIN,
                     entry,
                     target_step,
-                    renderer::NestedLoad::Entry,
+                    renderer::NavigationType::BackForward,
                 ) else {
                     return Ok(());
                 };
@@ -4905,7 +4934,7 @@ impl Tab {
                 let target = TraversalTarget {
                     entry,
                     step: target_step,
-                    nested: renderer::NestedLoad::Entry,
+                    navigation_type: renderer::NavigationType::BackForward,
                 };
                 self.traverse_local(target, url, html, permit).await?;
             } else {
@@ -4919,7 +4948,7 @@ impl Tab {
                 self.traversal = Some(TraversalTarget {
                     entry,
                     step: target_step,
-                    nested: renderer::NestedLoad::Entry,
+                    navigation_type: renderer::NavigationType::BackForward,
                 });
             }
         }
@@ -4954,7 +4983,7 @@ impl Tab {
                 frame,
                 entry,
                 target_step,
-                renderer::NestedLoad::Entry,
+                renderer::NavigationType::BackForward,
             ) else {
                 continue;
             };
@@ -5069,7 +5098,7 @@ impl Tab {
             self.traversal = Some(TraversalTarget {
                 entry,
                 step: self.history.current_step(),
-                nested: renderer::NestedLoad::Attributes,
+                navigation_type: renderer::NavigationType::Reload,
             });
             return Ok(());
         }
@@ -5093,7 +5122,7 @@ impl Tab {
             frame,
             entry,
             self.history.current_step(),
-            renderer::NestedLoad::Attributes,
+            renderer::NavigationType::Reload,
         ) else {
             return Ok(());
         };
@@ -5146,7 +5175,7 @@ impl Tab {
             | TabEvent::FrameAttached { url, .. }
             | TabEvent::FrameNavigated { url, .. }
             | TabEvent::SameDocumentNavigation { url, .. } => Some(Some(url.as_str())),
-            TabEvent::Navigated => Some(None),
+            TabEvent::Navigated { .. } => Some(None),
             _ => None,
         };
         if let Some(request) = debugger_request {
@@ -5160,16 +5189,16 @@ impl Tab {
             TabEvent::NavigationBegan { .. }
                 | TabEvent::FrameAttached { .. }
                 | TabEvent::FrameNavigated { .. }
-                | TabEvent::Navigated
+                | TabEvent::Navigated { .. }
                 | TabEvent::FrameDetached { .. }
                 | TabEvent::DomContentLoaded
                 | TabEvent::FrameDomContentLoaded { .. }
                 | TabEvent::Load
                 | TabEvent::FrameLoad { .. }
-                | TabEvent::NavigationFailed(_)
+                | TabEvent::NavigationFailed { .. }
                 | TabEvent::SameDocumentNavigation { .. }
         ) {
-            let main_url = matches!(event, TabEvent::Navigated)
+            let main_url = matches!(event, TabEvent::Navigated { .. })
                 .then(|| self.tabs.frame_url(self.id, FrameId::MAIN))
                 .flatten();
             self.partition
@@ -5194,7 +5223,7 @@ impl Tab {
             } => self.tabs.set_main_url(self.id, url.clone()),
             TabEvent::Load
             | TabEvent::LoadStopped
-            | TabEvent::NavigationFailed(_)
+            | TabEvent::NavigationFailed { .. }
             | TabEvent::NavigationBecameDownload {
                 frame: FrameId::MAIN,
                 ..
@@ -5407,10 +5436,13 @@ async fn handle_renderer_wake(
             tab.mark_crashed().await;
             if loading {
                 tab.cancel_dial();
-                tab.navigation.cancel();
+                let navigation = tab
+                    .navigation
+                    .take_active()
+                    .map_or(tab.committed_nav, |active| active.request.id);
                 tab.traversal = None;
                 tab.navigation = Navigation::Failed;
-                tab.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
+                tab.record_navigation_failed(navigation, NavigationFailure::Failed)
                     .await;
             }
             fail_waiters(tab, server, waiters, &TabError::RendererCrashed).await;

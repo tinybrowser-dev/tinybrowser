@@ -1349,3 +1349,44 @@ fn going_back_restores_the_scroll_position_of_a_shadow_tree() {
         300
     );
 }
+
+// https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-type
+#[test]
+fn a_document_knows_how_it_was_reached() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/",
+                ok("text/html", b"<!doctype html><iframe src=/child></iframe>"),
+            ),
+            ("/child", ok("text/html", b"<!doctype html>child")),
+            ("/next", ok("text/html", b"<!doctype html>next")),
+        ],
+        None,
+    );
+    let url = format!("http://{}/", server.address());
+    let (_fixture, mut client, session) = open_page("tinybrowser-navigation-type", &url);
+    let types = "[self, ...Array.from(frames)].map(view => view.performance.getEntriesByType('navigation')[0].type).concat(performance.navigation.type)";
+    let expect = |client: &mut cdp::Client, expected: &serde_json::Value| {
+        wait_for_value(client, &session, types, expected);
+    };
+    expect(&mut client, &serde_json::json!(["navigate", "navigate", 0]));
+    client
+        .call("Page.reload", &serde_json::json!({}), Some(&session))
+        .expect("reload");
+    expect(&mut client, &serde_json::json!(["reload", "navigate", 1]));
+    evaluate(&mut client, &session, "frames[0].location.reload()");
+    expect(&mut client, &serde_json::json!(["reload", "reload", 1]));
+    navigate(
+        &mut client,
+        &session,
+        &format!("{url}next"),
+        std::time::Duration::from_secs(10),
+    );
+    expect(&mut client, &serde_json::json!(["navigate", 0]));
+    evaluate(&mut client, &session, "history.back()");
+    expect(
+        &mut client,
+        &serde_json::json!(["back_forward", "back_forward", 2]),
+    );
+}

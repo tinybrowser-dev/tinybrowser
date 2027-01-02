@@ -1776,6 +1776,14 @@ impl JsRealm {
         })
     }
 
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+    pub(crate) fn replace_navigation_timing_entry(&self) -> Result<(), JsError> {
+        self.context.with(|ctx| {
+            bindings::replace_navigation_timing_entry(&ctx)?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn refresh_document(&self) -> Result<(), JsError> {
         self.context.with(|ctx| {
             bindings::refresh_document_global(&ctx)?;
@@ -5423,6 +5431,12 @@ fn apply_pointer_props(
     }
     if let Some(v) = props.twist {
         item.set("twist", v)?;
+    }
+    if let Some(v) = props.tilt_x {
+        item.set("tiltX", v)?;
+    }
+    if let Some(v) = props.tilt_y {
+        item.set("tiltY", v)?;
     }
     if let Some(v) = props.altitude_angle {
         item.set("altitudeAngle", v)?;

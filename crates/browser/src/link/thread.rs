@@ -744,12 +744,12 @@ mod tests {
                     .create_tab(&UserContextId::default_context())
                     .await
                     .expect("tab");
-                assert_eq!(
+                assert!(matches!(
                     tab.goto("https://example.test/a#first")
                         .await
                         .expect("first page"),
-                    GotoOutcome::CrossDocument
-                );
+                    GotoOutcome::CrossDocument(_)
+                ));
                 assert!(
                     tab.run_until_load_timeout(Duration::from_secs(10))
                         .await

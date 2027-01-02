@@ -1233,6 +1233,8 @@ pub(crate) struct DocumentData {
     pub(crate) history: crate::tab_history::DocumentHistory,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data — the position still to restore in this document.
     pub(crate) scroll_restore: Option<crate::protocol::ScrollPositionData>,
+    // https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming-type
+    pub(crate) navigation_type: crate::protocol::NavigationType,
     pub(crate) lifecycle: DocumentLifecycle,
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-files
     pub(crate) input_files: HashMap<NodeId, Vec<Persistent<Value<'static>>>>,
@@ -2307,6 +2309,7 @@ impl World {
             sandbox: SandboxFlags::default(),
             history: crate::tab_history::DocumentHistory::new(runtime.shared.clone(), target),
             scroll_restore: None,
+            navigation_type: crate::protocol::NavigationType::default(),
             lifecycle: DocumentLifecycle::InitialAboutBlank,
             input_files: HashMap::new(),
             input_file_list: HashMap::new(),

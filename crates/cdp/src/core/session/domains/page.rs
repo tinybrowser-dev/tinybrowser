@@ -13,9 +13,9 @@ use cdp_protocol::network::LoaderId;
 use cdp_protocol::page as cdp;
 
 use crate::core::dispatch::{
-    DispatchError, DispatchResult, MAX_SCREENSHOT_DIM, cdp_frame_id, frame_object, immediate,
-    insecure_ancestor, json_string, open_url_with_referrer, protocol_integer, reply,
-    requested_frame, secure_context_type, wait_for_navigation_with_id,
+    DispatchError, DispatchResult, MAX_SCREENSHOT_DIM, cdp_frame_id, frame_object, goto, immediate,
+    insecure_ancestor, json_string, protocol_integer, reply, requested_frame, secure_context_type,
+    wait_for_navigation,
 };
 use crate::core::session::{PageSession, Screencast};
 
@@ -179,24 +179,22 @@ impl PageSession {
         let events = tab
             .subscribe()
             .map_err(|error| DispatchError::Failed(error.to_string()))?;
-        let outcome = open_url_with_referrer(tab, url, params.referrer.as_deref()).await?;
-        if outcome == GotoOutcome::Fragment {
-            return immediate::<cdp::NavigateParams>(cdp::NavigateResult {
-                frame_id,
-                loader_id: None,
-                error_text: None,
-                is_download: None,
-            });
-        }
-        let fallback_loader = self.state().current_loader_id();
+        let navigation = match goto(tab, url, params.referrer.as_deref()).await? {
+            GotoOutcome::CrossDocument(navigation) => navigation,
+            GotoOutcome::Fragment => {
+                return immediate::<cdp::NavigateParams>(cdp::NavigateResult {
+                    frame_id,
+                    loader_id: None,
+                    error_text: None,
+                    is_download: None,
+                });
+            }
+        };
         Ok(DispatchResult::Deferred(Box::pin(async move {
-            let ended = wait_for_navigation_with_id(events, Duration::from_secs(30)).await;
-            let loader_id = ended
-                .navigation
-                .map_or(fallback_loader, |id| id.to_string());
+            let ended = wait_for_navigation(events, navigation, Duration::from_secs(30)).await;
             reply::<cdp::NavigateParams>(cdp::NavigateResult {
                 frame_id,
-                loader_id: Some(LoaderId(loader_id)),
+                loader_id: Some(LoaderId(navigation.to_string())),
                 error_text: ended.error_text.map(str::to_owned),
                 is_download: ended.is_download.then_some(true),
             })

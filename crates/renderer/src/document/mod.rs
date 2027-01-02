@@ -3799,8 +3799,11 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object — init scripts run once per document, also when the window stays.
     fn enter_reused_window(&mut self) -> bool {
-        if self.js.get().is_none() {
+        let Some(js) = self.js.get() else {
             return false;
+        };
+        if js.replace_navigation_timing_entry().is_err() {
+            self.record_event(RendererEvent::ScriptFailed);
         }
         self.init_scripts_deferred = true;
         self.bind_realm_document();

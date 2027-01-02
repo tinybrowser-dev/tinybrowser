@@ -89,7 +89,7 @@ impl TabState {
                         .collect(),
                 });
             }
-            let url = if matches!(event, TabEvent::Navigated) {
+            let url = if matches!(event, TabEvent::Navigated { .. }) {
                 runtime::drive_sync(self.handle.document_url(FrameId::MAIN))
                     .ok()
                     .and_then(Result::ok)
@@ -114,7 +114,7 @@ impl TabState {
 fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
     let main = FrameId::MAIN;
     let (frame, event) = match event {
-        TabEvent::Navigated => (main, Event::Navigated(url.unwrap_or_default())),
+        TabEvent::Navigated { .. } => (main, Event::Navigated(url.unwrap_or_default())),
         TabEvent::NavigationBegan { frame, url, .. } => (frame, Event::NavigationBegan(url)),
         TabEvent::SameDocumentNavigation { .. }
         | TabEvent::DocumentCommitted { .. }
@@ -157,8 +157,8 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
         TabEvent::Load => (main, Event::Load),
         TabEvent::LoadStopped => (main, Event::LoadStopped),
         TabEvent::DomContentLoaded => (main, Event::DomContentLoaded),
-        TabEvent::NavigationFailed(failure) => {
-            (main, Event::NavigationFailed(format!("{failure:?}")))
+        TabEvent::NavigationFailed { reason, .. } => {
+            (main, Event::NavigationFailed(format!("{reason:?}")))
         }
         TabEvent::DocumentOpened => (main, Event::DocumentOpened),
         TabEvent::Binding { name, payload, .. } => (main, Event::Binding((name, payload))),
@@ -242,7 +242,7 @@ impl GuestTab for TabBinding {
         let outcome =
             runtime::drive_sync(self.handle.goto(&url))?.map_err(|error| error.to_string())?;
         Ok(match outcome {
-            browser::GotoOutcome::CrossDocument => WitGotoOutcome::CrossDocument,
+            browser::GotoOutcome::CrossDocument(_) => WitGotoOutcome::CrossDocument,
             browser::GotoOutcome::Fragment => WitGotoOutcome::Fragment,
         })
     }

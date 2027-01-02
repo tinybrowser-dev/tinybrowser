@@ -1597,6 +1597,36 @@ pub struct DocumentRestore {
     pub state: Option<String>,
     pub persisted: PersistedState,
     pub nested: Vec<NestedNavigable>,
+    pub navigation_type: NavigationType,
+}
+
+// https://w3c.github.io/navigation-timing/#dom-navigationtimingtype
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NavigationType {
+    #[default]
+    Navigate,
+    Reload,
+    BackForward,
+}
+
+impl NavigationType {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Navigate => "navigate",
+            Self::Reload => "reload",
+            Self::BackForward => "back_forward",
+        }
+    }
+
+    // https://github.com/whatwg/html/issues/12872 — a traversal loads the entry the iframe showed, and a reload loads its attributes again, as in Chromium.
+    #[must_use]
+    pub fn nested(self) -> (NestedLoad, Self) {
+        match self {
+            Self::Navigate | Self::Reload => (NestedLoad::Attributes, Self::Navigate),
+            Self::BackForward => (NestedLoad::Entry, Self::BackForward),
+        }
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
@@ -1610,7 +1640,7 @@ pub struct NestedNavigable {
     pub restore: DocumentRestore,
 }
 
-// https://github.com/whatwg/html/issues/12872 — a traversal loads the entry the iframe showed, and a reload loads its attributes again, as in Chromium.
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NestedLoad {
     Entry,
@@ -3015,6 +3045,8 @@ pub struct PointerActionProps {
     pub pressure: Option<f64>,
     pub tangential_pressure: Option<f64>,
     pub twist: Option<f64>,
+    pub tilt_x: Option<f64>,
+    pub tilt_y: Option<f64>,
     pub altitude_angle: Option<f64>,
     pub azimuth_angle: Option<f64>,
     pub modifiers: Modifiers,
@@ -3045,8 +3077,6 @@ pub enum InputEvent {
         button: u32,
         // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchMouseEvent — x/y place the press and clickCount sets detail; WebDriver uses the pointer's position and click chain.
         at: Option<[f64; 2]>,
-    pub tilt_x: Option<f64>,
-    pub tilt_y: Option<f64>,
         click_count: Option<u32>,
         props: PointerActionProps,
     },

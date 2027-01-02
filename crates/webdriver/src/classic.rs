@@ -499,7 +499,7 @@ async fn navigate(sessions: &Mutex<Sessions>, session: &str, body: &str) -> Comm
     let watch = NavigationWatch::subscribe(&snapshot);
     match snapshot.tab.goto(&url).await {
         Ok(GotoOutcome::Fragment) => Ok(Value::Null),
-        Ok(GotoOutcome::CrossDocument) => watch.wait(&snapshot).await,
+        Ok(GotoOutcome::CrossDocument(_)) => watch.wait(&snapshot).await,
         Err(TabError::InvalidUrl { spec }) => Err(error(400, "invalid argument", &spec)),
         Err(err) => Err(error(500, "unknown error", &err.to_string())),
     }
