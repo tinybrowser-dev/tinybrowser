@@ -19,7 +19,7 @@ pub mod websocket;
 mod wildcard;
 pub mod wire_bytes;
 
-pub use cache::HttpCache;
+pub use cache::{CacheCleared, HttpCache};
 pub use client::{
     Agent, AgentOptions, BasicCredentials, Body, RedirectDecision, Request, RequestOverrides,
     Response,

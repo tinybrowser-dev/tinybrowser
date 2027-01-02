@@ -601,7 +601,12 @@ fn declare_module<'js>(
     let bytes: Vec<u8> = source.into();
     let decoded = String::from_utf8_lossy(&bytes);
     let source = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
-    let module = Module::declare(ctx.clone(), name, source.as_bytes().to_vec());
+    let services = super::bindings::world(ctx)?
+        .borrow()
+        .runtime
+        .services
+        .clone();
+    let module = super::script_cache::compile_module(ctx, &*services, source, name);
     if let (Some(world), Some(previous)) = (world, previous) {
         let world = world.borrow();
         let mut doc = world.doc_mut();

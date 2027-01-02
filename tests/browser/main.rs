@@ -36,6 +36,7 @@ mod private_network;
 mod pseudo_attributes;
 mod renderer_process;
 mod scheduler;
+mod script_cache;
 mod script_worlds;
 mod scripts;
 mod scroll_promises;

@@ -8,8 +8,8 @@ use renderer::{
     BodyReadCompletion, BrowsingContextHost, DialCancellation, DialCompletion, DialRequest, Engine,
     EngineGroup, ExecutionTarget, ExtensionApiCall, ExtensionApiEvent, ExtensionApiReply,
     ExtensionContext, ExtensionHost, FrameId, MAX_RESPONSE_BODY_BYTES, MessagingHost, NetworkHost,
-    ServiceWorkerHost, ServiceWorkerOutcome, Stop, StorageChange, StorageError, StorageHost,
-    StorageKind, TURN_SCRIPT_BUDGET, TabError,
+    ScriptCacheHost, ScriptKey, ScriptLookup, ServiceWorkerHost, ServiceWorkerOutcome, Stop,
+    StorageChange, StorageError, StorageHost, StorageKind, TURN_SCRIPT_BUDGET, TabError,
 };
 use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 use tokio::sync::Notify;
@@ -18,7 +18,9 @@ use url::Url;
 use crate::exchange::{Frame, RequestId};
 use crate::extension::ExtensionApiReplyExt;
 use crate::wire::MAX_BODY_CHUNK_BYTES;
-use crate::wire::service::{self, browsing, messaging, network, storage, websocket, worker};
+use crate::wire::service::{
+    self, browsing, messaging, network, script_cache, storage, websocket, worker,
+};
 use crate::wire::{
     AssignmentReleased, BrowserCall, Command, FromRenderer, HostNotice, RendererAssignmentId,
     RendererCall, RendererGroup, RendererNotice, RendererReply, RendererRequest, ReplyMismatch,
@@ -597,6 +599,21 @@ impl BrowsingContextHost for HostServices {
             }),
             || renderer::PromptOutcome::Dismissed,
         )
+    }
+}
+
+impl ScriptCacheHost for HostServices {
+    fn cached_script(&self, key: &ScriptKey) -> ScriptLookup {
+        or_unavailable(self.request(script_cache::Load { key: *key }), || {
+            ScriptLookup::Unavailable
+        })
+    }
+
+    fn cache_script(&self, key: &ScriptKey, bytecode: Vec<u8>) {
+        self.send(script_cache::Store {
+            key: *key,
+            bytecode,
+        });
     }
 }
 

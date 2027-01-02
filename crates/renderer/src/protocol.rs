@@ -2648,6 +2648,54 @@ impl BrowsingContextHost for NoBrowsingContextHost {
     fn window_post_message(&self, _window: WindowId, _message: PostedMessage) {}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScriptKind {
+    Classic,
+    Module,
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/code_cache/generated_code_cache.cc — an entry is named by the content of the script, so it can never be used for another source
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ScriptKey {
+    kind: ScriptKind,
+    source_digest: [u8; 32],
+}
+
+impl ScriptKey {
+    #[must_use]
+    pub fn new(kind: ScriptKind, source: &str) -> Self {
+        use sha2::Digest as _;
+        Self {
+            kind,
+            source_digest: sha2::Sha256::digest(source.as_bytes()).into(),
+        }
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> ScriptKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub fn source_digest(&self) -> &[u8; 32] {
+        &self.source_digest
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScriptLookup {
+    Hit(#[serde(with = "net::wire_bytes::vec_u8")] Vec<u8>),
+    Miss,
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/code_cache_host_impl.cc — a renderer that is not locked to a site has no code cache
+    Unavailable,
+}
+
+pub trait ScriptCacheHost: Send + Sync + 'static {
+    fn cached_script(&self, key: &ScriptKey) -> ScriptLookup;
+
+    fn cache_script(&self, key: &ScriptKey, bytecode: Vec<u8>);
+}
+
 pub trait MessagingHost: Send + Sync + 'static {
     fn broadcast_post(&self, origin: &StorageKey, name: &str, payload: &str, channel: u64);
 }
@@ -2897,7 +2945,13 @@ pub struct PostedMessage {
 }
 
 pub trait BrowserServices:
-    NetworkHost + StorageHost + BrowsingContextHost + MessagingHost + ExtensionHost + ServiceWorkerHost
+    NetworkHost
+    + StorageHost
+    + BrowsingContextHost
+    + MessagingHost
+    + ExtensionHost
+    + ServiceWorkerHost
+    + ScriptCacheHost
 {
 }
 
@@ -2908,6 +2962,7 @@ impl<T> BrowserServices for T where
         + MessagingHost
         + ExtensionHost
         + ServiceWorkerHost
+        + ScriptCacheHost
 {
 }
 

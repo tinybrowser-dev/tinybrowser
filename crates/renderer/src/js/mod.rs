@@ -23,6 +23,7 @@ mod intl;
 pub(crate) mod lazy_load;
 pub(crate) mod modules;
 mod runtime;
+mod script_cache;
 mod shims;
 mod stack;
 pub(crate) mod stack_trace;
@@ -1080,13 +1081,15 @@ impl JsRealm {
         filename: &str,
         report_filename: &str,
     ) -> Result<(), JsError> {
+        let services = self.world.borrow().runtime.services.clone();
         self.enter_script_url(filename, || {
             self.with_budget(None, MicrotaskCheckpoint::Perform, || {
                 self.context.with(|ctx| {
-                    let mut options = EvalOptions::default();
-                    options.strict = false;
-                    options.filename = Some(filename.into());
-                    match ctx.eval_with_options::<Value, _>(source, options) {
+                    let run = || {
+                        script_cache::compile_classic(&ctx, &*services, source, filename)?
+                            .eval::<Value>()
+                    };
+                    match run() {
                         Ok(_) => Ok(()),
                         Err(error) => {
                             report_script_error(&ctx, &error, base_line, report_filename);
@@ -1104,13 +1107,15 @@ impl JsRealm {
         source: &str,
         filename: &str,
     ) -> Result<(), WorkerScriptError> {
+        let services = self.world.borrow().runtime.services.clone();
         let outcome = self.enter_script_url(filename, || {
             self.with_budget(None, MicrotaskCheckpoint::Perform, || {
                 self.context.with(|ctx| {
-                    let mut options = EvalOptions::default();
-                    options.strict = false;
-                    options.filename = Some(filename.into());
-                    match ctx.eval_with_options::<Value, _>(source, options) {
+                    let run = || {
+                        script_cache::compile_classic(&ctx, &*services, source, filename)?
+                            .eval::<Value>()
+                    };
+                    match run() {
                         Ok(_) => Ok(None),
                         Err(error) if !error.is_exception() => {
                             report_script_error(&ctx, &error, 0, filename);

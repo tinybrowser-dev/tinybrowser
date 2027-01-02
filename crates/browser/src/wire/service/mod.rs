@@ -1,6 +1,7 @@
 pub mod browsing;
 pub mod messaging;
 pub mod network;
+pub mod script_cache;
 pub mod storage;
 pub mod websocket;
 pub mod worker;
@@ -24,6 +25,7 @@ pub enum ServiceCall {
     Extension(Extension),
     ContentScripts(ContentScripts),
     ServiceWorker(ServiceWorkerCall),
+    ScriptCache(ScriptCacheCall),
 }
 
 // https://developer.chrome.com/docs/extensions/reference/api — the caller context and frame name the extension identity, which the browser validates.
@@ -88,6 +90,13 @@ pub enum BrowsingContextCall {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MessagingCall {
     BroadcastPost(messaging::BroadcastPost),
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/public/mojom/loader/code_cache.mojom
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ScriptCacheCall {
+    Load(script_cache::Load),
+    Store(script_cache::Store),
 }
 
 // https://websockets.spec.whatwg.org/#the-websocket-interface
@@ -190,6 +199,11 @@ service_requests!(browsing in BrowsingContextCall as BrowsingContext {
 
 service_requests!(messaging in MessagingCall as Messaging {
     BroadcastPost => (),
+});
+
+service_requests!(script_cache in ScriptCacheCall as ScriptCache {
+    Load => renderer::ScriptLookup,
+    Store => (),
 });
 
 service_requests!(websocket in WebSocketCall as WebSocket {

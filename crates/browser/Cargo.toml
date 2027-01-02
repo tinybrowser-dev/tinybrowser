@@ -42,6 +42,7 @@ getrandom = "0.4"
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 net = { workspace = true, features = ["native"] }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+sha2 = "0.11"
 tokio = { version = "1.53", default-features = false, features = ["fs", "net", "process"] }
 
 [target.'cfg(unix)'.dependencies]

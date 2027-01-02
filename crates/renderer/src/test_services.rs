@@ -7,8 +7,8 @@ use url::Url;
 
 use crate::protocol::{
     BrowsingContextHost, ClientId, DialCancellation, DialCompletion, DialFailure, DialRequest,
-    ExecutionTarget, FrameId, MessagingHost, NetworkHost, ServiceWorkerHost, ServiceWorkerOutcome,
-    StorageChange, StorageError, StorageHost, StorageKind,
+    ExecutionTarget, FrameId, MessagingHost, NetworkHost, ScriptCacheHost, ScriptKey, ScriptLookup,
+    ServiceWorkerHost, ServiceWorkerOutcome, StorageChange, StorageError, StorageHost, StorageKind,
 };
 use service_workers::{JobError, RegistrationSnapshot, UpdateViaCache, WorkerType};
 
@@ -556,6 +556,14 @@ impl BrowsingContextHost for NullServices {
         _message: crate::protocol::PostedMessage,
     ) {
     }
+}
+
+impl ScriptCacheHost for NullServices {
+    fn cached_script(&self, _key: &ScriptKey) -> ScriptLookup {
+        ScriptLookup::Unavailable
+    }
+
+    fn cache_script(&self, _key: &ScriptKey, _bytecode: Vec<u8>) {}
 }
 
 impl MessagingHost for NullServices {

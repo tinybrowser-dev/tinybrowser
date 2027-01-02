@@ -111,12 +111,14 @@ pub use protocol::{
     ResolvedActionOrigin, ResourceLimit, ResponseBody, ResponseHead, ResponseSource,
     STORAGE_QUOTA_BYTES, SandboxFlags, ScreenOrientation, ScreencastFormat, ScreencastFrame,
     ScreencastMetadata, ScreencastOptions, ScreenshotClip, ScreenshotFormat, ScreenshotRequest,
-    ScriptCookie, ScriptFailure, ScriptSource, ScrollPositionData, ScrollRestoration,
-    SerializedOrigin, ServiceWorkerClient, ServiceWorkerHost, ServiceWorkerOutcome, StackFrame,
-    StorageChange, StorageError, StorageHost, StorageKey, StorageKind, StreamId, TabError,
-    TabState, TargetName, TargetOrigin, TimeZone, TimerId, TreeStep, UnloadCheck, UploadCompletion,
-    UploadId, UploadPart, Viewport, WebSocketEvent, WebSocketId, WebSocketOpenRequest,
-    WebSocketPayload, WebSocketTarget, WindowId, WorkerId, WorkerOwner, WorkerStart,
+    ScriptCacheHost, ScriptCookie, ScriptFailure, ScriptKey, ScriptKind, ScriptLookup,
+    ScriptSource, ScrollPositionData, ScrollRestoration, SerializedOrigin, ServiceWorkerClient,
+    ServiceWorkerHost, ServiceWorkerOutcome, StackFrame, StorageChange, StorageError, StorageHost,
+    StorageKey, StorageKind, StreamId, TabError, TabState, TargetName, TargetOrigin, TimeZone,
+    TimerId, TreeStep, UnloadCheck, UploadCompletion, UploadId, UploadPart, Viewport,
+    WebSocketEvent, WebSocketId, WebSocketOpenRequest, WebSocketPayload, WebSocketTarget, WindowId,
+    WorkerId, WorkerOwner, WorkerStart,
 };
 pub use remote::RemoteValue;
+pub use rquickjs::qjs::BYTECODE_ID as SCRIPT_BYTECODE_ID;
 pub use storage::PendingStorageEvent;

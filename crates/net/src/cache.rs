@@ -477,17 +477,22 @@ impl http_body::Body for RecordedBody {
     }
 }
 
+// https://w3c.github.io/webappsec-clear-site-data/#clear-cache — told which partition a response cleared, for caches outside the network layer
+pub type CacheCleared = Arc<dyn Fn(&Site) + Send + Sync>;
+
 pub struct HttpCache {
     clock: Clock,
+    cleared: Option<CacheCleared>,
     entries: SyncMutex<Entries>,
     uses: AtomicU64,
     disabled: AtomicBool,
 }
 
 impl HttpCache {
-    pub(crate) fn new(clock: Clock) -> Self {
+    pub(crate) fn new(clock: Clock, cleared: Option<CacheCleared>) -> Self {
         Self {
             clock,
+            cleared,
             entries: SyncMutex::new(Entries::default()),
             uses: AtomicU64::new(0),
             disabled: AtomicBool::new(false),
@@ -580,6 +585,9 @@ impl HttpCache {
             && let Some(partition) = &request.partition
         {
             self.entries.lock().remove_host(request.url, partition);
+            if let Some(cleared) = &self.cleared {
+                cleared(partition);
+            }
         }
         if !request.method.is_safe() {
             self.invalidate(request, &response);

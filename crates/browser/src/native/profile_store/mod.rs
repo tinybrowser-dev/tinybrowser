@@ -1,3 +1,4 @@
+mod script_cache;
 mod sqlite;
 
 use rt::SyncMutex;
@@ -15,6 +16,7 @@ use crate::native::extension_state::PersistentExtension;
 use crate::native::private_fs;
 use crate::profile::store::ProfileStorage;
 use crate::profile::{Profile, ProfilePersistence, ProfileSource};
+use crate::script_cache::ScriptCache;
 use crate::storage::{CookieStore, StorageAreas};
 
 const EXTENSIONS_VERSION: &str = "tinybrowser-extensions-v2";
@@ -78,6 +80,10 @@ impl ProfilePersistence {
 }
 
 impl ProfileStorage for ProfileStore {
+    fn script_cache(&self) -> Arc<dyn ScriptCache> {
+        Arc::new(script_cache::FileScriptCache::new(self.root()))
+    }
+
     fn load_cookies(&self, cookies: &CookieStore) -> io::Result<()> {
         ProfileStore::load_cookies(self, cookies)
     }

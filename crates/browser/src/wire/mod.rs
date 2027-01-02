@@ -18,8 +18,8 @@ pub use command::{Command, RendererRequest, ReplyPayload};
 pub use payload::ReplyMismatch;
 use renderer::{ExecutionTarget, FrameId, RendererEvent, StorageKey, StorageKind, WebSocketEvent};
 pub use service::{
-    AssignmentReleased, BrowsingContextCall, MessagingCall, NetworkCall, ServiceCall,
-    ServicePayload, ServiceRequest, ServiceWorkerCall, StorageCall, WebSocketCall,
+    AssignmentReleased, BrowsingContextCall, MessagingCall, NetworkCall, ScriptCacheCall,
+    ServiceCall, ServicePayload, ServiceRequest, ServiceWorkerCall, StorageCall, WebSocketCall,
 };
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

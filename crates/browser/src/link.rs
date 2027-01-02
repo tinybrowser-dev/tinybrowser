@@ -21,16 +21,19 @@ use crate::extension::{
 };
 use crate::manager::RendererId;
 use crate::renderer_session::{BrowserToRenderer, RendererToBrowser, SyncServiceHost};
+use crate::script_cache::ScriptCache;
 use crate::site::Site;
 use crate::storage::SessionStorage;
 use crate::window::WindowId;
 use crate::wire::{
     BrowserCall, BrowsingContextCall, FromRenderer, HostNotice, MessagingCall, NetworkCall,
     RendererAssignmentId, RendererCall, RendererNotice, RendererReply, RendererRequest,
-    ReplyMismatch, ReplyPayload, ResponseStart, ServiceCall, ServicePayload, ServiceWorkerCall,
-    ServiceWorkerNotice, ServiceWorkerTarget, StorageCall, WebSocketCall, command,
+    ReplyMismatch, ReplyPayload, ResponseStart, ScriptCacheCall, ServiceCall, ServicePayload,
+    ServiceWorkerCall, ServiceWorkerNotice, ServiceWorkerTarget, StorageCall, WebSocketCall,
+    command,
     service::{
-        ContentScripts, Extension, browsing, messaging, network, storage, websocket, worker,
+        ContentScripts, Extension, browsing, messaging, network, script_cache, storage, websocket,
+        worker,
     },
 };
 use ::extensions::{
@@ -896,6 +899,9 @@ async fn route_assignment_call(
         ServiceCall::BrowsingContext(call) => {
             return route_window_call(context, assignment, id, call).await;
         }
+        ServiceCall::ScriptCache(call) => {
+            route_script_cache_call(context, id, assignment, call);
+        }
         ServiceCall::WebSocket(call) => {
             return route_websocket_call(context, id, assignment_id, assignment, call).await;
         }
@@ -1274,6 +1280,56 @@ fn route_body_read(
     reply_in_parallel::<network::ReadBody>(context, id, async move {
         network.read_stream(assignment_id, stream).await
     });
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/code_cache_host_impl.cc — the browser names the partition, the renderer only the script
+fn route_script_cache_call(
+    context: &ServiceContext,
+    id: RequestId,
+    assignment: &Assignment,
+    call: ScriptCacheCall,
+) {
+    let partition = assignment.partition_key(&context.tabs);
+    let cache = Arc::clone(&assignment.partition.script_cache);
+    match call {
+        ScriptCacheCall::Load(script_cache::Load { key }) => {
+            reply_in_parallel::<script_cache::Load>(context, id, async move {
+                rt::run_blocking(move || load_script(&*cache, partition.as_deref(), &key))
+                    .await
+                    .unwrap_or(renderer::ScriptLookup::Unavailable)
+            });
+        }
+        ScriptCacheCall::Store(script_cache::Store { key, bytecode }) => {
+            reply_in_parallel::<script_cache::Store>(context, id, std::future::ready(()));
+            rt::spawn(rt::run_blocking(move || {
+                store_script(&*cache, partition.as_deref(), &key, bytecode);
+            }));
+        }
+    }
+}
+
+fn load_script(
+    cache: &dyn ScriptCache,
+    partition: Option<&str>,
+    key: &renderer::ScriptKey,
+) -> renderer::ScriptLookup {
+    let Some(partition) = partition else {
+        return renderer::ScriptLookup::Unavailable;
+    };
+    cache
+        .load(partition, key)
+        .map_or(renderer::ScriptLookup::Miss, renderer::ScriptLookup::Hit)
+}
+
+fn store_script(
+    cache: &dyn ScriptCache,
+    partition: Option<&str>,
+    key: &renderer::ScriptKey,
+    bytecode: Vec<u8>,
+) {
+    if let Some(partition) = partition {
+        cache.store(partition, key, bytecode);
+    }
 }
 
 // https://fetch.spec.whatwg.org/#concept-request-transmit-body
@@ -2426,6 +2482,21 @@ impl ServiceContext {
                 route_service_worker_call(self, &authority, call).ok()
             }
             ServiceCall::BrowsingContext(call) => self.sync_window_call(&authority, call),
+            ServiceCall::ScriptCache(call) => {
+                let partition = authority.partition_key(&self.tabs);
+                let cache = &*authority.partition.script_cache;
+                Some(match call {
+                    ScriptCacheCall::Load(script_cache::Load { key }) => ServicePayload::reply::<
+                        script_cache::Load,
+                    >(
+                        &load_script(cache, partition.as_deref(), &key),
+                    ),
+                    ScriptCacheCall::Store(script_cache::Store { key, bytecode }) => {
+                        store_script(cache, partition.as_deref(), &key, bytecode);
+                        ServicePayload::reply::<script_cache::Store>(&())
+                    }
+                })
+            }
             // https://websockets.spec.whatwg.org/#concept-websocket-establish — establishment spawns on the browser runtime, so a synchronous host call leaves it to the asynchronous service path.
             ServiceCall::WebSocket(_)
             | ServiceCall::Network(NetworkCall::ReadBody(_) | NetworkCall::SendUpload(_)) => None,

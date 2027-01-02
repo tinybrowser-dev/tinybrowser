@@ -25,6 +25,7 @@ mod profile;
 mod prompt;
 mod renderer_session;
 mod sandbox;
+mod script_cache;
 mod service_worker;
 mod site;
 mod storage;
