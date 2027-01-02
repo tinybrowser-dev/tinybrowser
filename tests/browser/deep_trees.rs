@@ -134,3 +134,47 @@ fn a_tree_cannot_grow_past_the_limit() {
         assert_eq!(page.evaluate(growth), json!(expected), "{growth}");
     }
 }
+
+// https://gitlab.gnome.org/GNOME/libxml2/-/blob/master/xpath.c — XPATH_MAX_RECURSION_DEPTH
+#[test]
+fn a_deep_xpath_expression_is_a_syntax_error() {
+    let mut page = Page::open("tinybrowser-deep-xpath", PAGE);
+    for (expression, expected) in [
+        ("'('.repeat(400) + '1' + ')'.repeat(400)", "1"),
+        ("'1' + '+1'.repeat(4000)", "4001"),
+        ("'('.repeat(4000) + '1' + ')'.repeat(4000)", "SyntaxError"),
+        (
+            "'concat(1,'.repeat(20000) + '1' + ')'.repeat(20000)",
+            "SyntaxError",
+        ),
+        ("'[1'.repeat(20000)", "SyntaxError"),
+        ("'-'.repeat(50000) + '1'", "SyntaxError"),
+        ("'true()' + ' or true()'.repeat(50000)", "SyntaxError"),
+        ("'*' + '|*'.repeat(50000)", "SyntaxError"),
+    ] {
+        let outcome = page.evaluate(&format!(
+            "(() => {{ try {{ return document.evaluate({expression}, document, null, XPathResult.STRING_TYPE, null).stringValue }} \
+             catch (error) {{ return error.name }} }})()"
+        ));
+        assert_eq!(outcome, json!(expected), "{expression}");
+    }
+}
+
+// https://www.w3.org/TR/SVG2/pservers.html#Patterns
+#[test]
+fn nested_svg_patterns_paint_until_the_limit() {
+    let mut page = Page::open("tinybrowser-deep-patterns", PAGE);
+    for (patterns, painted) in [(20, true), (3000, false)] {
+        page.evaluate(&format!(
+            "(() => {{ const size = 'width=\"100\" height=\"100\"'; \
+             const pattern = (id, fill) => `<pattern id=\"p${{id}}\" ${{size}} patternUnits=\"userSpaceOnUse\"><rect ${{size}} fill=\"${{fill}}\"/></pattern>`; \
+             let defs = pattern(0, 'lime'); \
+             for (let id = 1; id < {patterns}; id++) defs += pattern(id, `url(#p${{id - 1}})`); \
+             document.body.style.margin = 0; \
+             document.body.innerHTML = `<svg ${{size}} style=\"display:block\"><defs>${{defs}}</defs><rect ${{size}} fill=\"url(#p{})\"/></svg>` }})()",
+            patterns - 1
+        ));
+        let green = page.screenshot().pixel(50, 50) == [0, 255, 0, 255];
+        assert_eq!(green, painted, "{patterns} nested patterns");
+    }
+}
