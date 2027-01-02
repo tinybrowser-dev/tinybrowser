@@ -251,3 +251,40 @@ fn a_frame_reload_traversal_or_post_at_a_fragment_url_loads_a_new_document() {
             .any(|head| head.starts_with("POST /child "))
     );
 }
+
+// https://wicg.github.io/scroll-to-text-fragment/#extracting-the-fragment-directive
+#[test]
+fn a_page_never_sees_the_fragment_directive() {
+    let server = TestServer::start(
+        vec![
+            (
+                "/",
+                ok(
+                    "text/html",
+                    b"<!doctype html><iframe src='/frame#part:~:text=x'></iframe>",
+                ),
+            ),
+            ("/frame", ok("text/html", b"<!doctype html>frame")),
+        ],
+        None,
+    );
+    let (_fixture, mut client, session) = open_page(
+        "tinybrowser-fragment-directive",
+        &format!("http://{}/#part:~:text=x", server.address()),
+    );
+    assert_eq!(
+        evaluate(
+            &mut client,
+            &session,
+            "(async () => { const seen = [location.hash, document.URL.endsWith('/#part'), frames[0].location.hash]; \
+             addEventListener('hashchange', event => seen.push(new URL(event.newURL).hash)); \
+             location.hash = 'part:~:text=y'; seen.push(location.hash); \
+             await new Promise(done => setTimeout(done, 50)); \
+             location.hash = 'next:~:text=y'; seen.push(location.hash); \
+             await new Promise(done => setTimeout(done, 50)); \
+             history.pushState(null, '', '#pushed:~:text=z'); seen.push(location.hash); \
+             return seen; })()",
+        ),
+        json!(["#part", true, "#part", "#part", "#next", "#next", "#pushed"])
+    );
+}

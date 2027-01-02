@@ -103,3 +103,19 @@ pub fn about_blank() -> url::Url {
     });
     ABOUT_BLANK.clone()
 }
+
+// https://wicg.github.io/scroll-to-text-fragment/#fragment-directive-delimiter
+const FRAGMENT_DIRECTIVE_DELIMITER: &str = ":~:";
+
+// https://wicg.github.io/scroll-to-text-fragment/#remove-the-fragment-directive — an empty fragment stays, Chromium removes its "#".
+#[must_use]
+pub fn without_fragment_directive(mut url: url::Url) -> url::Url {
+    let fragment = url
+        .fragment()
+        .and_then(|fragment| fragment.split_once(FRAGMENT_DIRECTIVE_DELIMITER))
+        .map(|(fragment, _directive)| fragment.to_owned());
+    if let Some(fragment) = fragment {
+        url.set_fragment(Some(&fragment));
+    }
+    url
+}

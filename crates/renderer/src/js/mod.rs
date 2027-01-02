@@ -3664,6 +3664,7 @@ fn install_history_host_functions(
                 ));
             }
             let next = Url::parse(&url)
+                .map(net::without_fragment_directive)
                 .map_err(|_| bindings::throw_dom(&ctx, "SecurityError", "Invalid history URL"))?;
             let Some(update_world) = update_world.upgrade() else {
                 return Ok::<(), rquickjs::Error>(());
@@ -3679,7 +3680,7 @@ fn install_history_host_functions(
             world.queue_scroll_report();
             let handling = {
                 let mut doc = world.doc_mut();
-                doc.document_url = next;
+                doc.document_url = next.clone();
                 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
                 let handling = doc.history_handling(handling);
                 doc.history.apply(Some(state.clone()), handling);
@@ -3689,7 +3690,7 @@ fn install_history_host_functions(
                 .outbox
                 .borrow_mut()
                 .push_back(RealmRequest::HistoryPush {
-                    url,
+                    url: next.into(),
                     state: Some(state),
                     handling,
                 });

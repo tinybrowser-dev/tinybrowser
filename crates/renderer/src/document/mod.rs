@@ -1974,6 +1974,7 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#resetBCName
     fn commit_document_url(&mut self, url: Url, origin: Option<url::Origin>) {
+        let url = net::without_fragment_directive(url);
         let new_origin = origin.clone().unwrap_or_else(|| web_origin::from_url(&url));
         let frame = self.frame;
         let previous = self.world.borrow().doc().origin.clone();
@@ -2009,8 +2010,9 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
     pub(crate) fn navigate_fragment(&mut self, url: &Url, replace: bool) {
         self.report_scroll();
-        let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(url, replace);
-        self.finish_fragment_navigation(&old_url, url, handling);
+        let url = net::without_fragment_directive(url.clone());
+        let (old_url, handling) = self.world.borrow_mut().apply_fragment_url(&url, replace);
+        self.finish_fragment_navigation(&old_url, &url, handling);
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
         self.fire_js(|js| {
             let state = js.restore_history(None)?;
