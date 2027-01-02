@@ -1332,19 +1332,16 @@ fn cross_origin_opener_policy(headers: &[(String, String)]) -> CrossOriginOpener
     }
 }
 
-// https://html.spec.whatwg.org/multipage/browsers.html#cross-origin-embedder-policies
+// https://html.spec.whatwg.org/multipage/browsers.html#obtain-an-embedder-policy
 #[must_use]
 pub fn cross_origin_embedder_policy(headers: &[(String, String)]) -> CrossOriginEmbedderPolicy {
     let Some(value) = net::combined_header_in(headers, "cross-origin-embedder-policy") else {
         return CrossOriginEmbedderPolicy::UnsafeNone;
     };
-    let value = value.trim();
-    if value.eq_ignore_ascii_case("require-corp") {
-        CrossOriginEmbedderPolicy::RequireCorp
-    } else if value.eq_ignore_ascii_case("credentialless") {
-        CrossOriginEmbedderPolicy::Credentialless
-    } else {
-        CrossOriginEmbedderPolicy::UnsafeNone
+    match structured_field_item_token(&value) {
+        Some("require-corp") => CrossOriginEmbedderPolicy::RequireCorp,
+        Some("credentialless") => CrossOriginEmbedderPolicy::Credentialless,
+        _ => CrossOriginEmbedderPolicy::UnsafeNone,
     }
 }
 
